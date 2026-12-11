@@ -64,6 +64,9 @@ modprobe() {
                     echo locked
                 fi >> /work/policy-reads
             fi
+            if [ "${ROOT_RETENTION_OPTION:-}" ] && [ "${PRIVILEGED_RETENTION_PREFLIGHT:-0}" = 1 ]; then
+                printf 'options nvidia_rs_dma_retention retained_dma_flr=%s\n' "$ROOT_RETENTION_OPTION"
+            fi
             /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
         nvidia_rs)
@@ -238,7 +241,7 @@ sudo() {
         rm:/run/nvdriver-activation.pending)
             if [ -n "${INTERRUPT_AFTER_ACTIVATION:-}" ]; then kill -KILL "$$"; fi
             "$@" ;;
-        install:/run/nvdriver-core-rollback) "$@" ;;
+        install:/run/nvdriver-core-rollback*) "$@" ;;
         install:/lib/modules/.nvdriver.*/|install:/lib/firmware/*|install:/lib/modules/*)
             if [[ ${FAIL_PAIR_STAGE:-0} = 1 && $4 = kernel-open/nvidia_rs.ko ]]; then
                 command install -m 0644 "$4" "${!#}"
@@ -259,16 +262,27 @@ sudo() {
             if [ "${INTERRUPT_PUBLISH:-}" = "after exchange" ]; then kill -KILL "$$"; fi ;;
         sh:*)
             shift
-            bash "$@" || return
-            if [[ ${2:-} = --locked && ${3:-} = --restore-pair &&
+            if [[ ${3:-} = --preflight-retention ]]; then
+                PRIVILEGED_RETENTION_PREFLIGHT=1 bash "$@" || return
+            else
+                bash "$@" || return
+            fi
+            if [[ ${2:-} = --locked && ${3:-} = --recover-pair &&
                   ${INTERRUPT_RESTORING_CORE:-} = modern ]]; then
                 kill -KILL "$$"
             fi ;;
         tee:/lib/modules/*) "$@" ;;
-        tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
-        tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
+        tee:/etc/modprobe.d/nvdriver.conf)
+            if [ "${CHECK_DISK_CONFIG:-0}" = 1 ]; then "$@"; else cat > /work/modprobe.conf; fi ;;
+        tee:/etc/modules-load.d/nvdriver.conf)
+            if [ "${CHECK_DISK_CONFIG:-0}" = 1 ]; then
+                printf 'partial update\n' > "$2"
+                return 89
+            fi
             cat >/dev/null ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
+        tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
+        readlink:/etc/*|cp:/run/*|cp:/etc/*) "$@" ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|test:/etc/*|rm:/etc/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
         bash:*)
             case "$3" in
                 --list-bound)
@@ -324,7 +338,10 @@ def run_dkms_hook(module_tree, kernel, destination, hook):
          'override_dest_module_location() { printf "%s\\n" "$destination"; }\n'
          '. ./dkms.conf\n'
          'test -n "${!hook:-}"\n'
-         './${!hook}'],
+         'command=${!hook}\n'
+         'set -- "$install_tree/$kernelver"\n'
+         'if [ "$hook" = POST_INSTALL ]; then set -- "$@" "$destination"; fi\n'
+         'exec "./${command%% *}" "$@"'],
         cwd=ROOT,
         env={"PATH": "/usr/bin:/bin", "install_tree": str(module_tree), "kernelver": kernel,
              "destination": destination, "hook": hook},
@@ -395,6 +412,11 @@ class InstallPreGspFirmware(unittest.TestCase):
                 lock.touch(mode=lock_mode)
             modprobe_config = work / "modprobe.d"
             modprobe_config.mkdir()
+            modules_load = work / "modules-load.d"
+            modules_load.mkdir()
+            if settings.get("CHECK_DISK_CONFIG"):
+                (modprobe_config / "nvdriver.conf").write_text("# previous modprobe configuration\n")
+                (modules_load / "nvdriver.conf").write_text("# previous autoload configuration\n")
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module").mkdir(parents=True)
@@ -431,7 +453,9 @@ class InstallPreGspFirmware(unittest.TestCase):
                 legacy.mkdir(parents=True)
                 shutil.copyfile(previous_module, legacy / "nvidia_rs.ko")
             elif boot_case == "incomplete DKMS":
-                result = run_dkms_hook(work / "modules", "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
+                hook_tree = work / "DKMS modules"
+                hook_tree.symlink_to(work / "modules", target_is_directory=True)
+                result = run_dkms_hook(hook_tree, "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 installed = work / "modules/dkms-kernel/updates/dkms"
                 installed.mkdir()
@@ -576,7 +600,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
-                "--bind", str(work / "run"), "/run", "--ro-bind", str(modprobe_config), "/etc/modprobe.d",
+                "--bind", str(work / "run"), "/run", "--bind", str(modprobe_config), "/etc/modprobe.d",
+                "--bind", str(modules_load), "/etc/modules-load.d",
                 "--bind", str(work), "/work", "--ro-bind", self.modinfo, "/work/host-tools/modinfo",
                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
                 "--chdir", "/work", "--clearenv",
@@ -603,6 +628,24 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("CHECK_DISK_CONFIG"):
+                pending = work / "run/nvdriver-activation.pending"
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(pending.exists())
+                self.assertFalse((installed / "previous-install").exists())
+                self.assertIn("partial update", (modules_load / "nvdriver.conf").read_text())
+                self.assertIn("Managed by nvdriver", (modprobe_config / "nvdriver.conf").read_text())
+                recovery = [*sandbox, "--unsetenv", "CHECK_DISK_CONFIG", "--setenv", "FAIL_BUILD", "1"]
+                proc = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertIn("Previous driver installation restored", proc.stderr)
+                self.assertFalse(pending.exists())
+                self.assertTrue((installed / "previous-install").exists())
+                self.assertEqual((modules_load / "nvdriver.conf").read_text(), "# previous autoload configuration\n")
+                self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), "# previous modprobe configuration\n")
+                self.assertEqual(core_note.read_bytes(), previous)
+                self.assertFalse((work / "module-commands").exists())
+                return proc
             if settings.get("CHECK_INVALID_RETENTION") or settings.get("CHECK_DISK_RECOVERY"):
                 pending = work / "run/nvdriver-activation.pending"
                 if settings.get("CHECK_DISK_RECOVERY"):
@@ -1476,10 +1519,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                       persistenced=True, mounted_alias=True, BIND_DEV_NODES="1",
                       INTERRUPT_PUBLISH="after exchange", CHECK_DISK_RECOVERY="1")
 
+    def test_failed_deferred_configuration_recovers_files_and_configuration(self):
+        self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
+                      CONFIGURE_MODPROBE="1", CHECK_DISK_CONFIG="1")
+
     def test_invalid_retention_policy_leaves_driver_active(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                       persistenced=True, mounted_alias=True, BIND_DEV_NODES="1",
-                      RETENTION_OPTION="0000:01:00.8", CHECK_INVALID_RETENTION="1")
+                      ROOT_RETENTION_OPTION="0000:01:00.8", CHECK_INVALID_RETENTION="1")
 
     def test_quick_loader_applies_retention_policy_only_on_success(self):
         for fails in ("0", "1"):

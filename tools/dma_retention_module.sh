@@ -108,34 +108,44 @@ nvdriver_companion_modules() {
     printf '%s\n' nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm
 }
 
-save_dma_retention_core() (
-    dir=$1 pair_dir=$2 scope=$3 retention_candidate=$4
-    shift 4
-    core=/sys/module/nvidia_rs
-    [ -d "$core" ] || return 0
-
-    require_loaded_module_build_id nvidia_rs || return 1
+activation_snapshot_pair() (
+    dir=$1 pair_dir=$2 retention_candidate=$3
+    shift 3
     mkdir -p -m 0700 -- "$dir" || return 1
     work=$(mktemp -d "$dir/.save.XXXXXX") || return 1
     trap 'rm -rf "$work"' EXIT
-    cp -- "$core/notes/.note.gnu.build-id" "$work/core-build-id" || return 1
-    save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
-        "$dir/nvidia_rs.ko" "$@" || return 1
-    save_module_parameters nvidia_rs "$work" || return 1
-    save_loaded_retention "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
-    if [ "$scope" = pair ]; then
-        for name in $(nvdriver_companion_modules); do
-            [ -d "/sys/module/$name" ] || continue
-            mkdir "$work/$name" || return 1
-            require_loaded_module_build_id "$name" || return 1
-            save_matching_module_image "$name" "/sys/module/$name/notes/.note.gnu.build-id" \
-                "$work/$name/$name.ko" "$dir/$name/$name.ko" "$pair_dir/$name.ko" \
-                "$pair_dir/$name.ko.gz" "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" || return 1
-            save_module_parameters "$name" "$work/$name" || return 1
-        done
+
+    core=/sys/module/nvidia_rs
+    instance=$(activation_identity "$core") || return 1
+    if [ -d "$core" ]; then
+        require_loaded_module_build_id nvidia_rs || return 1
+        cp -- "$core/notes/.note.gnu.build-id" "$work/core-build-id" || return 1
+        save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
+            "$dir/nvidia_rs.ko" "$@" || return 1
+        save_module_parameters nvidia_rs "$work" || return 1
+    else
+        touch "$work/no-core" || return 1
     fi
-    rm -rf -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" \
-        "$dir/no-core" "$dir/no-retention" "$dir/retention-parameters" || return 1
+    save_loaded_retention "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
+
+    candidate_dir=$(dirname -- "$retention_candidate") || return
+    for name in $(nvdriver_companion_modules); do
+        [ -d "/sys/module/$name" ] || continue
+        mkdir "$work/$name" || return 1
+        require_loaded_module_build_id "$name" || return 1
+        save_matching_module_image "$name" "/sys/module/$name/notes/.note.gnu.build-id" \
+            "$work/$name/$name.ko" "$dir/$name/$name.ko" "$pair_dir/$name.ko" \
+            "$pair_dir/$name.ko.gz" "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" \
+            "$candidate_dir/$name.ko" || return 1
+        save_module_parameters "$name" "$work/$name" || return 1
+    done
+    if [ "$(activation_identity "$core")" != "$instance" ]; then
+        echo "ABORT: the loaded core changed during the activation snapshot." >&2
+        return 1
+    fi
+    printf '%s\n' "$instance" > "$work/core-instance" || return 1
+    rm -rf -- "$dir"/parameter.* "$dir/core-build-id" "$dir/retention-build-id" \
+        "$dir/nvidia_rs_dma_retention.ko" "$dir/no-core" "$dir/no-retention" "$dir/retention-parameters" || return 1
     for name in $(nvdriver_companion_modules); do
         rm -rf -- "$dir/$name" || return 1
     done
@@ -170,18 +180,6 @@ save_loaded_retention() (
     fi
 )
 
-save_dma_retention_only() (
-    dir=$1 pair_dir=$2
-    mkdir -p -m 0700 -- "$dir" || return 1
-    work=$(mktemp -d "$dir/.save.XXXXXX") || return 1
-    trap 'rm -rf "$work"' EXIT
-    save_loaded_retention "$dir" "$pair_dir" "$work" "${3:-}" || return 1
-    touch "$work/no-core" || return 1
-    rm -rf -- "$dir/core-build-id" "$dir/retention-build-id" "$dir/no-retention" \
-        "$dir/nvidia_rs_dma_retention.ko" "$dir/retention-parameters" || return 1
-    mv -- "$work"/* "$dir/"
-)
-
 save_matching_module_image() (
     name=$1 note=$2 destination=$3
     shift 3
@@ -198,23 +196,23 @@ save_matching_module_image() (
 )
 
 restore_saved_retention() (
-    dir=$1 replace=$2 introduced=${3:-}
+    dir=$1 replace=$2
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -f "$dir/no-retention" ]; then
         [ -d "$sysfs" ] || return 0
         [ "$replace" = 1 ] || return 1
-        remove_introduced_retention "$introduced"
+        remove_introduced_retention "$dir/replacement/nvidia_rs_dma_retention.ko"
         return
     fi
     if cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
         if [ "$replace" = 1 ]; then
-            with_saved_module_parameters "$dir/retention-parameters" "" apply_retention_policy || return
+            with_saved_module_parameters "$dir/retention-parameters" "" "" apply_retention_policy || return
         fi
     else
         [ "$replace" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
         [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
-        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention_with_policy restore "$retention" || return
+        with_saved_module_parameters "$dir/retention-parameters" "" "" prepare_dma_retention_with_policy restore "$retention" || return
         cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id" || return 1
     fi
     saved_module_parameters_match "$dir/retention-parameters" nvidia_rs_dma_retention ||
@@ -232,14 +230,6 @@ verify_retention_rollback_snapshot() (
     return 1
 )
 
-restore_dma_retention_core() (
-    dir=$1 override=${2:-} restore_pair=${3:-0}
-    module=$dir/nvidia_rs.ko
-    [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
-    restore_saved_retention "$dir" "$restore_pair" "${4:-}" || return 1
-    restore_saved_module "$dir" nvidia_rs "$override"
-)
-
 restore_saved_desktop_modules() (
     for name in $(nvdriver_companion_modules); do
         [ -d "$1/$name" ] && [ ! -d "/sys/module/$name" ] || continue
@@ -254,16 +244,20 @@ saved_module_parameter_names() (
     for parameter in "$1"/parameter.*; do
         [ -f "$parameter" ] || continue
         name=${parameter##*/parameter.}
-        case "$name" in sriov_reveal_armed|"${2%%=*}") continue ;; esac
+        case "$name" in sriov_reveal_armed|"${2%%=*}"|"${3%%=*}") continue ;; esac
         printf '%s\n' "$name"
     done
 )
 
 saved_module_parameters_match() (
-    names=$(saved_module_parameter_names "$1" "${3:-}") || return
+    names=$(saved_module_parameter_names "$1" "${3:-}" "${4:-}") || return
     for name in $names; do
         cmp -s "$1/parameter.$name" "/sys/module/$2/parameters/$name" || return 1
     done
+    if [ -n "${4:-}" ]; then
+        read_module_parameter "/sys/module/$2/parameters/${4%%=*}" || return
+        [ "$parameter_value" = "${4#*=}" ] || return 1
+    fi
 )
 
 read_module_parameter() {
@@ -274,19 +268,20 @@ read_module_parameter() {
 }
 
 with_saved_module_parameters() (
-    dir=$1 override=$2
-    shift 2
-    names=$(saved_module_parameter_names "$dir" "$override") || return
+    dir=$1 override=$2 target=$3
+    shift 3
+    names=$(saved_module_parameter_names "$dir" "$override" "$target") || return
     for name in $names; do
         read_module_parameter "$dir/parameter.$name" || return
         [ "$parameter_value" = '(null)' ] || set -- "$@" "$name=$parameter_value"
     done
     [ -z "$override" ] || set -- "$@" "$override"
+    [ -z "$target" ] || set -- "$@" "$target"
     "$@"
 )
 
 restore_saved_module() {
-    with_saved_module_parameters "$1" "$3" insmod_with_supported_nvdriver_args "$1/$2.ko"
+    with_saved_module_parameters "$1" "$3" "${4:-}" insmod_with_supported_nvdriver_args "$1/$2.ko"
 }
 
 stage_dma_retention_pair() (
@@ -444,6 +439,455 @@ prepare_dma_retention_with_policy() (
     fi
 )
 
+activation_root() {
+    if [ "${activation_via_sudo:-0}" = 1 ]; then
+        sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+activation_identity() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        stat -c '%d:%i' -- "$1"
+    else
+        printf '%s\n' -
+    fi
+}
+
+activation_loader() {
+    activation_root sh "${activation_tools_dir:-tools}/load_nvdriver_module.sh" --locked "$@"
+}
+
+activation_new_identity() {
+    activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
+    restore_activation_id=restore-$activation_id
+}
+
+activation_pending_workspace() {
+    local owner=$1 record profile workspace pid instance current
+    record=$(activation_root cat "$nvdriver_activation_pending") || return
+    if [ -z "$record" ]; then
+        profile=install
+        workspace=/run/nvdriver-core-rollback
+    else
+        read -r profile pid instance workspace <<RECORD
+$record
+RECORD
+        if [ -n "$pid" ] && [ "$pid" != "$$" ]; then
+            current=$(activation_identity "/proc/$pid") || return
+            if [ "$current" = "$instance" ]; then
+                echo "ABORT: an nvdriver activation is still running." >&2
+                return 1
+            fi
+        fi
+    fi
+    if [ "$profile" != "$owner" ]; then
+        case "$profile" in
+            install) echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2 ;;
+            dev-reload) echo "ABORT: an interrupted development reload is pending; rerun tools/dev_reload.sh." >&2 ;;
+            stage1) echo "ABORT: an interrupted Stage 1 reload is pending; rerun tools/reload_stage1.sh." >&2 ;;
+            *) echo "ABORT: unrecognized nvdriver activation owner." >&2 ;;
+        esac
+        return 1
+    fi
+    case "$workspace" in
+        /*) printf '%s\n' "$workspace" ;;
+        *) echo "ABORT: invalid nvdriver activation workspace." >&2; return 1 ;;
+    esac
+}
+
+activation_configure_journal() {
+    restore_dir=$1
+    activation_owner=${2:-install}
+    activation_pending=$nvdriver_activation_pending
+    binding_snapshot=$restore_dir/pci-bindings
+    alias_snapshot=$restore_dir/device-aliases
+    installation_snapshot=$restore_dir/module-installation
+    dependency_restore_pending=$restore_dir/depmod-pending
+    restored_core_snapshot=$restore_dir/restored-core-instance
+    legacy_restore_pending=$restore_dir/legacy-restore-pending
+    configuration_snapshot=$restore_dir/configuration
+    journal_version=v3
+    journal_kind=activation
+}
+
+activation_begin_journal() {
+    if [ "$stage_dir" != - ]; then
+        previous_identity=$(activation_identity "$INSTALL_DIR") || return
+        staged_identity=$(activation_identity "$stage_dir") || return
+    else
+        previous_identity=-
+        staged_identity=-
+    fi
+    if [ "$journal_kind" = disk ]; then
+        activation_write_journal ""
+    else
+        previous_core_instance=$(activation_root cat "$restore_dir/core-instance") || return
+        activation_new_identity || return
+        activation_write_journal "$previous_core_instance $activation_id $restore_activation_id"
+    fi
+}
+
+activation_check_previous_core() {
+    if [ "$previous_core_instance" = - ]; then
+        [ ! -d /sys/module/nvidia_rs ] && return 0
+    elif activation_previous_core_is_loaded; then
+        return 0
+    fi
+    echo "ABORT: the loaded core differs from the activation snapshot." >&2
+    return 1
+}
+
+activation_binding_identity() {
+    stat -Lc '%d:%i' -- "$1"
+}
+
+activation_verify_binding() {
+    local bdf=$1 expected=$2 current
+    if ! current=$(activation_binding_identity "/sys/bus/pci/devices/$bdf" 2>/dev/null) ||
+        [ "$current" != "$expected" ]; then
+        echo "ABORT: the PCI function at $bdf differs from the rollback snapshot." >&2
+        return 1
+    fi
+}
+
+activation_snapshot_bindings() (
+    local device
+    for device in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+        [ "${device##*/}" != '????:*:*.*' ] || continue
+        identity=$(activation_binding_identity "$device") || return
+        printf '%s %s\n' "${device##*/}" "$identity"
+    done
+)
+
+activation_snapshot_aliases() {
+    activation_root bash "${activation_tools_dir:-tools}/bind_dev_nodes.sh" --list-bound
+}
+
+activation_bind_aliases() {
+    local mode=$1
+    shift
+    [ "$#" -gt 0 ] || return 0
+    activation_root bash "${activation_tools_dir:-tools}/bind_dev_nodes.sh" "$mode" --only "$@"
+}
+
+activation_write_journal() {
+    activation_root rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending" || return
+    printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
+        activation_root tee "$installation_snapshot" >/dev/null || return
+    if [ "$activation_owner" = install ]; then
+        activation_root touch "$activation_pending"
+    else
+        local process
+        process=$(activation_identity "/proc/$$") || return
+        local pending_file=$activation_pending.$$
+        printf '%s %s %s %s\n' "$activation_owner" "$$" "$process" "$restore_dir" |
+            activation_root tee "$pending_file" >/dev/null || return
+        activation_root mv -f -- "$pending_file" "$activation_pending"
+    fi
+}
+
+activation_read_journal() {
+    local journal
+    journal=$(activation_root cat "$installation_snapshot") || return
+    journal_kind=activation
+    case "$journal" in
+        v3\ *)
+            read -r journal_version journal_kind stage_dir staged_identity previous_identity previous_core_instance \
+                activation_id restore_activation_id <<RECORD
+$journal
+RECORD
+            if [ "$journal_kind" = disk ] && [ -z "$previous_core_instance" ]; then
+                case "$stage_dir" in
+                    /*) printf '%s %s\n' "$staged_identity" "$previous_identity" |
+                        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$' && return 0 ;;
+                esac
+            fi
+            ;;
+        v2\ *)
+            read -r journal_version stage_dir staged_identity previous_identity previous_core_instance \
+                activation_id restore_activation_id <<RECORD
+$journal
+RECORD
+            ;;
+        /*)
+            journal_version=v1
+            read -r stage_dir staged_identity previous_identity previous_core_instance \
+                activation_id restore_activation_id <<RECORD
+$journal
+RECORD
+            restore_activation_id=${restore_activation_id:-restore-$activation_id}
+            ;;
+        *) journal_version=unknown ;;
+    esac
+    if [ "$journal_version" = unknown ] || [ "$journal_kind" != activation ] ||
+        [ "${#activation_id}" -ne 32 ] || [ "$restore_activation_id" != "restore-$activation_id" ] ||
+        ! printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'; then
+        echo "ABORT: unrecognized nvdriver activation journal." >&2
+        return 1
+    fi
+}
+
+activation_restore_files() {
+    local live_identity displaced_identity
+    [ "$stage_dir" != - ] || return 0
+    live_identity=$(activation_identity "$INSTALL_DIR") || return
+    displaced_identity=$(activation_identity "$stage_dir") || return
+    if [ "$live_identity" = "$staged_identity" ] && [ "$displaced_identity" = "$previous_identity" ]; then
+        activation_root touch "$dependency_restore_pending" || return
+        exchange_module_directories "$INSTALL_DIR" "$stage_dir" activation_root || {
+            echo "ABORT: could not restore the previous installation at $stage_dir." >&2
+            return 1
+        }
+    elif [ "$live_identity" != "$previous_identity" ] || [ "$displaced_identity" != "$staged_identity" ]; then
+        echo "ABORT: cannot identify the previous and staged installations at $INSTALL_DIR and $stage_dir." >&2
+        return 1
+    elif ! activation_root test -e "$dependency_restore_pending"; then
+        return 0
+    fi
+    if ! activation_refresh_dependencies; then
+        echo "ABORT: could not refresh module dependencies after rollback. Preserving $stage_dir." >&2
+        return 1
+    fi
+}
+
+activation_publish_files() {
+    [ "$stage_dir" != - ] || return 0
+    exchange_module_directories "$stage_dir" "$INSTALL_DIR" activation_root || return
+    activation_refresh_dependencies
+}
+
+activation_refresh_dependencies() {
+    [ -z "${activation_kernel_release:-}" ] || activation_root depmod -a "$activation_kernel_release"
+}
+
+activation_commit() {
+    activation_root rm -f "$activation_pending"
+}
+
+activation_core_has_id() {
+    local loaded_id
+    [ -n "$1" ] || return 1
+    loaded_id=$(activation_root cat /sys/module/nvidia_rs/parameters/activation_id 2>/dev/null) || return
+    [ "$loaded_id" = "$1" ]
+}
+
+activation_remove_replacement() {
+    if ! activation_core_has_id "$activation_id"; then
+        echo "ABORT: the loaded nvidia_rs core was not activated by this ${activation_label:-install}; unload it, then retry." >&2
+        if activation_root test -f "$legacy_restore_pending"; then
+            echo "A legacy core restore was in progress. See interrupted legacy rollback in docs/INSTALL.md." >&2
+        fi
+        return 1
+    fi
+    "$@"
+}
+
+activation_previous_core_is_loaded() {
+    local instance override= target=
+    activation_root cmp -s "$restore_dir/core-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id || return
+    instance=$(activation_identity /sys/module/nvidia_rs) || return
+    if activation_core_has_id "$restore_activation_id"; then
+        override=activation_id
+        target=${activation_restore_target:-}
+    elif [ "$instance" != "$previous_core_instance" ] || activation_root test -f "$legacy_restore_pending"; then
+        activation_root grep -Fxq -- "$instance" "$restored_core_snapshot" 2>/dev/null || return 1
+        target=${activation_restore_target:-}
+    fi
+    activation_loader --check-saved-core-options "$restore_dir" "$override" "$target"
+}
+
+activation_record_replacement() {
+    local dir=$1 image=$2
+    local saved=$dir/replacement/nvidia_rs_dma_retention.ko
+    if [ "$saved" -ef "$image" ]; then
+        return 0
+    fi
+    activation_root install -d -m 0700 "$dir/replacement" || return
+    activation_root cp -- "$image" "$saved"
+}
+
+activation_restore_snapshot() {
+    local override=
+    if activation_root test -f "$restore_dir/no-core"; then
+        activation_loader --recover-pair "$restore_dir"
+        return
+    fi
+    if [ -d /sys/module/nvidia_rs ]; then
+        activation_previous_core_is_loaded || return
+        activation_loader --recover-pair "$restore_dir"
+        return
+    fi
+    if activation_root test -f "$restore_dir/parameter.activation_id"; then
+        override="activation_id=$restore_activation_id"
+    else
+        activation_root touch "$legacy_restore_pending" || return
+    fi
+    activation_loader --recover-pair "$restore_dir" "$override" "${activation_restore_target:-}" || return
+    if [ -z "$override" ]; then
+        activation_identity /sys/module/nvidia_rs |
+            activation_root tee "$restored_core_snapshot" >/dev/null || return
+    fi
+    if ! activation_previous_core_is_loaded; then
+        echo "ABORT: recovery incomplete; the loaded nvidia_rs core differs from the saved activation." >&2
+        return 1
+    fi
+}
+
+activation_recover() {
+    local verify_bindings=$1 teardown=$2 restore_files=$3 restore_devices=$4
+    if [ "$journal_kind" = disk ]; then
+        "$restore_files" && activation_restore_configuration
+        return
+    fi
+    "$verify_bindings" || return
+    if [ -d /sys/module/nvidia_rs ] && ! activation_previous_core_is_loaded; then
+        activation_remove_replacement "$teardown" || return
+    fi
+    "$restore_files" || return
+    activation_restore_snapshot || return
+    "$restore_devices"
+}
+
+activation_save_configuration() {
+    [ "$journal_kind" = disk ] || return 0
+    local path=$1
+    if activation_root test -f "$configuration_snapshot/paths" &&
+        activation_root grep -Fxq -- "$path" "$configuration_snapshot/paths"; then
+        return 0
+    fi
+    if activation_root test -e "$path" || activation_root test -L "$path"; then
+        activation_root cp -a --parents -- "$path" "$configuration_snapshot" || return
+    fi
+    printf '%s\n' "$path" | activation_root tee -a "$configuration_snapshot/paths" >/dev/null
+}
+
+activation_write_configuration() {
+    local path=$1 target=$1
+    if [ "$journal_kind" = disk ]; then
+        target=$(activation_root readlink -f -- "$path") || return
+        activation_save_configuration "$target" || return
+    fi
+    activation_root tee "$target" >/dev/null
+}
+
+activation_install_configuration() {
+    local mode=$1 source=$2 path=$3
+    activation_save_configuration "$path" || return
+    activation_root install -m "$mode" "$source" "$path"
+}
+
+activation_restore_configuration() {
+    local paths path
+    if ! activation_root test -f "$configuration_snapshot/paths"; then
+        return 0
+    fi
+    paths=$(activation_root cat "$configuration_snapshot/paths") || return
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if activation_root test -e "$configuration_snapshot$path" ||
+            activation_root test -L "$configuration_snapshot$path"; then
+            activation_root cp -a --remove-destination -- "$configuration_snapshot$path" "$path" || return
+        else
+            activation_root rm -f -- "$path" || return
+        fi
+    done <<RECORD
+$paths
+RECORD
+}
+
+activation_stage_reload_pair() (
+    core=$1 destination=$2
+    retention=$(dirname -- "$core")/nvidia_rs_dma_retention.ko
+    if [ ! -r "$retention" ]; then
+        echo "ABORT: cannot read staged nvidia_rs_dma_retention module $retention." >&2
+        return 1
+    fi
+    mkdir -- "$destination" || return
+    cp -- "$core" "$retention" "$destination/"
+)
+
+activation_restore_pair() (
+    dir=$1 override=${2:-} target=${3:-}
+    if [ -f "$dir/core-build-id" ] && [ ! -d /sys/module/nvidia_rs ]; then
+        module=$dir/nvidia_rs.ko
+        if ! module_matches_build_id "$module" "$dir/core-build-id" ||
+            ! restore_saved_retention "$dir" 1 ||
+            ! restore_saved_module "$dir" nvidia_rs "$override" "$target"; then
+            echo "ABORT: the previous module pair could not be restored. The nvidia_rs core is unloaded." >&2
+            return 1
+        fi
+        echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
+    else
+        restore_saved_retention "$dir" 1
+    fi
+)
+
+load_core_dependencies() (
+    dependencies=$(modinfo -F depends "$1") || return 1
+    IFS=,
+    set -f
+    for dependency in $dependencies; do
+        case "$dependency" in
+            nvidia_rs_dma_retention|nvidia-rs-dma-retention) ;;
+            *) modprobe "$dependency" || return 1 ;;
+        esac
+    done
+)
+
+activation_activate_snapshot() (
+    snapshot=$1 module=$2
+    shift 2
+    verify_retention_rollback_snapshot "$snapshot" || return
+    load_core_dependencies "$module" || return
+    retention=$snapshot/replacement/nvidia_rs_dma_retention.ko
+    activate_dma_retention_pair "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+)
+
+activation_load_staged() (
+    tool_dir=$1 mode=$2
+    shift 2
+    retention_mode=dependency
+    activate=activate_dma_retention_pair_preserving
+    snapshot=
+    if [ "${1:-}" = --rollback-snapshot ]; then
+        snapshot=$2
+        verify_retention_rollback_snapshot "$2" || return
+        shift 2
+        retention_mode=load
+        activate=activate_dma_retention_pair
+    fi
+    module=$(dma_retention_pair_member "$tool_dir" nvidia_rs) || return
+    retention=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention) || return
+    pair_dir=$(mktemp -d "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX") || return
+    trap 'rm -rf "$pair_dir"' EXIT
+    copy_verified_dma_retention_pair "$tool_dir" "$pair_dir" "${module##*/}" "${retention##*/}" || return
+    module=$pair_dir/${module##*/}
+    retention=$pair_dir/${retention##*/}
+    if [ -n "$snapshot" ]; then
+        if ! cmp -s -- "$retention" "$snapshot/replacement/nvidia_rs_dma_retention.ko"; then
+            echo "ABORT: the staged DMA retention image differs from the activation record." >&2
+            return 1
+        fi
+        retention=$snapshot/replacement/nvidia_rs_dma_retention.ko
+    fi
+    if [ "$mode" = --retention ]; then
+        prepare_dma_retention "$retention_mode" "$retention" "$@"
+    else
+        load_core_dependencies "$module" || return
+        "$activate" "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+    fi
+)
+
+activation_load_from_path() (
+    module=$1
+    shift
+    retention=$(dirname -- "$module")/nvidia_rs_dma_retention.ko
+    load_core_dependencies "$module" || return
+    activate_dma_retention_pair_preserving "$retention" insmod "$module" "$@"
+)
+
 nvdriver_activation_pending=/run/nvdriver-activation.pending
 
 acquire_dma_retention_lock() {
@@ -461,7 +905,7 @@ acquire_dma_retention_lock() {
         sleep 1
     done
     if [ "${1:-}" != --recovery ] && [ -e "$nvdriver_activation_pending" ]; then
-        echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2
+        activation_pending_workspace loader >/dev/null || :
         exec 8<&-
         return 1
     fi

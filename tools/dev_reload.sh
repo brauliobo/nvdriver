@@ -19,6 +19,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 . tools/dma_retention_module.sh
+activation_via_sudo=1
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
 # On a multi-GPU or data-center host this script never runs unless that is set deliberately.
 NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
@@ -36,16 +37,23 @@ DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 
 driver=/sys/bus/pci/drivers/nvidia_rs
 binding=$driver/$NV_RS_DEV_RELOAD_BDF
 was_bound=0
 [ ! -e "$binding" ] || was_bound=1
-acquire_sudo_dma_retention_lock || exit 1
+acquire_sudo_dma_retention_lock --recovery || exit 1
+resume_dir=
+if [ -e "$nvdriver_activation_pending" ]; then
+    resume_dir=$(activation_pending_workspace dev-reload) || exit 1
+fi
+if [ -z "$resume_dir" ] && [ ! -f "$KO" ]; then
+    echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"
+    exit 2
+fi
 if [ -e "$binding" ]; then
     selected_bound=1
-elif [ "$was_bound" -eq 1 ] && [ -d /sys/module/nvidia_rs ]; then
+elif [ -z "$resume_dir" ] && [ "$was_bound" -eq 1 ] && [ -d /sys/module/nvidia_rs ]; then
     echo "refusing: $NV_RS_DEV_RELOAD_BDF is no longer bound to nvidia_rs" >&2
     exit 1
 else
@@ -142,40 +150,44 @@ apply_saved_aliases() (
     # The helper only emits validated basenames; keep splitting local to this subshell.
     # shellcheck disable=SC2086
     set -- $SAVED_ALIASES
-    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+    activation_bind_aliases "$mode" "$@"
 )
 
-prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
-
-restore_dir=$(mktemp -d) || exit 1
+if [ -n "$resume_dir" ]; then
+    restore_dir=$resume_dir
+else
+    restore_dir=$(mktemp -d) || exit 1
+fi
+activation_configure_journal "$restore_dir" dev-reload
+stage_dir=-
+activation_label="development reload"
 keep_snapshot=0
+if [ -n "$resume_dir" ]; then keep_snapshot=1; fi
 clean_reload_snapshot() {
-    [ "$keep_snapshot" -ne 0 ] || rm -rf "$restore_dir"
+    if [ "$keep_snapshot" -ne 0 ]; then
+        echo "Snapshot kept at $restore_dir." >&2
+    else
+        rm -rf "$restore_dir"
+    fi
 }
 trap clean_reload_snapshot EXIT
+
+replacement_dir=$restore_dir/replacement
+replacement_core=$replacement_dir/${KO##*/}
+if [ -z "$resume_dir" ]; then
+    activation_stage_reload_pair "$KO" "$replacement_dir" || exit 1
+    activation_loader --preflight-retention "$replacement_dir/nvidia_rs_dma_retention.ko" || exit 1
+
+    previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
+    previous_dir=$(dirname "$previous_ko")
+    activation_loader --snapshot "$restore_dir" "$previous_dir" "$KO_DIR/nvidia_rs_dma_retention.ko" \
+        "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
+fi
+
 preserve_reload_snapshot() {
     keep_snapshot=1
-    echo "ABORT: rollback incomplete; $1. Snapshot kept at $restore_dir." >&2
+    echo "ABORT: rollback incomplete; $1." >&2
 }
-save_companion() {
-    name=$1
-    require_loaded_module_build_id "$name" || return 1
-    save_matching_module_image "$name" "/sys/module/$name/notes/.note.gnu.build-id" \
-        "$restore_dir/$name.ko" "$previous_dir/$name.ko" "$2"
-}
-
-previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
-previous_dir=$(dirname "$previous_ko")
-if [ -d /sys/module/nvidia_rs ]; then
-    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$previous_dir" "$KO_DIR/nvidia_rs_dma_retention.ko" \
-        "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
-else
-    sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$previous_dir" \
-        "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
-fi
-[ "$RELOAD_MODESET" -eq 0 ] || save_companion nvidia_rs_modeset "$MODESET_KO" || exit 1
-[ "$RELOAD_DRM" -eq 0 ] || save_companion nvidia_rs_drm "$DRM_KO" || exit 1
-
 restore_companions() {
     if [ "$RELOAD_MODESET" -ne 0 ]; then
         # shellcheck disable=SC2086
@@ -242,16 +254,65 @@ restore_persistence() {
     fi
 }
 
-abort_reload() {
-    release_sudo_dma_retention_lock && restore_persistence
-    exit 1
+verify_reload_binding() {
+    [ "$selected_bound" -eq 0 ] || activation_verify_binding "$NV_RS_DEV_RELOAD_BDF" "$previous_binding_identity"
+}
+
+restore_reload_devices() {
+    local status=0 device owned=
+    restore_binding || return
+    if [ -e "$restored_core_snapshot" ] || activation_core_has_id "$restore_activation_id"; then
+        [ "$selected_bound" -ne 0 ] && owned=$NV_RS_DEV_RELOAD_BDF
+        for device in "$driver"/*:*:*.*; do
+            [ -e "$device" ] && [ "${device##*/}" != "$owned" ] || continue
+            echo "rollback incomplete: the restored core also owns ${device##*/}" >&2
+            return 1
+        done
+    fi
+    activation_loader --restore-desktop "$restore_dir" || status=1
+    restore_aliases || return
+    restore_persistence || return
+    return "$status"
+}
+
+remove_reload_core() {
+    local device
+    for device in "$driver"/*:*:*.*; do
+        [ -e "$device" ] || continue
+        if [ "${device##*/}" != "$NV_RS_DEV_RELOAD_BDF" ]; then
+            echo "refusing rollback: another GPU is bound to the replacement core" >&2
+            return 1
+        fi
+    done
+    local aliases
+    aliases=$(activation_snapshot_aliases) || return
+    if [ -n "$aliases" ]; then
+        (set -f; activation_bind_aliases --unbind $aliases) || return
+    fi
+    for module in nvidia_rs_drm nvidia_rs_modeset; do
+        [ ! -e "/sys/module/$module" ] || rmmod_wait "$module" || return
+    done
+    if [ -e "$binding" ]; then
+        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
+        wait_for_child "$!" || return
+        [ ! -e "$binding" ] || return 1
+    fi
+    rmmod_wait nvidia_rs
+}
+
+rollback_reload() {
+    if ! activation_recover verify_reload_binding remove_reload_core activation_restore_files restore_reload_devices; then
+        preserve_reload_snapshot "could not restore the saved module pair and device state"
+        return 1
+    fi
+    activation_commit || return
+    keep_snapshot=0
 }
 
 recover_loaded_core() {
-    restore_binding || PERSISTED=0
-    restore_companions "$restore_dir/nvidia_rs_modeset.ko" "$restore_dir/nvidia_rs_drm.ko"
-    restore_aliases || PERSISTED=0
-    abort_reload
+    rollback_reload || exit 1
+    release_sudo_dma_retention_lock
+    exit 1
 }
 
 stop_persistence() {
@@ -269,6 +330,7 @@ stop_persistence() {
         *) return 1 ;;
     esac
     # A timed-out stop job may still be running. Never race it with teardown or restart.
+    touch "$restore_dir/persistence-active" || return
     if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
         echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
         echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
@@ -279,13 +341,44 @@ stop_persistence() {
 
 PERSISTED=0
 SAVED_ALIASES=
-if [ -e /sys/module/nvidia_rs ]; then
-    SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
-        echo "cannot snapshot device aliases; no reload attempted" >&2
+previous_binding_identity=
+activation_restore_target=pci_target=
+if [ -n "$resume_dir" ]; then
+    activation_read_journal || exit 1
+    read -r saved_bdf previous_binding_identity < "$binding_snapshot" || exit 1
+    if [ "$saved_bdf" != "$NV_RS_DEV_RELOAD_BDF" ]; then
+        echo "ABORT: rerun the interrupted reload with NV_RS_DEV_RELOAD_BDF=$saved_bdf." >&2
         exit 1
-    }
+    fi
+    SAVED_ALIASES=$(cat "$alias_snapshot") || exit 1
+    selected_bound=0
+    if [ -n "$previous_binding_identity" ]; then
+        selected_bound=1
+        activation_restore_target=pci_target=$saved_bdf
+    fi
+    [ ! -e "$restore_dir/persistence-active" ] || PERSISTED=1
+    if rollback_reload; then
+        echo "Previous driver activation restored. Rerun the loader to install the replacement." >&2
+    fi
+    exit 1
+fi
+if [ "$selected_bound" -eq 1 ]; then
+    previous_binding_identity=$(activation_binding_identity "$binding") || exit 1
+    activation_restore_target=pci_target=$NV_RS_DEV_RELOAD_BDF
+fi
+SAVED_ALIASES=$(activation_snapshot_aliases) || {
+    echo "cannot snapshot device aliases; no reload attempted" >&2
+    exit 1
+}
+printf '%s %s\n' "$NV_RS_DEV_RELOAD_BDF" "$previous_binding_identity" > "$binding_snapshot" || exit 1
+printf '%s\n' "$SAVED_ALIASES" > "$alias_snapshot" || exit 1
+activation_begin_journal || exit 1
+keep_snapshot=1
+activation_check_previous_core || exit 1
+if [ -e /sys/module/nvidia_rs ]; then
     stop_persistence || {
         echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
+        activation_commit && keep_snapshot=0
         exit 1
     }
     H=$(holders)
@@ -293,13 +386,13 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
         # Nothing was torn down yet: put the service back.
-        abort_reload
+        restore_persistence && activation_commit && keep_snapshot=0
+        exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        restore_aliases || PERSISTED=0
-        abort_reload
+        recover_loaded_core
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
         rmmod_rc=0
@@ -307,8 +400,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
             [ "$rmmod_rc" -ne 124 ] || exit 1
-            restore_aliases || PERSISTED=0
-            abort_reload
+            recover_loaded_core
         fi
     fi
     if [ "$RELOAD_MODESET" -ne 0 ]; then
@@ -316,15 +408,11 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             [ "$rmmod_rc" -ne 124 ] || exit 1
-            if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
-                # shellcheck disable=SC2086
-                sudo insmod "$restore_dir/nvidia_rs_drm.ko" $DRM_ARGS || echo "failed to restore nvidia_rs_drm after nvidia_rs_modeset rmmod failure" >&2
-            fi
-            restore_aliases || PERSISTED=0
-            abort_reload
+            recover_loaded_core
         fi
     fi
     if [ "$selected_bound" -ne 0 ]; then
+        verify_reload_binding || exit 1
         printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
         unbind_rc=0
         wait_for_child "$!" || unbind_rc=$?
@@ -349,46 +437,21 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-activation_status=0
-rolled_back=0
-sudo sh tools/load_nvdriver_module.sh --locked --replace-retention "$restore_dir" "$KO" "$@" || activation_status=$?
-if [ "$activation_status" -eq 0 ]; then
-    cp /sys/module/nvidia_rs/notes/.note.gnu.build-id "$restore_dir/activated-build-id" || activation_status=1
-    PCI_TARGET=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || activation_status=1
-else
+if modinfo -p "$replacement_core" | grep -q '^activation_id:'; then
+    set -- "$@" "activation_id=$activation_id"
+fi
+if ! activation_loader --replace-retention "$restore_dir" "$replacement_core" "$@"; then
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
-    if [ -f "$restore_dir/core-build-id" ]; then
-        owned=
-        [ "$selected_bound" -eq 0 ] || owned=$NV_RS_DEV_RELOAD_BDF
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "pci_target=$owned" \
-                "$KO_DIR/nvidia_rs_dma_retention.ko"; then
-            preserve_reload_snapshot "could not restore the saved core"
-            exit 1
-        fi
-        rolled_back=1
-        MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
-        DRM_KO="$restore_dir/nvidia_rs_drm.ko"
-    else
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" \
-                "$KO_DIR/nvidia_rs_dma_retention.ko"; then
-            preserve_reload_snapshot "could not restore the previous DMA retention state"
-        fi
-        exit 1
-    fi
+    rollback_reload || exit 1
+    release_sudo_dma_retention_lock
+    exit 1
 fi
 
-if [ "$activation_status" -eq 0 ] && ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then selected_bound=0; fi
-restore_binding || PERSISTED=0
-if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
-if [ "$rolled_back" -ne 0 ]; then
-    for d in "$driver"/*:*:*.*; do
-        [ -e "$d" ] && [ "${d##*/}" != "$owned" ] || continue
-        echo "rollback incomplete: the restored core also owns ${d##*/}" >&2
-        PERSISTED=0
-    done
-fi
-
+cp /sys/module/nvidia_rs/notes/.note.gnu.build-id "$restore_dir/activated-build-id" || exit 1
+PCI_TARGET=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || exit 1
+if ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then selected_bound=0; fi
+restore_binding || exit 1
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
@@ -397,10 +460,8 @@ restore_persistence_on_exit() {
     exit "$reload_rc"
 }
 trap restore_persistence_on_exit EXIT
-if ! restore_companions "$MODESET_KO" "$DRM_KO"; then
-    [ "$activation_status" -eq 0 ] || preserve_reload_snapshot "could not reload a saved display module"
-    activation_status=1
-fi
+activation_status=0
+restore_companions "$MODESET_KO" "$DRM_KO" || activation_status=1
 release_sudo_dma_retention_lock || exit 1
 UDEV_FAILED=0
 if ! sudo udevadm settle; then
@@ -414,6 +475,8 @@ if ! restore_aliases; then
 fi
 restore_persistence || exit 1
 [ "$activation_status" -eq 0 ] || exit 1
+activation_commit || exit 1
+keep_snapshot=0
 [ "$UDEV_FAILED" -eq 0 ] || exit 3
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

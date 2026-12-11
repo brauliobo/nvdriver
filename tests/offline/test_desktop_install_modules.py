@@ -105,7 +105,8 @@ class DesktopInstallModules(unittest.TestCase):
         (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
         reload = "reload_stage1.sh"
         (work / "tools" / reload).write_text(desktop_fixture_script((ROOT / "tools" / reload).read_text()))
-        for script in ("sign_modules.sh", "dma_retention_module.sh"):
+        for script in ("sign_modules.sh", "dma_retention_module.sh",
+                       "load_nvdriver_module.sh", "bind_dev_nodes.sh"):
             shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
         sign_file = work / "sign-file"
         sign_file.write_text('#!/bin/sh\nprintf "%s\\n" "$4" >> /work/signed\nprintf signed >> "$4"\n')
@@ -124,7 +125,7 @@ class DesktopInstallModules(unittest.TestCase):
             shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
             "--die-with-parent", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
             "--bind", scratch, "/work", "--bind", str(work / "etc"), "/etc",
             "--bind", str(work / "sys"), "/sys", "--bind", str(work / "run"), "/run",
             "--ro-bind", str(work / "boot"), "/boot", "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
@@ -231,6 +232,56 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual((self.installed / CORE).read_text(), "previous " + CORE)
         self.assertFalse((self.work / "signed").exists())
         self.assertFalse(self.loads())
+
+    def exercise_stage1_retention_rollback(self, previous_core):
+        script = self.work / "tools/reload_stage1.sh"
+        script.write_text(script.read_text().replace("module_matches_mok() {", "module_matches_mok() {\n    return 0"))
+        images = self.work / "kernel-open"
+        for name in PAIR:
+            image, _ = installer.InstallPreGspFirmware.module_with_build_id(self.work, "new-" + name)
+            shutil.copyfile(image, images / name)
+        binding = self.work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"
+        binding.rmdir()
+        core = self.work / "sys/module/nvidia_rs"
+        if previous_core:
+            image, note = installer.InstallPreGspFirmware.module_with_build_id(self.work, "old-core")
+            shutil.copyfile(image, self.installed / CORE)
+            (core / "notes").mkdir(parents=True)
+            (core / "notes" / installer.BUILD_ID).write_bytes(note)
+            (core / "refcnt").write_text("0\n")
+        installed_core = (self.installed / CORE).read_bytes()
+        with (self.work / "hooks.sh").open("a") as hooks:
+            hooks.write(r'''
+sh() { /bin/bash "$@"; }
+lsof() { return 1; }
+insmod() {
+    local name=${1##*/} module
+    printf 'insmod %s\n' "$name" >> /work/loads
+    if [[ $1 = */replacement/nvidia_rs.ko ]]; then
+        printf 'rebuilt retention' > /work/kernel-open/nvidia_rs_dma_retention.ko
+        return 87
+    fi
+    module=/sys/module/${name%.ko}
+    mkdir -p "$module/notes"
+    objcopy -j .note.gnu.build-id -O binary "$1" "$module/notes/.note.gnu.build-id"
+    printf '0\n' > "$module/refcnt"
+}
+''')
+        result = self.run_script("/work/tools/reload_stage1.sh")
+        self.assertEqual(result.returncode, 87, result.stdout + result.stderr)
+        self.assertEqual((self.installed / CORE).read_bytes(), installed_core)
+        self.assertFalse((self.work / "run/nvdriver-activation.pending").exists())
+        self.assertFalse((self.work / "sys/module/nvidia_rs_dma_retention").exists())
+        self.assertIn("rmmod nvidia_rs_dma_retention", self.loads())
+        self.assertEqual(core.exists(), previous_core)
+        if previous_core:
+            self.assertEqual((core / "notes" / installer.BUILD_ID).read_bytes(), note)
+
+    def test_stage1_removes_the_recorded_retention_image_without_a_previous_core(self):
+        self.exercise_stage1_retention_rollback(previous_core=False)
+
+    def test_stage1_removes_the_recorded_retention_image_before_restoring_the_previous_core(self):
+        self.exercise_stage1_retention_rollback(previous_core=True)
 
     def test_complete_build_signs_and_records_the_installed_pair_before_depmod(self):
         self.install()

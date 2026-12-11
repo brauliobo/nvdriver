@@ -158,93 +158,93 @@ module_matches_mok() {
     return "${rc}"
 }
 
-acquire_dma_retention_lock
-BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
-if [[ -e "$BOOT_LOADER" ]] &&
-   { ! desktop_boot_uses_module_payload "$BOOT_LOADER" || [ ! -x "${MOD_DIR}/nvidia-rs-boot.sh" ]; }; then
-    echo "error: run tools/install_desktop_boot.sh before replacing the Stage 1 boot modules." >&2
-    exit 1
-fi
-PAIR_SOURCE="${REPO_ROOT}/kernel-open"
-BRIDGE_SOURCE="${PAIR_SOURCE}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
-if [ ! -f "${PAIR_SOURCE}/nvidia_rs.ko" ] && [ ! -f "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" ]; then
-    PAIR_SOURCE="${MOD_DIR}"
-    BRIDGE_SOURCE="${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    verify_dma_retention_pair "${PAIR_SOURCE}"
-fi
+activation_tools_dir=${REPO_ROOT}/tools
+activation_label="Stage 1 reload"
+INSTALL_DIR=$MOD_DIR
+MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 
-prepare_dma_retention preflight "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko"
-ROLLBACK_DIR=$(mktemp -d)
-trap 'rm -rf -- "${ROLLBACK_DIR}"' EXIT
-mkdir -p "${MOD_DIR%/*}"
-PUBLISH_DIR=$(mktemp -d "${MOD_DIR%/*}/.nvidia-rs-stage1.XXXXXX")
 clean_stage1() {
     rm -rf -- "${ROLLBACK_DIR}" "${PUBLISH_DIR}"
 }
-trap clean_stage1 EXIT
-RUNNING="${ROLLBACK_DIR}/running"
-if [ -d /sys/module/nvidia_rs ]; then
-    save_dma_retention_core "${RUNNING}" "${MOD_DIR}" pair "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko" \
+
+prepare_stage1() {
+    BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
+    if [[ -e "$BOOT_LOADER" ]] &&
+       { ! desktop_boot_uses_module_payload "$BOOT_LOADER" || [ ! -x "${MOD_DIR}/nvidia-rs-boot.sh" ]; }; then
+        echo "error: run tools/install_desktop_boot.sh before replacing the Stage 1 boot modules." >&2
+        exit 1
+    fi
+    PAIR_SOURCE="${REPO_ROOT}/kernel-open"
+    BRIDGE_SOURCE="${PAIR_SOURCE}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+    if [ ! -f "${PAIR_SOURCE}/nvidia_rs.ko" ] && [ ! -f "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" ]; then
+        PAIR_SOURCE="${MOD_DIR}"
+        BRIDGE_SOURCE="${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+        verify_dma_retention_pair "${PAIR_SOURCE}"
+    fi
+
+    ROLLBACK_DIR=$(mktemp -d)
+    trap 'rm -rf -- "${ROLLBACK_DIR}"' EXIT
+    mkdir -p "${MOD_DIR%/*}"
+    PUBLISH_DIR=$(mktemp -d "${MOD_DIR%/*}/.nvidia-rs-stage1.XXXXXX")
+    trap clean_stage1 EXIT
+    RUNNING="${ROLLBACK_DIR}/running"
+    activation_configure_journal "${RUNNING}" stage1
+    activation_snapshot_pair "${RUNNING}" "${MOD_DIR}" "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko" \
         "${MOD_DIR}/nvidia_rs.ko" "${REPO_ROOT}/kernel-open/nvidia_rs.ko"
-else
-    save_dma_retention_only "${RUNNING}" "${MOD_DIR}" "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko"
-fi
-MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
-if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
+    MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
+    if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
 
-SIGNED="${ROLLBACK_DIR}/replacement"
-mkdir "${SIGNED}"
-cp -- "${PAIR_SOURCE}/nvidia_rs.ko" "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" "${BRIDGE_SOURCE}" "${SIGNED}/"
-for mod in $(nvdriver_companion_modules); do
-    [ "${mod}" != nvidia_rs_modeset_bridge ] || continue
-    source="${PAIR_SOURCE}/${mod}.ko"
-    if [[ "${PAIR_SOURCE}" != "${MOD_DIR}" && "${mod}" = nvidia_rs_uvm_bridge ]]; then
-        source="${PAIR_SOURCE}/uvm_bridge/${mod}.ko"
+    SIGNED="${ROLLBACK_DIR}/replacement"
+    mkdir "${SIGNED}"
+    cp -- "${PAIR_SOURCE}/nvidia_rs.ko" "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" "${BRIDGE_SOURCE}" "${SIGNED}/"
+    for mod in $(nvdriver_companion_modules); do
+        [ "${mod}" != nvidia_rs_modeset_bridge ] || continue
+        source="${PAIR_SOURCE}/${mod}.ko"
+        if [[ "${PAIR_SOURCE}" != "${MOD_DIR}" && "${mod}" = nvidia_rs_uvm_bridge ]]; then
+            source="${PAIR_SOURCE}/uvm_bridge/${mod}.ko"
+        fi
+        if [ -f "${source}" ]; then
+            cp -- "${source}" "${SIGNED}/"
+        elif [ -f "${MOD_DIR}/${mod}.ko" ]; then
+            echo "error: missing ${source} from the replacement build." >&2
+            exit 1
+        fi
+    done
+    SIGN_TARGETS=()
+    for image in "${SIGNED}"/*.ko; do
+        if ! module_matches_mok "${image}"; then SIGN_TARGETS+=("${image}"); fi
+    done
+    if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
+        echo "=== Signing required Stage 1 modules ==="
+        bash "${REPO_ROOT}/tools/sign_modules.sh" "${SIGN_TARGETS[@]}"
     fi
-    if [ -f "${source}" ]; then
-        cp -- "${source}" "${SIGNED}/"
-    elif [ -f "${MOD_DIR}/${mod}.ko" ]; then
-        echo "error: missing ${source} from the replacement build." >&2
-        exit 1
+    for image in "${SIGNED}"/*.ko; do
+        if ! module_matches_mok "${image}"; then
+            echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${image}" >&2
+            exit 1
+        fi
+    done
+    REPLACEMENT="${PUBLISH_DIR}/replacement"
+    mkdir -m 0755 "${REPLACEMENT}"
+    if [ -d "${MOD_DIR}" ]; then
+        find -H "${MOD_DIR}" -mindepth 1 -maxdepth 1 \
+            ! -name 'nvidia_rs*.ko*' ! -name dma-retention-pair.sha256 ! -name dma-retention-install.paired \
+            -exec cp -a -t "${REPLACEMENT}" -- {} +
     fi
-done
-SIGN_TARGETS=()
-for image in "${SIGNED}"/*.ko; do
-    if ! module_matches_mok "${image}"; then SIGN_TARGETS+=("${image}"); fi
-done
-if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
-    echo "=== Signing required Stage 1 modules ==="
-    bash "${REPO_ROOT}/tools/sign_modules.sh" "${SIGN_TARGETS[@]}"
-fi
-for image in "${SIGNED}"/*.ko; do
-    if ! module_matches_mok "${image}"; then
-        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${image}" >&2
-        exit 1
-    fi
-done
-REPLACEMENT="${PUBLISH_DIR}/replacement"
-mkdir -m 0755 "${REPLACEMENT}"
-if [ -d "${MOD_DIR}" ]; then
-    find -H "${MOD_DIR}" -mindepth 1 -maxdepth 1 \
-        ! -name 'nvidia_rs*.ko*' ! -name dma-retention-pair.sha256 ! -name dma-retention-install.paired \
-        -exec cp -a -t "${REPLACEMENT}" -- {} +
-fi
-stage_dma_retention_pair "${SIGNED}" "${REPLACEMENT}"
-verify_dma_retention_pair "${REPLACEMENT}"
-companions=("${REPO_ROOT}/tools/dma_retention_module.sh")
-for image in "${SIGNED}"/*.ko; do
-    case "${image##*/}" in
-        nvidia_rs.ko|nvidia_rs_dma_retention.ko) continue ;;
-    esac
-    companions+=("${image}")
-done
-stage_nvdriver_companions "${REPLACEMENT}" "${companions[@]}"
-REPLACEMENT_ID=$(stat -c '%d:%i' -- "${REPLACEMENT}")
-
-GDM_WAS_ACTIVE=0
-if systemctl is-active --quiet gdm3; then
-    GDM_WAS_ACTIVE=1
-fi
+    stage_dma_retention_pair "${SIGNED}" "${REPLACEMENT}"
+    verify_dma_retention_pair "${REPLACEMENT}"
+    companions=("${REPO_ROOT}/tools/dma_retention_module.sh")
+    for image in "${SIGNED}"/*.ko; do
+        case "${image##*/}" in
+            nvidia_rs.ko|nvidia_rs_dma_retention.ko) continue ;;
+        esac
+        companions+=("${image}")
+    done
+    stage_nvdriver_companions "${REPLACEMENT}" "${companions[@]}"
+    activation_record_replacement "${RUNNING}" "${SIGNED}/nvidia_rs_dma_retention.ko"
+    activation_loader --preflight-retention "${RUNNING}/replacement/nvidia_rs_dma_retention.ko"
+    stage_dir=$REPLACEMENT
+}
 
 restore_module() {
     local mod="$1"
@@ -336,84 +336,9 @@ report_incomplete_stage1_rollback() {
     echo "ABORT: rollback incomplete. Saved images are in ${ROLLBACK_DIR} and ${PUBLISH_DIR}." >&2
 }
 
-rollback_teardown() {
-    local reason="$1" status=0
-    echo "error: teardown failed (${reason}); restoring removed modules..." >&2
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
-        bind_nvidia_rs || status=1
-    fi
-    restore_removed_modules || status=1
-    restart_stage1_gdm || status=1
-    if [ "${status}" -ne 0 ]; then
-        trap - EXIT
-        report_incomplete_stage1_rollback
-    fi
-    exit 1
-}
-
-echo "=== 1. Stopping gdm3 ==="
-systemctl stop gdm3 || true
-
-# Give GUI apps a few seconds to release /dev/dri/* and /dev/nvidia*
-for _ in $(seq 1 20); do
-    if ! lsof /dev/dri/card0 /dev/dri/renderD128 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-modeset >/dev/null 2>&1; then
-        break
-    fi
-    sleep 0.5
-done
-
-REMOVED_MODS=()
-STOCK_MODESET_PROVIDER=
-for provider in nvidia_rs_modeset_bridge nvidia; do
-    if [ -e "/sys/module/${provider}/holders/nvidia_modeset" ]; then
-        STOCK_MODESET_PROVIDER=${provider}
-        break
-    fi
-done
-UNBOUND_NVIDIA_RS=0
-echo "=== 2. Unloading Stage 1/2 modules ==="
-for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
-    if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
-        if ! rmmod "${mod}"; then
-            rollback_teardown "rmmod ${mod}"
-        fi
-        REMOVED_MODS+=("${mod}")
-    fi
-done
-
-if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
-        rollback_teardown "unbind ${PCI_BDF}"
-    fi
-    UNBOUND_NVIDIA_RS=1
-    if ! wait_nvidia_rs_unloadable; then
-        rollback_teardown "nvidia_rs still pinned after 60 seconds"
-    fi
-fi
-
-if [ -e /sys/module/nvidia_rs ]; then
-    if ! rmmod nvidia_rs; then
-        rollback_teardown "rmmod nvidia_rs"
-    fi
-fi
-
-rollback_stage1_activation() {
-    local rc=$? recovery_status=0
-    trap - EXIT
-    if [ "${rc}" -ne 0 ]; then
-        recover_stage1_activation || recovery_status=1
-        restart_stage1_gdm || recovery_status=1
-    fi
-    if [ "${recovery_status}" -ne 0 ]; then
-        report_incomplete_stage1_rollback
-    else
-        clean_stage1
-    fi
-    exit "${rc}"
-}
-
 teardown_stage1_activation() {
     local mod
+    systemctl stop gdm3 || return
     for mod in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
         if [ -d "/sys/module/${mod}" ]; then rmmod "${mod}" || return; fi
     done
@@ -424,39 +349,131 @@ teardown_stage1_activation() {
     if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs || return; fi
 }
 
-recover_stage1_activation() {
-    local status=0 torn_down=1
-    teardown_stage1_activation || torn_down=0
-    if [[ $(stat -c '%d:%i' -- "${MOD_DIR}" 2>/dev/null) = "${REPLACEMENT_ID}" ]]; then
-        exchange_module_directories "${MOD_DIR}" "${REPLACEMENT}" || status=1
-    fi
-    if [ "${torn_down}" -eq 0 ]; then
-        echo "error: cannot unload the Stage 1 modules; the previous modules were not reloaded." >&2
-        return 1
-    fi
-    if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
-        cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "${MODPROBE_MASK}" || status=1
-    else
-        rm -f "${MODPROBE_MASK}" || status=1
-    fi
-    if [ -f "${RUNNING}/core-build-id" ]; then
-        if ! restore_dma_retention_core "${RUNNING}" "" 1; then
-            status=1
-        elif [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
-            bind_nvidia_rs || status=1
-        fi
-    else
-        restore_saved_retention "${RUNNING}" 1 || status=1
-    fi
-    restore_removed_modules || status=1
-    return "${status}"
+verify_stage1_binding() {
+    [ -z "$binding_identity" ] || activation_verify_binding "$PCI_BDF" "$binding_identity"
 }
 
-echo "=== 3. Loading Stage 1 modules ==="
+restore_stage1_files() {
+    activation_restore_files || return
+    if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
+        cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "$MODPROBE_MASK"
+    else
+        rm -f "$MODPROBE_MASK"
+    fi
+}
+
+restore_stage1_devices() {
+    if [ -n "$binding_identity" ]; then
+        bind_nvidia_rs || return
+    fi
+    restore_removed_modules || return
+    local aliases
+    aliases=$(cat "$alias_snapshot") || return
+    (set -f; activation_bind_aliases --bind $aliases) || return
+    restart_stage1_gdm
+}
+
+recover_stage1_activation() {
+    activation_recover verify_stage1_binding teardown_stage1_activation restore_stage1_files restore_stage1_devices ||
+        { report_incomplete_stage1_rollback; return 1; }
+    activation_commit || return
+    clean_stage1
+}
+
+rollback_stage1_activation() {
+    local rc=$?
+    trap - EXIT
+    recover_stage1_activation || exit 1
+    exit "$rc"
+}
+
+acquire_dma_retention_lock --recovery
+if [ -e "$nvdriver_activation_pending" ]; then
+    RUNNING=$(activation_pending_workspace stage1)
+    activation_configure_journal "$RUNNING" stage1
+    activation_read_journal
+    ROLLBACK_DIR=${RUNNING%/*}
+    PUBLISH_DIR=${stage_dir%/*}
+    read -r saved_bdf binding_identity GDM_WAS_ACTIVE < "$binding_snapshot"
+    if [ "$binding_identity" = - ]; then binding_identity=; fi
+    if [ "$saved_bdf" != "$PCI_BDF" ]; then
+        echo "ABORT: rerun the interrupted Stage 1 reload with NV_RS_PCI_TARGET=$saved_bdf." >&2
+        exit 1
+    fi
+    read -r STOCK_MODESET_PROVIDER < "$RUNNING/stage1-modeset-provider"
+    mapfile -t REMOVED_MODS < "$RUNNING/stage1-modules"
+    recover_stage1_activation
+    echo "Previous Stage 1 activation restored. Rerun the loader to install the replacement." >&2
+    exit 1
+fi
+
+prepare_stage1
+binding_identity=
+bindings=$(activation_snapshot_bindings)
+while read -r bdf identity; do
+    [ -n "$bdf" ] || continue
+    if [ "$bdf" != "$PCI_BDF" ]; then
+        echo "ABORT: nvidia_rs is also bound to $bdf." >&2
+        exit 1
+    fi
+    binding_identity=$identity
+done <<< "$bindings"
+
+GDM_WAS_ACTIVE=0
+if systemctl is-active --quiet gdm3; then
+    GDM_WAS_ACTIVE=1
+fi
+printf '%s %s %s\n' "$PCI_BDF" "${binding_identity:--}" "$GDM_WAS_ACTIVE" > "$binding_snapshot"
+activation_snapshot_aliases > "$alias_snapshot"
+STOCK_MODESET_PROVIDER=
+for provider in nvidia_rs_modeset_bridge nvidia; do
+    if [ -e "/sys/module/${provider}/holders/nvidia_modeset" ]; then
+        STOCK_MODESET_PROVIDER=$provider
+        break
+    fi
+done
+printf '%s\n' "$STOCK_MODESET_PROVIDER" > "$RUNNING/stage1-modeset-provider"
+REMOVED_MODS=()
+for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
+    if [ -d "/sys/module/$mod" ]; then REMOVED_MODS+=("$mod"); fi
+done
+: > "$RUNNING/stage1-modules"
+if [ "${#REMOVED_MODS[@]}" -gt 0 ]; then
+    printf '%s\n' "${REMOVED_MODS[@]}" > "$RUNNING/stage1-modules"
+fi
+activation_begin_journal
 trap rollback_stage1_activation EXIT
-exchange_module_directories "${REPLACEMENT}" "${MOD_DIR}"
+activation_check_previous_core
+
+echo "=== 1. Stopping gdm3 ==="
+systemctl stop gdm3
+
+# Give GUI apps a few seconds to release /dev/dri/* and /dev/nvidia*
+for _ in $(seq 1 20); do
+    if ! lsof /dev/dri/card0 /dev/dri/renderD128 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-modeset >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+
+
+aliases=$(cat "$alias_snapshot")
+(set -f; activation_bind_aliases --unbind $aliases)
+echo "=== 2. Unloading Stage 1/2 modules ==="
+for mod in "${REMOVED_MODS[@]}"; do
+    rmmod "$mod"
+done
+if [ -n "$binding_identity" ]; then
+    verify_stage1_binding
+    printf '%s\n' "$PCI_BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind
+    wait_nvidia_rs_unloadable
+fi
+if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs; fi
+
+echo "=== 3. Loading Stage 1 modules ==="
+activation_publish_files
 mkdir -p /run/modprobe.d
-cat > "${MODPROBE_MASK}" <<'MASK'
+cat > "$MODPROBE_MASK" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
@@ -464,7 +481,8 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" --locked --replace-retention "${RUNNING}" "${MOD_DIR}/nvidia_rs.ko" \
+activation_loader --replace-retention "$RUNNING" "$SIGNED/nvidia_rs.ko" \
+    "activation_id=$activation_id" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
@@ -493,6 +511,7 @@ udevadm settle --timeout=10 || true
 
 echo "=== 4. Starting gdm3 ==="
 systemctl start gdm3
+activation_commit
 trap clean_stage1 EXIT
 
 echo "=== Loaded modules ==="

@@ -99,9 +99,36 @@ stock_nvidia_modeset_loaded() {
     [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
 }
 
+inspect_owned_mount() {
+    local dst=$1 src=$2 rc
+    if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
+        if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+            echo "refusing unrelated mount at $dst" >&2
+            return 1
+        fi
+        return 0
+    else
+        rc=$?
+        if [ "$rc" -ne 32 ]; then
+            echo "cannot inspect $dst (mountpoint exit $rc)" >&2
+            return 1
+        fi
+        return 32
+    fi
+}
+
 unbind_one() {
-    local dst="$1"
-    if mountpoint -q "$dst" 2>/dev/null; then
+    local dst=$1 src rc
+    if [ "$SELECTIVE" -eq 1 ]; then
+        src=$(alias_source "${dst##*/}") || return 1
+        rc=0
+        inspect_owned_mount "$dst" "$src" || rc=$?
+        case "$rc" in
+            0) umount "$dst" || return 1 ;;
+            32) ;;
+            *) return 1 ;;
+        esac
+    elif mountpoint -q "$dst" 2>/dev/null; then
         umount "$dst" || return 1
     fi
     # Clean up empty regular-file stub created by bind_one even if already unmounted
@@ -117,15 +144,10 @@ case "$MODE" in
             alias=${dst##*/}
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
-            if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
-                if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
-                    echo "refusing unrelated mount at $dst" >&2
-                    exit 1
-                fi
+            if inspect_owned_mount "$dst" "$src"; then
                 printf '%s\n' "$alias"
             else
-                rc=$?
-                [ "$rc" -eq 32 ] || { echo "cannot inspect $dst (mountpoint exit $rc)" >&2; exit 1; }
+                [ "$?" -eq 32 ] || exit 1
             fi
         done
         exit 0 ;;

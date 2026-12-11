@@ -179,10 +179,10 @@ module files, staging directory, and rollback journal available for the same boo
 ```sh
 (
     set -e
-    aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
     if systemctl is-active --quiet nvidia-persistenced; then
         sudo systemctl stop nvidia-persistenced
     fi
+    aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
     if [ -n "$aliases" ]; then
         sudo bash tools/bind_dev_nodes.sh --unbind --only $aliases
     fi
@@ -198,7 +198,8 @@ module files, staging directory, and rollback journal available for the same boo
 )
 ```
 
-If `--list-bound` fails, identify the unrelated mount before continuing.
+Pause services that manage the same device aliases before starting recovery.
+If the ownership check fails, identify the unrelated mount before continuing.
 
 Rerun the installer with the same options in the current boot to restore the saved module pair,
 bindings, device aliases, and persistence service. New journals verify that each saved address still

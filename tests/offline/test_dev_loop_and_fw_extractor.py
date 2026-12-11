@@ -45,6 +45,115 @@ class TestDevLoopScripts(unittest.TestCase):
             proc = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for {cmd}, got {proc.returncode}")
 
+    def test_activation_library_recovers_each_disk_publication_boundary(self):
+        for phase in ("before swap", "after swap", "after depmod", "after configuration", "committed"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for name in ("run", "sys/module", "live", "staged", "rollback/configuration"):
+                    (root / name).mkdir(parents=True)
+                helper = root / "activation.sh"
+                source = (REPO / "tools/dma_retention_module.sh").read_text()
+                helper.write_text(source.replace("/sys/", f"{root}/sys/").replace("/run/", f"{root}/run/"))
+                (root / "live/old").touch()
+                (root / "staged/new").touch()
+                (root / "policy").write_text("old policy\n")
+                setup = """
+set -eu
+. ./activation.sh
+activation_configure_journal "$PWD/rollback"
+activation_kernel_release=fixture
+INSTALL_DIR="$PWD/live"
+stage_dir="$PWD/staged"
+journal_kind=disk
+depmod() { printf "%s\\n" "$*" >> depmod.log; }
+"""
+                seed = setup + """
+activation_begin_journal
+[ "$1" != 'before swap' ] || kill -KILL "$$"
+exchange_module_directories "$stage_dir" "$INSTALL_DIR"
+[ "$1" != 'after swap' ] || kill -KILL "$$"
+activation_refresh_dependencies
+[ "$1" != 'after depmod' ] || kill -KILL "$$"
+printf 'new policy\\n' | activation_write_configuration "$PWD/policy"
+[ "$1" != 'after configuration' ] || kill -KILL "$$"
+activation_commit
+"""
+                killed = subprocess.run(["sh", "-c", seed, "sh", phase], cwd=root, capture_output=True,
+                                        text=True, timeout=15)
+                self.assertEqual(killed.returncode, 0 if phase == "committed" else -9, killed.stderr)
+                recover = setup + """
+[ -e "$activation_pending" ] || exit 0
+activation_read_journal
+unexpected_live_operation() { echo 'unexpected live operation' >&2; return 1; }
+activation_recover unexpected_live_operation unexpected_live_operation activation_restore_files unexpected_live_operation
+activation_commit
+"""
+                recovered = subprocess.run(["sh", "-c", recover], cwd=root, capture_output=True, text=True, timeout=15)
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                self.assertEqual((root / "live/new").exists(), phase == "committed")
+                self.assertEqual((root / "live/old").exists(), phase != "committed")
+                self.assertEqual((root / "policy").read_text(),
+                                 "new policy\n" if phase == "committed" else "old policy\n")
+                self.assertFalse((root / "run/nvdriver-activation.pending").exists())
+
+    def test_activation_library_snapshots_the_bound_pci_function(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdf = "0000:01:00.0"
+            original = root / "original"
+            original.mkdir()
+            replacement = root / "sys/bus/pci/devices" / bdf
+            replacement.mkdir(parents=True)
+            binding = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
+            binding.parent.mkdir(parents=True)
+            binding.symlink_to(original)
+            helper = root / "activation.sh"
+            helper.write_text((REPO / "tools/dma_retention_module.sh").read_text()
+                              .replace("/sys/", f"{root}/sys/"))
+            command = ["/bin/sh", "-ec", ". ./activation.sh; activation_snapshot_bindings"]
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = original.stat()
+            self.assertEqual(result.stdout, f"{bdf} {saved.st_dev}:{saved.st_ino}\n")
+            original.rmdir()
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    def test_activation_library_stops_rollback_at_the_first_failed_phase(self):
+        stages = ("verify", "teardown", "files", "pair", "devices")
+        for failure in ("foreign", *stages, "none"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                core = root / "sys/module/nvidia_rs/parameters"
+                core.mkdir(parents=True)
+                activation_id = "unrelated" if failure == "foreign" else "recorded"
+                (core / "activation_id").write_text(activation_id + "\n")
+                helper = root / "activation.sh"
+                helper.write_text((REPO / "tools/dma_retention_module.sh").read_text()
+                                  .replace("/sys/", f"{root}/sys/"))
+                command = """
+set -eu
+. ./activation.sh
+journal_kind=activation
+activation_id=recorded
+legacy_restore_pending="$PWD/no-legacy-restore"
+activation_previous_core_is_loaded() { return 1; }
+phase() { echo "$1"; [ "$1" != "$failure" ]; }
+verify() { phase verify; }
+teardown() { phase teardown; }
+files() { phase files; }
+activation_restore_snapshot() { phase pair; }
+devices() { phase devices; }
+failure=$1
+activation_recover verify teardown files devices
+"""
+                proc = subprocess.run(["sh", "-c", command, "sh", failure], cwd=root, capture_output=True,
+                                      text=True, timeout=15)
+                self.assertEqual(proc.returncode, int(failure != "none"), proc.stderr)
+                count = len(stages) if failure == "none" else 1 if failure == "foreign" else stages.index(failure) + 1
+                self.assertEqual(proc.stdout.splitlines(), list(stages[:count]))
+
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
         for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
             env = os.environ.copy()
@@ -70,7 +179,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         second_gpu=False, bound_after=None, install_pending=False,
                         keeps_snapshot=False,
                         loaded_companions=None,
-                        load_state="loaded", activity=None, stop_status=0):
+                        load_state="loaded", activity=None, stop_status=0,
+                        interrupt=None, foreign_after_interrupt=False, rebuild_retention=False):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -83,6 +193,7 @@ class TestDevLoopScripts(unittest.TestCase):
             tools.mkdir()
             bin_dir = root / "bin"
             bin_dir.mkdir()
+            (bin_dir / "objcopy").symlink_to(Path(shutil.which("objcopy")).resolve())
             (root / "dev").mkdir()
             (root / "sys/module").mkdir(parents=True)
             bdf = "0000:01:00.0"
@@ -91,7 +202,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 (root / "sys/bus/pci/devices/0000:02:00.0").mkdir()
             binding = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
             if not fresh and selected_bound:
-                binding.mkdir(parents=True)
+                binding.parent.mkdir(parents=True)
+                binding.symlink_to(f"../../devices/{bdf}")
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -136,6 +248,8 @@ class TestDevLoopScripts(unittest.TestCase):
             if persistenced or persisted:
                 (root / "service-active").touch()
             retention_ko = root / "nvidia_rs_dma_retention.ko"
+            if rebuild_retention:
+                write_module_with_build_id(root / "rebuilt_retention.ko")
             if retention_build != "missing":
                 write_module_with_build_id(retention_ko)
             if retention_build not in (None, "missing"):
@@ -189,6 +303,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 source = source.replace("SAVED_ALIASES=\n",
                     'rmmod_wait() { echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"; }\n'
                     'SAVED_ALIASES=\n', 1)
+            if interrupt:
+                checkpoint = ("if modinfo -p" if interrupt == "after unload"
+                              else f"cp {root}/sys/module/nvidia_rs/notes/.note.gnu.build-id")
+                self.assertIn(checkpoint, source)
+                source = source.replace(checkpoint, f'[ "${{TEST_INTERRUPT:-0}}" != 1 ] || kill -KILL "$$"\n{checkpoint}', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
             flock = shutil.which("flock")
@@ -197,7 +316,7 @@ class TestDevLoopScripts(unittest.TestCase):
             commands = {
                 "sudo": 'case "$1" in\n'
                 '-n) shift; exec "$0" "$@" ;;\n'
-                'rmmod|tee|systemctl|sh|insmod|timeout|cat) exec "$@" ;;\n'
+                'rmmod|tee|systemctl|sh|insmod|timeout|cat|cmp|rm|test|grep|touch|mv) exec "$@" ;;\n'
                 'bash) case "$3" in\n'
                 '  --list-bound) printf "sudo:%s\\n" "$*" >&2; printf "%s\\n" "$TEST_ALIASES"; '
                 'exit "$TEST_SNAPSHOT_STATUS" ;;\n'
@@ -209,11 +328,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 'esac\n',
                 "flock": 'if [ "$1" = -x ] && [ "$TEST_LOSE_BINDING" = 1 ]; then\n'
                          '  "$TEST_FLOCK" "$@" || exit 1\n'
-                         '  rmdir "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF" || exit 1\n'
+                         '  rm "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF" || exit 1\n'
                          '  echo "lock:removed selected binding" >> "$TEST_ROOT/services.log"\n'
                          'else exec "$TEST_FLOCK" "$@"; fi\n',
                 "insmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
-                          'printf "insmod %s\\n" "$*"\n'
+                          '( image=$1; shift; case "$image" in\n'
+                          '  */replacement/nvidia_rs_dma_retention.ko) image=./nvidia_rs_dma_retention.ko ;;\n'
+                          '  */replacement/driver.ko) image=driver.ko ;; esac;\n'
+                          '  printf "insmod %s\\n" "$image${*:+ $*}" )\n'
                           'target=; for arg do\n'
                           '  case "$arg" in pci_target=*|pci-target=*) target=${arg#*=} ;; esac\n'
                           'done\n'
@@ -221,7 +343,8 @@ class TestDevLoopScripts(unittest.TestCase):
                           '  [ -n "$TEST_PROBE_BINDS" ] || return 0\n'
                           '  for dev in "$TEST_ROOT"/sys/bus/pci/devices/*; do\n'
                           '    case "$TEST_PROBE_BINDS,$target," in all,*|*",*,"|*",${dev##*/},"*)\n'
-                          '      mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/${dev##*/}" ;; esac\n'
+                          '      mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs"; '
+                          '      ln -sfn "$dev" "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/${dev##*/}" ;; esac\n'
                           '  done\n'
                           '}\n'
                           'case "$1" in\n'
@@ -234,19 +357,27 @@ class TestDevLoopScripts(unittest.TestCase):
                           '  mkdir -p "$retention/notes" "$retention/holders"\n'
                           '  echo 0 > "$retention/refcnt"\n'
                           '  objcopy -j .note.gnu.build-id -O binary "$1" "$retention/notes/.note.gnu.build-id";;\n'
-                          'driver.ko)\n'
+                          '*driver.ko)\n'
                           '  if [ "$TEST_INSMOD_STATUS" -ne 0 ]; then\n'
                           '    echo "$TEST_REPLACEMENT_CLAIMS" > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"\n'
+                          '    if [ -f "$TEST_ROOT/rebuilt_retention.ko" ]; then '
+                          'cp "$TEST_ROOT/rebuilt_retention.ko" "$TEST_ROOT/nvidia_rs_dma_retention.ko"; fi\n'
                           '    exit "$TEST_INSMOD_STATUS"\n'
                           '  fi\n'
                           '  core="$TEST_ROOT/sys/module/nvidia_rs"\n'
                           '  mkdir "$core" && mkdir "$core/notes" && touch "$TEST_ROOT/inserted" || exit\n'
                           '  objcopy -j .note.gnu.build-id -O binary "$1" "$core/notes/.note.gnu.build-id"\n'
                           '  mkdir "$core/parameters" && printf "%s\\n" "$target" > "$core/parameters/pci_target"\n'
+                          '  shift; for arg do case "$arg" in activation_id=*) '
+                          'printf "%s\\n" "${arg#*=}" > "$core/parameters/activation_id";; esac; done\n'
                           '  probe ;;\n'
                           '*/nvidia_rs.ko)\n'
+                          '  image=$1; shift\n'
+                          '  core="$TEST_ROOT/sys/module/nvidia_rs"\n'
                           '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
-                          '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" || exit\n'
+                          '  mkdir -p "$core/notes" "$core/parameters" || exit\n'
+                          '  objcopy -j .note.gnu.build-id -O binary "$image" "$core/notes/.note.gnu.build-id"\n'
+                          '  for arg do printf "%s\\n" "${arg#*=}" > "$core/parameters/${arg%%=*}"; done\n'
                           '  if [ -d "$retention" ]; then\n'
                           '    mkdir "$retention/holders/nvidia_rs"; echo 2 > "$retention/refcnt"\n'
                           '  fi; touch "$TEST_ROOT/inserted"; probe ;;\n'
@@ -265,21 +396,23 @@ class TestDevLoopScripts(unittest.TestCase):
                          '    echo "$(($(cat "$retention/refcnt") - 1))" > "$retention/refcnt"\n'
                          '  fi\n'
                          'fi\n',
-                "tee": 'read -r bdf\n'
+                "tee": 'case "$1" in */run/nvdriver-activation.pending.*|*/restored-core-instance|*/module-installation) cat > "$1"; exit ;; esac\n'
+                       'read -r bdf\n'
                        'printf "pci:%s %s\n" "${1##*/}" "$bdf" >> "$TEST_ROOT/services.log"\n'
                        'case "$1" in */unbind) '
                        '[ "$TEST_PCI_UNBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_UNBIND_STATUS"; '
-                       'rmdir "${1%/*}/$bdf" || exit 1; '
+                       'rm "${1%/*}/$bdf" || exit 1; '
                        'if [ "$TEST_OTHER_BINDING" = 1 ]; then mkdir "${1%/*}/0000:02:00.0"; fi; '
                        'if [ "$TEST_PIN_ON_UNBIND" = 1 ]; then '
                        'echo 2 > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"; fi;; '
                        '*/bind) [ "$TEST_PCI_REBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_REBIND_STATUS"; '
-                       'mkdir "${1%/*}/$bdf";; esac\n',
+                       'ln -s "../../devices/$bdf" "${1%/*}/$bdf";; esac\n',
                 "modprobe": 'test "$*" = -c\n',
                 "modinfo": 'case "$1" in\n'
                            '-n) for image in "$TEST_ROOT/old/$2.ko.xz" "$TEST_ROOT/old/$2.ko"; do '
                            'if [ -f "$image" ]; then echo "$image"; exit 0; fi; done; exit 1;;\n'
-                           '-p) printf "uvm_sysfs_compat:bool\n";;\n'
+                           '-p) printf "uvm_sysfs_compat:bool\\n"; '
+                           'if [ "${TEST_MODERN_CORE:-0}" = 1 ]; then printf "activation_id:string\\n"; fi ;;\n'
                            'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
@@ -321,6 +454,7 @@ class TestDevLoopScripts(unittest.TestCase):
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td, TMPDIR=str(tmp_dir),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_FLOCK=flock,
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
+                       TEST_INTERRUPT=str(int(interrupt is not None)), TEST_MODERN_CORE=str(int(interrupt is not None)),
                        TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
                        TEST_PCI_REBIND_STATUS=str(pci_rebind_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
@@ -345,6 +479,26 @@ class TestDevLoopScripts(unittest.TestCase):
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0", *module_args],
                 cwd=root if quick_load else None, env=env, capture_output=True, text=True, timeout=30,
             )
+            if interrupt:
+                self.assertEqual(proc.returncode, -9, proc.stdout + proc.stderr)
+                pending = root / "run/nvdriver-activation.pending"
+                self.assertTrue(pending.exists())
+                if foreign_after_interrupt:
+                    (params / "activation_id").write_text("independent\n")
+                env.pop("TEST_INTERRUPT")
+                proc = subprocess.run(["sh", str(script), "driver.ko"], env=env,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                if foreign_after_interrupt:
+                    self.assertIn("was not activated by this development reload", proc.stderr)
+                    self.assertNotIn("rmmod nvidia_rs", proc.stdout)
+                    self.assertTrue(pending.exists())
+                else:
+                    self.assertIn("Previous driver activation restored", proc.stderr)
+                    self.assertTrue(binding.is_dir())
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(list(tmp_dir.iterdir()))
+                return proc, ""
             if quick_load:
                 loaded_retention = root / "sys/module/nvidia_rs_dma_retention"
                 if retention_build:
@@ -354,15 +508,24 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertFalse(loaded_retention.exists())
                 self.assertFalse(params.parent.exists())
                 return proc, ""
-            if (insmod_status and replacement_claims) or keeps_snapshot:
+            incomplete = (keeps_snapshot or (insmod_status and replacement_claims) or
+                          (display_failure and display_failure[1] == 124) or bind_status or
+                          pci_rebind_status or start_status or verify_status or start_timeout or
+                          restore_health_status or restore_state != "live" or display_status or drm_status or
+                          (insmod_status and probe_binds == "all"))
+            pending = root / "run/nvdriver-activation.pending"
+            self.assertEqual(pending.is_file(), bool(incomplete or install_pending), proc.stderr)
+            if incomplete:
                 snapshot, = tmp_dir.iterdir()
                 self.assertIn(f"Snapshot kept at {snapshot}", proc.stderr)
-                if keeps_snapshot:
+                self.assertTrue((snapshot / "module-installation").is_file())
+                self.assertIn(str(snapshot), pending.read_text())
+                if not fresh:
                     self.assertTrue((snapshot / "core-build-id").is_file())
-                elif retention_build == "unpinned":
+                if retention_build == "unpinned":
                     self.assertEqual((snapshot / "nvidia_rs_dma_retention.ko").read_bytes(), old_retention.read_bytes())
                     self.assertEqual((snapshot / "retention-build-id").read_bytes(), original_retention_id)
-                else:
+                if fresh and not retention_build:
                     self.assertTrue((snapshot / "no-retention").is_file())
             else:
                 self.assertFalse(list(tmp_dir.iterdir()), "reload left behind temporary files")
@@ -474,6 +637,17 @@ class TestDevLoopScripts(unittest.TestCase):
         ])
         self.assertNotEqual(commands[2], commands[5])
 
+    def test_rollback_uses_the_introduced_retention_after_the_checkout_is_rebuilt(self):
+        proc, _ = self.exercise_reload(insmod_status=87, fresh=True, rebuild_retention=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("rmmod nvidia_rs_dma_retention", proc.stdout)
+        self.assertNotIn("does not match the replacement image", proc.stderr)
+
+    def test_reload_recovers_an_interrupted_generation(self):
+        for phase, foreign in (("after unload", False), ("after load", False), ("after load", True)):
+            with self.subTest(phase=phase, foreign=foreign):
+                self.exercise_reload(interrupt=phase, foreign_after_interrupt=foreign, retention_build="matching")
+
     def test_failed_first_core_insert_restores_standalone_retention_if_unpinned(self):
         for claims in (0, 1):
             with self.subTest(claims=claims):
@@ -569,7 +743,7 @@ class TestDevLoopScripts(unittest.TestCase):
                          ["pci:unbind 0000:01:00.0", "pci:bind 0000:01:00.0"])
         modeset_args, = (line.split()[2:] for line in proc.stdout.splitlines()
                          if line.startswith("insmod ") and "nvidia_rs_modeset.ko" in line)
-        self.assertCountEqual(modeset_args, ["virtual_display=1", "virtual_heads=2", "max_alloc_mb=128"])
+        self.assertCountEqual(modeset_args, ["virtual_display=Y", "virtual_heads=2", "max_alloc_mb=128"])
         self.assertIn("nvidia_rs_drm.ko", proc.stdout)
         self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12\n", proc.stdout)
         self.assertEqual(calls.count("health:pre"), 2, calls)
@@ -605,7 +779,8 @@ class TestDevLoopScripts(unittest.TestCase):
                    if line.startswith("insmod ")]
         self.assertEqual([Path(name).name for name in actions],
                          ["nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"])
-        self.assertEqual(len({Path(name).parent for name in actions}), 1)
+        snapshot = Path(actions[0]).parent
+        self.assertTrue(all(Path(name).parent.parent == snapshot for name in actions[1:]))
         self.assertIn("--bind", proc.stdout)
 
     def test_rollback_restores_exactly_the_previous_bindings(self):
@@ -632,7 +807,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("rollback incomplete: the restored core also owns 0000:02:00.0", proc.stderr)
         self.assertNotIn("start nvidia-persistenced", calls)
 
-    def test_rollback_cleans_up_when_persistence_start_times_out(self):
+    def test_rollback_preserves_journal_when_persistence_start_times_out(self):
         proc, calls = self.exercise_reload(retention_build="pins on unbind", previous_core=True,
                                            persisted=True, start_timeout=True)
         self.assertEqual(proc.returncode, 1)
@@ -941,8 +1116,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 calls = [line for line in proc.stdout.splitlines()
                          if line.startswith("bash tools/bind_dev_nodes.sh")]
-                expected = ["bash tools/bind_dev_nodes.sh --unbind --only".split() + aliases.split()]
+                expected = []
                 if aliases:
+                    expected.append(["bash", "tools/bind_dev_nodes.sh", "--unbind", "--only"] + aliases.split())
                     expected.append(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only"] + aliases.split())
                 self.assertEqual([line.split() for line in calls], expected)
 
@@ -1195,6 +1371,13 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertEqual(len(mutations), 1, calls)
                 self.assertTrue(mutations[0].endswith("/dev/nvidia12"), calls)
                 self.assertNotIn("/dev/nvidia-uvm", "\n".join(calls))
+
+    def test_selective_unbind_checks_the_current_mount_source(self):
+        proc, calls = self.exercise(["--unbind", "--only", "nvidia12"],
+                                    mounted=("nvidia12",), foreign=("nvidia12",))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing unrelated mount", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
 
     def test_selective_unbind_stops_at_first_failure(self):
         proc, calls = self.exercise(["--unbind", "--only", "nvidiactl", "nvidia-uvm"],
