@@ -72,6 +72,7 @@ static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
+static inline void device_lock_assert(struct device *d) { assert(d->locked); }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
@@ -251,7 +252,7 @@ static inline struct pci_dev *pci_physfn(struct pci_dev *p) { return p->is_virtf
 static inline int pci_vfs_assigned(struct pci_dev *p) { return p->vfs_assigned; }
 static inline void pci_disable_sriov(struct pci_dev *p)
 {
-    assert(!p->dev.locked);
+    assert(p->dev.locked);
     p->sriov_disables++;
     p->num_vf = 0;
 }

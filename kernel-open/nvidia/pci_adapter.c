@@ -1391,24 +1391,14 @@ static bool nv_rs_pci_vf_bound(struct pci_dev *pf)
     return false;
 }
 
-/* Disabling SR-IOV removes each VF through its driver, and a VF that userspace holds through VFIO is removed only
- * once userspace lets it go, so SR-IOV stays enabled while a VF is assigned or bound. The kernel exports no way for
- * a module to hold VF binds off, so the check reads the VFs as they are and changes none of them. The PF's device
- * lock is only tried: PF removal holds the rescan lock and then waits for it. */
-int nv_rs_pci_disable_unheld_sriov(struct pci_dev *pdev)
+/* sriov_numvfs_store() holds the PF's device lock across the decision and the disable. */
+int nv_rs_pci_disable_sriov(struct pci_dev *pdev)
 {
-    bool enabled;
-    int error = 0;
-
-    if (!device_trylock(&pdev->dev))
-        return -EAGAIN;
-    enabled = !pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0;
-    if (enabled && (pci_vfs_assigned(pdev) || nv_rs_pci_vf_bound(pdev)))
-        error = -EBUSY;
-    device_unlock(&pdev->dev);
-    if (enabled && !error)
-        pci_disable_sriov(pdev);
-    return error;
+    device_lock_assert(&pdev->dev);
+    if (pci_vfs_assigned(pdev) || nv_rs_pci_vf_bound(pdev))
+        return -EBUSY;
+    pci_disable_sriov(pdev);
+    return 0;
 }
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,

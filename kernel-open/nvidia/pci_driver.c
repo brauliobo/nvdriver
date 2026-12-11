@@ -93,59 +93,6 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
-#ifdef CONFIG_PCI_IOV
-static struct pci_driver nv_rs_driver;
-static struct workqueue_struct *nv_rs_sriov_wq;
-static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
-static LIST_HEAD(nv_rs_sriov_disabling_list);
-static LIST_HEAD(nv_rs_sriov_reserved_list);
-static DECLARE_WAIT_QUEUE_HEAD(nv_rs_sriov_drain_wq);
-
-struct nv_rs_sriov_disable_work {
-    struct delayed_work dwork;
-    struct list_head node;
-    struct pci_dev *pdev;
-};
-
-static bool nv_rs_sriov_disabling_empty(void)
-{
-    bool empty;
-
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    empty = list_empty(&nv_rs_sriov_disabling_list);
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    return empty;
-}
-
-static void nv_rs_sriov_drain_and_destroy_wq(void)
-{
-    if (!nv_rs_sriov_wq)
-        return;
-    /* Wait for all tracked deferred VF teardowns (including any armed 10 ms
-     * delayed_work retry timers) to complete and unlink themselves before
-     * calling destroy_workqueue(), since destroy_workqueue() on Linux 6.6
-     * does not drain timer-pending delayed work. */
-    wait_event(nv_rs_sriov_drain_wq, nv_rs_sriov_disabling_empty());
-    destroy_workqueue(nv_rs_sriov_wq);
-    nv_rs_sriov_wq = NULL;
-}
-
-static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
-{
-    struct nv_rs_sriov_disable_work *dw;
-    bool pending = false;
-
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    list_for_each_entry(dw, &nv_rs_sriov_disabling_list, node) {
-        if (dw->pdev == pdev) {
-            pending = true;
-            break;
-        }
-    }
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    return pending;
-}
-#endif
 
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
 {
@@ -156,11 +103,7 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
-#ifdef CONFIG_PCI_IOV
-static void nv_rs_sriov_disable_unassigned(struct pci_dev *pdev);
-#endif
-
-static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *id)
+static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
@@ -169,13 +112,6 @@ static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *i
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
-#ifdef CONFIG_PCI_IOV
-    if (nv_rs_sriov_teardown_pending(pdev)) {
-        dev_info(&pdev->dev,
-                 "deferring PF probe while prior deferred SR-IOV teardown is in progress\n");
-        return -EBUSY;
-    }
-#endif
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
             pdev->subsystem_vendor, pdev->subsystem_device)) {
@@ -189,9 +125,9 @@ static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *i
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_disable_unassigned(pdev);
-#endif
+        if (pdev->is_physfn && pci_num_vf(pdev) > 0)
+            dev_err(&pdev->dev, "%d SR-IOV VF(s) still enabled: bind pci-pf-stub, write 0 to sriov_numvfs, then retry\n",
+                    pci_num_vf(pdev));
         return -EBUSY;
     }
     error = nv_rs_pci_open(pdev, &lease);
@@ -255,145 +191,11 @@ fail_lease:
     nv_rs_pci_put(lease);
     return error;
 }
-#ifdef CONFIG_PCI_IOV
-static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
-{
-    struct nv_rs_sriov_disable_work *dw =
-        container_of(to_delayed_work(work), struct nv_rs_sriov_disable_work, dwork);
-    struct pci_dev *pdev = dw->pdev;
-    int error;
-
-    /* Requeued while the PF's device lock is busy (for instance nv_rs_remove() still unwinding inside
-     * device_release_driver()), keeping dw->node on nv_rs_sriov_disabling_list until the decision is made. */
-    error = nv_rs_pci_disable_unheld_sriov(pdev);
-    if (error == -EAGAIN) {
-        queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, msecs_to_jiffies(10));
-        return;
-    }
-    if (error)
-        dev_warn(&pdev->dev,
-                 "leaving %d SR-IOV VF(s) enabled: a VF is assigned or bound to a driver; release it and retry the bind\n",
-                 pci_num_vf(pdev));
-
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    list_del(&dw->node);
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    wake_up_all(&nv_rs_sriov_drain_wq);
-
-    pci_dev_put(pdev);
-    kfree(dw);
-}
-#endif
-
-#ifdef CONFIG_PCI_IOV
-/* A removal leaves assigned VFs enabled, and the PF cannot be reset under enabled VFs. When a probe is refused while
- * VFs remain enabled that nothing holds any more, they are disabled by the deferred SR-IOV work once the probe has
- * returned (it never holds the PF's device lock while disabling), and a later bind waits for it and can then reset the PF. */
-static void nv_rs_sriov_disable_unassigned(struct pci_dev *pdev)
-{
-    struct nv_rs_sriov_disable_work *dw;
-
-    if (!pdev->is_physfn || pci_num_vf(pdev) == 0)
-        return;
-    if (pci_vfs_assigned(pdev)) {
-        dev_warn(&pdev->dev, "%d SR-IOV VF(s) are still assigned; release them and retry the bind\n",
-                 pci_num_vf(pdev));
-        return;
-    }
-    dw = kzalloc(sizeof(*dw), GFP_KERNEL);
-    if (!dw) {
-        dev_warn(&pdev->dev, "cannot queue the disable of %d unassigned SR-IOV VF(s); retry the bind\n",
-                 pci_num_vf(pdev));
-        return;
-    }
-    INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
-    dw->pdev = pci_dev_get(pdev);
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
-    queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    dev_info(&pdev->dev, "disabling %d unassigned SR-IOV VF(s); retry the bind once they are gone\n",
-             pci_num_vf(pdev));
-}
-
-/* Probe reserves the work item removal needs to disable SR-IOV, so removal never
- * fails to queue it. Any bound function gets one: SR-IOV reveal can make it a PF. */
-static int nv_rs_sriov_reserve_disable(struct pci_dev *pdev)
-{
-    struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
-
-    if (!dw)
-        return -ENOMEM;
-    INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
-    dw->pdev = pdev;
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    list_add(&dw->node, &nv_rs_sriov_reserved_list);
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    return 0;
-}
-
-static struct nv_rs_sriov_disable_work *nv_rs_sriov_take_reserved(struct pci_dev *pdev)
-{
-    struct nv_rs_sriov_disable_work *dw, *found = NULL;
-
-    mutex_lock(&nv_rs_sriov_guard_lock);
-    list_for_each_entry(dw, &nv_rs_sriov_reserved_list, node) {
-        if (dw->pdev == pdev) {
-            found = dw;
-            list_del_init(&dw->node);
-            break;
-        }
-    }
-    mutex_unlock(&nv_rs_sriov_guard_lock);
-    return found;
-}
-#endif
-
-static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
-{
-    int error;
-#ifdef CONFIG_PCI_IOV
-    error = nv_rs_sriov_reserve_disable(pdev);
-    if (error)
-        return error;
-#endif
-    error = nv_rs_probe_owner(pdev, id);
-#ifdef CONFIG_PCI_IOV
-    if (error)
-        kfree(nv_rs_sriov_take_reserved(pdev));
-#endif
-    return error;
-}
 
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-#ifdef CONFIG_PCI_IOV
-    struct nv_rs_sriov_disable_work *dw;
-#endif
     if (!owner) return;
-#ifdef CONFIG_PCI_IOV
-    dw = nv_rs_sriov_take_reserved(pdev);
-    if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
-        if (pci_vfs_assigned(pdev)) {
-            dev_warn(&pdev->dev,
-                     "removing PF with %d assigned VFs enabled; leaving assigned VFs intact\n",
-                     pci_num_vf(pdev));
-        } else {
-            /* Defer pci_disable_sriov() to nv_rs_sriov_wq while recording pdev on
-             * nv_rs_sriov_disabling_list BEFORE returning so rebind cannot race
-             * teardown and neither .remove() nor the worker holds device_lock
-             * across pci_disable_sriov()/sriov_del_vfs(). */
-            dw->pdev = pci_dev_get(pdev);
-            mutex_lock(&nv_rs_sriov_guard_lock);
-            list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
-            queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
-            mutex_unlock(&nv_rs_sriov_guard_lock);
-            dw = NULL;
-        }
-    }
-    kfree(dw);
-#endif
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
@@ -456,12 +258,10 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
     if (num_vfs < 0)
         return -EINVAL;
     if (num_vfs == 0) {
-        if (pci_vfs_assigned(pdev)) {
-            dev_warn(&pdev->dev, "cannot disable SR-IOV while VFs are assigned\n");
-            return -EBUSY;
-        }
-        pci_disable_sriov(pdev);
-        return 0;
+        error = nv_rs_pci_disable_sriov(pdev);
+        if (error)
+            dev_warn(&pdev->dev, "cannot disable SR-IOV while a VF is assigned or bound to a driver\n");
+        return error;
     }
 
     if (!pdev->is_physfn) {
@@ -1311,25 +1111,13 @@ static struct pci_driver nv_rs_driver = {
 int nv_rs_pci_driver_register(void)
 {
     int error;
-#ifdef CONFIG_PCI_IOV
-    nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
-    if (!nv_rs_sriov_wq)
-        return -ENOMEM;
-#endif
     error = nv_rs_gpu_owner_queue_init();
-    if (error) {
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
+    if (error)
         return error;
-    }
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
         nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
         nv_rs_gpu_owner_queue_destroy();
         return error;
     }
@@ -1338,9 +1126,6 @@ int nv_rs_pci_driver_register(void)
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
         nv_rs_gpu_owner_queue_destroy();
     }
     return error;
@@ -1351,9 +1136,6 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-    nv_rs_sriov_drain_and_destroy_wq();
-#endif
     /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots
      * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
      * verified restoration or completes a verified cold reset (a permanently
