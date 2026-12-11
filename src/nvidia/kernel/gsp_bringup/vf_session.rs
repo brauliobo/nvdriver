@@ -2396,6 +2396,15 @@ fn forward_pf_control(
     }
 }
 
+fn firmware_abi(gpu: &Ga10xGpu) -> nv_rs_core::rmapi::abi::Abi {
+    if gpu.gmc() { nv_rs_core::rmapi::abi::Abi::Gmc } else { nv_rs_core::rmapi::abi::Abi::R580 }
+}
+
+/// The parameter size the firmware ABI's control table declares for `cmd`.
+fn firmware_param_size(abi: nv_rs_core::rmapi::abi::Abi, cmd: u32) -> Option<usize> {
+    nv_rs_core::rmapi::server::control_info_in(abi, cmd).map(|info| info.param_size as usize)
+}
+
 fn query_pf_ctrl_into(
     gpu: &mut Ga10xGpu,
     client: u32,
@@ -2438,20 +2447,12 @@ fn populate_vgpu_intr_tables_from_kernel(
             0x2080_170d,
             &mut sd[0x1580..0x1580 + 0x804],
         );
-        let _ = query_pf_ctrl_into(
-            gpu,
-            client,
-            subdev,
-            0x2080_170e,
-            &mut sd[0xbca0..0xbca0 + 0x208],
-        );
-        let _ = query_pf_ctrl_into(
-            gpu,
-            client,
-            subdev,
-            0x2080_170f,
-            &mut sd[0x12648..0x12648 + 0x40],
-        );
+        let abi = firmware_abi(gpu);
+        for (cmd, out) in [(0x2080_170e, 0xbca0..0xbca0 + 0x208), (0x2080_170f, 0x12648..0x12648 + 0x40)] {
+            let _ = query_static_layout(firmware_param_size(abi, cmd), StaticLayout::Prefix, &mut sd[out], |reply| {
+                query_pf_ctrl_into(gpu, client, subdev, cmd, reply)
+            });
+        }
         for k in 0..notif_count {
             wr32(sd, 0x1580 + 4 + k * 8 + 4, u32::MAX);
         }
@@ -2591,9 +2592,64 @@ fn encode_floorsweeping(src: &[u8], gpcs: usize, dst: &mut [u8]) {
     }
 }
 
+/// How a guest static-data layout relates to the firmware's reply when the active firmware declares another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticLayout {
+    /// The same layout on every firmware; any other size is refused.
+    Same,
+    /// The guest layout appends fields to the firmware's; the guest's extra bytes stay zero
+    /// (`MC_GET_STATIC_INTR_TABLE`'s `disabledGinMessage`, `MC_GET_INTR_CATEGORY_SUBTREE_MAP`'s eighth category).
+    Prefix,
+    /// One block per GR engine, the guest's block extending the firmware's (`STATIC_KGR_GET_PPC_MASKS`: R580
+    /// `_nv041042rm` sends 0x200 bytes and keeps 0x40 per engine, 16 GPC masks; 620 has 64).
+    PerEngine,
+}
+
+/// Queries a static control at the size the active firmware declares (`firmware`) and lays the reply out in `out`,
+/// the guest's layout.
+fn query_static_layout(
+    firmware: Option<usize>,
+    layout: StaticLayout,
+    out: &mut [u8],
+    query: impl FnOnce(&mut [u8]) -> NvStatus,
+) -> NvStatus {
+    let Some(size) = firmware else {
+        return NvStatus::NOT_SUPPORTED;
+    };
+    if size == out.len() {
+        return query(out);
+    }
+    let converts = match layout {
+        StaticLayout::Same => false,
+        StaticLayout::Prefix => size < out.len(),
+        StaticLayout::PerEngine => size < out.len() && size % GR_ENGINES == 0 && out.len() % GR_ENGINES == 0,
+    };
+    if !converts {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let Ok(mut reply) = ga10x_mem::params(size) else {
+        return status::NO_MEMORY;
+    };
+    let reply = reply.get();
+    let st = query(reply);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let (from, to) = match layout {
+        StaticLayout::PerEngine => (size / GR_ENGINES, out.len() / GR_ENGINES),
+        _ => (size, out.len()),
+    };
+    for (src, dst) in reply.chunks_exact(from).zip(out.chunks_exact_mut(to)) {
+        copy(&mut dst[..from], src);
+        zero(&mut dst[from..]);
+    }
+    NvStatus::OK
+}
+
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
+    firmware_size: impl Fn(u32) -> Option<usize>,
     mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
 ) -> bool {
     if query(STATIC_KGR_GET_INFO, gr_info) != NvStatus::OK {
@@ -2607,19 +2663,19 @@ fn populate_vf_direct_gr_static(
         zero(&mut dst[src.len()..]);
     }
     let direct = [
-        (0x14fe0, 0x00060, 0x2080_0a2e),
-        (0x15040, 0x00800, 0x2080_0a30),
-        (0x15840, 0x00680, 0x2080_0a32),
-        (0x15ec0, 0x00048, 0x2080_0a34),
-        (0x15f08, 0x03fe0, 0x2080_0b03),
-        (0x1cb28, 0x00140, 0x2080_0a2c),
-        (0x1cc68, 0x00020, 0x2080_0a3d),
-        (0x1cc88, 0x00100, 0x2080_0a3f),
-        (0x1cd88, 0x00008, 0x2080_0a48),
-        (0x1cd90, 0x03fe0, 0x2080_0b05),
+        (0x14fe0, 0x00060, 0x2080_0a2e, StaticLayout::Same),
+        (0x15040, 0x00800, 0x2080_0a30, StaticLayout::PerEngine),
+        (0x15840, 0x00680, 0x2080_0a32, StaticLayout::Same),
+        (0x15ec0, 0x00048, 0x2080_0a34, StaticLayout::Same),
+        (0x15f08, 0x03fe0, 0x2080_0b03, StaticLayout::Same),
+        (0x1cb28, 0x00140, 0x2080_0a2c, StaticLayout::Same),
+        (0x1cc68, 0x00020, 0x2080_0a3d, StaticLayout::Same),
+        (0x1cc88, 0x00100, 0x2080_0a3f, StaticLayout::Same),
+        (0x1cd88, 0x00008, 0x2080_0a48, StaticLayout::Same),
+        (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same),
     ];
-    for (off, size, cmd) in direct {
-        query(cmd, &mut gr[off..off + size]);
+    for (off, size, cmd, layout) in direct {
+        query_static_layout(firmware_size(cmd), layout, &mut gr[off..off + size], |out| query(cmd, out));
     }
     true
 }
@@ -2690,14 +2746,16 @@ pub(crate) fn populate_vgpu_static_blobs(
     };
     encode_vf_sm_order(reply, &mut gr[0x00fc0..0x00fc0 + SM_ORDER_GUEST_BYTES]);
 
-    let abi = if gpu.gmc() { nv_rs_core::rmapi::abi::Abi::Gmc } else { nv_rs_core::rmapi::abi::Abi::R580 };
+    let abi = firmware_abi(gpu);
     let Some(info) = nv_rs_core::rmapi::server::control_info_in(abi, STATIC_KGR_GET_INFO) else {
         return false;
     };
     let Ok(mut gr_info) = ga10x_mem::params(info.param_size as usize) else {
         return false;
     };
-    if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out)) {
+    if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd| firmware_param_size(abi, cmd), |cmd, out| {
+        query_pf_ctrl_into(gpu, client, subdev, cmd, out)
+    }) {
         return false;
     }
     // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine
@@ -3068,14 +3126,44 @@ mod tests {
     }
 
     #[test]
+    fn static_controls_are_asked_at_the_firmware_size_and_laid_out_for_the_guest() {
+        let ask = |firmware: Option<usize>, layout, out: &mut [u8]| {
+            query_static_layout(firmware, layout, out, |reply| {
+                for (i, byte) in reply.iter_mut().enumerate() {
+                    *byte = (i as u8).wrapping_add(1);
+                }
+                NvStatus::OK
+            })
+        };
+        // STATIC_KGR_GET_PPC_MASKS: R580 replies 8 x 16 GPC masks, the guest has 8 x 64.
+        let mut ppc = [0x55u8; 0x800];
+        assert_eq!(ask(Some(0x200), StaticLayout::PerEngine, &mut ppc), NvStatus::OK);
+        for (engine, block) in ppc.chunks_exact(0x100).enumerate() {
+            assert!(block[..0x40].iter().enumerate().all(|(i, &b)| b == ((engine * 0x40 + i) as u8).wrapping_add(1)));
+            assert_eq!(&block[0x40..], &[0; 0xc0]);
+        }
+        // MC_GET_STATIC_INTR_TABLE: R580 and 615 lack 620's trailing disabledGinMessage.
+        let mut table = [0x55u8; 0x208];
+        assert_eq!(ask(Some(0x204), StaticLayout::Prefix, &mut table), NvStatus::OK);
+        assert_eq!((table[0], table[0x203], &table[0x204..]), (1, 4, &[0u8; 4][..]));
+        // The same size passes through; a size with no declared conversion, or no size at all, is refused.
+        let mut same = [0u8; 0x60];
+        assert_eq!(ask(Some(0x60), StaticLayout::Same, &mut same), NvStatus::OK);
+        assert_eq!(same[0x5f], 0x60);
+        assert_eq!(ask(Some(0x40), StaticLayout::Same, &mut same), NvStatus::NOT_SUPPORTED);
+        assert_eq!(ask(Some(0x80), StaticLayout::Prefix, &mut same), NvStatus::NOT_SUPPORTED);
+        assert_eq!(ask(None, StaticLayout::Same, &mut same), NvStatus::NOT_SUPPORTED);
+    }
+
+    #[test]
     fn gr_static_info_must_succeed_before_the_blob_is_ready() {
         let mut gr = [0; 0x20d70];
         let mut info = [0; 0xe80];
-        assert!(!populate_vf_direct_gr_static(&mut gr, &mut info, |cmd, _| {
+        assert!(!populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |cmd, _| {
             assert_eq!(cmd, 0x2080_0a2a);
             NvStatus::NOT_SUPPORTED
         }));
-        assert!(populate_vf_direct_gr_static(&mut gr, &mut info, |cmd, _| {
+        assert!(populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |cmd, _| {
             if cmd == 0x2080_0a2a { NvStatus::OK } else { NvStatus::NOT_SUPPORTED }
         }));
     }
@@ -3084,7 +3172,7 @@ mod tests {
     fn gr_static_info_uses_the_active_firmware_stride() {
         let mut gr = [0x55; 0x20d70];
         let mut reply = [0; 0xe80];
-        assert!(populate_vf_direct_gr_static(&mut gr, &mut reply, |cmd, out| {
+        assert!(populate_vf_direct_gr_static(&mut gr, &mut reply, |_| None, |cmd, out| {
             if cmd == STATIC_KGR_GET_INFO {
                 assert_eq!(out.len(), 0xe80);
                 out[464..928].fill(0x42);
