@@ -1,3 +1,10 @@
+//! The per-VF GSP-RM session: VMMU provisioning, guest RM escapes, channel setup and doorbells
+//! for SR-IOV VFs of a GA10x PF.
+//!
+//! Nothing calls it in production at this layer. The VFIO-PCI mediator (#1281) wires VF attach,
+//! dispatch and detach to it. Until then no VF session exists, and every entry point fails
+//! closed: escapes return `None` or `INVALID_STATE`, and doorbells `EIO`.
+
 use super::{nv_rs_os_busy_us, GspPciHost, NodeLockGuard};
 use crate::{
     ga10x::{self, Ga10xGpu, RmObjectLifetime},
