@@ -34,6 +34,14 @@ KO_DIR=$(dirname "$KO")
 MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
 DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
+# The kernel keeps the last pci_target, so an explicit one may move ownership off the selected GPU.
+for arg do
+    case "$arg" in pci_target=*) PCI_TARGET=${arg#pci_target=} ;; esac
+done
+case ",$PCI_TARGET," in
+    ",*,"|*",$NV_RS_DEV_RELOAD_BDF,"*) TARGET_SELECTED=1 ;;
+    *) TARGET_SELECTED=0 ;;
+esac
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
@@ -196,6 +204,13 @@ restore_binding() {
         fi
     fi
 }
+
+target_bound() (
+    IFS=,
+    for bdf in $PCI_TARGET; do
+        [ -e "$driver/$bdf" ] || return 1
+    done
+)
 
 restore_aliases() {
     [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind || {
@@ -365,6 +380,10 @@ if [ "$activation_status" -ne 0 ]; then
     fi
 fi
 
+if [ "$activation_status" -eq 0 ] && [ "$TARGET_SELECTED" -eq 0 ]; then
+    selected_bound=0
+    target_bound || { echo "nvidia_rs did not bind pci_target=$PCI_TARGET" >&2; activation_status=1; }
+fi
 restore_binding || PERSISTED=0
 if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
 
@@ -376,7 +395,10 @@ restore_persistence_on_exit() {
     exit "$reload_rc"
 }
 trap restore_persistence_on_exit EXIT
-restore_companions "$MODESET_KO" "$DRM_KO" || activation_status=1
+if ! restore_companions "$MODESET_KO" "$DRM_KO"; then
+    [ "$activation_status" -eq 0 ] || preserve_reload_snapshot "could not reload a saved display module"
+    activation_status=1
+fi
 release_sudo_dma_retention_lock || exit 1
 UDEV_FAILED=0
 if ! sudo udevadm settle; then
@@ -397,4 +419,6 @@ if [ -e /dev/nvidia-modeset ]; then
 else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
-sh tools/dev_health.sh post
+sh tools/dev_health.sh post || exit
+# The retention lock was released for udev, so another reload may have replaced the core since.
+running_module_matches_build nvidia_rs "$KO" || { echo "the loaded nvidia_rs is no longer $KO" >&2; exit 1; }
