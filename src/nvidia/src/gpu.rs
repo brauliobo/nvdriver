@@ -16,6 +16,7 @@ pub mod acr_load_bar2;
 pub mod acr_unload;
 pub mod acr_wpr_region;
 pub mod ada_tensor_unlock;
+pub mod bar0_poll;
 pub mod base_load;
 pub mod base_post_load;
 pub mod base_pre_init;
@@ -199,6 +200,8 @@ pub mod sriov_vgpu;
 pub mod stage;
 pub mod stall_scope;
 pub mod sync_timeline;
+#[cfg(test)]
+pub(crate) mod test_mmio;
 pub mod thermal_power;
 pub mod thread_timeout;
 pub mod timeout;
