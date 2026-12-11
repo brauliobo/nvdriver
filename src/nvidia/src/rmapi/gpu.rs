@@ -3135,6 +3135,27 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
+    /// live sample arrives, then the larger of that rating (or the architecture default) and
+    /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
+    /// is established for GM10x (`0x110`) only, so GM20x (`0x120`) keeps the default (#1251).
+    ///
+    /// Kept out of line so the control handler's stack frame stays within the kernel object's
+    /// 1,024-byte limit (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    pub fn vp_mclk_khz(&self) -> u32 {
+        let [architecture, _, _] = self.arch();
+        let rating = match self.vbios_clocks {
+            Some(c) if architecture != 0x120 => c.p0_mclk_khz,
+            _ => 0,
+        };
+        if !self.live_mclk_observed && rating != 0 {
+            return rating;
+        }
+        let (_, _, default) = Self::arch_clock_defaults(self.boot0);
+        let p0 = if rating != 0 { rating } else { default };
+        p0.max(self.live_mclk_khz)
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -11347,19 +11368,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
-                    match gpu.vbios_clocks {
-                        Some(c) => (
-                            c.base_gpc_khz,
-                            c.boost_gpc_khz,
-                            c.cuda_max_gpc_khz,
-                            c.p0_mclk_khz,
-                        ),
-                        None => {
-                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
-                            (base, boost, boost, mclk)
-                        }
-                    };
+
+                // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
+                // field (a Maxwell P-state 4.0 table gives only the memory clock), so each one
+                // falls back to its architecture default independently.
+                let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                let or = |v: u32, default: u32| if v != 0 { v } else { default };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =
+                    gpu.vbios_clocks.map_or((d_base, d_boost, d_boost), |c| {
+                        (
+                            or(c.base_gpc_khz, d_base),
+                            or(c.boost_gpc_khz, d_boost),
+                            or(c.cuda_max_gpc_khz, d_boost),
+                        )
+                    });
                 let gpc_khz = match idx {
                     1 => cuda_max_gpc_khz,
                     3 => boost_gpc_khz,
@@ -11370,10 +11392,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // above the VBIOS/arch baseline (e.g. GV100 HBM2 at 1107 MHz vs 877.5 MHz stock).
                 // Before a live hardware sample arrives, do not let the arch seed override a lower
                 // VBIOS P0 MCLK rating.
-                let mclk_khz = match gpu.vbios_clocks {
-                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
-                    _ => p0_mclk_khz.max(gpu.live_mclk_khz),
-                };
+                let mclk_khz = gpu.vp_mclk_khz();
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);

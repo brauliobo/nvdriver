@@ -207,3 +207,17 @@ fn nested_buffer_controls_never_go_flat() {
         "the nested-buffer plans moved: {planned:x?}"
     );
 }
+
+#[test]
+fn a_vf_forwards_no_control_that_holds_a_user_pointer() {
+    for abi in ABIS {
+        for cmd in FLAT_NVP64_CONTROLS {
+            assert!(
+                forwards_flat(abi, cmd) && !vf_forwards_flat(abi, cmd),
+                "{abi:?} {cmd:#x}"
+            );
+        }
+        assert!(!vf_forwards_flat(abi, 0x2080_0122));
+        assert!(vf_forwards_flat(abi, 0x2080_1116));
+    }
+}

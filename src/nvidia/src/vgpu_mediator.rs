@@ -729,6 +729,10 @@ impl VgpuStaticProfile {
 /// Host backend implemented by either a mock (unit tests), `ControlNode` fallback,
 /// or live PF `GspRpcSession` + VFIO DMA (`vgpu_ffi.rs`).
 pub trait VgpuHostBackend {
+    type SetupResponse;
+
+    fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<Self::SetupResponse, i32>;
+    fn finish_setup_response(&mut self, prepared: Self::SetupResponse, response: Option<&[u8]>);
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32>;
     fn write_guest_mem(&mut self, gpa: u64, src: &[u8]) -> Result<(), i32>;
     fn read_guest_fbmem(&mut self, _bar2_off: u64, _dst: &mut [u8]) -> Result<(), i32> {
@@ -737,17 +741,21 @@ pub trait VgpuHostBackend {
     fn write_guest_fbmem(&mut self, _bar2_off: u64, _src: &[u8]) -> Result<(), i32> {
         Err(-19)
     }
-    fn hw_bar0_read32(&mut self, _offset: u64) -> Option<u32> {
-        None
+    fn hw_bar0_read32(&mut self, _offset: u64) -> Result<Option<u32>, i32> {
+        Ok(None)
     }
-    fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) {}
+    fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) -> Result<(), i32> {
+        Ok(())
+    }
     fn inject_irq(&mut self, vector: u32);
 
     /// Called when a VF session is being retired (entering teardown or replaced by a new setup
     /// handshake) so the host backend cleanup owner can reclaim or reconcile VF-owned host RM/DMA
     /// state, including any completed backend operation whose RPC reply could not be delivered
     /// before retirement (`had_unpublished_reply == true`).
-    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) {}
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
+        Ok(())
+    }
 
     fn set_guest_system_info(&mut self, _vgx_major: u32, _vgx_minor: u32, _os_type: u32) -> u32 {
         rpc_result::SUCCESS
@@ -943,6 +951,13 @@ struct PendingRpcReply {
     control_publication_pending: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PendingSetup {
+    ctrl_gpa: u64,
+    resp_gpa: u64,
+    ctrl: VgpuGspCtrlBuf,
+}
+
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
 pub struct VgpuSession {
     pub profile: VgpuStaticProfile,
@@ -991,6 +1006,8 @@ pub struct VgpuSession {
     /// Cached `requestId` captured on the first successful teardown read so retries always
     /// acknowledge the original teardown request even if the guest mutates `ctrl_buf`.
     teardown_request_id: Option<u32>,
+    retirement_pending: Option<bool>,
+    pending_setup: Option<PendingSetup>,
     pub hide_vf_on_first_boot1_read: bool,
     boot1_probe_read_done: bool,
     pub stats: VgpuSessionStats,
@@ -1019,6 +1036,8 @@ impl VgpuSession {
         self.setup_complete = false;
         self.teardown_pending = false;
         self.teardown_request_id = None;
+        self.retirement_pending = None;
+        self.pending_setup = None;
         self.hide_vf_on_first_boot1_read = true;
         self.boot1_probe_read_done = false;
         self.pending_rpc_reply = None;
@@ -1071,6 +1090,8 @@ impl VgpuSession {
             setup_complete: false,
             teardown_pending: false,
             teardown_request_id: None,
+            retirement_pending: None,
+            pending_setup: None,
             hide_vf_on_first_boot1_read: false,
             boot1_probe_read_done: false,
             stats: VgpuSessionStats {
@@ -1196,7 +1217,7 @@ impl VgpuSession {
         &mut self,
         offset: u64,
         backend: &mut B,
-    ) -> u32 {
+    ) -> Result<u32, i32> {
         match offset {
             bar0_reg::VF_BAR1_BLOCK
             | bar0_reg::VF_BAR2_BLOCK
@@ -1208,13 +1229,13 @@ impl VgpuSession {
             | bar0_reg::VF_USERMODE_TIME_1
             | bar0_reg::VF_USERMODE_DOORBELL
             | bar0_reg::VF_USERMODE_ERR_CONT => {
-                if let Some(hw) = backend.hw_bar0_read32(offset) {
-                    return hw;
+                if let Some(hw) = backend.hw_bar0_read32(offset)? {
+                    return Ok(hw);
                 }
             }
             _ => {}
         }
-        self.bar0_read32(offset)
+        Ok(self.bar0_read32(offset))
     }
 
     /// Handles a trapped VF BAR0 32-bit write, triggering setup / RPC / HWS on doorbell writes.
@@ -1224,17 +1245,39 @@ impl VgpuSession {
         val: u32,
         backend: &mut B,
     ) -> Result<(), i32> {
+        self.bar0_write32_masked(offset, val, u32::MAX, backend)
+    }
+
+    pub fn bar0_write32_masked<B: VgpuHostBackend>(
+        &mut self,
+        offset: u64,
+        val: u32,
+        mask: u32,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        let val = val & mask;
+        let merge = |prev| (prev & !mask) | val;
         match offset {
             bar0_reg::VF_BAR1_BLOCK => {
-                self.bar1_block = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.bar1_block);
+                backend.hw_bar0_write32(offset, next)?;
+                self.bar1_block = next;
             }
             bar0_reg::VF_BAR2_BLOCK => {
-                self.bar2_block = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.bar2_block);
+                backend.hw_bar0_write32(offset, next)?;
+                self.bar2_block = next;
             }
-            bar0_reg::VF_L2_SYSMEM_INVALIDATE | bar0_reg::VF_L2_PEERMEM_INVALIDATE => {
-                backend.hw_bar0_write32(offset, val);
+            bar0_reg::VF_L2_SYSMEM_INVALIDATE
+            | bar0_reg::VF_L2_PEERMEM_INVALIDATE
+            | bar0_reg::VF_MMU_INVALIDATE => {
+                backend.hw_bar0_write32(offset, val)?;
+            }
+            bar0_reg::VF_USERMODE_DOORBELL => {
+                if !self.setup_complete || self.teardown_pending {
+                    return Err(-19);
+                }
+                backend.hw_bar0_write32(offset, val)?;
             }
             bar0_reg::VF_CPU_INTR_TOP_EN_SET => self.intr_top_en |= val,
             bar0_reg::VF_CPU_INTR_TOP_EN_CLEAR => self.intr_top_en &= !val,
@@ -1268,47 +1311,61 @@ impl VgpuSession {
                 .contains(&o) =>
             {
                 let idx = ((o - bar0_reg::VF_MAILBOX_SCRATCH_BASE) / 4) as usize;
-                self.scratch[idx] = val;
+                self.scratch[idx] = merge(self.scratch[idx]);
             }
             bar0_reg::VF_DOORBELL => {
                 self.handle_doorbell(val, backend)?;
             }
-            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => self.mmu_fault_lo[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => self.mmu_fault_hi[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => self.mmu_fault_get[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => self.mmu_fault_put[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => {
+                self.mmu_fault_lo[0] = merge(self.mmu_fault_lo[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => {
+                self.mmu_fault_hi[0] = merge(self.mmu_fault_hi[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => {
+                self.mmu_fault_get[0] = merge(self.mmu_fault_get[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => {
+                self.mmu_fault_put[0] = merge(self.mmu_fault_put[0])
+            }
             bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0 => {
                 // SET_DEFAULT (bit 30) populates _VAL (19:0) with default entry count (0x80 = 4 KiB).
                 if (val & (1 << 30)) != 0 {
-                    self.mmu_fault_size[0] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                    self.mmu_fault_size[0] =
+                        (merge(self.mmu_fault_size[0]) & !(0x000f_ffff | (1 << 30))) | 0x80;
                 } else {
-                    self.mmu_fault_size[0] = val;
+                    self.mmu_fault_size[0] = merge(self.mmu_fault_size[0]);
                 }
             }
-            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => self.mmu_fault_lo[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => self.mmu_fault_hi[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => self.mmu_fault_get[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => self.mmu_fault_put[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => {
+                self.mmu_fault_lo[1] = merge(self.mmu_fault_lo[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => {
+                self.mmu_fault_hi[1] = merge(self.mmu_fault_hi[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => {
+                self.mmu_fault_get[1] = merge(self.mmu_fault_get[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => {
+                self.mmu_fault_put[1] = merge(self.mmu_fault_put[1])
+            }
             bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1 => {
                 if (val & (1 << 30)) != 0 {
-                    self.mmu_fault_size[1] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                    self.mmu_fault_size[1] =
+                        (merge(self.mmu_fault_size[1]) & !(0x000f_ffff | (1 << 30))) | 0x80;
                 } else {
-                    self.mmu_fault_size[1] = val;
+                    self.mmu_fault_size[1] = merge(self.mmu_fault_size[1]);
                 }
             }
             bar0_reg::VF_MMU_INVALIDATE_PDB => {
-                self.mmu_invalidate_pdb = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.mmu_invalidate_pdb);
+                backend.hw_bar0_write32(offset, next)?;
+                self.mmu_invalidate_pdb = next;
             }
             bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => {
-                self.mmu_invalidate_upper_pdb = val;
-                backend.hw_bar0_write32(offset, val);
-            }
-            bar0_reg::VF_MMU_INVALIDATE => {
-                backend.hw_bar0_write32(offset, val);
-            }
-            bar0_reg::VF_USERMODE_DOORBELL => {
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.mmu_invalidate_upper_pdb);
+                backend.hw_bar0_write32(offset, next)?;
+                self.mmu_invalidate_upper_pdb = next;
             }
             _ => {}
         }
@@ -1515,6 +1572,35 @@ impl VgpuSession {
         Ok(base_a < end_b && base_b < end_a)
     }
 
+    pub fn check_ioas_replacement(&self) -> Result<(), i32> {
+        if self.ctrl_scratch_raw() != 0
+            || self.ctrl_buf_gpa.is_some()
+            || self.pending_setup.is_some()
+            || self.teardown_pending
+            || self.retirement_pending.is_some()
+        {
+            Err(-16)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn retire_session<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
+        let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
+        if self.setup_complete || had_unpublished {
+            self.retirement_pending = Some(had_unpublished);
+            self.setup_complete = false;
+            self.large_rpc_active = false;
+            self.pending_rpc_reply = None;
+            self.had_abandoned_rpc_reply = false;
+        }
+        if let Some(had_unpublished) = self.retirement_pending {
+            backend.on_session_retire(self.gfid, had_unpublished)?;
+            self.retirement_pending = None;
+        }
+        Ok(())
+    }
+
     fn service_setup_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let ctrl_info = VgpuGspBufAddr {
             raw_addr: self.ctrl_scratch_raw(),
@@ -1526,32 +1612,27 @@ impl VgpuSession {
             // `setup_complete = false` so retiring guest buffers cannot be used for new work even if
             // reading `requestId` or writing the teardown acknowledgement fails; keep ctrl/response
             // GPAs and the captured teardown `requestId` only until the acknowledgement is delivered.
-            let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
-            let retiring_session =
-                !self.teardown_pending && (self.setup_complete || had_unpublished);
             self.teardown_pending = true;
-            self.setup_complete = false;
-            self.large_rpc_active = false;
-            self.pending_rpc_reply = None;
-            self.had_abandoned_rpc_reply = false;
-            if retiring_session {
-                backend.on_session_retire(self.gfid, had_unpublished);
-            }
+            self.pending_setup = None;
+            let request = match (
+                self.response_buf_gpa,
+                self.ctrl_buf_gpa,
+                self.teardown_request_id,
+            ) {
+                (Some(_), Some(ctrl_gpa), None) => {
+                    let mut hdr = [0u8; 0x80];
+                    backend.read_guest_mem(ctrl_gpa, &mut hdr).map(|()| {
+                        self.teardown_request_id = Some(rd_u32(&hdr, 0x004));
+                    })
+                }
+                _ => Ok(()),
+            };
+            self.retire_session(backend)?;
+            request?;
 
             let had_resp = if let Some(resp_gpa) = self.response_buf_gpa {
-                let req_id = if let Some(saved_id) = self.teardown_request_id {
-                    saved_id
-                } else if let Some(ctrl_gpa) = self.ctrl_buf_gpa {
-                    let mut hdr = [0u8; 0x80];
-                    backend.read_guest_mem(ctrl_gpa, &mut hdr)?;
-                    let id = rd_u32(&hdr, 0x004);
-                    self.teardown_request_id = Some(id);
-                    id
-                } else {
-                    0
-                };
                 let resp = VgpuGspResponseBuf {
-                    response_id: req_id,
+                    response_id: self.teardown_request_id.unwrap_or(0),
                     enabled_gsp_caps: 0,
                     ..VgpuGspResponseBuf::default()
                 };
@@ -1592,13 +1673,18 @@ impl VgpuSession {
             // before the pending teardown acknowledgement has been delivered.
             return Err(-16);
         }
-
         let Some(ctrl_gpa) = ctrl_info.gpa() else {
             return Err(-22);
         };
         let mut ctrl_hdr = [0u8; 0x80];
         backend.read_guest_mem(ctrl_gpa, &mut ctrl_hdr)?;
         let ctrl = VgpuGspCtrlBuf::decode(&ctrl_hdr).map_err(|_| -22)?;
+        if self.pending_setup.is_some_and(|pending| {
+            pending.ctrl_gpa == ctrl_gpa && pending.ctrl.request_id == ctrl.request_id
+        }) {
+            return self.publish_setup_ack(backend);
+        }
+        self.pending_setup = None;
 
         if ctrl.version != VGPU_GSP_CTRL_BUF_V1_VERSION
             && ctrl.version != VGPU_GSP_CTRL_BUF_V2_VERSION
@@ -1617,8 +1703,6 @@ impl VgpuSession {
             return Err(-22);
         }
 
-        // Stage the replacement setup locally and write the acknowledgement header BEFORE
-        // replacing any existing active session buffers or continuation state.
         let new_msg_bytes = ctrl.msg_buf.size().bytes();
         if new_msg_bytes < RPC_HEADER_BYTES {
             return Err(-22);
@@ -1686,6 +1770,21 @@ impl VgpuSession {
             }
         }
 
+        self.pending_setup = Some(PendingSetup {
+            ctrl_gpa,
+            resp_gpa,
+            ctrl,
+        });
+        self.publish_setup_ack(backend)
+    }
+
+    #[inline(never)]
+    fn publish_setup_ack<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
+        let PendingSetup {
+            ctrl_gpa,
+            resp_gpa,
+            ctrl,
+        } = self.pending_setup.ok_or(-22)?;
         // Publish `VGPU_GSP_RESPONSE_BUF_V1` with `enabledGspCaps = 0` so guest RM keeps raw
         // 32-byte `"VRPC"` framing at `msgBuf + 0` (no MCTP wrapping).
         let resp = VgpuGspResponseBuf {
@@ -1698,29 +1797,47 @@ impl VgpuSession {
         };
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
-        backend.write_guest_mem(resp_gpa, &resp_bytes)?;
-
-        // Notify the host backend before discarding any prior active session or unpublished reply.
-        let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
-        if self.setup_complete || had_unpublished {
-            backend.on_session_retire(self.gfid, had_unpublished);
+        if self.setup_complete || self.retirement_pending.is_some() {
+            let prepared = backend.prepare_setup_response(resp_gpa, resp_bytes.len())?;
+            let retired = self.retire_session(backend);
+            backend.finish_setup_response(prepared, retired.is_ok().then_some(&resp_bytes));
+            retired?;
+        } else {
+            backend.write_guest_mem(resp_gpa, &resp_bytes)?;
         }
+        self.pending_setup = None;
 
         // Commit the acknowledged setup before raising the IRQ.
         self.ctrl_buf_gpa = Some(ctrl_gpa);
         self.response_buf_gpa = Some(resp_gpa);
-        self.msg_buf_aperture = msg_ap;
+        self.msg_buf_aperture = ctrl.msg_buf.aperture();
         self.msg_buf_bar2_offset = ctrl.msg_buf.bar2_offset;
         self.msg_buf_gpa = ctrl.msg_buf.gpa();
-        self.msg_buf_bytes = new_msg_bytes;
-        self.shared_mem_aperture = new_shared_ap;
+        self.msg_buf_bytes = ctrl.msg_buf.size().bytes();
+        self.shared_mem_aperture = if ctrl.shared_mem.is_valid() {
+            ctrl.shared_mem.aperture()
+        } else {
+            VgpuBufAperture::Invalid
+        };
         self.shared_mem_bar2_offset = ctrl.shared_mem.bar2_offset;
         self.shared_mem_gpa = ctrl.shared_mem.gpa();
-        self.shared_mem_bytes = new_shared_bytes;
-        self.event_buf_aperture = new_event_ap;
+        self.shared_mem_bytes = if ctrl.shared_mem.is_valid() {
+            ctrl.shared_mem.size().bytes()
+        } else {
+            0
+        };
+        self.event_buf_aperture = if ctrl.event_buf.is_valid() {
+            ctrl.event_buf.aperture()
+        } else {
+            VgpuBufAperture::Invalid
+        };
         self.event_buf_bar2_offset = ctrl.event_buf.bar2_offset;
         self.event_buf_gpa = ctrl.event_buf.gpa();
-        self.event_buf_bytes = new_event_bytes;
+        self.event_buf_bytes = if ctrl.event_buf.is_valid() {
+            ctrl.event_buf.size().bytes()
+        } else {
+            0
+        };
         self.put_event_buf = 0;
         self.guest_os_type = ctrl.guest_os_type;
         self.large_rpc_active = false;
@@ -1826,7 +1943,7 @@ impl VgpuSession {
             {
                 return false;
             }
-            if chunk[..n] != self.frame_buf[off..off + n] {
+            if !crate::le::idx::eq(&chunk[..n], &self.frame_buf[off..off + n]) {
                 return false;
             }
             off += n;
@@ -2961,6 +3078,8 @@ pub struct MockVgpuHostBackend {
     pub bar_pde_updates: u32,
     pub hw_doorbell_writes: u32,
     pub last_hw_doorbell_val: u32,
+    pub hw_read_error: i32,
+    pub hw_write_error: i32,
     pub sysinfo_ext_count: u32,
 }
 
@@ -2995,6 +3114,8 @@ impl MockVgpuHostBackend {
             bar_pde_updates: 0,
             hw_doorbell_writes: 0,
             last_hw_doorbell_val: 0,
+            hw_read_error: 0,
+            hw_write_error: 0,
             sysinfo_ext_count: 0,
         }
     }
@@ -3019,6 +3140,22 @@ impl MockVgpuHostBackend {
 }
 
 impl VgpuHostBackend for MockVgpuHostBackend {
+    type SetupResponse = usize;
+
+    fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+        self.guest_slice(gpa, len)?;
+        Ok((gpa - self.base_gpa) as usize)
+    }
+
+    fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+        if let Some(response) = response {
+            copy_bytes(
+                &mut self.guest_mem[offset..offset + response.len()],
+                response,
+            );
+        }
+    }
+
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
         let src = self.guest_slice(gpa, dst.len())?;
         copy_bytes(dst, src);
@@ -3051,21 +3188,28 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
-    fn hw_bar0_read32(&mut self, offset: u64) -> Option<u32> {
-        match offset {
+    fn hw_bar0_read32(&mut self, offset: u64) -> Result<Option<u32>, i32> {
+        if self.hw_read_error != 0 {
+            return Err(self.hw_read_error);
+        }
+        Ok(match offset {
             bar0_reg::VF_USERMODE_TIME_0 => Some(0x1234_5678),
             bar0_reg::VF_USERMODE_TIME_1 => Some(0x0000_00ab),
             bar0_reg::VF_USERMODE_ERR_CONT => Some(0x0000_0001),
             bar0_reg::VF_USERMODE_DOORBELL => Some(self.last_hw_doorbell_val),
             _ => None,
-        }
+        })
     }
 
-    fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+    fn hw_bar0_write32(&mut self, offset: u64, val: u32) -> Result<(), i32> {
+        if self.hw_write_error != 0 {
+            return Err(self.hw_write_error);
+        }
         if offset == bar0_reg::VF_USERMODE_DOORBELL {
             self.hw_doorbell_writes = self.hw_doorbell_writes.saturating_add(1);
             self.last_hw_doorbell_val = val;
         }
+        Ok(())
     }
 
     fn inject_irq(&mut self, _vector: u32) {
@@ -3270,6 +3414,45 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn narrow_bar0_write_uses_register_byte_enables() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(0);
+        session.intr_leaf_pending[0] = 0x0101;
+        session
+            .bar0_write32_masked(bar0_reg::VF_CPU_INTR_LEAF_BASE, 1, 0xff, &mut backend)
+            .unwrap();
+        assert_eq!(session.intr_leaf_pending[0], 0x0100);
+
+        session.scratch[0] = 0x1234_abcd;
+        session
+            .bar0_write32_masked(
+                bar0_reg::VF_MAILBOX_SCRATCH_BASE,
+                0x5600,
+                0xff00,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(session.scratch[0], 0x1234_56cd);
+    }
+
+    #[test]
+    fn failed_hardware_bar0_write_leaves_mediated_state_unchanged() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(0);
+        backend.hw_write_error = -19;
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_BAR2_BLOCK, 2, &mut backend),
+            Err(-19)
+        );
+        assert_eq!(session.bar2_block, 0);
+        session.setup_complete = true;
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 7, &mut backend),
+            Err(-19)
+        );
+    }
+
     use super::*;
 
     const BASE_GPA: u64 = 0x1000_0000;
@@ -3281,7 +3464,7 @@ mod tests {
 
     fn send_vrpc(
         session: &mut VgpuSession,
-        backend: &mut MockVgpuHostBackend,
+        backend: &mut impl VgpuHostBackend,
         req_id: u32,
         seq: u32,
         func_id: u32,
@@ -4131,10 +4314,18 @@ mod tests {
         assert_eq!(backend.last_hw_doorbell_val, 0x0002_0007);
         assert_eq!(
             session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_TIME_0, &mut backend),
-            0x1234_5678
+            Ok(0x1234_5678)
         );
+        backend.hw_read_error = -5;
         assert_eq!(
-            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_DOORBELL, &mut backend),
+            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_TIME_0, &mut backend),
+            Err(-5)
+        );
+        backend.hw_read_error = 0;
+        assert_eq!(
+            session
+                .bar0_read32_with_backend(bar0_reg::VF_USERMODE_DOORBELL, &mut backend)
+                .unwrap(),
             0x0002_0007
         );
 
@@ -4542,12 +4733,91 @@ mod tests {
     }
 
     #[test]
-    fn setup_replacement_and_teardown_ack_preserve_state_on_io_failure() {
+    fn ioas_replacement_requires_guest_addresses_to_be_retired() {
+        let mut session =
+            VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        assert_eq!(session.check_ioas_replacement(), Ok(()));
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 8, &mut backend)
+            .unwrap();
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+
+        setup_test_session(&mut session, &mut backend);
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+        for register in [
+            bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+            bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+        ] {
+            session.bar0_write32(register, 0, &mut backend).unwrap();
+        }
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(session.check_ioas_replacement(), Ok(()));
+    }
+
+    #[test]
+    fn setup_replaces_pending_ack_for_a_different_request() {
+        let mut session =
+            VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let stale_resp_gpa = BASE_GPA + 0x6000;
+        session.setup_complete = false;
+        session.pending_setup = Some(PendingSetup {
+            ctrl_gpa: CTRL_GPA,
+            resp_gpa: stale_resp_gpa,
+            ctrl: VgpuGspCtrlBuf {
+                request_id: 99,
+                ..VgpuGspCtrlBuf::default()
+            },
+        });
+
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        let mut stale_resp = [0; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
+        backend
+            .read_guest_mem(stale_resp_gpa, &mut stale_resp)
+            .unwrap();
+        assert_eq!(stale_resp, [0; VgpuGspResponseBuf::WIRE_HEADER_BYTES]);
+        assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
+        assert!(session.setup_complete);
+        assert!(session.pending_setup.is_none());
+    }
+
+    #[test]
+    fn setup_replacement_and_teardown_retry_failed_acks() {
         struct FailRespWriteBackend {
             inner: MockVgpuHostBackend,
             fail_write_gpa: Option<u64>,
         }
         impl VgpuHostBackend for FailRespWriteBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }
@@ -4580,8 +4850,8 @@ mod tests {
         setup_test_session(&mut session, &mut mock);
         let handshakes_a = session.stats.setup_handshakes;
 
-        // Replacement setup B whose response-header write fails must leave setup A intact.
         let resp_b_gpa = BASE_GPA + 0x6000;
+        let ctrl_b_gpa = BASE_GPA + 0x7000;
         let mut ctrl_b = [0u8; 0x80];
         VgpuGspCtrlBuf {
             version: VGPU_GSP_CTRL_BUF_V2_VERSION,
@@ -4598,11 +4868,26 @@ mod tests {
         }
         .encode(&mut ctrl_b)
         .unwrap();
-        mock.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        mock.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
         let mut fb = FailRespWriteBackend {
             inner: mock,
             fail_write_gpa: Some(resp_b_gpa),
         };
+        let ctrl_b_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+                (ctrl_b_raw >> 32) as u32,
+                &mut fb,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+                ctrl_b_raw as u32,
+                &mut fb,
+            )
+            .unwrap();
         assert_eq!(
             session.bar0_write32(
                 bar0_reg::VF_DOORBELL,
@@ -4614,18 +4899,51 @@ mod tests {
         assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
         assert_eq!(session.msg_buf_bytes, 128 * 1024);
         assert_eq!(session.stats.setup_handshakes, handshakes_a);
+        assert!(session.pending_setup.is_some());
+        let (reply, _) = send_vrpc(
+            &mut session,
+            &mut fb,
+            20,
+            1,
+            vgpu_func::SET_GUEST_SYSTEM_INFO,
+            &[0; 16],
+        );
+        assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
+        assert!(session.setup_complete);
+        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
+        ctrl_b.fill(0);
+        wr_u32(&mut ctrl_b, 4, 99);
+        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
+        fb.fail_write_gpa = None;
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut fb,
+            )
+            .unwrap();
+        assert!(session.setup_complete);
+        assert!(session.pending_setup.is_none());
+        assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
+        assert_eq!(session.stats.setup_handshakes, handshakes_a + 1);
+        let mut ack = [0; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
+        fb.inner.read_guest_mem(resp_b_gpa, &mut ack).unwrap();
+        assert_eq!(
+            VgpuGspResponseBuf::decode_header(&ack).unwrap().response_id,
+            99
+        );
 
         // Teardown with failing response write returns Err and keeps ctrl/resp GPAs for retry.
         let mut ctrl_td = [0u8; 0x80];
         wr_u32(&mut ctrl_td, 4, 77);
-        fb.inner.write_guest_mem(CTRL_GPA, &ctrl_td).unwrap();
+        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_td).unwrap();
         session
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, 0, &mut fb)
             .unwrap();
         session
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 0, &mut fb)
             .unwrap();
-        fb.fail_write_gpa = Some(RESP_GPA);
+        fb.fail_write_gpa = Some(resp_b_gpa);
         assert_eq!(
             session.bar0_write32(
                 bar0_reg::VF_DOORBELL,
@@ -4634,10 +4952,11 @@ mod tests {
             ),
             Err(-5)
         );
-        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
-        assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
+        assert_eq!(session.ctrl_buf_gpa, Some(ctrl_b_gpa));
+        assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
         assert!(session.teardown_pending);
         assert!(!session.setup_complete);
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
         // While teardown is pending, neither RPC dispatch, event injection, direct shared/event
         // buffer accessors, nor a replacement setup may touch retiring buffers or overwrite
         // pending teardown handshake addresses.
@@ -4664,18 +4983,17 @@ mod tests {
             Err(-19)
         );
         assert_eq!(session.write_event_buf_at(&mut fb, 0, &[0x5au8]), Err(-19));
-        // Mutate requestId on CTRL_GPA to 99 while teardown ack is pending and attempt a valid
+        // Mutate requestId on ctrl_b_gpa to 99 while teardown ack is pending and attempt a valid
         // replacement setup -> must fail with -EBUSY (-16), and the subsequent teardown retry
         // must still acknowledge the originally captured requestId=77 (not 99).
         fb.fail_write_gpa = None;
         let mut mutated_req = [0u8; 4];
         wr_u32(&mut mutated_req, 0, 99);
         fb.inner
-            .write_guest_mem(CTRL_GPA + 4, &mutated_req)
+            .write_guest_mem(ctrl_b_gpa + 4, &mutated_req)
             .unwrap();
-        let ctrl_b_gpa = BASE_GPA + 0x7000;
-        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
-        let alt_ctrl_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
+        fb.inner.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        let alt_ctrl_raw = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
         session
             .bar0_write32(
                 bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
@@ -4699,8 +5017,8 @@ mod tests {
             Err(-16)
         );
         assert!(session.teardown_pending);
-        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
-        assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
+        assert_eq!(session.ctrl_buf_gpa, Some(ctrl_b_gpa));
+        assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
 
         // Restore invalid scratch and retry teardown after transient error -> succeeds and
         // writes exact original requestId=77 (ignoring mutated 99), clearing both GPAs.
@@ -4721,7 +5039,7 @@ mod tests {
         assert_eq!(session.ctrl_buf_gpa, None);
         assert_eq!(session.response_buf_gpa, None);
         let mut rbuf = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
-        fb.inner.read_guest_mem(RESP_GPA, &mut rbuf).unwrap();
+        fb.inner.read_guest_mem(resp_b_gpa, &mut rbuf).unwrap();
         assert_eq!(
             VgpuGspResponseBuf::decode_header(&rbuf)
                 .unwrap()
@@ -4813,6 +5131,19 @@ mod tests {
             unload_calls: u32,
         }
         impl VgpuHostBackend for UnloadCountingBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }
@@ -4993,8 +5324,22 @@ mod tests {
             ctrl_calls: u32,
             retire_events: [(u32, bool); 4],
             retire_count: usize,
+            fail_retirement: bool,
         }
         impl VgpuHostBackend for StrictOnceBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }
@@ -5007,11 +5352,19 @@ mod tests {
             fn inject_irq(&mut self, vector: u32) {
                 self.inner.inject_irq(vector);
             }
-            fn on_session_retire(&mut self, gfid: u32, had_unpublished_reply: bool) {
+            fn on_session_retire(
+                &mut self,
+                gfid: u32,
+                had_unpublished_reply: bool,
+            ) -> Result<(), i32> {
+                if self.fail_retirement {
+                    return Err(-16);
+                }
                 if self.retire_count < self.retire_events.len() {
                     self.retire_events[self.retire_count] = (gfid, had_unpublished_reply);
                     self.retire_count += 1;
                 }
+                Ok(())
             }
             fn rm_alloc(&mut self, c: u32, p: u32, o: u32, hc: u32, params: &mut [u8]) -> u32 {
                 self.inner.rm_alloc(c, p, o, hc, params)
@@ -5050,6 +5403,7 @@ mod tests {
             ctrl_calls: 0,
             retire_events: [(0, false); 4],
             retire_count: 0,
+            fail_retirement: false,
         };
         let mut ctrl_buf = [0u8; 0x80];
         VgpuGspCtrlBuf {
@@ -5241,6 +5595,24 @@ mod tests {
         session
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 0, &mut fb)
             .unwrap();
+        fb.fail_retirement = true;
+        assert_eq!(
+            session.bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut fb
+            ),
+            Err(-16)
+        );
+        assert!(!session.setup_complete);
+        assert_eq!(fb.retire_count, 0);
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 7, &mut fb),
+            Err(-19)
+        );
+        wr_u32(&mut req_id, 0, 93);
+        fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+        fb.fail_retirement = false;
         session
             .bar0_write32(
                 bar0_reg::VF_DOORBELL,
@@ -5251,6 +5623,8 @@ mod tests {
         assert!(!session.has_pending_rpc_reply());
         assert_eq!(fb.retire_count, 1);
         assert_eq!(fb.retire_events[0], (1, true));
+        fb.read_guest_mem(RESP_GPA, &mut resp_id_out).unwrap();
+        assert_eq!(rd_u32(&resp_id_out, 0), 84);
 
         // 4. Re-setup session: test readback-verified retry when msgBuf becomes unwritable
         //    after the reply was written (succeeds when intact, fails when mutated), and
