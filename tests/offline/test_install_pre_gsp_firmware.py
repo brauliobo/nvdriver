@@ -1638,8 +1638,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             blocked = subprocess.check_output([*args, "nvidia"], text=True)
             self.assertIn("install /bin/false", blocked)
             restored = subprocess.check_output([*args, "--ignore-install", "nvidia"], text=True)
-            self.assertEqual([Path(line.split()[1]).name for line in restored.splitlines()],
-                             ["stock_dep.ko", "nvidia.ko"])
+            self.assertEqual([line.rstrip() for line in restored.splitlines()],
+                             [f"insmod {modules / name}" for name in ("stock_dep.ko", "nvidia.ko")])
 
     def test_managed_retention_rejects_a_soft_dependency_before_teardown(self):
         result = self.exercise(
@@ -1673,8 +1673,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     plan = subprocess.check_output([*args, "--show-depends", RETENTION], text=True)
                     if matches:
                         self.assertEqual(
-                            [Path(line.split()[1]).name for line in plan.splitlines() if line.startswith("insmod ")],
-                            ["hwmon.ko", RETENTION + ".ko"],
+                            [line.rstrip() for line in plan.splitlines() if line.startswith("insmod ")],
+                            [f"insmod {modules / name}" for name in ("hwmon.ko", RETENTION + ".ko")],
                         )
                     self.assertEqual("/bin/false" in plan, not matches)
                     config = subprocess.check_output([*args, "-c"], text=True)
