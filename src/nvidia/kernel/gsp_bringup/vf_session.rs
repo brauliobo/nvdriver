@@ -324,6 +324,9 @@ struct VfChannel {
     userd: VfChannelBacking,
     /// A FIFO_UPDATE_CHANNEL_INFO moved the USERD where the VF record cannot follow it.
     userd_lost: bool,
+    /// A FIFO_UPDATE_CHANNEL_INFO may have moved the USERD (its reply was lost or timed out): the channel is held from
+    /// runlist publication and doorbells until the record follows the RAMFC USERD again.
+    userd_unconfirmed: bool,
     owned_method: u64,
     owned_method_bytes: u64,
     phase: VfChannelPhase,
@@ -1487,7 +1490,13 @@ fn forward_vf_control(
         }
         rm_status(gpu.rm_control(client, object, cmd, q))
     } else {
-        rm_status(gpu.rm_control(client, object, cmd, p.bytes()))
+        let reply = gpu.rm_control_with_outcome(client, object, cmd, p.bytes());
+        if ga10x::is_ga10x_ambiguous_staged(reply)
+            && let Some((client, handle)) = named
+        {
+            return hold_unconfirmed_userd_update(gpu, gfid, client, handle);
+        }
+        rm_status(reply.map_err(|(error, _)| error))
     };
     let channel = match named {
         Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
@@ -1518,6 +1527,17 @@ fn live_vf_channel(gpu: &Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> Resu
     Ok(channel)
 }
 
+/// A FIFO_UPDATE_CHANNEL_INFO whose outcome is unknown may have moved the USERD: the named channel is held, its
+/// publication pending, until completing that publication re-reads the RAMFC USERD. The guest retries the identical
+/// request, as with any fenced operation, and the retry first settles that publication.
+fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> NvStatus {
+    if let Some(ch) = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle) {
+        ch.userd_unconfirmed = true;
+    }
+    gpu.vf.slots[gfid].control_publication = Some((client, handle));
+    status::BUSY_RETRY
+}
+
 /// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
 /// rebuilds that channel's USERD descriptor once GSP-RM accepts the control
 /// (`subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL`); the VF record follows the RAMFC USERD GSP-RM
@@ -1537,6 +1557,7 @@ fn follow_vf_userd_update(
         Some(userd) => ch.userd = userd,
         None => ch.userd_lost = true,
     }
+    ch.userd_unconfirmed = false;
     Some(*ch)
 }
 
@@ -1963,6 +1984,7 @@ fn alloc_vf_channel(
         instance: VfChannelBacking::EMPTY,
         userd: VfChannelBacking::EMPTY,
         userd_lost: false,
+        userd_unconfirmed: false,
         owned_method: 0,
         owned_method_bytes: 0,
         phase: VfChannelPhase::Allocated,
@@ -2156,7 +2178,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
-        if ch.userd_lost {
+        if ch.userd_lost || ch.userd_unconfirmed {
             continue;
         }
         let (Some(userd), Some(inst)) = (ch.userd.guest_address(), ch.instance.guest_address()) else {
@@ -2244,8 +2266,11 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     let Some((client, handle)) = slot.control_publication else {
         return Ok(());
     };
-    let ch = gpu.vf.channels.of(gfid).iter().copied().find(|ch| ch.client == client && ch.handle == handle).ok_or(ENODEV)?;
+    let mut ch = gpu.vf.channels.of(gfid).iter().copied().find(|ch| ch.client == client && ch.handle == handle).ok_or(ENODEV)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    if ch.userd_unconfirmed {
+        ch = follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?;
+    }
     if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
@@ -2599,15 +2624,16 @@ fn query_static_layout(
     NvStatus::OK
 }
 
+/// The GR static info and every direct GR static control, each required: a blob is never reported ready with a
+/// section left zeroed.
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
     firmware_size: impl Fn(u32) -> Option<usize>,
     mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
-) -> bool {
-    if query(STATIC_KGR_GET_INFO, gr_info) != NvStatus::OK {
-        return false;
-    }
+) -> Result<(), NvStatus> {
+    let required = |st: NvStatus| if st == NvStatus::OK { Ok(()) } else { Err(st) };
+    required(query(STATIC_KGR_GET_INFO, gr_info))?;
     for (src, dst) in gr_info
         .chunks_exact(gr_info.len() / GR_ENGINES)
         .zip(gr[..GR_INFO_GUEST_BYTES].chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES))
@@ -2628,9 +2654,9 @@ fn populate_vf_direct_gr_static(
         (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same),
     ];
     for (off, size, cmd, layout) in direct {
-        query_static_layout(firmware_size(cmd), layout, &mut gr[off..off + size], |out| query(cmd, out));
+        required(query_static_layout(firmware_size(cmd), layout, &mut gr[off..off + size], |out| query(cmd, out)))?;
     }
-    true
+    Ok(())
 }
 
 fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
@@ -2706,9 +2732,11 @@ pub(crate) fn populate_vgpu_static_blobs(
     let Ok(mut gr_info) = ga10x_mem::params(info.param_size as usize) else {
         return false;
     };
-    if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd| firmware_param_size(abi, cmd), |cmd, out| {
+    if populate_vf_direct_gr_static(gr, gr_info.get(), |cmd| firmware_param_size(abi, cmd), |cmd, out| {
         query_pf_ctrl_into(gpu, client, subdev, cmd, out)
-    }) {
+    })
+    .is_err()
+    {
         return false;
     }
     // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine
@@ -3073,29 +3101,47 @@ mod tests {
     }
 
     #[test]
-    fn gr_static_info_must_succeed_before_the_blob_is_ready() {
+    fn gr_static_info_and_every_direct_control_must_succeed_before_the_blob_is_ready() {
+        let sizes = |cmd| firmware_param_size(nv_rs_core::rmapi::abi::Abi::Gmc, cmd);
         let mut gr = [0; 0x20d70];
         let mut info = [0; 0xe80];
-        assert!(!populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |cmd, _| {
-            assert_eq!(cmd, 0x2080_0a2a);
-            NvStatus::NOT_SUPPORTED
-        }));
-        assert!(populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |cmd, _| {
-            if cmd == 0x2080_0a2a { NvStatus::OK } else { NvStatus::NOT_SUPPORTED }
-        }));
+        assert_eq!(
+            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
+                assert_eq!(cmd, STATIC_KGR_GET_INFO);
+                NvStatus::NOT_SUPPORTED
+            }),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // One required direct control failing fails the blob, with that control's status.
+        assert_eq!(
+            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
+                if cmd == 0x2080_0a3f { status::INVALID_STATE } else { NvStatus::OK }
+            }),
+            Err(status::INVALID_STATE)
+        );
+        // Without the firmware's declared sizes no direct control can be asked.
+        assert_eq!(
+            populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |_, _| NvStatus::OK),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |_, _| NvStatus::OK), Ok(()));
     }
 
     #[test]
     fn gr_static_info_uses_the_active_firmware_stride() {
+        let sizes = |cmd| firmware_param_size(nv_rs_core::rmapi::abi::Abi::Gmc, cmd);
         let mut gr = [0x55; 0x20d70];
         let mut reply = [0; 0xe80];
-        assert!(populate_vf_direct_gr_static(&mut gr, &mut reply, |_| None, |cmd, out| {
-            if cmd == STATIC_KGR_GET_INFO {
-                assert_eq!(out.len(), 0xe80);
-                out[464..928].fill(0x42);
-            }
-            NvStatus::OK
-        }));
+        assert_eq!(
+            populate_vf_direct_gr_static(&mut gr, &mut reply, sizes, |cmd, out| {
+                if cmd == STATIC_KGR_GET_INFO {
+                    assert_eq!(out.len(), 0xe80);
+                    out[464..928].fill(0x42);
+                }
+                NvStatus::OK
+            }),
+            Ok(())
+        );
         assert_eq!(&gr[504..968], &[0x42; 464]);
         assert_eq!(&gr[968..1008], &[0; 40]);
     }
@@ -3964,6 +4010,65 @@ mod tests {
                 assert!(gpu.vf.channels[0].userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
                 assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
+            });
+        });
+    }
+
+    #[test]
+    fn a_channel_info_update_with_an_unknown_outcome_holds_the_channel_until_ramfc_is_read_again() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0020;
+        const CHANNEL: u32 = 0xcaf0_0030;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let control_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 32];
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, status::TIMEOUT.0, &control_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
+                let userd = VfChannelBacking { gpa: 0x1000, spa: 0x2000, bytes: VF_CHANNEL_USERD_BYTES };
+                gpu.vf.channels[0] = VfChannel { gfid: G1, client: firmware, handle: CHANNEL, userd, ..gpu.vf.channels[0] };
+                let mut top = [0; 0x20];
+                for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, FIFO_UPDATE_CHANNEL_INFO)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut info = [0; 32];
+                wr32(&mut info, 0, ROOT);
+                wr32(&mut info, 4, CHANNEL);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::BUSY_RETRY))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let ch = gpu.vf.channels[0];
+                assert!(ch.userd_unconfirmed && !ch.userd_lost && ch.userd.gpa == 0x1000);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+
+                // Completing the publication reads RAMFC again before the runlist is patched; a USERD the record
+                // cannot follow keeps the publication pending.
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                let ch = gpu.vf.channels[0];
+                assert!(!ch.userd_unconfirmed && ch.userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.slots[G1].control_publication = None;
