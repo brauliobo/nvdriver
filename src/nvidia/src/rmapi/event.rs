@@ -250,7 +250,7 @@ impl<A: RmAlloc> Table<A> {
         file: u64,
         admin: bool,
         top: &mut [u8],
-    ) -> Result<(), NvStatus> {
+    ) -> Result<Option<OsEvent>, NvStatus> {
         if top.len() != ESCAPE_BYTES {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -260,15 +260,14 @@ impl<A: RmAlloc> Table<A> {
                 record.client == client && record.fd == fd && (admin || record.file == file)
             })
         });
-        let result = match idx {
-            Some(i) => {
-                let _ = self.os.clear_slot(i);
-                status::OK
-            }
-            None => status::INVALID_EVENT,
+        let removed = idx.and_then(|i| self.os.clear_slot(i));
+        let result = if removed.is_some() {
+            status::OK
+        } else {
+            status::INVALID_EVENT
         };
         put(top, 12, result.0);
-        Ok(())
+        Ok(removed)
     }
 
     /// `rm_client_free_os_events`: a root client was freed.

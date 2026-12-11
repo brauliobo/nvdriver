@@ -7428,6 +7428,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: u64,
         sem_buf: [u8; 4096],
         unmapped_io: u32,
+        event_reserved: bool,
+        posted_event: u64,
     }
     impl OsMemory for TestOs {
         fn alloc_pages(
@@ -7563,6 +7565,20 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 status::INVALID_ARGUMENT
             }
         }
+        fn reserve_semsurf_event(&mut self, _: u64) -> Result<u64, NvStatus> {
+            if self.event_reserved {
+                return Err(status::NO_MEMORY);
+            }
+            self.event_reserved = true;
+            Ok(1)
+        }
+        fn release_semsurf_event(&mut self, reservation: u64) {
+            assert_eq!(reservation, 1);
+            assert!(core::mem::take(&mut self.event_reserved));
+        }
+        fn post_os_event_file(&mut self, file: u64) {
+            self.posted_event = file;
+        }
         fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
             if addr == 0xffff_8880_0000_5550 {
                 Some((0xffff_ffff_c002_1110, 0xffff_8880_cafe_babe))
@@ -7586,6 +7602,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: 0,
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
+        event_reserved: false,
+        posted_event: 0,
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -8037,6 +8055,82 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert!(!node.classes.has_semsurf_waiters());
+
+    let mut event_top = [0u8; crate::rmapi::event::ESCAPE_BYTES];
+    event_top[..4].copy_from_slice(&uclient.to_le_bytes());
+    event_top[8..12].copy_from_slice(&17u32.to_le_bytes());
+    let mut event_io = |esc, n: &mut Node, o: &mut TestOs, top: &mut [u8]| {
+        exec(n, o, &mut engine, user, esc, top, &mut [], &mut writes);
+        assert_eq!(word(top, 12), status::OK.0);
+    };
+    use crate::rmapi::event::{ESC_ALLOC_OS_EVENT, ESC_FREE_OS_EVENT};
+    event_io(ESC_ALLOC_OS_EVENT, &mut node, &mut os, &mut event_top);
+    let rec = node
+        .classes
+        .find_semsurf(node.classes.find(uclient, 0x104).unwrap().instance)
+        .unwrap();
+    let waiter = |n: &Node, wait_val, new_val| super::gpu::SemSurfWaiter {
+        semsurf_id: rec.id,
+        gpu: rec.gpu,
+        client: uclient,
+        handle: 0x104,
+        index: 0,
+        wait_val,
+        new_val,
+        notify_handle: 17,
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: n.classes.events.os.iter().flatten().next().unwrap().serial,
+        event_reservation: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+    let old = waiter(&node, 12, 13);
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, old, &mut os),
+        status::OK
+    );
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert!(os.event_reserved);
+    event_io(ESC_FREE_OS_EVENT, &mut node, &mut os, &mut event_top);
+    assert!(!os.event_reserved);
+    event_io(ESC_ALLOC_OS_EVENT, &mut node, &mut os, &mut event_top);
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert!(!os.event_reserved);
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(12));
+    let live = waiter(&node, 14, 15);
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, live, &mut os),
+        status::OK
+    );
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 12, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert_eq!(os.kernel_read_u64(1, 0x00), Some(13));
+    assert!(os.event_reserved);
+    assert_eq!(os.posted_event, 0);
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 14, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        1
+    );
+    assert_eq!(os.kernel_read_u64(1, 0x00), Some(15));
+    assert!(!os.event_reserved);
+    assert_eq!(os.posted_event, user.owner);
 
     // Register a waiter on 0x204 and free 0x204 (kclient's only handle to the surface):
     // destruct must drop kclient's waiter and reset the monitored-fence threshold even though

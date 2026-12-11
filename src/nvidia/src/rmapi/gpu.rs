@@ -5243,6 +5243,11 @@ impl SemSurfWaiter {
         }
     }
 
+    fn clear_event_reservation(&mut self, os: &mut dyn OsMemory) {
+        self.release_event_reservation(os);
+        self.event_reservation = 0;
+    }
+
     fn notify_user<A: RmAlloc>(
         &self,
         events: &event::Table<A>,
@@ -5492,6 +5497,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     );
                 }
             }
+        }
+    }
+
+    pub(crate) fn release_semsurf_event_reservations(
+        &mut self,
+        serial: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        for waiter in self
+            .semsurf_waiters
+            .iter_mut()
+            .flatten()
+            .filter(|w| w.os_record == serial)
+        {
+            waiter.clear_event_reservation(os);
         }
     }
 
@@ -6021,7 +6041,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if emitted >= out.len() {
                     break;
                 }
-                let Some(w) = *slot else {
+                let Some(w) = slot.as_mut() else {
                     continue;
                 };
                 if gpu_filter.is_some_and(|g| g != w.gpu) {
@@ -6034,10 +6054,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .find(|s| s.id == w.semsurf_id)
                     .copied()
                 else {
-                    *slot = None;
                     w.release_event_reservation(os);
+                    *slot = None;
                     continue;
                 };
+                if w.event_reservation != 0 && w.os_event(&self.events).is_none() {
+                    w.clear_event_reservation(os);
+                }
                 let current = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os);
                 if current.is_ok_and(|cur| cur < w.wait_val) {
                     if w.threshold_pending
@@ -6049,7 +6072,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             os,
                         ) == status::OK
                     {
-                        slot.as_mut().unwrap().threshold_pending = false;
+                        w.threshold_pending = false;
                     }
                     continue;
                 }
@@ -6074,7 +6097,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     Err(st) if is_permanent_semsurf_waiter_error(st) => st,
                     Err(_) => continue,
                 };
-                *slot = None;
+                let w = slot.take().unwrap();
                 if need_dirty {
                     dirty_slots[dirty_count] = key;
                     dirty_count += 1;
