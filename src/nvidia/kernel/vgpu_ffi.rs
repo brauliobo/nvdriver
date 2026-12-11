@@ -5,6 +5,7 @@
 //! the physical GPU's GSP-RM session.
 
 use crate::gsp_bringup::VfEscapeOutcome;
+use nv_rs_core::gpu::sriov_vgpu::Gfid;
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u64 as rd_u64};
@@ -48,7 +49,7 @@ struct VgpuSlot {
     in_use: bool,
     blobs_ready: bool,
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Option<Gfid>,
     cb_ctx: *mut c_void,
     session: *mut VgpuSession,
     static_data: *mut u8,
@@ -61,7 +62,7 @@ impl VgpuSlot {
             in_use: false,
             blobs_ready: false,
             pf_gpu_id: 0,
-            gfid: 0,
+            gfid: None,
             cb_ctx: ptr::null_mut(),
             session: ptr::null_mut(),
             static_data: ptr::null_mut(),
@@ -74,12 +75,12 @@ static mut VGPU_SLOTS: [VgpuSlot; MAX_VGPU_VFS] = [const { VgpuSlot::empty() }; 
 
 fn forward_pf_escape(
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Gfid,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
-    match crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, gfid, escape, top, params)? {
+    match crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, Some(gfid), escape, top, params)? {
         VfEscapeOutcome::Complete(st) => Some(st),
         VfEscapeOutcome::ControlAcceptedUnpublished => None,
     }
@@ -87,7 +88,7 @@ fn forward_pf_escape(
 
 struct KernelVgpuBackend {
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Gfid,
     cb_ctx: *mut c_void,
     static_data: *mut u8,
     gr_static: *mut u8,
@@ -96,16 +97,16 @@ struct KernelVgpuBackend {
 }
 
 impl KernelVgpuBackend {
-    fn new(slot: &mut VgpuSlot) -> Self {
-        Self {
+    fn new(slot: &mut VgpuSlot) -> Option<Self> {
+        Some(Self {
             pf_gpu_id: slot.pf_gpu_id,
-            gfid: slot.gfid,
+            gfid: slot.gfid?,
             cb_ctx: slot.cb_ctx,
             static_data: slot.static_data,
             gr_static: slot.gr_static,
             blobs_ready: ptr::addr_of_mut!(slot.blobs_ready),
             control_publication_pending: false,
-        }
+        })
     }
 
     fn ensure_static_blobs(&mut self, profile: &VgpuStaticProfile) -> bool {
@@ -261,12 +262,10 @@ impl VgpuHostBackend for KernelVgpuBackend {
         unsafe { nv_rs_vgpu_cb_inject_irq(self.cb_ctx, vector) };
     }
 
-    fn on_session_retire(&mut self, gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
-        #[cfg(not(nv_rs_edu_guest))]
-        if !crate::gsp_bringup::retire_vf_guest_session(self.pf_gpu_id, gfid) {
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
+        if !crate::gsp_bringup::retire_vf_guest_session(self.pf_gpu_id, self.gfid) {
             return Err(EBUSY);
         }
-        let _ = gfid;
         Ok(())
     }
 
@@ -338,7 +337,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x04, object);
         wr_u32(&mut top, 0x08, cmd);
         wr_u32(&mut top, 0x18, params.len() as u32);
-        let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
+        let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, Some(self.gfid), 0x2a, &mut top, params) {
             Some(VfEscapeOutcome::Complete(st)) => st.0,
             Some(VfEscapeOutcome::ControlAcceptedUnpublished) => {
                 self.control_publication_pending = true;
@@ -533,6 +532,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_provision_vf(
 ) -> i32 {
     use crate::gsp_bringup::VfProvision;
 
+    let Some(gfid) = Gfid::new(gfid) else {
+        return EINVAL;
+    };
     let bytes = VgpuStaticProfile::ga106_vgpu(vram_bytes, None).vram_bytes;
     match crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes, unsafe { &*reservation }) {
         VfProvision::Ready => 0,
@@ -549,6 +551,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(
     gfid: u32,
     reservation: *const crate::gsp_bringup::VfReservation,
 ) -> i32 {
+    let Some(gfid) = Gfid::new(gfid) else {
+        return EINVAL;
+    };
     if crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid, unsafe { &*reservation }) { 0 } else { EBUSY }
 }
 
@@ -566,6 +571,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     boot42_override: u32,
     cb_ctx: *mut c_void,
 ) -> i32 {
+    let Some(vf_gfid) = Gfid::new(gfid) else {
+        return EINVAL;
+    };
     if cb_ctx.is_null() {
         return EINVAL;
     }
@@ -608,7 +616,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         in_use: true,
         blobs_ready: false,
         pf_gpu_id,
-        gfid,
+        gfid: Some(vf_gfid),
         cb_ctx,
         session: session_ptr,
         static_data: sd_ptr,
@@ -675,7 +683,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
         return ENODEV;
     };
     let session = unsafe { &mut *slot.session };
-    let mut backend = KernelVgpuBackend::new(slot);
+    let Some(mut backend) = KernelVgpuBackend::new(slot) else {
+        return ENODEV;
+    };
     let mut read = |addr| session.bar0_read32_with_backend(addr, &mut backend).map(u64::from);
     let val = match size {
         1 | 2 | 4 => {
@@ -709,7 +719,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
         return ENODEV;
     };
     let session = unsafe { &mut *slot.session };
-    let mut backend = KernelVgpuBackend::new(slot);
+    let Some(mut backend) = KernelVgpuBackend::new(slot) else {
+        return ENODEV;
+    };
     let prev_rpc_calls = session.stats.rpc_calls;
     let prev_setup = session.setup_complete;
     let res = match size {
@@ -777,7 +789,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(vf_handle: i32, token: u
         return ENODEV;
     };
     let session = unsafe { &mut *slot.session };
-    let mut backend = KernelVgpuBackend::new(slot);
+    let Some(mut backend) = KernelVgpuBackend::new(slot) else {
+        return ENODEV;
+    };
     match session.handle_doorbell(token, &mut backend) {
         Ok(()) => 0,
         Err(e) => e,
@@ -794,7 +808,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_inject_irq(vf_handle: i32, vector: u32) 
         return ENODEV;
     };
     let session = unsafe { &mut *slot.session };
-    let mut backend = KernelVgpuBackend::new(slot);
+    let Some(mut backend) = KernelVgpuBackend::new(slot) else {
+        return ENODEV;
+    };
     session.inject_hw_vector(vector, &mut backend);
     0
 }
