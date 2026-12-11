@@ -178,7 +178,7 @@ module files, staging directory, and rollback journal available for the same boo
 
 ```sh
 (
-    set -ef
+    set -e
     aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
     if systemctl is-active --quiet nvidia-persistenced; then
         sudo systemctl stop nvidia-persistenced
