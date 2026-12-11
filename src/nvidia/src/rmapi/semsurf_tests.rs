@@ -249,7 +249,10 @@ impl OsMemory for ThresholdWriteFault<'_> {
         check_atomic_backing,
         kernel_read,
         kernel_read_u64_status,
-        kernel_read_u32_status
+        kernel_read_u32_status,
+        pin_atomic_backing,
+        post_os_event_file,
+        unpin_atomic_backing
     );
 
     fn schedule_semsurf_work(&mut self) {
@@ -2867,6 +2870,40 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     assert_eq!(os.cas_attempts, cas_before);
     assert_eq!(os.read_u64(tok_64, 0), 10);
 
+    for (surface, expected) in [(0xda40, 30u64), (0xda41, 0x1_0000_0025)] {
+        os.write_u64(tok_x, 0, 10);
+        os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+        os.non_atomic_tokens.push(tok_m1);
+        let mut ready_wait = [0u8; 32];
+        ready_wait[8..16].copy_from_slice(&10u64.to_le_bytes());
+        ready_wait[16..24].copy_from_slice(&expected.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                surface,
+                0x00da_0003,
+                0,
+                &mut ready_wait
+            ),
+            status::OK.0
+        );
+        let rec = node
+            .classes
+            .find_semsurf(node.classes.find(cl, surface).unwrap().instance)
+            .unwrap();
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec, 0, &mut os),
+            Ok(expected)
+        );
+        assert!(!node.classes.has_semsurf_waiters());
+        os.non_atomic_tokens.pop();
+    }
+    os.write_u64(tok_64, 0, 10);
+
     // Split 32-bit `SET_VALUE` on bounced `max` backing raises `maxSubmitted` via
     // `kernel_write` before writing the low word; a subsequent equal/lower write on bounced
     // `sem` backing updates only the low word via `kernel_write`.
@@ -3096,9 +3133,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
     os.non_atomic_tokens.clear();
 
-    // Defense-in-depth: if an accepted auto-update waiter later hits NOT_SUPPORTED during
-    // servicing/polling, it is retired (no false completion event emitted for an unapplied
-    // auto-update, threshold refreshed, atomic pin released) instead of spinning forever.
+    // A bounced backing applies the auto-update through `kernel_write`; a permanent failure of
+    // that write retires the waiter during servicing/polling (no false completion event for an
+    // unapplied auto-update, threshold refreshed, atomic pin released) instead of spinning.
     os.atomic_pins.clear();
     os.atomic_unpins.clear();
     os.posted_event_files.clear();
@@ -3119,8 +3156,16 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     assert_eq!(os.atomic_pins, vec![tok_64]);
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
+    let mut fault = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: tok_64,
+        offsets: WriteOffsets::Exact(0),
+        fail_status: status::INVALID_STATE,
+        cmpxchg_u32_status: None,
+    };
     node.classes
-        .service_user_semsurf_waiters(None, None, None, &mut os);
+        .service_user_semsurf_waiters(None, None, None, &mut fault);
+    assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert!(os.posted_event_files.is_empty());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
@@ -3146,12 +3191,21 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
+    let mut fault = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: tok_64,
+        offsets: WriteOffsets::Exact(0),
+        fail_status: status::INVALID_STATE,
+        cmpxchg_u32_status: None,
+    };
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
-        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        node.classes
+            .poll_semsurf_waiters(None, &mut fault, &mut fired),
         1
     );
-    assert_eq!(fired[0].status, status::NOT_SUPPORTED);
+    assert_eq!(fired[0].status, status::INVALID_STATE);
+    assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     assert_eq!(os.atomic_unpins, vec![tok_64]);

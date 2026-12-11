@@ -6049,17 +6049,47 @@ fn atomic_raise_u64(
     desired: u64,
 ) -> Result<bool, NvStatus> {
     let mut cur = initial_hint;
+    if cur >= desired {
+        return Ok(false);
+    }
+    match os.check_atomic_backing(gpu, pages, off, 8) {
+        Err(st) if st == status::NOT_SUPPORTED => {
+            return bounced_raise_u64(os, gpu, pages, off, desired)
+        }
+        result => result?,
+    }
     for _ in 0..64 {
         if cur >= desired {
             return Ok(false);
         }
-        let prev = os.kernel_cmpxchg_u64(gpu, pages, off, cur, desired)?;
-        if prev == cur {
-            return Ok(true);
+        match os.kernel_cmpxchg_u64(gpu, pages, off, cur, desired) {
+            Ok(prev) if prev == cur => return Ok(true),
+            Ok(prev) => cur = prev,
+            Err(st) if st == status::NOT_SUPPORTED => {
+                return bounced_raise_u64(os, gpu, pages, off, desired)
+            }
+            Err(st) => return Err(st),
         }
-        cur = prev;
     }
     Err(status::BUSY_RETRY)
+}
+
+/// Raises a 64-bit slot on a bounced (`needs_sync`) backing through the sync-aware
+/// `kernel_read`/`kernel_write` pair, writing only while the live value is below `desired`.
+fn bounced_raise_u64(
+    os: &mut dyn OsMemory,
+    gpu: u32,
+    pages: memory::OsToken,
+    off: u64,
+    desired: u64,
+) -> Result<bool, NvStatus> {
+    if os.kernel_read_u64_status(gpu, pages, off)? >= desired {
+        return Ok(false);
+    }
+    match os.kernel_write(gpu, pages, off, &desired.to_le_bytes()) {
+        status::OK => Ok(true),
+        st => Err(st),
+    }
 }
 
 /// Atomically raises a split 32-bit semaphore slot (`+0x00` lo32, `+0x18` 64-bit `maxSubmitted`)
@@ -6104,8 +6134,22 @@ fn atomic_raise_split_32<A: RmAlloc>(
             return Ok(false);
         }
         if !checked_atomic {
-            os.check_atomic_backing(sem_gpu, sem_pages, slot_off, 4)?;
-            os.check_atomic_backing(max_gpu, max_pages, max_off, 8)?;
+            match os
+                .check_atomic_backing(sem_gpu, sem_pages, slot_off, 4)
+                .and_then(|()| os.check_atomic_backing(max_gpu, max_pages, max_off, 8))
+            {
+                Ok(()) => {}
+                Err(st) if st == status::NOT_SUPPORTED => {
+                    return match atomic_set_split_32(
+                        os, in_flight, failures, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
+                        desired,
+                    ) {
+                        status::OK => Ok(true),
+                        st => Err(st),
+                    };
+                }
+                Err(st) => return Err(st),
+            }
             checked_atomic = true;
         }
         let orig_max = cur_max;
