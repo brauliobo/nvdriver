@@ -6827,6 +6827,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -6838,7 +6839,6 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
-            resource_locks: [0; 3],
         })
         .unwrap();
     node.classes
@@ -6851,6 +6851,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -6862,7 +6863,6 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
-            resource_locks: [0; 3],
         })
         .unwrap();
     assert!(node.server.resource_meta(cl, dev).is_none());
@@ -6912,6 +6912,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -6923,7 +6924,6 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
-            resource_locks: [0; 3],
         })
         .unwrap();
     let mut req2 = [0u8; 0x20];
