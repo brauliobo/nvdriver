@@ -3,6 +3,13 @@
 ccflags-y += -DNV_RS_KBUILD_PROBED
 
 NV_RS_PCI_H := $(srctree)/include/linux/pci.h
+# A device's driver override: struct device (device_set_driver_override, 7.x), else the PCI device's own field set
+# through driver_set_override() (5.19), else set by hand
+ifeq ($(shell grep -qs '__device_set_driver_override' $(srctree)/include/linux/device.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DEVICE_DRIVER_OVERRIDE
+else ifeq ($(shell grep -qs 'int driver_set_override' $(srctree)/include/linux/device.h $(srctree)/include/linux/device/driver.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRIVER_SET_OVERRIDE
+endif
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif

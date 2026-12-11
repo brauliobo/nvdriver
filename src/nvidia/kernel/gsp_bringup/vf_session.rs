@@ -1209,7 +1209,11 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
     let Some(owner) = gpu.vf.clients.iter().copied().find(|owner| owner.handle == client) else {
         return;
     };
-    for ch in gpu.vf.channels.of_mut(owner.gfid).iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
+    for i in VfChannels::partition(owner.gfid) {
+        let ch = gpu.vf.channels[i];
+        if !owner.owns_channel(object, &ch) {
+            continue;
+        }
         if ch.owned_method != 0 {
             gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
         }
@@ -1217,7 +1221,10 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
         if *pending == Some((ch.client, ch.handle)) {
             *pending = None;
         }
-        ch.client = 0;
+        if let UserdUpdate::AwaitingReply(mark) = ch.userd_update {
+            gpu.release_late_reply(mark);
+        }
+        gpu.vf.channels[i].client = 0;
     }
 }
 
@@ -1746,11 +1753,11 @@ fn forward_vf_control(
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
         return status::INVALID_ADDRESS;
     }
-    if st == NvStatus::OK
-        && let Some(ch) = channel
-        && !patch_vf_channel_hw_gfid(gpu, ch)
-    {
-        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+    if st == NvStatus::OK && let Some(ch) = channel {
+        let regs = gpu.mem.regs;
+        if !patch_vf_channel_hw_gfid(gpu, ch) || gpu.vf.enable_followed_channel(&regs, ch.gfid, ch.client, ch.handle).is_err() {
+            gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        }
     }
     st
 }
@@ -1813,8 +1820,6 @@ fn follow_vf_userd_update(
     let (lost, regs) = (ch.userd_lost, gpu.mem.regs);
     if lost {
         gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
-    } else {
-        gpu.vf.enable_followed_channel(&regs, gfid, client, handle);
     }
     gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle).copied()
 }
@@ -1865,13 +1870,17 @@ impl VfSession {
         }
     }
 
-    fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
-        let Some(i) = self.channel_index(gfid, client, handle) else { return };
+    /// A channel disabled while its USERD was not followed is enabled again, once the runlist names the USERD the
+    /// record follows. A failed enable keeps it disabled and is returned, so the publication stays pending.
+    fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
         let ch = self.channels[i];
-        let reg = self.runlists[ch.runlist as usize].chram + ch.chid * 4;
-        if ch.disabled_for_userd && ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL).is_ok() {
-            self.channels[i].disabled_for_userd = false;
+        if !ch.disabled_for_userd {
+            return Ok(());
         }
+        ram.write(self.runlists[ch.runlist as usize].chram + ch.chid * 4, CHRAM_UPDATE_ENABLE_CHANNEL)?;
+        self.channels[i].disabled_for_userd = false;
+        Ok(())
     }
 }
 
@@ -2768,6 +2777,10 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     }
     let mut ch = gpu.vf.channels.of(gfid).iter().copied().find(|ch| ch.client == client && ch.handle == handle).ok_or(ENODEV)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    let regs = gpu.mem.regs;
+    if ch.userd_lost || ch.userd_update != UserdUpdate::Followed {
+        gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
+    }
     match ch.userd_update {
         UserdUpdate::Followed => {}
         UserdUpdate::AwaitingReply(mark) if gpu.awaits_late_reply(mark) => return Err(EBUSY),
@@ -2781,6 +2794,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     if ch.userd_lost || ch.userd_update != UserdUpdate::Followed || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
+    gpu.vf.enable_followed_channel(&regs, gfid, client, handle)?;
     gpu.vf.slots[gfid].control_publication = None;
     Ok(())
 }
@@ -3201,8 +3215,9 @@ fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
 
 /// The FIFO device-info pages (`0x2080_1112`, up to 32 firmware entries of `stride` bytes each) re-laid out into the
 /// static blob's `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01` pages (`0x1de0 + page * 3468`), with the engine mask and
-/// the notifier table they imply. Every page an earlier page promised (`bMore`) must be read: a failed query fails
-/// the blob. Returns the notifier count.
+/// the notifier table they imply. The table must end on a page with `bMore` clear: a failed query, a page that
+/// promises more without any entries, or a promise past the blob's eighth page fails the blob. Returns the notifier
+/// count.
 fn copy_vf_fifo_device_info(
     sd: &mut [u8],
     p: &mut [u8],
@@ -3240,11 +3255,14 @@ fn copy_vf_fifo_device_info(
         }
         wr32(sd, dst + 0xd84, num_entries as u32);
         sd[dst + 0xd88] = more;
-        if more == 0 || num_entries == 0 {
-            break;
+        if more == 0 {
+            return Ok(notif_count);
+        }
+        if num_entries == 0 {
+            return Err(status::INVALID_STATE);
         }
     }
-    Ok(notif_count)
+    Err(status::INVALID_STATE)
 }
 
 #[inline(never)]
@@ -4880,6 +4898,13 @@ mod tests {
             if calls == 1 { page(p, 2, 1) } else { status::TIMEOUT }
         });
         assert_eq!(promised, Err(status::TIMEOUT));
+        let empty = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| {
+            p[8] = 1;
+            NvStatus::OK
+        });
+        assert_eq!(empty, Err(status::INVALID_STATE));
+        let endless = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| page(p, 3, 1));
+        assert_eq!(endless, Err(status::INVALID_STATE));
     }
 
     #[test]
@@ -5303,6 +5328,32 @@ mod tests {
     }
 
     #[test]
+    fn freeing_a_channel_that_waits_on_a_late_reply_lets_its_watch_go() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        const GPU: u32 = 7;
+        let late_reply = [0; RM_CONTROL_HEADER_BYTES + 32];
+        let replies = [(func::GSP_RM_CONTROL, 0, &late_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            gsp.test_post_replies(0);
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                assert_eq!(gpu.vf.record_client_alloc(0, G1, 9, 9, Ok(0)), Ok(0));
+                let i = VfChannels::partition(G1).start;
+                gpu.vf.channels[i] = VfChannel { gfid: G1, client: 9, handle: 3, ..gpu.vf.channels[i] };
+                gpu.test_gsp().test_send(func::GSP_RM_CONTROL, &[0; RM_CONTROL_HEADER_BYTES + 32]).unwrap();
+                assert_eq!(hold_unconfirmed_userd_update(gpu, G1, 9, 3), status::BUSY_RETRY);
+                assert_eq!(gpu.test_gsp().test_watches(), 1);
+                release_vf_subtree_channels(gpu, 9, 3);
+                assert_eq!(gpu.test_gsp().test_watches(), 0);
+                assert_eq!(gpu.vf.slots[G1].control_publication, None);
+                gpu.test_gsp().test_post_replies(1);
+                gpu.drain_gsp_msgq();
+            });
+        });
+    }
+
+    #[test]
     fn a_channel_info_update_naming_a_channel_that_is_not_live_is_refused_before_gsp_rm() {
         const GPU: u32 = 7;
         const ROOT: u32 = 0x1234_0001;
@@ -5419,6 +5470,7 @@ mod tests {
         struct Ram {
             state: Cell<u32>,
             writes: Cell<u32>,
+            fail: Cell<bool>,
         }
         impl ChannelRam for Ram {
             fn read(&self, reg: u32) -> Result<u32, i32> {
@@ -5427,6 +5479,9 @@ mod tests {
             }
             fn write(&self, reg: u32, value: u32) -> Result<(), i32> {
                 assert_eq!(reg, 0x4000 + 5 * 4);
+                if self.fail.get() {
+                    return Err(EIO);
+                }
                 self.writes.set(self.writes.get() + 1);
                 let enabled = value == CHRAM_UPDATE_ENABLE_CHANNEL;
                 assert!(enabled || value == CHRAM_UPDATE_DISABLE_CHANNEL);
@@ -5439,17 +5494,23 @@ mod tests {
         vf.runlists[2].chram = 0x4000;
         let i = VfChannels::partition(G1).start;
         vf.channels[i] = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: 5, ..vf.channels[i] };
-        let ram = Ram { state: Cell::new(CHRAM_ENABLE), writes: Cell::new(0) };
+        let ram = Ram { state: Cell::new(CHRAM_ENABLE), writes: Cell::new(0), fail: Cell::new(false) };
         vf.disable_unfollowed_channel(&ram, G1, 1, 3);
         vf.disable_unfollowed_channel(&ram, G1, 1, 3);
         assert!(vf.channels[i].disabled_for_userd && ram.state.get() == 0 && ram.writes.get() == 1);
-        vf.enable_followed_channel(&ram, G1, 1, 3);
+
+        // An enable that fails is reported and leaves the channel disabled for the next attempt.
+        ram.fail.set(true);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        assert!(vf.channels[i].disabled_for_userd && ram.state.get() == 0);
+        ram.fail.set(false);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(!vf.channels[i].disabled_for_userd && ram.state.get() == CHRAM_ENABLE);
 
         // A channel that was not enabled is left as it is.
         ram.state.set(0);
         vf.disable_unfollowed_channel(&ram, G1, 1, 3);
-        vf.enable_followed_channel(&ram, G1, 1, 3);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert_eq!((ram.state.get(), ram.writes.get()), (0, 2));
     }
 
