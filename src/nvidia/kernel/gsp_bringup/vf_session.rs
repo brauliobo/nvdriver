@@ -2885,6 +2885,11 @@ fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
     }
 }
 
+/// A guest device-info entry: `engineData[18]`, then the tail every firmware layout ends its entry with.
+const DEVICE_INFO_GUEST_ENTRY: usize = 108;
+/// `pbdmaIds[2]`, `pbdmaFaultIds[2]`, `numPbdmas` and `engineName[16]`, after the firmware's shorter `engineData`.
+const DEVICE_INFO_TAIL: usize = 36;
+
 /// The FIFO device-info pages (`0x2080_1112`, up to 32 firmware entries of `stride` bytes each) re-laid out into the
 /// static blob's `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01` pages (`0x1de0 + page * 3468`), with the engine mask and
 /// the notifier table they imply. The table must end on a page with `bMore` clear: a failed query, a page that
@@ -2911,9 +2916,10 @@ fn copy_vf_fifo_device_info(
         let more = p[8];
         wr32(sd, dst, base_idx);
         for e in 0..num_entries {
-            let src = 12 + e * stride;
-            let entry = dst + 4 + e * 108;
-            copy(&mut sd[entry..entry + stride], &p[src..src + stride]);
+            let (src, entry, head) = (12 + e * stride, dst + 4 + e * DEVICE_INFO_GUEST_ENTRY, stride - DEVICE_INFO_TAIL);
+            copy(&mut sd[entry..entry + head], &p[src..src + head]);
+            zero(&mut sd[entry + head..entry + DEVICE_INFO_GUEST_ENTRY - DEVICE_INFO_TAIL]);
+            copy(&mut sd[entry + DEVICE_INFO_GUEST_ENTRY - DEVICE_INFO_TAIL..entry + DEVICE_INFO_GUEST_ENTRY], &p[src + head..src + stride]);
             let engine = rd32(p, src + 8);
             let mc = rd32(p, src + 32);
             if engine < 256 {
@@ -4209,6 +4215,32 @@ mod tests {
         assert_eq!(empty, Err(status::INVALID_STATE));
         let endless = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| page(p, 3, 1));
         assert_eq!(endless, Err(status::INVALID_STATE));
+    }
+
+    #[test]
+    fn a_shorter_firmware_device_info_entry_keeps_its_tail_at_the_end_of_the_guest_entry() {
+        for stride in [100usize, 104, 108] {
+            let mut sd = std::vec![0xa5u8; nv_rs_core::vgpu_mediator::VGPU_STATIC_DATA_BYTES];
+            let mut p = std::vec![0u8; 12 + 32 * stride];
+            let mut mask = [0u64; 4];
+            let page = |p: &mut [u8]| {
+                wr32(p, 4, 1);
+                for w in 0..stride / 4 {
+                    wr32(p, 12 + w * 4, 0x100 + w as u32);
+                }
+                NvStatus::OK
+            };
+            assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, stride, &mut mask, page), Ok(1));
+            let entry = 0x1de0 + 4;
+            let head = (stride - DEVICE_INFO_TAIL) / 4;
+            for w in 0..18 {
+                let want = if w < head { 0x100 + w as u32 } else { 0 };
+                assert_eq!(rd32(&sd, entry + w * 4), want, "stride {stride} engineData[{w}]");
+            }
+            for w in 0..DEVICE_INFO_TAIL / 4 {
+                assert_eq!(rd32(&sd, entry + 72 + w * 4), 0x100 + (head + w) as u32, "stride {stride} tail word {w}");
+            }
+        }
     }
 
     #[test]
