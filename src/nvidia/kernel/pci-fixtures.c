@@ -118,6 +118,10 @@ int main(void){
  CHECK(!nv_rs_pci_write32(lease, 0x84, 2));
  CHECK(!nv_rs_pci_write32(lease, 0x88, 3));
  nv_rs_pci_pramin_lock(lease);
+ mmio_ignored_write = (char *)mmio + 0x40;
+ CHECK(nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2) == -EIO);
+ CHECK(!nv_rs_pci_read32(lease, 0x80, &v) && v == 1);
+ mmio_ignored_write = NULL;
  CHECK(!nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2));
  nv_rs_pci_pramin_unlock(lease);
  CHECK(!nv_rs_pci_read32(lease, 0x40, &v) && v == 3);

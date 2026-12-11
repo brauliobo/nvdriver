@@ -316,7 +316,9 @@ static u32 readl(const void *address)
     return *(const u32 *)address;
 #endif
 }
-static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
+/* A register whose writes do not land, as a stuck window selector. */
+static const void *mmio_ignored_write;
+static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);if(address!=mmio_ignored_write)*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}

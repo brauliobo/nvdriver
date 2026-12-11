@@ -2008,9 +2008,10 @@ int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 off
         char __iomem *dst = p->bar0 + offset;
         if (readl(p->bar0 + selector) != window) {
             writel(window, p->bar0 + selector);
-            readl(p->bar0 + selector);
+            if (readl(p->bar0 + selector) != window)
+                error = -EIO;
         }
-        for (i = 0; i < count; i++)
+        for (i = 0; !error && i < count; i++)
             writel(0, dst + 4 * i);
     }
     mutex_unlock(&p->access);

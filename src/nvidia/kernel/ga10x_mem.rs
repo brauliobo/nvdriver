@@ -150,6 +150,19 @@ impl PraminGuard {
         offset
     }
 
+    /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
+    fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.rd_checked(selector)? != window {
+            regs.wr_checked(selector, window)?;
+            if regs.rd_checked(selector)? != window {
+                return Err(EIO);
+            }
+        }
+        Ok(offset)
+    }
+
     pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
         let (window, offset) = Pramin::address(fb);
         let Pramin { regs, selector } = self.0;
@@ -323,7 +336,7 @@ impl Ga10xMem {
     /// Writes `words` through the BAR0 window and reads each back, so an entry the GPU acts on is known to hold them.
     pub fn wr32_words_confirmed(&self, fb: u64, words: &[u32]) -> Result<(), i32> {
         let pramin = self.pramin().lock();
-        let a = pramin.window(fb);
+        let a = pramin.window_confirmed(fb)?;
         confirm_words(a, words, |r, w| self.regs.wr_checked(r, w), |r| self.regs.rd_checked(r))
     }
 
