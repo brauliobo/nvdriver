@@ -279,10 +279,7 @@ impl Objects {
         self.tsg(client, handle).is_some_and(|index| self.tsg[index].lifetime != RmObjectLifetime::Live)
     }
 
-    pub(crate) fn observe_vf_tsg_free(&mut self, client: u32, handle: u32, ambiguous: bool) -> bool {
-        let Some(index) = self.tsg(client, handle) else { return false };
-        self.tsg[index].lifetime.observe_free(ambiguous)
-    }
+
 }
 
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
@@ -948,6 +945,31 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
+pub(crate) fn free_tsg(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, (i32, bool)>> {
+    let i = g.objs.tsg(client, object)?;
+    Some(free_tsg_slot(g, i))
+}
+
+fn free_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, (i32, bool)> {
+    let t = g.objs.tsg[i];
+    let reply = g.rm_free_confirmed(t.client, t.parent, t.handle);
+    let retry = g.objs.tsg[i].lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(reply));
+    if retry && reply == Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0) { Ok(0) } else { reply }
+}
+
+fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
+    let reply = free_tsg_slot(g, i).map_err(|(error, _)| error);
+    if reply == Ok(0) {
+        tsg_release(g, i);
+    }
+    reply
+}
+
+pub(crate) fn retry_tsg_free(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
+    let i = g.objs.tsg(client, object)?;
+    (g.objs.tsg[i].lifetime != RmObjectLifetime::Live).then(|| retire_tsg_slot(g, i))
+}
+
 fn put_memdesc(
     p: &mut [u8],
     off: usize,
@@ -978,8 +1000,14 @@ pub(crate) fn tsg_alloc(
     if object == 0 {
         return Ok(ST_INVALID_ARGUMENT);
     }
-    if g.objs.tsg(client, object).is_some() {
-        return Ok(ST_INSERT_DUPLICATE_NAME);
+    if let Some(i) = g.objs.tsg(client, object) {
+        if g.objs.tsg[i].lifetime == RmObjectLifetime::Live {
+            return Ok(ST_INSERT_DUPLICATE_NAME);
+        }
+        let st = retire_tsg_slot(g, i)?;
+        if st != 0 {
+            return Ok(st);
+        }
     }
     let slot = g
         .objs
@@ -1034,7 +1062,7 @@ pub(crate) fn tsg_alloc(
         t.client = client;
         t.handle = object;
         t.parent = parent;
-        t.lifetime = lifetime;
+        t.lifetime = RmObjectLifetime::AllocUnconfirmed;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
@@ -1078,19 +1106,13 @@ pub(crate) fn tsg_alloc(
         size,
     );
     match r {
-        Ok(0) => Ok(0),
+        Ok(0) => {
+            g.objs.tsg[slot].lifetime = RmObjectLifetime::Live;
+            Ok(0)
+        }
         other => {
-            // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
-            let freed = g.rm_free_confirmed(client, parent, object);
-            let t = &mut g.objs.tsg[slot];
-            t.lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(freed));
-            if freed == Ok(0) {
-                tsg_release(g, slot);
-            }
-            match other {
-                Ok(st) => Ok(st),
-                Err(e) => Err(e),
-            }
+            retire_tsg_slot(g, slot)?;
+            other
         }
     }
 }
@@ -2564,7 +2586,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     }
 }
 
-pub(crate) fn vf_device_tsgs_free(g: &mut Ga10xGpu, client: u32, device: u32) {
+pub(crate) fn device_tsgs_free(g: &mut Ga10xGpu, client: u32, device: u32) {
     for i in 0..MAX_TSG {
         let t = &g.objs.tsg[i];
         if t.handle != 0 && !t.implicit && t.client == client && t.parent == device {
@@ -2639,18 +2661,31 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ga10x_gsp::Heap;
 
     #[test]
-    fn vf_tsg_free_tracks_the_target_with_or_without_channels() {
-        let mut storage = unsafe { Heap::<Objects>::zeroed() }.unwrap();
-        let objects = storage.get();
-        objects.tsg[0].client = 1;
-        objects.tsg[0].handle = 3;
-        assert!(!objects.observe_vf_tsg_free(1, 3, true));
-        assert!(objects.vf_tsg_free_pending(1, 3));
-        assert!(!objects.observe_vf_tsg_free(1, 4, false));
-        assert!(!objects.observe_vf_tsg_free(2, 3, false));
-        assert!(objects.observe_vf_tsg_free(1, 3, false));
+    fn pending_tsg_free_waits_for_confirmed_absence() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+        let replies = [
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
+            (func::GSP_RM_CONTROL, status::NOT_SUPPORTED.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(7, gsp, || {
+                let g = crate::ga10x::get(7).unwrap();
+                let tsg = &mut g.objs.tsg[0];
+                tsg.client = 1;
+                tsg.parent = 2;
+                tsg.handle = 3;
+                tsg.lifetime = RmObjectLifetime::AllocUnconfirmed;
+                assert_eq!(retry_tsg_free(g, 1, 4), None);
+                assert_eq!(retry_tsg_free(g, 2, 3), None);
+                assert_eq!(retry_tsg_free(g, 1, 3), Some(Ok(status::TIMEOUT.0)));
+                assert!(g.objs.vf_tsg_free_pending(1, 3));
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut []), Ok(status::NOT_SUPPORTED.0));
+                assert_eq!(g.objs.tsg(1, 3), None);
+            });
+        });
     }
 }
