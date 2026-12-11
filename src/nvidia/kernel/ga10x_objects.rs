@@ -110,8 +110,14 @@ struct ContextBacking<const N: usize> {
 }
 
 impl<const N: usize> ContextBacking<N> {
-    const EMPTY: Self = Self { root: 0, pa: [0; N], size: [0; N], va: [0; N], mapped: [0; N], retiring: false, promotion_unconfirmed: false };
+    fn begin(&mut self, root: u64, pa: [u64; N], size: [u64; N]) {
+        self.root = root;
+        self.pa = pa;
+        self.size = size;
+        self.retiring = true;
+    }
 
+    #[cfg(test)]
     fn new(root: u64, pa: [u64; N], size: [u64; N], va: [u64; N], mapped: [u64; N]) -> Self {
         Self { root, pa, size, va, mapped, retiring: true, promotion_unconfirmed: false }
     }
@@ -1117,7 +1123,6 @@ pub(crate) fn tsg_alloc(
         t.mthd_size = size;
         t.mthd = [0; 2];
         t.ctx_promoted = false;
-        t.context = ContextBacking::EMPTY;
         t.subctx = 0;
     }
     if lifetime != RmObjectLifetime::Live {
@@ -1381,7 +1386,6 @@ pub(crate) fn channel_alloc(
         c.inst = inst;
         c.own_mthd = own_mthd;
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
-        c.falcon_context = ContextBacking::EMPTY;
         c.err = if err_pa != 0 && !err_vram {
             err_token
         } else {
@@ -1833,7 +1837,6 @@ pub(crate) fn gr_object_alloc(
         lt.mthd = [0, 0];
         lt.mthd_size = 0;
         lt.ctx_promoted = false;
-        lt.context = ContextBacking::EMPTY;
         lt.subctx = 0;
         g.objs.chan[c].tsg = implicit_tsg;
         g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
@@ -1889,7 +1892,7 @@ pub(crate) fn gr_object_alloc(
         fw::wr32(p, 0x0c, client).map_err(e)?; // hChanClient
         fw::wr32(p, 0x10, parent).map_err(e)?; // hObject: the channel
         let mut n = 0usize;
-        g.objs.tsg[t].context = ContextBacking::new(0, pa, ctx, [0; 3], [0; 3]);
+        g.objs.tsg[t].context.begin(0, pa, ctx);
         if let Some(root) = vas_root(g, client, ch_vas) {
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
             // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
@@ -2119,7 +2122,10 @@ pub(crate) fn media_object_alloc(
         fw::wr32(p, 0x10, parent).map_err(e)?;
         fw::wr64(p, 0x20, u64::from(ctx_size)).map_err(e)?;
         let va = if vas_root == 0 { 0 } else { FLCN_CTX_VA_BASE + u64::from(chid) * FLCN_CTX_VA_STRIDE };
-        g.objs.chan[c].falcon_context = ContextBacking::new(vas_root, [pa], [sz], [va], [sz]);
+        let context = &mut g.objs.chan[c].falcon_context;
+        context.begin(vas_root, [pa], [sz]);
+        context.va[0] = va;
+        context.mapped[0] = sz;
         if vas_root != 0 {
             let mut off = 0u64;
             while off < sz {
