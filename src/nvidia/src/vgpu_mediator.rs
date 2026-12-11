@@ -1964,6 +1964,7 @@ impl VgpuSession {
 
     #[allow(clippy::too_many_arguments)]
     /// Whether `msgBuf` already holds exactly `expected`, read back in bounded chunks.
+    #[inline(never)]
     fn buf_holds<B: VgpuHostBackend>(
         msg_ap: VgpuBufAperture,
         msg_gpa: Option<u64>,
@@ -2084,6 +2085,7 @@ impl VgpuSession {
     /// reports that publication cleared (the FREE retired its channel); otherwise it stays for a retry of its own
     /// request.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn free_behind_saved_reply<B: VgpuHostBackend>(
         &mut self,
         mut rpc: RpcHeader,
