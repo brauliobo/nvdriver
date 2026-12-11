@@ -19,15 +19,14 @@ struct nv_rs_vgpu_host_callbacks {
 	void (*inject_irq)(void *opaque, u32 vector);
 };
 
-int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
-			 u64 bar1_size_bytes, u32 boot42_override,
-			 const struct nv_rs_vgpu_host_callbacks *cbs,
-			 void *opaque, int *pending_retirement);
+int nv_rs_vgpu_register_vf(u32 pf_gpu_id, u32 gfid);
+int nv_rs_vgpu_unregister_vf(int vf_handle);
+int nv_rs_vgpu_attach_vf(int vf_handle, u64 vram_bytes, u64 bar1_size_bytes, u32 boot42_override,
+			 const struct nv_rs_vgpu_host_callbacks *cbs, void *opaque, bool *retire);
 int nv_rs_vgpu_detach_vf(int vf_handle);
-int nv_rs_vgpu_release_vf(int vf_handle);
+int nv_rs_vgpu_settle_vf(int vf_handle);
 int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_methods, bool no_flr_reset,
 			  struct iommufd_device *binding);
-bool nv_rs_vgpu_vf_retained(u32 pf_gpu_id, u32 gfid);
 int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf);
 int nv_rs_vgpu_bridge_init(void);
 void nv_rs_vgpu_bridge_exit(void);

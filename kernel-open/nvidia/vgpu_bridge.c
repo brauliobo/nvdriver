@@ -52,23 +52,26 @@ void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
 
 /*
- * A slot's teardown steps, in order. Leaving a step consumes what it retired: the
- * mediator on leaving ATTACHED, the PF framebuffer reservation on leaving
- * PF_PENDING. A retry repeats only the current step, so nothing is detached or
- * unprovisioned twice. In FENCE_PENDING only the VF's DMA fence (and its binding)
- * is left, and the slot stays until its owner releases it.
+ * A VF record's steps. The record exists from the variant's probe to its removal,
+ * or until nvidia_rs finishes a VF handed over to it, so every teardown step has an
+ * owner, whether or not a mediator is attached. IDLE: no mediator, nothing to
+ * retire. Leaving a step consumes what it retired: the mediator on leaving ATTACHED,
+ * the PF framebuffer reservation on leaving PF_PENDING. A retry repeats only the
+ * current step, so nothing is detached or unprovisioned twice. In FENCE_PENDING only
+ * the VF's DMA fence (and its binding) is left.
  */
 enum nv_rs_vgpu_step {
+	NV_RS_VGPU_IDLE,
 	NV_RS_VGPU_ATTACHED,
 	NV_RS_VGPU_PF_PENDING,
 	NV_RS_VGPU_FENCE_PENDING,
 };
 
 /*
- * One VF slot. Once the VFIO variant hands over a VF before its teardown is done,
- * in any step, the slot also owns the VF: its framebuffer reservation, its
- * suppressed resets, its binding and the retry. The variant module is then out of
- * the loop.
+ * One VF record, keyed by the VF's PF and GFID. Once the VFIO variant hands over a
+ * VF before its teardown is done, in any step, the record also owns the VF: its
+ * framebuffer reservation, its suppressed resets, its binding and the retry. The
+ * variant module is then out of the loop.
  */
 struct nv_rs_vgpu_cb_ctx {
 	struct nv_rs_vgpu_host_callbacks ops;
@@ -279,8 +282,8 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
  * VF in the IOMMU blocking domain until the VF is released. The retry continues from
  * the slot's current step. A VF that is no longer registered (removed, for example
  * by disabling SR-IOV) cannot DMA, so PF confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
- * driver_override names only the variant, and nv_rs_vgpu_vf_retained() refuses the
- * variant, so no driver binds the VF until the PF confirms retirement; this slot
+ * driver_override names only the variant, and the VF's record refuses a new
+ * registration, so no driver binds the VF until the PF confirms retirement; this slot
  * retries that and then restores the saved reset methods.
  */
 int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_methods, bool no_flr_reset,
@@ -300,6 +303,8 @@ int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_met
 	rc = nv_rs_vgpu_detach_mediator_locked(ctx);
 	if (rc)
 		goto unlock;
+	if (ctx->step == NV_RS_VGPU_IDLE)
+		ctx->step = NV_RS_VGPU_FENCE_PENDING;
 	memset(&ctx->ops, 0, sizeof(ctx->ops));
 	ctx->opaque = NULL;
 	ctx->retained_vf = pci_dev_get(vf);
@@ -315,22 +320,6 @@ unlock:
 }
 EXPORT_SYMBOL(nv_rs_vgpu_handoff_vf);
 
-bool nv_rs_vgpu_vf_retained(u32 pf_gpu_id, u32 gfid)
-{
-	bool retained = false;
-	int i;
-
-	mutex_lock(&nv_rs_vgpu_lock);
-	for (i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++) {
-		struct nv_rs_vgpu_cb_ctx *ctx = nv_rs_vgpu_ctxs[i];
-
-		retained |= ctx && ctx->retained_vf && ctx->pf_gpu_id == pf_gpu_id && ctx->gfid == gfid;
-	}
-	mutex_unlock(&nv_rs_vgpu_lock);
-	return retained;
-}
-EXPORT_SYMBOL(nv_rs_vgpu_vf_retained);
-
 /* Allocated before any VF can be attached, so taking a VF over never allocates. */
 int nv_rs_vgpu_bridge_init(void)
 {
@@ -345,80 +334,107 @@ void nv_rs_vgpu_bridge_exit(void)
 	destroy_workqueue(nv_rs_vgpu_retry_wq);
 }
 
-int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
-			 u64 bar1_size_bytes, u32 boot42_override,
-			 const struct nv_rs_vgpu_host_callbacks *cbs,
-			 void *opaque, int *pending_retirement)
+/* Registers the record for a VF the variant binds: one per PF and GFID, refused while
+ * an earlier record of that VF, a retained one included, still exists. */
+int nv_rs_vgpu_register_vf(u32 pf_gpu_id, u32 gfid)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
-	struct nv_rs_vgpu_cb_ctx *existing;
 	int handle = -1;
-	int i, rc;
-
-	if (!pending_retirement)
-		return -EINVAL;
-	*pending_retirement = -1;
-	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma ||
-	    !cbs->prepare_setup_response || !cbs->finish_setup_response)
-		return -EINVAL;
+	int i;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
-
-	ctx->ops = *cbs;
-	ctx->opaque = opaque;
 	ctx->pf_gpu_id = pf_gpu_id;
 	ctx->gfid = gfid;
 	INIT_DELAYED_WORK(&ctx->retry, nv_rs_vgpu_retry_work);
 
 	mutex_lock(&nv_rs_vgpu_lock);
 	for (i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++) {
-		existing = nv_rs_vgpu_ctxs[i];
+		struct nv_rs_vgpu_cb_ctx *existing = nv_rs_vgpu_ctxs[i];
+
 		if (existing && existing->pf_gpu_id == pf_gpu_id && existing->gfid == gfid) {
-			mutex_unlock(&nv_rs_vgpu_lock);
-			kfree(ctx);
-			return -EBUSY;
+			handle = -EBUSY;
+			break;
 		}
-		if (!existing && handle < 0)
+		if (!existing && handle == -1)
 			handle = i;
 	}
-	if (handle < 0) {
-		mutex_unlock(&nv_rs_vgpu_lock);
-		kfree(ctx);
-		return -EBUSY;
+	if (handle >= 0) {
+		ctx->handle = handle;
+		nv_rs_vgpu_ctxs[handle] = ctx;
 	}
-	ctx->handle = handle;
-	nv_rs_vgpu_ctxs[handle] = ctx;
 	mutex_unlock(&nv_rs_vgpu_lock);
+	if (handle < 0)
+		kfree(ctx);
+	return handle == -1 ? -EBUSY : handle;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_register_vf);
 
-	rc = nv_rs_vgpu_ffi_provision_vf(pf_gpu_id, gfid, vram_bytes, &ctx->pf_reservation);
-	if (rc == -EBUSY)
-		goto retain_slot;
-	if (rc)
-		goto release_slot;
+/* Frees the record of an IDLE VF the variant is unbinding. */
+int nv_rs_vgpu_unregister_vf(int vf_handle)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx;
+	int rc = 0;
 
+	if (vf_handle < 0 || vf_handle >= NV_RS_VGPU_MAX_SLOTS)
+		return -ENODEV;
 	mutex_lock(&nv_rs_vgpu_lock);
-	rc = nv_rs_vgpu_ffi_attach_vf(handle, pf_gpu_id, gfid, vram_bytes,
-				      bar1_size_bytes, boot42_override, ctx);
+	ctx = nv_rs_vgpu_ctxs[vf_handle];
+	if (!ctx)
+		rc = -ENODEV;
+	else if (ctx->step != NV_RS_VGPU_IDLE || ctx->retirement_inflight || ctx->retained_vf)
+		rc = -EBUSY;
+	else
+		nv_rs_vgpu_ctxs[vf_handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	if (!rc)
-		return handle;
-
-	if (nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid, &ctx->pf_reservation))
-		goto retain_slot;
-release_slot:
-	mutex_lock(&nv_rs_vgpu_lock);
-	nv_rs_vgpu_ctxs[handle] = NULL;
-	mutex_unlock(&nv_rs_vgpu_lock);
-	kfree(ctx);
+		kfree(ctx);
 	return rc;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_unregister_vf);
 
-retain_slot:
+/* Provisions the VF and attaches its mediator to an IDLE record. A provisioning the
+ * PF cannot undo leaves the record in PF_PENDING and sets *retire. */
+int nv_rs_vgpu_attach_vf(int vf_handle, u64 vram_bytes, u64 bar1_size_bytes, u32 boot42_override,
+			 const struct nv_rs_vgpu_host_callbacks *cbs, void *opaque, bool *retire)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx;
+	int rc;
+
+	*retire = false;
+	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma ||
+	    !cbs->prepare_setup_response || !cbs->finish_setup_response)
+		return -EINVAL;
+	if (vf_handle < 0 || vf_handle >= NV_RS_VGPU_MAX_SLOTS)
+		return -ENODEV;
 	mutex_lock(&nv_rs_vgpu_lock);
-	ctx->step = NV_RS_VGPU_PF_PENDING;
+	ctx = nv_rs_vgpu_ctxs[vf_handle];
+	rc = !ctx ? -ENODEV : ctx->step != NV_RS_VGPU_IDLE || ctx->retirement_inflight ? -EBUSY : 0;
+	if (!rc) {
+		ctx->ops = *cbs;
+		ctx->opaque = opaque;
+		ctx->retirement_inflight = true;
+	}
 	mutex_unlock(&nv_rs_vgpu_lock);
-	*pending_retirement = handle;
+	if (rc)
+		return rc;
+
+	rc = nv_rs_vgpu_ffi_provision_vf(ctx->pf_gpu_id, ctx->gfid, vram_bytes, &ctx->pf_reservation);
+	mutex_lock(&nv_rs_vgpu_lock);
+	if (!rc) {
+		rc = nv_rs_vgpu_ffi_attach_vf(vf_handle, ctx->pf_gpu_id, ctx->gfid, vram_bytes,
+					      bar1_size_bytes, boot42_override, ctx);
+		ctx->step = rc ? NV_RS_VGPU_PF_PENDING : NV_RS_VGPU_ATTACHED;
+	} else if (rc == -EBUSY) {
+		ctx->step = NV_RS_VGPU_PF_PENDING;
+	}
+	ctx->retirement_inflight = false;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	if (ctx->step == NV_RS_VGPU_PF_PENDING && nv_rs_vgpu_retire_pf(ctx))
+		*retire = true;
+	else if (ctx->step == NV_RS_VGPU_FENCE_PENDING)
+		ctx->step = NV_RS_VGPU_IDLE;
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
@@ -454,8 +470,8 @@ int nv_rs_vgpu_detach_vf(int vf_handle)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
 
-/* Frees a slot whose VF the caller has fenced and unbound after PF retirement. */
-int nv_rs_vgpu_release_vf(int vf_handle)
+/* Returns a record whose VF the caller fenced and unbound after PF retirement to IDLE. */
+int nv_rs_vgpu_settle_vf(int vf_handle)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
 	int rc = 0;
@@ -466,16 +482,15 @@ int nv_rs_vgpu_release_vf(int vf_handle)
 	ctx = nv_rs_vgpu_ctxs[vf_handle];
 	if (!ctx)
 		rc = -ENODEV;
-	else if (ctx->step != NV_RS_VGPU_FENCE_PENDING || ctx->retirement_inflight || ctx->retained_vf)
+	else if ((ctx->step != NV_RS_VGPU_FENCE_PENDING && ctx->step != NV_RS_VGPU_IDLE) ||
+		 ctx->retirement_inflight || ctx->retained_vf)
 		rc = -EBUSY;
 	else
-		nv_rs_vgpu_ctxs[vf_handle] = NULL;
+		ctx->step = NV_RS_VGPU_IDLE;
 	mutex_unlock(&nv_rs_vgpu_lock);
-	if (!rc)
-		kfree(ctx);
 	return rc;
 }
-EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
+EXPORT_SYMBOL(nv_rs_vgpu_settle_vf);
 
 int nv_rs_vgpu_check_ioas_replacement(int vf_handle)
 {

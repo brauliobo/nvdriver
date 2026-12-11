@@ -136,22 +136,41 @@ static void finish(void *opaque, u64 gpa, void *page, const void *src, size_t le
 	(void)opaque, (void)gpa, (void)page, (void)src, (void)len;
 }
 
+static const struct nv_rs_vgpu_host_callbacks cbs = {
+	.read_guest_dma = read_dma, .write_guest_dma = write_dma,
+	.prepare_setup_response = prepare, .finish_setup_response = finish,
+};
+static const u32 pf = 0x0700, gfid = 1;
+
+/* The variant's probe registers the VF's record; an open attaches its mediator. */
+static int bind_and_attach(void)
+{
+	int handle = nv_rs_vgpu_register_vf(pf, gfid);
+	bool retire;
+
+	assert(handle >= 0);
+	assert(nv_rs_vgpu_attach_vf(handle, 1u << 30, 0, 0, &cbs, NULL, &retire) == 0 && !retire);
+	return handle;
+}
+
+static bool retained(void)
+{
+	for (int i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++)
+		if (nv_rs_vgpu_ctxs[i] && nv_rs_vgpu_ctxs[i]->retained_vf)
+			return true;
+	return false;
+}
+
 int main(void)
 {
-	const struct nv_rs_vgpu_host_callbacks cbs = {
-		.read_guest_dma = read_dma, .write_guest_dma = write_dma,
-		.prepare_setup_response = prepare, .finish_setup_response = finish,
-	};
-	const u32 pf = 0x0700, gfid = 1;
-	int pending_retirement, handle;
+	int handle;
 
 	fail_workqueue = 1;
 	CHECK(nv_rs_vgpu_bridge_init() == -ENOMEM);
 	fail_workqueue = 0;
 	CHECK(nv_rs_vgpu_bridge_init() == 0);
 
-	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
-	CHECK(handle >= 0);
+	handle = bind_and_attach();
 	vf.refs = 1;
 	vf.master = true;
 	vf.dev_flags = PCI_DEV_FLAGS_NO_FLR_RESET;
@@ -163,20 +182,20 @@ int main(void)
 
 	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0);
 	CHECK(allocations == 0 && module_refs == 1 && vf.refs == 2 && pending);
-	CHECK(nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(retained());
 	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -EBUSY);
 
 	/* Unconfirmed PF retirement, then an unconfirmed fence, keep the VF. */
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	unprovision_status = 0;
 	vf.master_stuck = true;
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	vf.master_stuck = false;
 	vf.command_read_error = -EIO;
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	CHECK(!memcmp(vf.reset_methods, (u8[PCI_NUM_RESET_METHODS]){0}, PCI_NUM_RESET_METHODS));
 	CHECK(!binding.unbinds);
 
@@ -186,18 +205,17 @@ int main(void)
 	run_pending();
 	CHECK(!pending && released_in_order && !vf.master && !vf.dev.locked);
 	CHECK(!(vf.dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET));
-	CHECK(!nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+	CHECK(!retained() && module_refs == 0 && vf.refs == 1);
 	CHECK(binding.unbinds == 1);
 
 	/* A VF that is gone (SR-IOV disabled) cannot DMA: PF confirmation alone releases it. */
-	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
-	CHECK(handle >= 0);
+	handle = bind_and_attach();
 	watching = false;
 	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == 0 && module_refs == 1);
 	vf.dev.removed = true;
 	vf.command_read_error = -ENODEV;
 	run_pending();
-	CHECK(!pending && !nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+	CHECK(!pending && !retained() && module_refs == 0 && vf.refs == 1);
 
 	/* PF retirement confirmed, then the variant's fence failed: the slot stays in FENCE_PENDING under the
 	 * variant's handle, and a removal hands it off with no mediator left. The retry only fences. */
@@ -205,30 +223,28 @@ int main(void)
 	vf.dev.removed = false;
 	vf.command_read_error = 0;
 	unprovision_status = 0;
-	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
-	CHECK(handle >= 0);
+	handle = bind_and_attach();
 	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && !mediator_attached[handle] && !reservation_held[handle]);
 	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_FENCE_PENDING);
 	CHECK(nv_rs_vgpu_detach_vf(handle) == 0);
-	CHECK(nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement) == -EBUSY);
+	CHECK(nv_rs_vgpu_register_vf(pf, gfid) == -EBUSY);
 	unprovisions = 0;
 	vf.master_stuck = true;
 	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
 	run_pending();
 	run_pending();
-	CHECK(pending && unprovisions == 0 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && unprovisions == 0 && retained());
 	vf.master_stuck = false;
 	binding.unbinds = 0;
 	run_pending();
 	CHECK(!pending && unprovisions == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
 
 	/* A PF retirement that fails and then succeeds is retired once; a later fence failure retries only the fence. */
-	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
-	CHECK(handle >= 0);
+	handle = bind_and_attach();
 	unprovision_status = -EBUSY;
 	unprovisions = 0;
 	CHECK(nv_rs_vgpu_detach_vf(handle) == -EBUSY && !mediator_attached[handle]);
-	CHECK(nv_rs_vgpu_release_vf(handle) == -EBUSY);
+	CHECK(nv_rs_vgpu_settle_vf(handle) == -EBUSY && nv_rs_vgpu_unregister_vf(handle) == -EBUSY);
 	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == 0);
 	run_pending();
 	unprovision_status = 0;
@@ -240,11 +256,32 @@ int main(void)
 	run_pending();
 	CHECK(!pending && unprovisions == 3 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
 
-	/* The variant releases a slot it fenced itself after PF retirement. */
-	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
-	CHECK(handle >= 0 && nv_rs_vgpu_detach_vf(handle) == 0);
-	CHECK(nv_rs_vgpu_release_vf(handle) == 0 && !nv_rs_vgpu_ctxs[handle]);
-	CHECK(nv_rs_vgpu_release_vf(handle) == -ENODEV && nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -ENODEV);
+	/* The variant settles a record it fenced itself after PF retirement, can attach again, and unregisters it
+	 * only once it is IDLE. */
+	handle = bind_and_attach();
+	CHECK(nv_rs_vgpu_unregister_vf(handle) == -EBUSY);
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && nv_rs_vgpu_settle_vf(handle) == 0);
+	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_IDLE);
+	bool retire;
+	CHECK(nv_rs_vgpu_attach_vf(handle, 1u << 30, 0, 0, &cbs, NULL, &retire) == 0 && mediator_attached[handle]);
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && nv_rs_vgpu_settle_vf(handle) == 0);
+	CHECK(nv_rs_vgpu_unregister_vf(handle) == 0 && !nv_rs_vgpu_ctxs[handle]);
+	CHECK(nv_rs_vgpu_unregister_vf(handle) == -ENODEV && nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -ENODEV);
+
+	/* A cdev detach retired the mediator and the record is IDLE, but the binding's own fence then failed: the
+	 * record still exists, so removal hands the binding over and nvidia_rs fences and unbinds it. */
+	handle = bind_and_attach();
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && nv_rs_vgpu_settle_vf(handle) == 0);
+	unprovisions = 0;
+	vf.master_stuck = true;
+	binding.unbinds = 0;
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0 && retained());
+	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_FENCE_PENDING);
+	run_pending();
+	CHECK(pending && !binding.unbinds && retained());
+	vf.master_stuck = false;
+	run_pending();
+	CHECK(!pending && unprovisions == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);

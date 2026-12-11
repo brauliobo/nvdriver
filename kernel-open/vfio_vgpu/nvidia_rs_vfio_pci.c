@@ -352,7 +352,7 @@ static int nv_rs_vfio_attach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
 	struct nv_rs_vfio_retirement *owner = nv_vdev->retirement;
 	u64 bar1_size_bytes;
 	u64 vram_bytes;
-	int pending_retirement;
+	bool retire;
 	int ret;
 
 	lockdep_assert_held(&nv_vdev->lock);
@@ -363,17 +363,12 @@ static int nv_rs_vfio_attach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
 		bar1_size_bytes = 256ULL << 20;
 	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20) : bar1_size_bytes;
 
-	ret = nv_rs_vgpu_attach_vf(owner->pf_gpu_id, owner->gfid, vram_bytes,
-				   bar1_size_bytes, vgpu_boot42,
-				   &nv_rs_vfio_host_cbs, nv_vdev, &pending_retirement);
-	if (ret >= 0) {
-		nv_vdev->vf_handle = ret;
-		return 0;
-	}
-	if (pending_retirement >= 0) {
-		nv_vdev->vf_handle = pending_retirement;
+	ret = nv_rs_vgpu_attach_vf(owner->vf_handle, vram_bytes, bar1_size_bytes, vgpu_boot42,
+				   &nv_rs_vfio_host_cbs, nv_vdev, &retire);
+	if (!ret)
+		nv_vdev->vf_handle = owner->vf_handle;
+	else if (retire)
 		nv_rs_vfio_request_retirement_locked(nv_vdev, NV_RS_VFIO_RETIRE_MEDIATOR);
-	}
 	return ret;
 }
 
@@ -609,16 +604,22 @@ static void nv_rs_vfio_unbind_iommufd(struct vfio_device *core_vdev)
 
 #endif
 
+/* An owner that still holds its nvidia_rs record unregisters it (the record is IDLE). */
 static void nv_rs_vfio_unregister_retirement(struct nv_rs_vfio_retirement *owner)
 {
+	if (owner->vf_handle >= 0 && nv_rs_vgpu_unregister_vf(owner->vf_handle))
+		pci_err(owner->vf->core_vdev.pdev, "nvidia_rs_vfio_pci: VF record still busy at unbind\n");
 	mutex_lock(&nv_rs_vfio_retirement_lock);
 	list_del_init(&owner->entry);
 	mutex_unlock(&nv_rs_vfio_retirement_lock);
 }
 
+/* The VF's nvidia_rs record lives from here until removal unregisters it or hands it
+ * over, so every teardown step, a binding-only one included, has an owner. */
 static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 pf_gpu_id, u32 gfid)
 {
 	struct nv_rs_vfio_retirement *entry, *owner;
+	int handle;
 
 	owner = kzalloc(sizeof(*owner), GFP_KERNEL);
 	if (!owner)
@@ -626,7 +627,6 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 	owner->vf = nv_vdev;
 	owner->pf_gpu_id = pf_gpu_id;
 	owner->gfid = gfid;
-	owner->vf_handle = -1;
 	INIT_DELAYED_WORK(&owner->work, nv_rs_vfio_retire_work);
 
 	mutex_lock(&nv_rs_vfio_retirement_lock);
@@ -637,6 +637,13 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 			return -EBUSY;
 		}
 	}
+	handle = nv_rs_vgpu_register_vf(pf_gpu_id, gfid);
+	if (handle < 0) {
+		mutex_unlock(&nv_rs_vfio_retirement_lock);
+		kfree(owner);
+		return handle;
+	}
+	owner->vf_handle = handle;
 	list_add(&owner->entry, &nv_rs_vfio_retirements);
 	mutex_unlock(&nv_rs_vfio_retirement_lock);
 	nv_vdev->retirement = owner;
@@ -684,11 +691,8 @@ static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 		owner->binding = NULL;
 	}
 #endif
-	if (owner->vf_handle >= 0) {
-		if (nv_rs_vgpu_release_vf(owner->vf_handle))
-			return false;
-		owner->vf_handle = -1;
-	}
+	if (nv_rs_vgpu_settle_vf(owner->vf_handle))
+		return false;
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
 	return true;
 }
@@ -757,10 +761,8 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 	int ret;
 
 	lockdep_assert_held(&nv_vdev->lock);
-	if (owner->action == NV_RS_VFIO_RETIRE_NONE) {
-		owner->vf_handle = nv_vdev->vf_handle;
+	if (owner->action == NV_RS_VFIO_RETIRE_NONE)
 		nv_vdev->vf_handle = -1;
-	}
 	if (action > owner->action) {
 		owner->action = action;
 		if (action >= NV_RS_VFIO_DETACH_IOAS)
@@ -1158,10 +1160,6 @@ static int nv_rs_vfio_pci_probe(struct pci_dev *pdev,
 	}
 	nv_vdev->irq_update = nv_vdev->irq_triggers + nv_vdev->irq_capacity;
 
-	if (nv_rs_vgpu_vf_retained(pf_gpu_id, (u32)vf_id + 1)) {
-		ret = -EBUSY;
-		goto put_device;
-	}
 	ret = nv_rs_vfio_register_retirement(nv_vdev, pf_gpu_id, (u32)vf_id + 1);
 	if (ret)
 		goto put_device;
@@ -1209,19 +1207,19 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	cancel_delayed_work_sync(&owner->work);
 	mutex_lock(&nv_vdev->lock);
 	if (owner->action != NV_RS_VFIO_RETIRE_NONE) {
-		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until its slot's last
-		 * teardown step is done. A VF that never had a slot has nothing to hand over. */
-		ret = owner->vf_handle < 0 ? -ENODEV :
-		      nv_rs_vgpu_handoff_vf(owner->vf_handle, pdev, nv_vdev->reset_methods,
+		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until the record's
+		 * last teardown step, a binding-only fence included, is done. */
+		ret = nv_rs_vgpu_handoff_vf(owner->vf_handle, pdev, nv_vdev->reset_methods,
 					    nv_vdev->no_flr_reset, nv_rs_vfio_binding(owner));
-		if (ret)
+		if (!ret) {
+			nv_rs_vfio_hand_over_binding_locked(owner);
+			owner->vf_handle = -1;
+		} else {
 			pci_err(pdev, "nvidia_rs_vfio_pci: VF retirement handoff failed (%d); resets stay suppressed\n",
 				ret);
-		owner->vf_handle = -1;
-		if (!ret)
-			nv_rs_vfio_hand_over_binding_locked(owner);
-		if (!nv_rs_vfio_finish_retirement_locked(owner))
-			nv_rs_vfio_keep_blocking_binding_locked(owner);
+			if (!nv_rs_vfio_finish_retirement_locked(owner))
+				nv_rs_vfio_keep_blocking_binding_locked(owner);
+		}
 	} else {
 		nv_rs_vfio_restore_hw_reset(nv_vdev);
 	}
