@@ -7419,6 +7419,50 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
 }
 
 #[test]
+fn closing_a_file_releases_only_its_clientless_os_events() {
+    use crate::rmapi::event::{ESCAPE_BYTES, ESC_ALLOC_OS_EVENT, ESC_FREE_OS_EVENT};
+
+    let mut node = Box::new(Node::new());
+    let admin_a = caller(11, true, 0);
+    let admin_b = caller(12, true, 0);
+    let event = |node: &mut Node, caller, escape, fd: u32| {
+        let mut top = [0; ESCAPE_BYTES];
+        top[8..12].copy_from_slice(&fd.to_le_bytes());
+        let call = Call {
+            caller,
+            escape,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute(&call, &mut top, &mut [], &mut UserWrites::default()),
+            0
+        );
+        word(&top, 12)
+    };
+    assert_eq!(
+        event(&mut node, admin_a, ESC_ALLOC_OS_EVENT, 21),
+        status::OK.0
+    );
+    assert_eq!(
+        event(&mut node, admin_b, ESC_ALLOC_OS_EVENT, 22),
+        status::OK.0
+    );
+    assert_eq!(node.classes.events.os_event_count(), 2);
+
+    node.close(admin_a.owner);
+
+    assert_eq!(node.classes.events.os_event_count(), 1);
+    assert_eq!(
+        event(&mut node, admin_b, ESC_FREE_OS_EVENT, 21),
+        status::INVALID_EVENT.0
+    );
+    assert_eq!(
+        event(&mut node, admin_b, ESC_FREE_OS_EVENT, 22),
+        status::OK.0
+    );
+}
+
+#[test]
 fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};

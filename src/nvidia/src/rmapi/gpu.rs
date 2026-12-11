@@ -5233,7 +5233,7 @@ impl SemSurfWaiter {
             .os
             .iter()
             .flatten()
-            .find(|event| event.client == self.client && event.serial == self.os_record)
+            .find(|event| event.belongs_to_client(self.client) && event.serial == self.os_record)
             .copied()
     }
 

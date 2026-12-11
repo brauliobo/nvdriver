@@ -4592,7 +4592,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if freed.client && freed.status == status::OK {
                     self.gpu_nice.remove_client(client_h);
                     self.classes
-                        .purge_os_events(os, |event| event.client == client_h);
+                        .purge_os_events(os, |event| event.belongs_to_client(client_h));
                 }
                 freed.status
             }
@@ -5235,7 +5235,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .os
                             .iter()
                             .flatten()
-                            .find(|o| o.client == request.client && o.fd == fd)
+                            .find(|o| o.belongs_to_client(request.client) && o.fd == fd)
                         else {
                             return status::OBJECT_NOT_FOUND;
                         };
@@ -6124,9 +6124,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         owner: u64,
     ) -> usize {
         self.classes.purge_os_events(os, |event| {
-            event.file == owner
-                || event.client == 0
-                || self.server.client_owner(event.client) == Some(owner)
+            event.belongs_to_file(owner, |client| self.server.client_owner(client))
         });
         // Unpin any exported memory backings held by this closing FD owner; release any
         // orphaned backing whose source handle was already freed before import.
@@ -6177,7 +6175,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> bool {
         self.gpu_nice.remove_client(client);
         self.classes
-            .purge_os_events(os, |event| event.client == client);
+            .purge_os_events(os, |event| event.belongs_to_client(client));
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
