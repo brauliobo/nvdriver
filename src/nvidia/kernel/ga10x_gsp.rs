@@ -687,6 +687,10 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    /// Requests a caller keeps waiting on after the transport gave up on their reply: (function, sequence,
+    /// answered). Unlike the stale ring, an entry remembers that its reply came until the caller lets it go.
+    watched: [(u32, u32, bool); LATE_REPLY_WATCHES],
+    watched_next: usize,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
@@ -2156,28 +2160,45 @@ impl Ga10xGsp {
         self.stale_next = self.stale_next.wrapping_add(1);
     }
 
-    /// The record of the latest request, when the transport gave up on its reply.
-    pub(crate) fn last_request_stale(&self) -> Option<StaleMark> {
+    /// The record of the latest request, when the transport gave up on its reply; the caller now waits on it.
+    pub(crate) fn watch_last_request(&mut self) -> Option<StaleMark> {
         let index = self.stale_next.checked_sub(1)?;
         let (function, seq) = self.stale[index % self.stale.len()];
-        (function != 0 && seq == self.rpc_seq.wrapping_sub(1)).then_some(StaleMark { function, seq, index })
+        if function == 0 || seq != self.rpc_seq.wrapping_sub(1) {
+            return None;
+        }
+        let slot = self.watched.iter().position(|w| w.0 == 0).unwrap_or(self.watched_next % self.watched.len());
+        self.watched_next = slot + 1;
+        self.watched[slot] = (function, seq, false);
+        Some(StaleMark { function, seq, index })
     }
 
-    /// Whether `mark`'s reply has yet to come: its record is still held, or a later record took its slot first, so
-    /// its reply can no longer be recognized.
+    /// Whether `mark`'s reply has yet to come. A watched request knows; otherwise its stale record is still held, or
+    /// a later record took its slot first, so its reply can no longer be recognized.
     pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
+        if let Some(watch) = self.watched.iter().find(|w| w.0 == mark.function && w.1 == mark.seq) {
+            return !watch.2;
+        }
         self.stale_next.wrapping_sub(mark.index) > self.stale.len()
             || self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq)
     }
 
-    fn take_stale(&mut self, function: u32, seq: u32) -> bool {
-        for s in self.stale.iter_mut() {
-            if s.0 == function && s.0 != 0 && s.1 == seq {
-                *s = (0, 0);
-                return true;
-            }
+    /// The caller no longer waits on `mark`.
+    pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
+        if let Some(watch) = self.watched.iter_mut().find(|w| w.0 == mark.function && w.1 == mark.seq) {
+            *watch = (0, 0, false);
         }
-        false
+    }
+
+    fn take_stale(&mut self, function: u32, seq: u32) -> bool {
+        let Some(slot) = self.stale.iter().position(|&s| s.0 == function && s.0 != 0 && s.1 == seq) else {
+            return false;
+        };
+        self.stale[slot] = (0, 0);
+        if let Some(watch) = self.watched.iter_mut().find(|w| w.0 == function && w.1 == seq) {
+            watch.2 = true;
+        }
+        true
     }
 
     /// Waits for the reply to `function` (sequence `seq`), handling the events GSP-RM sends meanwhile. Replies left
@@ -2268,6 +2289,9 @@ impl Ga10xGsp {
         }
     }
 }
+
+/// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
+const LATE_REPLY_WATCHES: usize = 4;
 
 /// A request whose reply the transport gave up on: its record, and where the record went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5618,4 +5642,27 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+#[test]
+fn a_watched_late_reply_stays_answered_after_the_stale_ring_wraps() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let function = 0x4c;
+    gsp.rpc_seq = 11;
+    gsp.mark_stale(function, 10);
+    let answered = gsp.watch_last_request().unwrap();
+    assert!(gsp.awaits_late_reply(answered));
+    assert!(gsp.take_stale(function, 10));
+    gsp.rpc_seq = 41;
+    gsp.mark_stale(function, 40);
+    let unseen = gsp.watch_last_request().unwrap();
+    for seq in 50..50 + fw::RPC_STALE_SLOTS as u32 {
+        gsp.mark_stale(function, seq);
+    }
+    assert!(!gsp.awaits_late_reply(answered));
+    assert!(gsp.awaits_late_reply(unseen));
+    gsp.release_late_reply(answered);
+    assert!(gsp.awaits_late_reply(answered));
 }

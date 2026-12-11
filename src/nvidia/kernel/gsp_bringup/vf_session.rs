@@ -1561,7 +1561,7 @@ fn live_vf_channel(gpu: &Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> Resu
 /// publication pending, until completing that publication re-reads the RAMFC USERD. The guest retries the identical
 /// request, as with any fenced operation, and the retry first settles that publication.
 fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> NvStatus {
-    let update = gpu.last_rpc_stale().map_or(UserdUpdate::Unconfirmed, UserdUpdate::AwaitingReply);
+    let update = gpu.watch_last_rpc().map_or(UserdUpdate::Unconfirmed, UserdUpdate::AwaitingReply);
     if let Some(ch) = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle) {
         ch.userd_update = update;
     }
@@ -2300,7 +2300,12 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     match ch.userd_update {
         UserdUpdate::Followed => {}
         UserdUpdate::AwaitingReply(mark) if gpu.awaits_late_reply(mark) => return Err(EBUSY),
-        _ => ch = follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?,
+        update => {
+            if let UserdUpdate::AwaitingReply(mark) = update {
+                gpu.release_late_reply(mark);
+            }
+            ch = follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?;
+        }
     }
     if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
