@@ -214,11 +214,15 @@ restore_saved_retention() (
         rmmod nvidia_rs_dma_retention
         return
     fi
-    if ! cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
+    if cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
+        if [ "$replace" = 1 ]; then
+            with_saved_module_parameters "$dir/retention-parameters" "" apply_retention_policy || return
+        fi
+    else
         [ "$replace" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
         [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
-        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention load "$retention" || return
+        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention restore "$retention" || return
         cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id" || return 1
     fi
     saved_module_parameters_match "$dir/retention-parameters" nvidia_rs_dma_retention ||
@@ -338,6 +342,47 @@ retention_has_refcount() (
     [ "$refs" = "$1" ] || return 2
 )
 
+configured_retention_policy() (
+    config=$(modprobe -c) || return
+    options=$(printf '%s\n' "$config" | awk '
+        $1 == "options" && $2 ~ /^nvidia[-_]rs[-_]dma[-_]retention$/ {
+            for (i = 3; i <= NF; i++) print $i
+        }
+    ') || return
+    policy=
+    set -f
+    for option in $options "$@"; do
+        case "$option" in \"*\") option=${option#\"}; option=${option%\"} ;; esac
+        case "$option" in
+            retained[_-]dma[_-]flr=*) value=${option#*=} ;;
+            *) echo "ABORT: unsupported DMA retention option ${option%%=*}." >&2; return 1 ;;
+        esac
+        case "$value" in \"*\") value=${value#\"}; value=${value%\"} ;; esac
+        if [ -n "$value" ] && { [ "${#value}" -ne 12 ] ||
+            ! printf '%s\n' "$value" | LC_ALL=C grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'; }; then
+            echo "ABORT: retained_dma_flr requires a PCI address or an empty value." >&2
+            return 1
+        fi
+        policy="retained_dma_flr=$value"
+    done
+    [ -z "$policy" ] || printf '%s\n' "$policy"
+)
+
+apply_retention_policy() (
+    [ "$#" -gt 0 ] || return 0
+    if [ "$#" -ne 1 ] || [ "${1%%=*}" != retained_dma_flr ]; then
+        echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
+        return 1
+    fi
+    parameter=/sys/module/nvidia_rs_dma_retention/parameters/retained_dma_flr
+    value=${1#*=}
+    loaded=$(cat "$parameter") || return
+    [ "$loaded" != "$value" ] || return 0
+    printf '%s\000' "$value" | tee "$parameter" >/dev/null || return
+    loaded=$(cat "$parameter") || return
+    [ "$loaded" = "$value" ]
+)
+
 prepare_dma_retention() (
     mode=$1 staged=$2
     shift 2
@@ -345,10 +390,16 @@ prepare_dma_retention() (
         echo "ABORT: cannot read staged nvidia_rs_dma_retention module $staged." >&2
         return 1
     fi
+    if [ "$mode" != preflight ] && [ "$mode" != restore ]; then
+        policy=$(configured_retention_policy "$@") || return
+        set --
+        [ -z "$policy" ] || set -- "$policy"
+    fi
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -d "$sysfs" ]; then
         if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
-            return 0
+            apply_retention_policy "$@"
+            return
         elif [ "$?" -ne 1 ]; then
             echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
             return 1
@@ -376,7 +427,7 @@ prepare_dma_retention() (
         [ "$mode" = preflight ] && return 0
         rmmod nvidia_rs_dma_retention || return 1
     fi
-    if [ "$mode" = load ] || [ "$mode" = preserve ]; then
+    if [ "$mode" != preflight ]; then
         insmod_with_supported_nvdriver_args "$staged" "$@"
     fi
 )

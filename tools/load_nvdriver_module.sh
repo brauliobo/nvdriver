@@ -102,7 +102,7 @@ case "$mode" in
         module=$pair_dir/${module##*/}
         retention_ko=$pair_dir/${retention_ko##*/}
         if [ "$mode" = --retention ]; then
-            prepare_dma_retention "$retention_mode" "$retention_ko"
+            prepare_dma_retention "$retention_mode" "$retention_ko" "$@"
         else
             load_core_dependencies "$module"
             "$activate" "$retention_ko" insmod_with_supported_nvdriver_args "$module" "$@"

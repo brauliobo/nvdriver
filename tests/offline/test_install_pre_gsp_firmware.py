@@ -123,6 +123,15 @@ unbind() {
         fi
     fi
 }
+tee() {
+    if [ "$#" -eq 1 ] && [ "$1" = /sys/module/nvidia_rs_dma_retention/parameters/retained_dma_flr ]; then
+        local value
+        IFS= read -r -d '' value || return
+        printf '%s\n' "$value" > "$1"
+    else
+        command tee "$@"
+    fi
+}
 insmod() {
     local filename=$1 module=${1##*/}
     shift
@@ -191,6 +200,9 @@ rmmod() {
         if [ -d "$retention/holders/nvidia_rs" ]; then
             rmdir "$retention/holders/nvidia_rs"
             printf '%s\n' "$(($(cat "$retention/refcnt") - 1))" > "$retention/refcnt"
+        fi
+        if [ "${CHANGE_RETENTION_POLICY:-}" = 1 ]; then
+            printf '0000:03:00.0\n' > "$retention/parameters/retained_dma_flr"
         fi
     else
         [ "$(cat "/sys/module/$1/refcnt")" = 0 ] || return 1
@@ -486,10 +498,17 @@ class InstallPreGspFirmware(unittest.TestCase):
                     (params / "pci_target").write_text("0000:01:00.0\n")
                     if previous_core == "same as replacement":
                         (params / "runtime_engines").write_text("N\n")
-                    if settings.get("INTERRUPT_RESTORING_CORE") == "modern":
+                    if settings.get("INTERRUPT_RESTORING_CORE") == "modern" or settings.get("LEGACY_JOURNAL"):
                         (params / "activation_id").write_text("\n")
                     if settings.get("CHECK_CORE_PARAMETER"):
                         (params / "p100_hbm_ndiv_map").write_text("0000:01:00.0:9\n\n")
+            pci_devices = work / "sys/bus/pci/devices"
+            pci_devices.mkdir(parents=True)
+            for device in binding.parent.glob("????:*:*.*"):
+                (pci_devices / device.name).mkdir()
+            if settings.get("RETENTION_OPTION"):
+                (modprobe_config / "15-retention.conf").write_text(
+                    f"options {RETENTION} retained_dma_flr={settings['RETENTION_OPTION']}\n")
             for name in settings.get("LOADED_DESKTOP", "").split():
                 shutil.copyfile(previous_module, installed / f"{name}.ko")
                 module = work / "sys/module" / name
@@ -645,6 +664,26 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(core_note.read_bytes(), note)
                 self.assertIn("runtime_engines=1", (work / "modprobe-args").read_text())
                 recovery = [*sandbox, "--unsetenv", "INTERRUPT_AFTER_ACTIVATION", "--setenv", "FAIL_BUILD", "1"]
+                if settings.get("REPLACED_PCI_FUNCTION"):
+                    device = pci_devices / binding.name
+                    device.rename(work / "removed-pci-device")
+                    device.mkdir()
+                    events = [work / name for name in ("module-commands", "alias-events", "service-events")]
+                    before = [path.read_bytes() for path in events]
+                    result = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("differs from the rollback snapshot", result.stderr)
+                    self.assertTrue(pending.exists())
+                    self.assertEqual([path.read_bytes() for path in events], before)
+                    return result
+                if settings.get("LEGACY_JOURNAL"):
+                    rollback = work / "run/nvdriver-core-rollback"
+                    journal = rollback / "module-installation"
+                    fields = journal.read_text().split()[1:-1]
+                    expected_restore_id = f"restore-{fields[-1]}"
+                    journal.write_text(" ".join(fields) + "\n")
+                    bindings = rollback / "pci-bindings"
+                    bindings.write_text(binding.name + "\n")
                 if settings.get("FOREIGN_ACTIVATION"):
                     self.assertTrue((work / "activation-id").read_text().strip())
                     (work / "sys/module/nvidia_rs/parameters/activation_id").write_text("\n")
@@ -670,6 +709,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn("Previous driver activation restored", result.stderr)
                 self.assertEqual(core_note.read_bytes(), note)
                 self.assertIn("runtime_engines=N", (work / "modprobe-args").read_text())
+                if settings.get("LEGACY_JOURNAL"):
+                    self.assertEqual((work / "activation-id").read_text().strip(), expected_restore_id)
                 self.assertFalse(pending.exists())
                 self.assertTrue((installed / "previous-install").exists())
                 self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
@@ -697,6 +738,26 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn("uvm_sysfs_compat=1", (work / "modprobe-args").read_text())
                 self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), managed_config)
                 self.assertFalse((work / "modprobe.conf").exists())
+                return proc
+            if settings.get("CHANGE_RETENTION_POLICY"):
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse((work / "run/nvdriver-activation.pending").exists())
+                self.assertEqual((retention / "parameters/retained_dma_flr").read_text(), "0000:02:00.0\n")
+                self.assertEqual((retention / "refcnt").read_text(), "1\n")
+                self.assertEqual((work / "module-commands").read_text().splitlines(),
+                                 ["rmmod nvidia_rs", "insmod nvidia_rs"])
+                self.assertTrue(binding.exists())
+                return proc
+            if settings.get("RETENTION_OPTION"):
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                parameter = retention / "parameters/retained_dma_flr"
+                self.assertEqual(parameter.read_text(), settings["RETENTION_OPTION"] + "\n")
+                rule = next(line.split(maxsplit=2)[2] for line in (work / "modprobe.conf").read_text().splitlines()
+                            if line.startswith(f"install {RETENTION} "))
+                command = rule.replace("$CMDLINE_OPTS", "retained_dma_flr=0000:04:00.0").replace("/bin/sh", "/bin/bash")
+                proc = subprocess.run([*sandbox, "/bin/bash", "-c", command], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(parameter.read_text(), "0000:04:00.0\n")
                 return proc
             if settings.get("CHECK_PCI_TARGET") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -949,7 +1010,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse((work / "module-commands").exists())
                 self.assertFalse((work / "service-events").exists())
                 if saved_during_build is not None:
-                    self.assertEqual((work / "policy-reads").read_text().splitlines(), ["unlocked", "locked"])
+                    reads = (work / "policy-reads").read_text().splitlines()
+                    self.assertEqual(reads[:2], ["unlocked", "locked"])
+                    self.assertTrue(all(status == "locked" for status in reads[2:]))
                 return proc
             if working_core and previous_core == "different":
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1115,6 +1178,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         modprobe.write_text(
             '#!/bin/sh\n'
             'set -e\n'
+            'if [ "$1" = -c ]; then exec /work/host-tools/modprobe -C /etc/modprobe.d -c; fi\n'
             'test -f "/lib/modules/$TEST_KERNEL/updates/nvdriver/nvidia_rs.ko" || '
             'test -f "/lib/modules/$TEST_KERNEL/updates/dkms/nvidia_rs.ko"\n'
             'printf "modprobe %s\\n" "$*" >> /work/boot-loads\n'
@@ -1482,6 +1546,27 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_rollback_replays_core_strings_and_retention_policy(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                       FAIL_NEW_CORE="1", CHECK_CORE_PARAMETER="1", CHECK_RETENTION_PARAMETER="1")
+
+    def test_recovers_five_field_journal_with_the_derived_restore_token(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
+                      previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="1",
+                      LEGACY_JOURNAL="1", MODPROBE_ARGS="runtime_engines=1")
+
+    def test_recovery_refuses_a_replacement_pci_function_at_the_saved_address(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
+                      previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="1",
+                      persistenced=True, mounted_alias=True, BIND_DEV_NODES="1", REPLACED_PCI_FUNCTION="1",
+                      MODPROBE_ARGS="runtime_engines=1")
+
+    def test_matching_retention_rollback_restores_policy_in_place(self):
+        self.exercise(PACKS, retention_refs=2, working_core=True, matching_retention=True,
+                      previous_core="matching", CHECK_RETENTION_PARAMETER="1", CHANGE_RETENTION_POLICY="1")
+
+    def test_retention_policy_applies_to_fresh_and_matching_managed_loads(self):
+        for refs in (None, 1):
+            with self.subTest(refs=refs):
+                self.exercise(PACKS, retention_refs=refs, matching_retention=True, CONFIGURE_MODPROBE="1",
+                              CHECK_RETENTION_PARAMETER="1", RETENTION_OPTION="0000:01:00.0")
 
     def test_synchronous_rollback_leaves_foreign_activation_loaded(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,

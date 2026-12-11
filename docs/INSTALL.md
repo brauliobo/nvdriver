@@ -159,15 +159,47 @@ The DMA retention module releases a translated-DMA claim after confirmed PCI dis
 verified DMA drain on reprobe, or verified PCIe function-level reset, while its original DMA
 configuration is available. The root-only `retained_dma_flr` parameter accepts the PCI address
 of the function that may reset during reprobe if DMA drain fails. After FLR, the driver checks
-configuration space and BAR0 and verifies DMA drain. An empty value disables resets.
+configuration space and BAR0 and verifies DMA drain. An empty value disables resets. To persist
+the setting across loads, add an option in a dedicated file under `/etc/modprobe.d/`.
+
+```conf
+options nvidia_rs_dma_retention retained_dma_flr=0000:01:00.0
+```
+
+Use the address of the function you intend to allow to reset. Rollback restores the captured
+policy while it restores the module pair.
 
 #### Interrupted legacy rollback
 
 A core built before `activation_id` may already be loaded if the installer stopped while restoring
 it. If the installer reports that ownership could not be verified during legacy restore, stop GPU
-clients and unload the running core using the normal driver removal procedure. Keep the rollback
-journal and staged files in place. Rerun the installer with the same options to restore the saved
-module pair, bindings, device aliases, and persistence service.
+clients and run the following from the checkout. These steps unload the core while keeping the
+module files, staging directory, and rollback journal available for the same boot.
+
+```sh
+(
+    set -e
+    if systemctl is-active --quiet nvidia-persistenced; then
+        sudo systemctl stop nvidia-persistenced
+    fi
+    sudo bash tools/bind_dev_nodes.sh --unbind
+    for device in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+        [ -e "$device" ] || continue
+        printf '%s\n' "${device##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+    done
+    for module in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+        if grep -q "^$module " /proc/modules; then
+            sudo rmmod "$module"
+        fi
+    done
+)
+```
+
+Rerun the installer with the same options in the current boot to restore the saved module pair,
+bindings, device aliases, and persistence service. New journals verify that each saved address still
+identifies the original registered PCI function before replay. A journal created by an earlier
+installer can replay only the addresses it recorded. Confirm those addresses still hold the original
+GPUs before resuming an earlier journal.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 

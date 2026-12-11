@@ -29,7 +29,8 @@ modprobe_conf=/etc/modprobe.d/nvdriver.conf
 managed_modprobe_header='# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)'
 managed_install_dir='dir=/lib/modules/$(uname -r)/updates/nvdriver;'
 managed_install_start="$managed_install_dir "'helper=$dir/load_nvdriver_module.sh; set --'
-managed_retention_install="$managed_install_dir "'exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
+previous_retention_install="$managed_install_dir "'exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
+managed_retention_install="$previous_retention_install "'$CMDLINE_OPTS'
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -85,7 +86,7 @@ check_saved_module_policy() {
             managed_install=$options
             read -r saved_mode saved_compat _ <<< "${options#"$managed_install_start "}"
           elif [[ $directive = install && $module = nvidia_rs_dma_retention &&
-                  $options = "$managed_retention_install" ]]; then
+                  ( $options = "$managed_retention_install" || $options = "$previous_retention_install" ) ]]; then
             managed_retention_rule=$options
           elif [[ $directive = options && $module = nvidia_rs ]]; then
             managed_options=$options
@@ -505,6 +506,7 @@ bind_saved_aliases() {
       fi
     fi
     if [ -n "$bdf" ]; then
+      verify_saved_bindings "$bdf" || return
       if [ "$mapped" = 0 ]; then
         read_gpu_minors || return
         mapped=1
@@ -541,8 +543,47 @@ restore_saved_aliases() {
   fi
 }
 
+snapshot_bindings() {
+  local dev bdf identity
+  for dev in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+    [ -e "$dev" ] || continue
+    bdf=${dev##*/}
+    identity=$(stat -Lc '%d:%i' -- "/sys/bus/pci/devices/$bdf") || return
+    printf '%s %s\n' "$bdf" "$identity"
+  done
+}
+
+read_saved_bindings() {
+  local records bdf identity
+  records=$(sudo cat "$binding_snapshot") || return
+  saved_bindings=()
+  binding_devices=()
+  while read -r bdf identity; do
+    [ -n "$bdf" ] || continue
+    if [[ $journal_version = v2 && ! $identity =~ ^[0-9]+:[0-9]+$ ]]; then
+      echo "ABORT: the rollback journal has no PCI device identity for $bdf." >&2
+      return 1
+    fi
+    saved_bindings+=("$bdf")
+    binding_devices[$bdf]=$identity
+  done <<< "$records"
+}
+
+verify_saved_bindings() {
+  local bdf identity
+  for bdf; do
+    [ -n "${binding_devices[$bdf]}" ] || continue
+    if ! identity=$(stat -Lc '%d:%i' -- "/sys/bus/pci/devices/$bdf" 2>/dev/null) ||
+       [ "$identity" != "${binding_devices[$bdf]}" ]; then
+      echo "ABORT: the PCI function at $bdf differs from the rollback snapshot." >&2
+      return 1
+    fi
+  done
+}
+
 require_bindings() {
   local driver=/sys/bus/pci/drivers/nvidia_rs bdf
+  verify_saved_bindings "$@" || return
   for bdf; do
     if [ ! -e "$driver/$bdf" ] &&
        ! { printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null && [ -e "$driver/$bdf" ]; }; then
@@ -550,6 +591,7 @@ require_bindings() {
       return 1
     fi
   done
+  verify_saved_bindings "$@"
 }
 
 select_activation_bindings() {
@@ -581,7 +623,8 @@ restore_previous_core() {
     echo "ABORT: recovery incomplete; the loaded nvidia_rs core differs from the saved activation." >&2
     return 1
   fi
-  sudo sh tools/load_nvdriver_module.sh --locked --check-saved-retention "$restore_dir" || return
+  sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" \
+    "$stage_dir/nvidia_rs_dma_retention.ko" || return
   require_bindings "${saved_bindings[@]}" || return
   sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir" || return
   restore_saved_aliases || return
@@ -633,7 +676,23 @@ clean_install_stage() {
 read_installation_snapshot() {
   local journal
   journal=$(sudo cat "$installation_snapshot") || return
-  read -r stage_dir staged_identity previous_identity previous_core_instance activation_id restore_activation_id <<< "$journal"
+  case "$journal" in
+    v2\ *)
+      read -r journal_version stage_dir staged_identity previous_identity previous_core_instance \
+        activation_id restore_activation_id <<< "$journal"
+      ;;
+    /*)
+      journal_version=v1
+      read -r stage_dir staged_identity previous_identity previous_core_instance activation_id restore_activation_id <<< "$journal"
+      restore_activation_id=${restore_activation_id:-restore-$activation_id}
+      ;;
+    *) journal_version=unknown ;;
+  esac
+  if [[ $journal_version = unknown || ! $activation_id =~ ^[0-9a-f]{32}$ ||
+        $restore_activation_id != "restore-$activation_id" ]]; then
+    echo "ABORT: unrecognized nvdriver activation journal." >&2
+    return 1
+  fi
 }
 
 finish_rollback() {
@@ -698,6 +757,7 @@ remove_replacement() {
 }
 
 rollback_pending_activation() {
+  verify_saved_bindings "${saved_bindings[@]}" || return
   if [ -d /sys/module/nvidia_rs ] && ! previous_core_is_loaded; then
     remove_replacement || return
   fi
@@ -721,16 +781,17 @@ installation_snapshot=$restore_dir/module-installation
 dependency_restore_pending=$restore_dir/depmod-pending
 restored_core_snapshot=$restore_dir/restored-core-instance
 legacy_restore_pending=$restore_dir/legacy-restore-pending
+journal_version=v2
 saved_bindings=()
 saved_aliases=()
+declare -A binding_devices=()
 declare -A alias_devices=()
 declare -A gpu_minors=()
 recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
   read_installation_snapshot
   read_saved_aliases
-  bindings=$(sudo cat "$binding_snapshot")
-  if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
+  read_saved_bindings
   rollback_pending_activation
   echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
   exit 1
@@ -851,10 +912,8 @@ previous_identity=$(installation_identity "$INSTALL_DIR")
 staged_identity=$(installation_identity "$stage_dir")
 if [ "$preflight_status" = 0 ]; then
   if [ "$previous_core_instance" != - ]; then
-    for dev in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
-      if [ -e "$dev" ]; then saved_bindings+=("${dev##*/}"); fi
-    done
-    printf '%s\n' "${saved_bindings[@]}" | sudo tee "$binding_snapshot" >/dev/null
+    snapshot_bindings | sudo tee "$binding_snapshot" >/dev/null
+    read_saved_bindings
     snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null
     read_saved_aliases
   else
@@ -863,8 +922,9 @@ if [ "$preflight_status" = 0 ]; then
   activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   restore_activation_id="restore-$activation_id"
   sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending"
-  printf '%s %s %s %s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" \
-    "$previous_core_instance" "$activation_id" "$restore_activation_id" | sudo tee "$installation_snapshot" >/dev/null
+  printf '%s %s %s %s %s %s %s\n' "$journal_version" "$stage_dir" "$staged_identity" \
+    "$previous_identity" "$previous_core_instance" "$activation_id" "$restore_activation_id" |
+    sudo tee "$installation_snapshot" >/dev/null
   sudo touch "$activation_pending"
   unload_driver || rollback_activation "$?"
 fi

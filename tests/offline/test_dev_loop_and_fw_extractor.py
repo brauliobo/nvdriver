@@ -275,6 +275,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        'echo 2 > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"; fi;; '
                        '*/bind) [ "$TEST_PCI_REBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_REBIND_STATUS"; '
                        'mkdir "${1%/*}/$bdf";; esac\n',
+                "modprobe": 'test "$*" = -c\n',
                 "modinfo": 'case "$1" in\n'
                            '-n) for image in "$TEST_ROOT/old/$2.ko.xz" "$TEST_ROOT/old/$2.ko"; do '
                            'if [ -f "$image" ]; then echo "$image"; exit 0; fi; done; exit 1;;\n'
