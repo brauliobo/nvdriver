@@ -1428,9 +1428,19 @@ fn dispatch_vf_escape(
         }),
         _ => match gpu.vf.active_client(gfid, client) {
             Ok(i) => forward_vf_client_escape(gpu, i, slot, escape, top, params),
+            Err(_) if retries_pending_copy(gpu, gfid, escape, top, params) => status::BUSY_RETRY,
             Err(st) => st,
         },
     }
+}
+
+/// A control that repeats `gfid`'s recorded unconfirmed reserved-PDE copy.
+fn retries_pending_copy(gpu: &Ga10xGpu, gfid: Gfid, escape: u32, top: &[u8], params: &VfParams) -> bool {
+    escape == 0x2a
+        && rd32(top, 8) == CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES
+        && params.field(0, COPY_PDES_BYTES).is_ok_and(|request| {
+            gpu.vf.pending_pde_copies[gfid].retried_by(rd32(top, 0), rd32(top, 4), request)
+        })
 }
 
 /// A free by the client of an unfinished reserved-PDE copy first publishes a copy GSP-RM
@@ -4687,6 +4697,36 @@ mod tests {
         assert_eq!(instance_uses_root(instance(0, 0x1000), slot, roots), Ok(false));
         assert_eq!(instance_uses_root(instance(1 << 5, 0x1002), slot, roots), Ok(false));
         assert_eq!(instance_uses_root(|_| Err(EIO), slot, roots), Err(EIO));
+    }
+
+    #[test]
+    fn a_copy_retry_after_an_unconfirmed_root_free_reports_busy_retry_without_dispatch() {
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+                gpu.vf.pending_pde_copies[gfid].record(client, 3, 3, &[0; COPY_PDES_BYTES], [0; 3]);
+                gpu.vf.clients[0].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
+                let mut top = [0; 0x20];
+                for (off, value) in [(0, client), (4, 3), (8, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut request = [0; COPY_PDES_BYTES];
+                let st = dispatch_vf_escape(gpu, gfid, slot, 0x2a, &mut top, &mut VfParams(&mut request));
+                assert_eq!(st, status::BUSY_RETRY);
+                request[0] = 1;
+                let st = dispatch_vf_escape(gpu, gfid, slot, 0x2a, &mut top, &mut VfParams(&mut request));
+                assert_eq!(st, status::INVALID_STATE);
+                wr32(&mut top, 4, 4);
+                request[0] = 0;
+                let st = dispatch_vf_escape(gpu, gfid, slot, 0x2a, &mut top, &mut VfParams(&mut request));
+                assert_eq!(st, status::INVALID_STATE);
+                assert!(gpu.vf.pending_pde_copies[gfid].active());
+            });
+        });
     }
 
     #[test]
