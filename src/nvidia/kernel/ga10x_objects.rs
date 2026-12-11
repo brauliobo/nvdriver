@@ -826,23 +826,12 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 {
-            if let Some(root) = g
-                .objs
-                .vas
-                .iter()
-                .find(|v| v.root != 0 && v.client == c.client && v.handle == c.vas)
-                .map(|v| v.root)
-            {
-                let mut off = 0u64;
-                while off < c.flcn_ctx_size {
-                    g.mem.unmap4k(root, c.flcn_ctx_va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(root);
-            }
+        let root = g.objs.vas.iter()
+            .find(|v| v.root != 0 && v.client == c.client && v.handle == c.vas)
+            .map_or(0, |v| v.root);
+        if unmap_ctx_bufs(g, root, &[c.flcn_ctx_va, 0, 0], &[c.flcn_ctx_size, 0, 0]).is_ok() {
+            g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
         }
-        g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
     }
     let inst = c.inst;
     let c = &mut g.objs.chan[i];
@@ -871,9 +860,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.mem.free(inst, 0x1000);
 }
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) -> Result<(), i32> {
     if root == 0 {
-        return;
+        return Ok(());
     }
     let mut any = false;
     for k in 0..3 {
@@ -885,13 +874,15 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
         any = true;
         let mut off = 0u64;
         while off < len {
-            g.mem.unmap4k(root, va + off);
+            g.mem.unmap4k(root, va + off)?;
             off += 0x1000;
         }
     }
     if any {
-        let _ = g.mem.tlb_invalidate(0);
+        g.mem.fb_flush()?;
+        g.mem.tlb_invalidate(root)?;
     }
+    Ok(())
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
@@ -906,10 +897,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
-    }
-    if ctx_promoted {
+    if ctx_promoted && unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len).is_ok() {
         for k in 0..3 {
             if ctx[k] != 0 && ctx_size[k] != 0 {
                 g.mem.free(ctx[k], ctx_size[k]);
@@ -1903,7 +1891,7 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len)?;
                         for k in 0..3 {
                             g.mem.free(pa[k], ctx[k]);
                         }
@@ -1968,7 +1956,7 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len)?;
             for k in 0..3 {
                 g.mem.free(pa[k], ctx[k]);
             }
@@ -2085,11 +2073,7 @@ pub(crate) fn media_object_alloc(
             let mut off = 0u64;
             while off < sz {
                 if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, false) {
-                    let mut u = 0u64;
-                    while u < off {
-                        g.mem.unmap4k(vas_root, va + u);
-                        u += 0x1000;
-                    }
+                    unmap_ctx_bufs(g, vas_root, &[va, 0, 0], &[off, 0, 0])?;
                     g.mem.free(pa, sz);
                     return Err(err);
                 }
@@ -2110,12 +2094,7 @@ pub(crate) fn media_object_alloc(
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
             if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(vas_root);
+                unmap_ctx_bufs(g, vas_root, &[va, 0, 0], &[sz, 0, 0])?;
             }
             g.mem.free(pa, sz);
             return st;
@@ -2253,7 +2232,7 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         }
     } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
         let ns = ptimer(g);
-        g.mem.wr64(ch.err_pa + notif_off, ns);
+        g.mem.wr64(ch.err_pa + notif_off, ns).ok()?;
         g.mem.wr32(ch.err_pa + notif_off + 8, token);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         g.mem.wr32(ch.err_pa + notif_off + 12, 0xffff_0000);

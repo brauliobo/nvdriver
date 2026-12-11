@@ -108,8 +108,35 @@ UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_disconnected, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_channel_online, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_lock, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_unlock, void *)
+struct pramin_fixture {
+    u64 pde;
+    int write_error;
+    u32 writes;
+};
+
+void nv_rs_pci_pramin_lock(void *pci)
+{
+    if (!pci)
+        abort();
+}
+
+void nv_rs_pci_pramin_unlock(void *pci)
+{
+    if (!pci)
+        abort();
+}
+
+int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u64 value)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture || selector != 0x1700 || window != 0x1000 || offset != 0x700000)
+        abort();
+    if (fixture->write_error)
+        return fixture->write_error;
+    fixture->pde = value;
+    fixture->writes++;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_pramin_zero, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
@@ -137,7 +164,19 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture)
+        abort();
+    switch (offset) {
+    case 0x1700: *value = 0x1000; break;
+    case 0x700000: *value = (u32)fixture->pde; break;
+    case 0x700004: *value = (u32)(fixture->pde >> 32); break;
+    default: abort();
+    }
+    return 0;
+}
 // The GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {

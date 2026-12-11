@@ -1901,7 +1901,8 @@ void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
     mutex_unlock(&p->pramin);
 }
 
-int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+static int nv_rs_pci_pramin_write(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset,
+                                  const u32 *words, u32 count)
 {
     int error = 0;
     u32 i;
@@ -1924,10 +1925,22 @@ int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 off
             readl(p->bar0 + selector);
         }
         for (i = 0; i < count; i++)
-            writel(0, dst + 4 * i);
+            writel(words ? words[i] : 0, dst + 4 * i);
     }
     mutex_unlock(&p->access);
     return error;
+}
+
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+{
+    return nv_rs_pci_pramin_write(p, selector, window, offset, NULL, count);
+}
+
+int nv_rs_pci_pramin_write64(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 value)
+{
+    const u32 words[] = { (u32)value, (u32)(value >> 32) };
+
+    return nv_rs_pci_pramin_write(p, selector, window, offset, words, sizeof(words) / sizeof(words[0]));
 }
 
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
