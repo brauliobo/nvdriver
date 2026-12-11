@@ -625,6 +625,21 @@ def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set
     return "missing", None
 
 
+def host_module_load_order(names: Sequence[str], modules_dep: str) -> List[str]:
+    """The `modules.dep` paths that load the host modules `names`, each module's dependencies first."""
+    entries = {}
+    for line in modules_dep.splitlines():
+        path, _, needs = line.partition(":")
+        entries[Path(path).name.split(".ko")[0].replace("-", "_")] = (path, needs.split())
+    order: List[str] = []
+    for name in names:
+        if name.replace("-", "_") not in entries:
+            raise FileNotFoundError(f"Host kernel module {name} is not in modules.dep")
+        path, needs = entries[name.replace("-", "_")]
+        order += [rel for rel in (*reversed(needs), path) if rel not in order]
+    return order
+
+
 def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
     """Stages a raw or compressed kernel module as an uncompressed `.ko` inside the initramfs."""
     if kind == "raw":
@@ -713,6 +728,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+    else:
+        depends = subprocess.run(["modinfo", "-F", "depends", str(ROOT / "kernel-open/nvidia_rs.ko")],
+                                 capture_output=True, text=True, check=True).stdout.strip().split(",")
+        for rel in host_module_load_order([name for name in depends if name], (kbase / "modules.dep").read_text()):
+            ko_name = Path(rel).name.split(".ko")[0] + ".ko"
+            stage_host_kmod(*resolve_host_kmod_kind(kbase, rel.split(".ko")[0] + ".ko"), fs / "kmods" / ko_name)
+            staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -1153,6 +1175,23 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. The rust arm stages nvidia_rs.ko's host module dependencies, each one's own dependencies first.
+    modules_dep = "\n".join([
+        "kernel/drivers/iommu/iommufd/iommufd.ko.zst: kernel/drivers/vfio/iova_bitmap.ko.zst",
+        "kernel/drivers/vfio/iova_bitmap.ko.zst:",
+        "kernel/fs/netfs/netfs.ko.zst:",
+    ])
+    _check(host_module_load_order(["iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "module dependencies load first")
+    _check(host_module_load_order(["iova-bitmap", "iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "a module shared by two dependencies loads once")
+    try:
+        host_module_load_order(["absent"], modules_dep)
+        _check(False, "a dependency missing from modules.dep must be reported")
+    except FileNotFoundError:
+        pass
     # 0. The guest boots the host's kernel image, wherever the distribution installs it.
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:

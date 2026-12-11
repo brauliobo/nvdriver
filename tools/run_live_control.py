@@ -46,6 +46,12 @@ def main():
         'pci_before': before,
     }
     try:
+        depends = subprocess.run(['modinfo', '-F', 'depends', str(module)], capture_output=True, text=True, check=True)
+        modules = [name for name in depends.stdout.strip().split(',') if name]
+        if modules:
+            r = subprocess.run(['modprobe', '-a', *modules], capture_output=True, text=True, timeout=30)
+            runs.append({'command': ['modprobe', '-a', *modules], 'exit_code': r.returncode, 'stderr': r.stderr})
+            r.check_returncode()
         r = subprocess.run(['insmod', str(module), 'pci_target='], capture_output=True, text=True, timeout=30)
         runs.append({'command': 'insmod', 'exit_code': r.returncode, 'stderr': r.stderr})
         r.check_returncode()
