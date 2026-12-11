@@ -84,14 +84,11 @@ class TestDevLoopScripts(unittest.TestCase):
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
-            source = source.replace("SAVED_ALIASES=\n",
-                'rmmod_wait() {\n'
-                '  if [ -n "$TEST_DISPLAY_RC" ]; then\n'
-                '    echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"\n'
-                '  fi\n'
-                '  sudo rmmod "$1"\n'
-                '}\n'
-                'SAVED_ALIASES=\n', 1)
+            if display_failure:
+                # Inject a wait result without unloading modules or delaying the test.
+                source = source.replace("SAVED_ALIASES=\n",
+                    'rmmod_wait() { echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"; }\n'
+                    'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
