@@ -5354,7 +5354,16 @@ pub(crate) fn with_test_rm_replies<T>(
     replies: &[(u32, &[u8])],
     run: impl FnOnce(&mut Ga10xGsp) -> T,
 ) -> T {
-    let q = fw::Queues::new(4 * GSP_PAGE);
+    let replies: std::vec::Vec<_> = replies.iter().map(|&(result, payload)| (function, result, payload)).collect();
+    with_test_rpc_replies(&replies, run)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_rpc_replies<T>(
+    replies: &[(u32, u32, &[u8])],
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let q = fw::Queues::new(8 * GSP_PAGE);
     assert!(replies.len() < q.count as usize);
     let mut shm = std::vec![0u32; q.total_bytes() as usize / 4];
     let mut elem = std::vec![0; fw::MAX_ELEMENT_BYTES];
@@ -5366,7 +5375,7 @@ pub(crate) fn with_test_rm_replies<T>(
     gsp.shm_bytes = q.total_bytes() as usize;
     gsp.elem = elem.as_mut_ptr();
     gsp.running = true;
-    for (i, &(result, payload)) in replies.iter().enumerate() {
+    for (i, &(function, result, payload)) in replies.iter().enumerate() {
         let seq = i as u32;
         let len = fw::frame_element_abi(&mut elem, function, payload, seq, seq, RPC_ABI).unwrap();
         fw::wr32(&mut elem, fw::ELEMENT_HEADER_BYTES + 16, result).unwrap();
