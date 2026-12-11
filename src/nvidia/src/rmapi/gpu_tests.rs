@@ -8069,7 +8069,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         .classes
         .find_semsurf(node.classes.find(uclient, 0x104).unwrap().instance)
         .unwrap();
-    let waiter = |n: &Node, wait_val, new_val| super::gpu::SemSurfWaiter {
+    let waiter = |n: &Node, fd, wait_val, new_val| super::gpu::SemSurfWaiter {
         semsurf_id: rec.id,
         gpu: rec.gpu,
         client: uclient,
@@ -8077,15 +8077,23 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         index: 0,
         wait_val,
         new_val,
-        notify_handle: 17,
+        notify_handle: u64::from(fd),
         callback_fn: 0,
         callback_arg: 0,
-        os_record: n.classes.events.os.iter().flatten().next().unwrap().serial,
+        os_record: n
+            .classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|event| event.fd == fd)
+            .unwrap()
+            .serial,
         event_reservation: 0,
         order: 0,
         threshold_pending: false,
     };
-    let old = waiter(&node, 12, 13);
+    let old = waiter(&node, 17, 12, 13);
     assert_eq!(
         node.classes.register_semsurf_waiter(&rec, old, &mut os),
         status::OK
@@ -8104,7 +8112,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert!(!os.event_reserved);
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(12));
-    let live = waiter(&node, 14, 15);
+    let live = waiter(&node, 17, 14, 15);
     assert_eq!(
         node.classes.register_semsurf_waiter(&rec, live, &mut os),
         status::OK
@@ -8129,6 +8137,59 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         1
     );
     assert_eq!(os.kernel_read_u64(1, 0x00), Some(15));
+    assert!(!os.event_reserved);
+    assert_eq!(os.posted_event, user.owner);
+
+    let target = Caller {
+        owner: user.owner + 1,
+        ..user
+    };
+    event_top[8..12].copy_from_slice(&18u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        target,
+        ESC_ALLOC_OS_EVENT,
+        &mut event_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&event_top, 12), status::OK.0);
+    let pending = waiter(&node, 18, 16, 17);
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, pending, &mut os),
+        status::OK
+    );
+    assert!(os.event_reserved);
+
+    node.close_with(&mut os, target.owner);
+    assert!(!os.event_reserved);
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(16));
+    let existing = waiter(&node, 17, 18, 19);
+    assert_eq!(
+        node.classes
+            .register_semsurf_waiter(&rec, existing, &mut os),
+        status::OK
+    );
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 16, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert_eq!(os.kernel_read_u64(1, 0x00), Some(17));
+    assert!(os.event_reserved);
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 18, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        1
+    );
     assert!(!os.event_reserved);
     assert_eq!(os.posted_event, user.owner);
 

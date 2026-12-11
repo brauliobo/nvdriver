@@ -283,20 +283,6 @@ impl<A: RmAlloc> Table<A> {
         purged
     }
 
-    /// `free_os_events(nvfp, 0)` of `rm_cleanup_file_private`: a file was closed. The
-    /// original's test also matches records whose client handle is 0.
-    pub fn purge_file(&mut self, file: u64) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
-                let _ = self.os.clear_slot(idx);
-                purged += 1;
-            }
-        }
-        purged
-    }
-
     /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].
     /// `source` says what `hSrcResource` of the client is: `None` when it does not exist
     /// or does not implement `INotifier`.

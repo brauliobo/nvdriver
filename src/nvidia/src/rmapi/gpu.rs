@@ -5515,6 +5515,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    pub(crate) fn purge_os_events(
+        &mut self,
+        os: &mut dyn OsMemory,
+        mut purge: impl FnMut(&event::OsEvent) -> bool,
+    ) {
+        for index in 0..self.events.os.len() {
+            if let Some(event) = self.events.os[index].filter(&mut purge) {
+                let _ = self.events.os.clear_slot(index);
+                self.release_semsurf_event_reservations(event.serial, os);
+            }
+        }
+    }
+
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
