@@ -956,15 +956,12 @@ static struct pci_driver nv_rs_vfio_pci_driver = {
 	.probe = nv_rs_vfio_pci_probe,
 	.remove = nv_rs_vfio_pci_remove,
 	.driver_managed_dma = true,
+	.dev_groups = nv_rs_vfio_groups,
 #ifdef VFIO_PCI_CORE_DEFINE_CALLBACKS
 	.err_handler = &nv_rs_vfio_err_handlers,
-	.driver = {
-		.dev_groups = nv_rs_vfio_groups,
-		.pm = &nv_rs_vfio_pm_ops,
-	},
+	.driver = { .pm = &nv_rs_vfio_pm_ops },
 #else
 	.err_handler = &vfio_pci_core_err_handlers,
-	.driver = { .dev_groups = nv_rs_vfio_groups },
 #endif
 };
 
