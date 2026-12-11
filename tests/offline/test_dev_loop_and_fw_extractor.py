@@ -67,7 +67,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
                         corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False,
                         module_args=(), probe_binds=None, replace_after_post=False, saved_target="*",
-                        second_gpu=False, bound_after=None,
+                        second_gpu=False, bound_after=None, install_pending=False,
                         keeps_snapshot=False,
                         loaded_companions=None,
                         load_state="loaded", activity=None, stop_status=0):
@@ -163,6 +163,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 (tools / name).write_text(source)
             (root / "run").mkdir()
             (root / "run/nvdriver-dma-retention.lock").touch()
+            if install_pending:
+                (root / "run/nvdriver-activation.pending").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1"\n'
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
@@ -528,6 +530,15 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertNotIn("pci:bind", calls)
                 self.assertIn("service:start nvidia-persistenced", calls)
                 self.assertIn("health:post", calls)
+
+    def test_refuses_while_an_install_activation_is_pending(self):
+        proc, calls = self.exercise_reload(retention_build="matching", persisted=True, install_pending=True)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("interrupted ./install.sh activation is pending", proc.stderr)
+        self.assertNotIn("service:", calls)
+        self.assertNotIn("pci:", calls)
+        for action in ("--unbind", "rmmod ", "insmod "):
+            self.assertNotIn(action, proc.stdout)
 
     def test_reports_failure_when_another_reload_replaced_the_core(self):
         proc, calls = self.exercise_reload(retention_build="matching", replace_after_post=True)

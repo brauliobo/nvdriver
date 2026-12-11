@@ -159,6 +159,7 @@ module_matches_mok() {
 }
 
 acquire_dma_retention_lock
+refuse_pending_installation || exit 1
 BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
 if [[ -e "$BOOT_LOADER" ]] &&
    { ! desktop_boot_uses_module_payload "$BOOT_LOADER" || [ ! -x "${MOD_DIR}/nvidia-rs-boot.sh" ]; }; then

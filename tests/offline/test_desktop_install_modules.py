@@ -223,6 +223,15 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertFalse((self.work / "signed").exists())
         self.assertFalse(self.loads())
 
+    def test_stage1_reload_refuses_while_an_install_activation_is_pending(self):
+        (self.work / "run/nvdriver-activation.pending").touch()
+        result = self.run_script("/work/tools/reload_stage1.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("interrupted ./install.sh activation is pending", result.stderr)
+        self.assertEqual((self.installed / CORE).read_text(), "previous " + CORE)
+        self.assertFalse((self.work / "signed").exists())
+        self.assertFalse(self.loads())
+
     def test_complete_build_signs_and_records_the_installed_pair_before_depmod(self):
         self.install()
         for relative in DESKTOP_MODULES:

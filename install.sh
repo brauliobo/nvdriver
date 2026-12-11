@@ -674,7 +674,7 @@ rollback_activation() {
 
 persistenced_pending=/run/nvdriver-persistenced.was-active
 restore_dir=/run/nvdriver-core-rollback
-activation_pending=/run/nvdriver-activation.pending
+activation_pending=$nvdriver_activation_pending
 binding_snapshot=$restore_dir/pci-bindings
 alias_snapshot=$restore_dir/device-aliases
 installation_snapshot=$restore_dir/module-installation

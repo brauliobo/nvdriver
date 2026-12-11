@@ -350,6 +350,14 @@ prepare_dma_retention() (
     fi
 )
 
+nvdriver_activation_pending=/run/nvdriver-activation.pending
+
+refuse_pending_installation() {
+    [ -e "$nvdriver_activation_pending" ] || return 0
+    echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2
+    return 1
+}
+
 acquire_dma_retention_lock() {
     lock=/run/nvdriver-dma-retention.lock
     (umask 077; : >> "$lock") && chmod 0600 "$lock" || return 1

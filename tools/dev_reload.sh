@@ -43,6 +43,7 @@ binding=$driver/$NV_RS_DEV_RELOAD_BDF
 was_bound=0
 [ ! -e "$binding" ] || was_bound=1
 acquire_sudo_dma_retention_lock || exit 1
+refuse_pending_installation || exit 1
 if [ -e "$binding" ]; then
     selected_bound=1
 elif [ "$was_bound" -eq 1 ] && [ -d /sys/module/nvidia_rs ]; then
