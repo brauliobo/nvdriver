@@ -207,6 +207,54 @@ pub const fn idle_gpc_ndiv_for_khz(khz: u32) -> u16 {
     }
 }
 
+/// Converts `idle_pstate_gpc_khz` when dynamic PMU V/F is active: defaults to P8 `300 MHz`
+/// (`DEFAULT_IDLE_P8_GPC_NDIV = 40`) and allows down to `135 MHz` (`MIN_IDLE_GPC_NDIV = 18`);
+/// when V/F is inactive, preserves the boot-rail `555 MHz` (`74`) floor.
+#[inline]
+pub const fn idle_gpc_ndiv_for_khz_with_vf(khz: u32, vf_active: bool) -> u16 {
+    if !vf_active {
+        return idle_gpc_ndiv_for_khz(khz);
+    }
+    if khz == 0 {
+        return crate::gpu::gv100_p0_boost::DEFAULT_IDLE_P8_GPC_NDIV;
+    }
+    let min_ndiv = crate::gpu::gv100_p0_boost::MIN_IDLE_GPC_NDIV;
+    let ndiv = khz.saturating_add(3_750) / 7_500;
+    if ndiv < min_ndiv as u32 {
+        min_ndiv
+    } else if ndiv > IDLE_PSTATE_MAX_NDIV as u32 {
+        IDLE_PSTATE_MAX_NDIV
+    } else {
+        ndiv as u16
+    }
+}
+
+/// Returns the safe LOGIC rail voltage (uV) for an idle target `target_ndiv`:
+/// - When `target_ndiv <= MIN_SAFE_GPC_NDIV` (verified P8 low-power idle clocks where
+///   `XBAR/NVD/SYS` are also stepped down to `555 MHz` via `set_gv100_idle_clocks`),
+///   returns `IDLE_VOLT_UV` (`650 mV`, respecting `vbios_min_uv`).
+/// - When an explicit `idle_pstate_gpc_khz` override exceeds `MIN_SAFE_GPC_NDIV`
+///   (e.g. `1290 MHz` / NDIV `172` with P0 fabric clocks), returns the calibrated
+///   V/F voltage for `target_ndiv` instead of dropping the rail to `650 mV`.
+#[inline]
+pub const fn idle_target_volt_uv(target_ndiv: u16, vbios_min_uv: u32, vbios_max_uv: u32) -> u32 {
+    if target_ndiv <= crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+        let lo = crate::gpu::pmu_volt::clamp_safe_volt_uv(vbios_min_uv);
+        let idle = crate::gpu::pmu_volt::IDLE_VOLT_UV;
+        if idle < lo {
+            lo
+        } else {
+            idle
+        }
+    } else {
+        crate::gpu::pmu_volt::target_volt_uv_for_ndiv_bounded(
+            target_ndiv,
+            vbios_min_uv,
+            vbios_max_uv,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdlePstateGovernor {
     mode: IdlePstateMode,
@@ -309,10 +357,15 @@ impl IdlePstateGovernor {
         self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
             self.total_idle_secs = self.total_idle_secs.saturating_add(1);
-            if self.applied_idle_ndiv != Some(idle_ndiv)
-                && apply_clock(IdlePstateMode::LowPower, idle_ndiv)
-            {
-                self.applied_idle_ndiv = Some(idle_ndiv);
+            if self.applied_idle_ndiv != Some(idle_ndiv) {
+                if apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
+                    self.applied_idle_ndiv = Some(idle_ndiv);
+                } else {
+                    // A failed live reconfiguration may have partially mutated hardware
+                    // (e.g. rail or fabric clocks before GPC readback failed); clear the
+                    // cached NDIV so even reverting to the previous target reapplies.
+                    self.applied_idle_ndiv = None;
+                }
             }
             return None;
         }
@@ -734,5 +787,14 @@ mod tests {
                 (IdlePstateMode::LowPower, 100)
             ]
         );
+    }
+
+    #[test]
+    fn idle_target_volt_uses_p8_only_for_p8_clocks() {
+        // Default 300 MHz (40) and 555 MHz (74) use 650 mV P8 rail.
+        assert_eq!(idle_target_volt_uv(40, 625_000, 950_000), 650_000);
+        assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
+        // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
+        assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
     }
 }
