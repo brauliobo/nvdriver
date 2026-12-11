@@ -7,6 +7,8 @@
 struct nv_rs_vgpu_host_callbacks {
 	int (*read_guest_dma)(void *opaque, u64 gpa, void *dst, size_t len);
 	int (*write_guest_dma)(void *opaque, u64 gpa, const void *src, size_t len);
+	int (*prepare_setup_response)(void *opaque, u64 gpa, size_t len, void **page);
+	void (*finish_setup_response)(void *opaque, u64 gpa, void *page, const void *src, size_t len);
 	int (*read_guest_fbmem)(void *opaque, u64 bar2_off, void *dst, size_t len);
 	int (*write_guest_fbmem)(void *opaque, u64 bar2_off, const void *src, size_t len);
 	int (*hw_bar0_read32)(void *opaque, u64 offset, u32 *val_out);

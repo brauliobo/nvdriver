@@ -32,6 +32,8 @@ void *nv_rs_vgpu_kvzalloc(size_t size);
 void nv_rs_vgpu_kvfree(void *ptr);
 int nv_rs_vgpu_cb_dma_read(void *ctx_ptr, u64 gpa, u8 *dst, size_t len);
 int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len);
+int nv_rs_vgpu_cb_prepare_setup_response(void *ctx_ptr, u64 gpa, size_t len, void **page);
+void nv_rs_vgpu_cb_finish_setup_response(void *ctx_ptr, u64 gpa, void *page, const void *src, size_t len);
 int nv_rs_vgpu_cb_fbmem_read(void *ctx_ptr, u64 bar2_off, u8 *dst, size_t len);
 int nv_rs_vgpu_cb_fbmem_write(void *ctx_ptr, u64 bar2_off, const u8 *src, size_t len);
 int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx_ptr, u64 offset, u32 *val_out);
@@ -80,6 +82,20 @@ int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len)
 	if (!ctx || !ctx->ops.write_guest_dma)
 		return -EINVAL;
 	return ctx->ops.write_guest_dma(ctx->opaque, gpa, src, len);
+}
+
+int nv_rs_vgpu_cb_prepare_setup_response(void *ctx_ptr, u64 gpa, size_t len, void **page)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	return ctx->ops.prepare_setup_response(ctx->opaque, gpa, len, page);
+}
+
+void nv_rs_vgpu_cb_finish_setup_response(void *ctx_ptr, u64 gpa, void *page, const void *src, size_t len)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	ctx->ops.finish_setup_response(ctx->opaque, gpa, page, src, len);
 }
 
 int nv_rs_vgpu_cb_fbmem_read(void *ctx_ptr, u64 bar2_off, u8 *dst, size_t len)
@@ -145,7 +161,8 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	if (!pending_retirement)
 		return -EINVAL;
 	*pending_retirement = -1;
-	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma)
+	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma ||
+	    !cbs->prepare_setup_response || !cbs->finish_setup_response)
 		return -EINVAL;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);

@@ -17,6 +17,7 @@
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/highmem.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -78,6 +79,7 @@ static int nv_rs_vfio_wait_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev);
 struct nv_rs_vfio_vdev {
 	struct vfio_pci_core_device core_vdev;
 	struct mutex lock;
+	struct mutex setup_response_lock;
 	spinlock_t irq_lock;
 	struct eventfd_ctx *irq_triggers[NV_RS_VFIO_MAX_IRQ_VECTORS];
 	struct iommufd_access *guest_access;
@@ -113,6 +115,58 @@ static int nv_rs_vfio_dma_write(void *opaque, u64 gpa, const void *src,
 				size_t len)
 {
 	return nv_rs_vfio_dma_rw(opaque, gpa, (void *)src, len, true);
+}
+
+static int nv_rs_vfio_prepare_setup_response(void *opaque, u64 gpa, size_t len, void **cookie)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+	struct page *page;
+	int ret;
+
+	lockdep_assert_held(&nv_vdev->lock);
+	if (!nv_vdev->guest_access)
+		return -EOPNOTSUPP;
+	if (gpa > ULONG_MAX || !IS_ALIGNED(gpa, sizeof(u32)) ||
+	    len < sizeof(u32) || len > PAGE_SIZE - offset_in_page(gpa))
+		return -EINVAL;
+
+	mutex_lock(&nv_vdev->setup_response_lock);
+	ret = iommufd_access_pin_pages(nv_vdev->guest_access, gpa & PAGE_MASK, PAGE_SIZE,
+				       &page, IOMMUFD_ACCESS_RW_WRITE);
+	if (ret) {
+		mutex_unlock(&nv_vdev->setup_response_lock);
+		return ret;
+	}
+	*cookie = page;
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static void nv_rs_vfio_finish_setup_response(void *opaque, u64 gpa, void *cookie, const void *src, size_t len)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+	struct page *page = cookie;
+
+	lockdep_assert_held(&nv_vdev->lock);
+	lockdep_assert_held(&nv_vdev->setup_response_lock);
+	if (src) {
+		void *mapping = kmap_local_page(page);
+		u8 *dst = mapping + offset_in_page(gpa);
+		__le32 response_id;
+
+		memcpy(&response_id, src, sizeof(response_id));
+		memcpy(dst + sizeof(response_id), src + sizeof(response_id), len - sizeof(response_id));
+		smp_store_release((__le32 *)dst, response_id);
+		kunmap_local(mapping);
+		set_page_dirty_lock(page);
+	}
+	iommufd_access_unpin_pages(nv_vdev->guest_access, gpa & PAGE_MASK, PAGE_SIZE);
+	mutex_unlock(&nv_vdev->setup_response_lock);
+#endif
 }
 
 static int nv_rs_vfio_fbmem_read(void *opaque, u64 bar2_off, void *dst,
@@ -188,6 +242,8 @@ static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
 static const struct nv_rs_vgpu_host_callbacks nv_rs_vfio_host_cbs = {
 	.read_guest_dma = nv_rs_vfio_dma_read,
 	.write_guest_dma = nv_rs_vfio_dma_write,
+	.prepare_setup_response = nv_rs_vfio_prepare_setup_response,
+	.finish_setup_response = nv_rs_vfio_finish_setup_response,
 	.read_guest_fbmem = nv_rs_vfio_fbmem_read,
 	.write_guest_fbmem = nv_rs_vfio_fbmem_write,
 	.hw_bar0_read32 = nv_rs_vfio_hw_bar0_read32,
@@ -222,6 +278,7 @@ static int nv_rs_vfio_init_dev(struct vfio_device *core_vdev)
 	u32 i;
 
 	mutex_init(&nv_vdev->lock);
+	mutex_init(&nv_vdev->setup_response_lock);
 	spin_lock_init(&nv_vdev->irq_lock);
 	nv_vdev->vf_handle = -1;
 	nv_vdev->irq_index = -1;
@@ -411,9 +468,14 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 #if IS_ENABLED(CONFIG_IOMMUFD)
 static void nv_rs_vfio_access_unmap(void *data, unsigned long iova, unsigned long length)
 {
+	struct nv_rs_vfio_vdev *nv_vdev = data;
+
+	mutex_lock(&nv_vdev->setup_response_lock);
+	mutex_unlock(&nv_vdev->setup_response_lock);
 }
 
 static const struct iommufd_access_ops nv_rs_vfio_access_ops = {
+	.needs_pin_pages = 1,
 	.unmap = nv_rs_vfio_access_unmap,
 };
 

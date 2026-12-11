@@ -729,6 +729,10 @@ impl VgpuStaticProfile {
 /// Host backend implemented by either a mock (unit tests), `ControlNode` fallback,
 /// or live PF `GspRpcSession` + VFIO DMA (`vgpu_ffi.rs`).
 pub trait VgpuHostBackend {
+    type SetupResponse;
+
+    fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<Self::SetupResponse, i32>;
+    fn finish_setup_response(&mut self, prepared: Self::SetupResponse, response: Option<&[u8]>);
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32>;
     fn write_guest_mem(&mut self, gpa: u64, src: &[u8]) -> Result<(), i32>;
     fn read_guest_fbmem(&mut self, _bar2_off: u64, _dst: &mut [u8]) -> Result<(), i32> {
@@ -1761,7 +1765,6 @@ impl VgpuSession {
             resp_gpa,
             ctrl,
         } = self.pending_setup.ok_or(-22)?;
-        self.retire_session(backend)?;
         // Publish `VGPU_GSP_RESPONSE_BUF_V1` with `enabledGspCaps = 0` so guest RM keeps raw
         // 32-byte `"VRPC"` framing at `msgBuf + 0` (no MCTP wrapping).
         let resp = VgpuGspResponseBuf {
@@ -1774,7 +1777,14 @@ impl VgpuSession {
         };
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
-        backend.write_guest_mem(resp_gpa, &resp_bytes)?;
+        if self.setup_complete || self.retirement_pending.is_some() {
+            let prepared = backend.prepare_setup_response(resp_gpa, resp_bytes.len())?;
+            let retired = self.retire_session(backend);
+            backend.finish_setup_response(prepared, retired.is_ok().then_some(&resp_bytes));
+            retired?;
+        } else {
+            backend.write_guest_mem(resp_gpa, &resp_bytes)?;
+        }
         self.pending_setup = None;
 
         // Commit the acknowledged setup before raising the IRQ.
@@ -3092,6 +3102,22 @@ impl MockVgpuHostBackend {
 }
 
 impl VgpuHostBackend for MockVgpuHostBackend {
+    type SetupResponse = usize;
+
+    fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+        self.guest_slice(gpa, len)?;
+        Ok((gpa - self.base_gpa) as usize)
+    }
+
+    fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+        if let Some(response) = response {
+            copy_bytes(
+                &mut self.guest_mem[offset..offset + response.len()],
+                response,
+            );
+        }
+    }
+
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
         let src = self.guest_slice(gpa, dst.len())?;
         copy_bytes(dst, src);
@@ -3385,7 +3411,7 @@ mod tests {
 
     fn send_vrpc(
         session: &mut VgpuSession,
-        backend: &mut MockVgpuHostBackend,
+        backend: &mut impl VgpuHostBackend,
         req_id: u32,
         seq: u32,
         func_id: u32,
@@ -4655,6 +4681,19 @@ mod tests {
             fail_write_gpa: Option<u64>,
         }
         impl VgpuHostBackend for FailRespWriteBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }
@@ -4688,6 +4727,7 @@ mod tests {
         let handshakes_a = session.stats.setup_handshakes;
 
         let resp_b_gpa = BASE_GPA + 0x6000;
+        let ctrl_b_gpa = BASE_GPA + 0x7000;
         let mut ctrl_b = [0u8; 0x80];
         VgpuGspCtrlBuf {
             version: VGPU_GSP_CTRL_BUF_V2_VERSION,
@@ -4704,11 +4744,26 @@ mod tests {
         }
         .encode(&mut ctrl_b)
         .unwrap();
-        mock.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        mock.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
         let mut fb = FailRespWriteBackend {
             inner: mock,
             fail_write_gpa: Some(resp_b_gpa),
         };
+        let ctrl_b_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+                (ctrl_b_raw >> 32) as u32,
+                &mut fb,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+                ctrl_b_raw as u32,
+                &mut fb,
+            )
+            .unwrap();
         assert_eq!(
             session.bar0_write32(
                 bar0_reg::VF_DOORBELL,
@@ -4720,17 +4775,19 @@ mod tests {
         assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
         assert_eq!(session.msg_buf_bytes, 128 * 1024);
         assert_eq!(session.stats.setup_handshakes, handshakes_a);
-        assert!(!session.setup_complete);
         assert!(session.pending_setup.is_some());
-        assert_eq!(
-            session.bar0_write32(
-                bar0_reg::VF_DOORBELL,
-                doorbell_handle::VF_RPC_MESSAGE,
-                &mut fb
-            ),
-            Err(-19)
+        let (reply, _) = send_vrpc(
+            &mut session,
+            &mut fb,
+            20,
+            1,
+            vgpu_func::SET_GUEST_SYSTEM_INFO,
+            &[0; 16],
         );
-        fb.inner.write_guest_mem(CTRL_GPA, &[0; 0x80]).unwrap();
+        assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
+        assert!(session.setup_complete);
+        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
+        fb.inner.write_guest_mem(ctrl_b_gpa, &[0; 0x80]).unwrap();
         fb.fail_write_gpa = None;
         session
             .bar0_write32(
@@ -4753,7 +4810,7 @@ mod tests {
         // Teardown with failing response write returns Err and keeps ctrl/resp GPAs for retry.
         let mut ctrl_td = [0u8; 0x80];
         wr_u32(&mut ctrl_td, 4, 77);
-        fb.inner.write_guest_mem(CTRL_GPA, &ctrl_td).unwrap();
+        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_td).unwrap();
         session
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, 0, &mut fb)
             .unwrap();
@@ -4769,7 +4826,7 @@ mod tests {
             ),
             Err(-5)
         );
-        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
+        assert_eq!(session.ctrl_buf_gpa, Some(ctrl_b_gpa));
         assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
         assert!(session.teardown_pending);
         assert!(!session.setup_complete);
@@ -4799,18 +4856,17 @@ mod tests {
             Err(-19)
         );
         assert_eq!(session.write_event_buf_at(&mut fb, 0, &[0x5au8]), Err(-19));
-        // Mutate requestId on CTRL_GPA to 99 while teardown ack is pending and attempt a valid
+        // Mutate requestId on ctrl_b_gpa to 99 while teardown ack is pending and attempt a valid
         // replacement setup -> must fail with -EBUSY (-16), and the subsequent teardown retry
         // must still acknowledge the originally captured requestId=77 (not 99).
         fb.fail_write_gpa = None;
         let mut mutated_req = [0u8; 4];
         wr_u32(&mut mutated_req, 0, 99);
         fb.inner
-            .write_guest_mem(CTRL_GPA + 4, &mutated_req)
+            .write_guest_mem(ctrl_b_gpa + 4, &mutated_req)
             .unwrap();
-        let ctrl_b_gpa = BASE_GPA + 0x7000;
-        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
-        let alt_ctrl_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
+        fb.inner.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        let alt_ctrl_raw = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
         session
             .bar0_write32(
                 bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
@@ -4834,7 +4890,7 @@ mod tests {
             Err(-16)
         );
         assert!(session.teardown_pending);
-        assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
+        assert_eq!(session.ctrl_buf_gpa, Some(ctrl_b_gpa));
         assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
 
         // Restore invalid scratch and retry teardown after transient error -> succeeds and
@@ -4885,8 +4941,8 @@ mod tests {
         }
         .encode(&mut overlap_ctrl)
         .unwrap();
-        fb.inner.write_guest_mem(CTRL_GPA, &overlap_ctrl).unwrap();
-        let ctrl_raw = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
+        fb.inner.write_guest_mem(ctrl_b_gpa, &overlap_ctrl).unwrap();
+        let ctrl_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
         session
             .bar0_write32(
                 bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
@@ -4927,7 +4983,7 @@ mod tests {
         .encode(&mut resp_event_overlap)
         .unwrap();
         fb.inner
-            .write_guest_mem(CTRL_GPA, &resp_event_overlap)
+            .write_guest_mem(ctrl_b_gpa, &resp_event_overlap)
             .unwrap();
         assert_eq!(
             session.bar0_write32(
@@ -4948,6 +5004,19 @@ mod tests {
             unload_calls: u32,
         }
         impl VgpuHostBackend for UnloadCountingBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }
@@ -5131,6 +5200,19 @@ mod tests {
             fail_retirement: bool,
         }
         impl VgpuHostBackend for StrictOnceBackend {
+            type SetupResponse = usize;
+
+            fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(gpa) {
+                    return Err(-5);
+                }
+                self.inner.prepare_setup_response(gpa, len)
+            }
+
+            fn finish_setup_response(&mut self, offset: usize, response: Option<&[u8]>) {
+                self.inner.finish_setup_response(offset, response);
+            }
+
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
                 self.inner.read_guest_mem(gpa, dst)
             }

@@ -23,6 +23,12 @@ unsafe extern "C" {
     fn nv_rs_vgpu_kvfree(ptr: *mut c_void);
     fn nv_rs_vgpu_cb_dma_read(ctx: *mut c_void, gpa: u64, dst: *mut u8, len: usize) -> i32;
     fn nv_rs_vgpu_cb_dma_write(ctx: *mut c_void, gpa: u64, src: *const u8, len: usize) -> i32;
+    fn nv_rs_vgpu_cb_prepare_setup_response(
+        ctx: *mut c_void, gpa: u64, len: usize, page: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_vgpu_cb_finish_setup_response(
+        ctx: *mut c_void, gpa: u64, page: *mut c_void, src: *const u8, len: usize,
+    );
     fn nv_rs_vgpu_cb_fbmem_read(ctx: *mut c_void, bar2_off: u64, dst: *mut u8, len: usize) -> i32;
     fn nv_rs_vgpu_cb_fbmem_write(
         ctx: *mut c_void,
@@ -144,7 +150,31 @@ fn fb_bus_width_or_default(profile: &VgpuStaticProfile) -> u32 {
     }
 }
 
+struct SetupResponse {
+    gpa: u64,
+    len: usize,
+    page: *mut c_void,
+}
+
 impl VgpuHostBackend for KernelVgpuBackend {
+    type SetupResponse = SetupResponse;
+
+    fn prepare_setup_response(&mut self, gpa: u64, len: usize) -> Result<SetupResponse, i32> {
+        let mut page = ptr::null_mut();
+        let rc = unsafe { nv_rs_vgpu_cb_prepare_setup_response(self.cb_ctx, gpa, len, &mut page) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(SetupResponse { gpa, len, page })
+    }
+
+    fn finish_setup_response(&mut self, prepared: SetupResponse, response: Option<&[u8]>) {
+        let src = response.map_or(ptr::null(), <[u8]>::as_ptr);
+        unsafe {
+            nv_rs_vgpu_cb_finish_setup_response(self.cb_ctx, prepared.gpa, prepared.page, src, prepared.len);
+        }
+    }
+
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
         if dst.is_empty() {
             return Ok(());
