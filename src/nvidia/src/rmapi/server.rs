@@ -275,6 +275,27 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    /// The path of the `clientUpdatePendingFreeList` walk being run.
+    walk: DynVec<PendingVisit, A>,
+}
+
+/// One level of the `clientUpdatePendingFreeList` walk: the resource, whether its children are
+/// done, and the last child or dependant visited.
+#[derive(Clone, Copy)]
+struct PendingVisit {
+    slot: usize,
+    dependants: bool,
+    after: Option<(u32, u32)>,
+}
+
+impl PendingVisit {
+    const fn new(slot: usize) -> Self {
+        Self {
+            slot,
+            dependants: false,
+            after: None,
+        }
+    }
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -683,6 +704,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            walk: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -1658,41 +1680,62 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         Some(best.0)
     }
-    /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
-    /// front when `move_to_front`), then recurses on its children in `(internal_class,
-    /// handle)` order and its live dependants in `(internal_class, handle)` order.
-    fn update_pending<O: Objects>(
-        &mut self,
-        slot: usize,
-        move_to_front: bool,
-        objects: &O,
-        depth: u8,
-    ) {
-        if depth >= 16 {
-            return;
-        }
-        let Some(current) = self.resources[slot] else {
-            return;
-        };
-        let present = self.order.as_slice().contains(&slot);
-        if !present || move_to_front {
+    /// Prepends `slot` to the pending-free list, or moves it to the front when `move_to_front`.
+    fn list_pending(&mut self, slot: usize, move_to_front: bool) {
+        if move_to_front || !self.order.as_slice().contains(&slot) {
             self.move_to_front(slot);
         }
-        let object = current.object();
-        if current.child_count > 0 {
-            let mut after = None;
-            while let Some(child) = self.next_child(current.client, current.handle, after) {
-                let child_res = self.resources[child].expect("slot is live");
-                after = Some((child_res.internal_class, child_res.handle));
-                self.update_pending(child, true, objects, depth + 1);
-            }
+    }
+    /// The next child (then, once the children are done, the next live dependant) of `visit`.
+    fn next_pending<O: Objects>(&self, visit: &PendingVisit, objects: &O) -> Option<usize> {
+        let resource = self.resources[visit.slot].expect("walked slots are live");
+        if visit.dependants {
+            let object = resource.object();
+            objects
+                .may_have_dependants(&object)
+                .then(|| self.next_dependant(&object, visit.after, objects))?
+        } else if resource.child_count > 0 {
+            self.next_child(resource.client, resource.handle, visit.after)
+        } else {
+            None
         }
-        if objects.may_have_dependants(&object) {
-            let mut after = None;
-            while let Some(dep) = self.next_dependant(&object, after, objects) {
-                let dep_res = self.resources[dep].expect("slot is live");
-                after = Some((dep_res.internal_class, dep_res.handle));
-                self.update_pending(dep, true, objects, depth + 1);
+    }
+    /// `clientUpdatePendingFreeList(target, move)` (`_nv019571rm`): prepends `slot` (or moves it
+    /// to the front when `move_to_front`), then recurses on its children in `(internal_class,
+    /// handle)` order and its live dependants in `(internal_class, handle)` order. Stock recurses
+    /// with no depth limit; the recursion runs on `self.walk` so any depth fits the kernel stack.
+    /// A path never repeats a slot, so it is no longer than the slot count; a longer one is a cycle.
+    fn update_pending<O: Objects>(&mut self, slot: usize, move_to_front: bool, objects: &O) {
+        if self.resources[slot].is_none() {
+            return;
+        }
+        self.list_pending(slot, move_to_front);
+        self.walk.clear();
+        if !self.walk.try_push(PendingVisit::new(slot)) {
+            return;
+        }
+        while let Some(&visit) = self.walk.as_slice().last() {
+            let top = self.walk.len() - 1;
+            match self.next_pending(&visit, objects) {
+                Some(next) => {
+                    let resource = self.resources[next].expect("slot is live");
+                    self.walk[top].after = Some((resource.internal_class, resource.handle));
+                    if self.walk.len() < self.resources.len()
+                        && self.walk.try_push(PendingVisit::new(next))
+                    {
+                        self.list_pending(next, true);
+                    }
+                }
+                None if !visit.dependants => {
+                    self.walk[top] = PendingVisit {
+                        dependants: true,
+                        after: None,
+                        ..visit
+                    }
+                }
+                None => {
+                    self.walk.pop();
+                }
             }
         }
     }
@@ -1703,13 +1746,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         self.order.clear();
         match target {
-            Some(slot) => self.update_pending(slot, false, objects, 0),
+            Some(slot) => self.update_pending(slot, false, objects),
             None => {
                 let mut after = None;
                 while let Some(child) = self.next_child(client, client, after) {
                     let resource = self.resources[child].expect("slot is live");
                     after = Some((resource.internal_class, resource.handle));
-                    self.update_pending(child, true, objects, 0);
+                    self.update_pending(child, true, objects);
                 }
             }
         }
@@ -1727,7 +1770,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 break;
             }
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(slot, true, objects, 0);
+                self.update_pending(slot, true, objects);
             }
             let Some(next_slot) = next else {
                 break;
@@ -1750,7 +1793,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..16 {
+        for _ in 0..self.resources.len() {
             let Some(res) = current else {
                 return false;
             };

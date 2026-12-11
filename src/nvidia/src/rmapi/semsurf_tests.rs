@@ -10741,6 +10741,7 @@ fn imported_semsurf_waiter_survives_source_detach_on_destination_callback_queue(
     );
     assert_eq!(reserved, [1, destination_gpu]);
     assert_eq!((fired[0].client, fired[0].handle), (client, imported));
+    assert_eq!(fired[0].status, status::OK);
     assert!(!node.classes.has_semsurf_waiters());
 }
 
@@ -11827,4 +11828,65 @@ fn two_blocked_first_page_backings_both_initialize_writable_suffixes() {
     }
     assert_eq!(os.read_u64(a, offset(0)), 17);
     assert_eq!(os.read_u64(b, offset(0)), 17);
+}
+
+#[test]
+fn gpu_teardown_frees_a_chain_deeper_than_16_levels_from_both_tables() {
+    let gpu = 0x111fu32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(321, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let size = crate::resources::parameter_size(0x2, true).unwrap() as usize;
+    let mut parent = subdevice;
+    for handle in 0x0200..0x0214u32 {
+        let mut params = std::vec![0u8; size];
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            parent,
+            handle,
+            0x2,
+            &mut params,
+        );
+        assert_eq!(st, 0, "{handle:#x} under {parent:#x}");
+        parent = handle;
+    }
+    assert_eq!(node.detach_full(&mut os, &mut eng, gpu), 1);
+    assert!(node.classes.find(client, parent).is_none());
+    assert!(node.server.resource_meta(client, parent).is_none());
+    let mut control = [0; 40];
+    let st = ctrl_with_flags(
+        &mut node,
+        &mut os,
+        &mut eng,
+        who,
+        client,
+        parent,
+        0x0002_0101,
+        0,
+        &mut control,
+    );
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
+    let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let mut params = std::vec![0u8; size];
+    let st = alloc_with(
+        &mut node,
+        &mut os,
+        &mut eng,
+        who,
+        client,
+        subdevice,
+        parent,
+        0x2,
+        &mut params,
+    );
+    assert_eq!(st, 0);
 }
