@@ -789,11 +789,10 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	if (copy_from_user(&hdr, (void __user *)arg, minsz))
 		return -EFAULT;
 
-	if (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX) {
-		int cnt = pci_msix_vec_count(nv_vdev->core_vdev.pdev);
-		if (cnt > 1)
-			max_vecs = (u32)cnt;
-	}
+	if (hdr.index == VFIO_PCI_MSI_IRQ_INDEX)
+		max_vecs = max(1, pci_msi_vec_count(nv_vdev->core_vdev.pdev));
+	else if (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX)
+		max_vecs = max(1, pci_msix_vec_count(nv_vdev->core_vdev.pdev));
 
 	ret = vfio_set_irqs_validate_and_prepare(&hdr, max_vecs,
 						 VFIO_PCI_NUM_IRQS,

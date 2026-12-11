@@ -1588,22 +1588,25 @@ impl VgpuSession {
             // GPAs and the captured teardown `requestId` only until the acknowledgement is delivered.
             self.teardown_pending = true;
             self.pending_setup = None;
+            let request = match (
+                self.response_buf_gpa,
+                self.ctrl_buf_gpa,
+                self.teardown_request_id,
+            ) {
+                (Some(_), Some(ctrl_gpa), None) => {
+                    let mut hdr = [0u8; 0x80];
+                    backend.read_guest_mem(ctrl_gpa, &mut hdr).map(|()| {
+                        self.teardown_request_id = Some(rd_u32(&hdr, 0x004));
+                    })
+                }
+                _ => Ok(()),
+            };
             self.retire_session(backend)?;
+            request?;
 
             let had_resp = if let Some(resp_gpa) = self.response_buf_gpa {
-                let req_id = if let Some(saved_id) = self.teardown_request_id {
-                    saved_id
-                } else if let Some(ctrl_gpa) = self.ctrl_buf_gpa {
-                    let mut hdr = [0u8; 0x80];
-                    backend.read_guest_mem(ctrl_gpa, &mut hdr)?;
-                    let id = rd_u32(&hdr, 0x004);
-                    self.teardown_request_id = Some(id);
-                    id
-                } else {
-                    0
-                };
                 let resp = VgpuGspResponseBuf {
-                    response_id: req_id,
+                    response_id: self.teardown_request_id.unwrap_or(0),
                     enabled_gsp_caps: 0,
                     ..VgpuGspResponseBuf::default()
                 };
@@ -5431,6 +5434,8 @@ mod tests {
             session.bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 7, &mut fb),
             Err(-19)
         );
+        wr_u32(&mut req_id, 0, 93);
+        fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
         fb.fail_retirement = false;
         session
             .bar0_write32(
@@ -5442,6 +5447,8 @@ mod tests {
         assert!(!session.has_pending_rpc_reply());
         assert_eq!(fb.retire_count, 1);
         assert_eq!(fb.retire_events[0], (1, true));
+        fb.read_guest_mem(RESP_GPA, &mut resp_id_out).unwrap();
+        assert_eq!(rd_u32(&resp_id_out, 0), 84);
 
         // 4. Re-setup session: test readback-verified retry when msgBuf becomes unwritable
         //    after the reply was written (succeeds when intact, fails when mutated), and

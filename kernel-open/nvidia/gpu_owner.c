@@ -55,7 +55,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
-    bool aer_recovering;
+    int aer_state;
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin;
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
@@ -1246,11 +1246,14 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
 }
 
-void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
+void nv_rs_gpu_owner_set_aer_state(struct nv_rs_gpu_owner *owner, int state)
 {
-    if (!owner)
-        return;
-    smp_store_release(&owner->aer_recovering, recovering);
+    smp_store_release(&owner->aer_state, state);
+}
+
+bool nv_rs_gpu_owner_aer_was_frozen(struct nv_rs_gpu_owner *owner)
+{
+    return smp_load_acquire(&owner->aer_state) == pci_channel_io_frozen;
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
@@ -1493,20 +1496,20 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (nv_rs_runtime_stop_pending(owner) ||
-        smp_load_acquire(&owner->aer_recovering) ||
+        smp_load_acquire(&owner->aer_state) ||
         (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
          !nv_rs_gpu_pm_has_resume_failed(owner->gpu)))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
         if (nv_rs_runtime_stop_pending(owner) ||
-            smp_load_acquire(&owner->aer_recovering))
+            smp_load_acquire(&owner->aer_state))
             return -EBUSY;
         return 0;
     }
     if ((READ_ONCE(owner->runtime_task) && !completion_done(&owner->runtime_stopped)) ||
         atomic_read(&owner->runtime_starting) > 0 ||
         nv_rs_runtime_stop_pending(owner) ||
-        smp_load_acquire(&owner->aer_recovering))
+        smp_load_acquire(&owner->aer_state))
         return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.
