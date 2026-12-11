@@ -777,6 +777,13 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
+/// Every mirror a scan may answer with. Retiring mirrors (a device whose FREE is unconfirmed, and its subtree) are
+/// kept only for that FREE's retry and its release, which walk the table themselves.
+fn live_mirrors() -> impl Iterator<Item = &'static Mirror> {
+    let mirrors: &'static [Mirror; MAX_MIRRORS] = table();
+    mirrors[..mirror_hi()].iter().filter(|m| m.used && !m.retiring)
+}
+
 /// Slot index of a live mirrored object (not a client root, not retiring) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
     slot_of(client, object).filter(|&idx| !table()[idx].retiring)
@@ -3293,18 +3300,16 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    let mirrors = table();
-    for m in mirrors.iter() {
-        if !m.used || m.gpu != gpu {
+    for m in live_mirrors() {
+        if m.gpu != gpu {
             continue;
         }
         let holds = match query {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && mirrors.iter().any(|p| {
-                        p.used
-                            && p.client == m.client
+                    && live_mirrors().any(|p| {
+                        p.client == m.client
                             && p.object == m.parent
                             && is_gsp_channel_class(p.class)
                     })
@@ -7295,10 +7300,7 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
-        .iter()
-        .find(|m| m.used && m.client == client && m.class == 0x2080 && m.gpu == gpu)
-        .map(|m| m.object)
+    live_mirrors().find(|m| m.client == client && m.class == 0x2080 && m.gpu == gpu).map(|m| m.object)
 }
 
 pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
@@ -9447,6 +9449,22 @@ mod tests {
                 drop_client(gpu, client);
             });
         });
+    }
+
+    #[test]
+    fn a_retiring_subdevice_never_answers_a_lookup() {
+        let (gpu, owner, client) = (0xd01, 1, 0xc1d0_0031);
+        drop_client(gpu, client);
+        assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+        for (device, subdevice) in [(3, 4), (5, 6)] {
+            assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+            assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
+        }
+        assert_eq!(subdevice_of(client, gpu), Some(4));
+        mark_retiring(find(client, 3).unwrap());
+        assert_eq!(subdevice_of(client, gpu), Some(6));
+        assert!(live_mirrors().all(|m| m.object != 3 && m.object != 4));
+        drop_client(gpu, client);
     }
 
     #[test]
