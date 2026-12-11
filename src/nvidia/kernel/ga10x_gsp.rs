@@ -1156,10 +1156,28 @@ impl Ga10xGsp {
 
     // ---- falcon (nouveau nvkm/falcon/{ga102,gm200}.c) ----
 
+    fn read_bar0_checked(&self, offset: u32) -> Result<u32, i32> {
+        let value = pci_read32(self.pci, offset)?;
+        if nv_rs_core::gpu::gr_golden::is_pri_error(value) {
+            return Err(EIO);
+        }
+        Ok(value)
+    }
+
+    fn poll_bar0_checked(&self, offset: u32, us: u64, ready: impl Fn(u32) -> bool) -> Result<bool, i32> {
+        let mut status = Ok(false);
+        poll_busy(us, || {
+            status = self.read_bar0_checked(offset).map(&ready);
+            status != Ok(false)
+        });
+        status
+    }
+
     fn flcn_select(&self, b: u32) -> Result<(), i32> {
-        if self.frd(b, RV + 0x668) & 0x10 != 0 {
+        let bcr = b + RV + 0x668;
+        if self.read_bar0_checked(bcr)? & 0x10 != 0 {
             self.fwr_unless_revoked(b, RV + 0x668, 0)?;
-            if !poll_busy(10_000, || self.frd(b, RV + 0x668) & 1 != 0) {
+            if !self.poll_bar0_checked(bcr, 10_000, |v| v & 1 != 0)? {
                 return Err(ETIMEDOUT);
             }
         }
@@ -1168,18 +1186,23 @@ impl Ga10xGsp {
 
     fn flcn_wait_scrub(&self, b: u32) -> Result<(), i32> {
         let _ = self.frd(b, 0x040);
-        if !poll_busy(20_000, || self.frd(b, 0x0f4) & 0x1000 == 0) {
+        if !self.poll_bar0_checked(b + 0x0f4, 20_000, |v| v & 0x1000 == 0)? {
             return Err(ETIMEDOUT);
         }
         Ok(())
     }
 
+    fn flcn_set_reset(&self, b: u32, reset: u32) -> Result<(), i32> {
+        let engine = self.read_bar0_checked(b + 0x3c0)?;
+        self.fwr_unless_revoked(b, 0x3c0, (engine & !1) | reset)
+    }
+
     fn flcn_reset_eng(&self, b: u32) -> Result<(), i32> {
-        let _ = self.frd(b, 0x0f4);
-        let _ = poll_busy(150, || self.frd(b, 0x0f4) & 0x8000_0000 != 0);
-        self.fmask_unless_revoked(b, 0x3c0, 1, 1)?;
+        // kflcnPreResetWait_GA102 allows RESET_READY to time out before asserting reset.
+        let _ = self.poll_bar0_checked(b + 0x0f4, 150, |v| v & 0x8000_0000 != 0)?;
+        self.flcn_set_reset(b, 1)?;
         busy_us(10);
-        self.fmask_unless_revoked(b, 0x3c0, 1, 0)?;
+        self.flcn_set_reset(b, 0)?;
         self.flcn_wait_scrub(b)
     }
     #[inline(never)]
@@ -1273,12 +1296,12 @@ impl Ga10xGsp {
     #[inline(never)]
     fn tu_reset(&self, b: u32) -> Result<(), i32> {
         for v in [1, 0] {
-            self.fmask_unless_revoked(b, 0x3c0, 1, v)?;
+            self.flcn_set_reset(b, v)?;
             for _ in 0..10 {
-                let _ = self.frd(b, 0x3c0);
+                self.read_bar0_checked(b + 0x3c0)?;
             }
         }
-        if !poll_busy(20_000, || self.frd(b, 0x10c) & 6 == 0) {
+        if !self.poll_bar0_checked(b + 0x10c, 20_000, |v| v & 6 == 0)? {
             return Err(ETIMEDOUT);
         }
         self.fwr(b, 0x084, self.rd(0));
@@ -1342,11 +1365,7 @@ impl Ga10xGsp {
     }
 
     fn falcon_halted(&self, base: u32) -> Result<bool, i32> {
-        let cpuctl = pci_read32(self.pci, base + 0x100)?;
-        if nv_rs_core::gpu::gr_golden::is_pri_error(cpuctl) {
-            return Err(EIO);
-        }
-        Ok(cpuctl & 0x10 != 0)
+        self.read_bar0_checked(base + 0x100).map(|v| v & 0x10 != 0)
     }
 
     fn poll_falcon_halt(&self, base: u32) -> Result<(), i32> {
@@ -4916,9 +4935,9 @@ impl Ga10xGsp {
     #[inline(never)]
     fn confirm_stopped_without_dma(&mut self) -> bool {
         let firmware_exposed = self.launch_reached || self.running || self.frts_started;
-        if self.rd(0) == u32::MAX {
+        if self.read_bar0_checked(0).is_err() {
             self.error(
-                b"aer: BAR0 reads all-ones (cannot confirm firmware stopped)\0",
+                b"aer: invalid BAR0 read (cannot confirm firmware stopped)\0",
                 0,
                 0,
                 0,
@@ -4951,9 +4970,9 @@ impl Ga10xGsp {
             return true;
         }
         if fsp::boots_through_fsp(self.fw_family) {
-            let cpuctl = self.frd(GSP, RV + 0x388);
-            let halted = !nv_rs_core::gpu::gr_golden::is_pri_error(cpuctl) && cpuctl & 0x10 != 0;
-            let values = [cpuctl, self.frd(GSP, 0x040), self.frd(GSP, 0x044)];
+            let cpuctl = self.read_bar0_checked(GSP + RV + 0x388);
+            let halted = cpuctl.is_ok_and(|v| v & 0x10 != 0);
+            let values = [cpuctl.unwrap_or(u32::MAX), self.frd(GSP, 0x040), self.frd(GSP, 0x044)];
             if halted {
                 self.note(
                     b"aer: GB20x GSP halted with DMA disabled (RISCV_CPUCTL, mbox0, mbox1)\0",
@@ -4977,8 +4996,12 @@ impl Ga10xGsp {
             let mut io = RevocationCheckedPciRegIo::tracking(self.pci, self.teardown_writes());
             return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
         }
-        let gsp = self.reset(GSP);
-        let sec2 = self.reset(SEC2);
+        let reset_and_halt = |base| {
+            self.reset(base)?;
+            if self.falcon_halted(base)? { Ok(()) } else { Err(EIO) }
+        };
+        let gsp = reset_and_halt(GSP);
+        let sec2 = reset_and_halt(SEC2);
         if gsp.is_err() || sec2.is_err() {
             self.error(
                 b"aer: falcon reset failed with DMA disabled (GSP, SEC2): system memory kept\0",
@@ -4989,7 +5012,7 @@ impl Ga10xGsp {
             );
             return false;
         }
-        self.rd(0x1f_a828) >> 4 == 0
+        self.read_bar0_checked(0x1f_a828).is_ok_and(|v| v >> 4 == 0)
     }
 
     #[inline(never)]
@@ -6585,6 +6608,8 @@ pub(crate) fn finish_boot_failure(
         || (dma_leaked && pci_invalidated)
     {
         ENODEV
+    } else if aer_aborted {
+        EIO
     } else {
         err
     };
@@ -7001,6 +7026,32 @@ mod tests {
         });
         assert_eq!(writes, [(0x008a_1d5c, 0), (0x008a_1d58, 0)]);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn gmc_init_aer_reports_eio_only_after_clean_teardown() {
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_register_writes};
+
+        let _guard = test_quarantine_lock();
+        for (pci_boot, stopped) in [(0x1b00_00a1, true), (u32::MAX, false)] {
+            let pci = unsafe { fixture_pci_create() };
+            let mut state = Ga10xGsp::test_booted_state_for_unload(pci, 1, 0, true, 0, false);
+            state.get().fw_family = GspFirmwareChipFamily::Gb20x;
+            unsafe { fixture_pci_set_aer_recovering(pci, true) };
+            let err = state.get().wait_gsp_init_gmc_with(1, 1).unwrap_err();
+            assert_eq!(err, ENODEV);
+            assert!(state.get().boot_aer_aborted.get());
+
+            test_with_pci_register_writes(pci, [(0, pci_boot), (GSP + RV + 0x388, 0x10)], None, || {
+                let mut failed = finish_boot_failure(state, pci, 0, err);
+                assert_eq!(failed.error, if stopped { EIO } else { ENODEV });
+                assert_eq!(failed.cancelled_cleanly, stopped);
+                if let Some(mut retained) = failed.retained.take() {
+                    retained.get().dma.close_in_place().unwrap();
+                }
+            });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
     }
 
     #[test]
@@ -7485,7 +7536,16 @@ mod tests {
         reset_slots_for_test();
         let gpu_id = 0x3a0a;
         let transfer = SEC2 + 0x118;
-        for boot0 in [0x1900_00a1, u32::MAX] {
+        let valid = [0x1900_00a1, 0x8000_0000, 0x10];
+        for (case, [boot0, hwcfg2, cpuctl], stopped) in [
+            ("halted", valid, true),
+            ("readiness timeout with scrub and halt confirmed", [valid[0], 0, valid[2]], true),
+            ("BAR0 unreadable", [u32::MAX, valid[1], valid[2]], false),
+            ("scrub incomplete", [valid[0], valid[1] | 0x1000, valid[2]], false),
+            ("HWCFG2 PRI error", [valid[0], 0xbadf_0000, valid[2]], false),
+            ("CPUCTL PRI error", [valid[0], valid[1], 0xbadf_0010], false),
+            ("Falcon not halted", [valid[0], valid[1], 0], false),
+        ] {
             let pci = unsafe { fixture_pci_create() };
             let generation = test_reserve_boot_slot(pci, gpu_id);
             let mut state = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
@@ -7509,14 +7569,15 @@ mod tests {
             assert!(gsp.boot_aer_aborted.get());
             let regs = [
                 (0, boot0), (0x1f_a828, 0),
-                (GSP + 0x0f4, 0x8000_0000), (GSP + 0x048, 0), (GSP + 0x3c0, 0),
-                (SEC2 + 0x0f4, 0x8000_0000), (SEC2 + 0x048, 0), (SEC2 + 0x3c0, 0),
+                (GSP + RV + 0x668, 0), (SEC2 + RV + 0x668, 0),
+                (GSP + 0x0f4, hwcfg2), (GSP + 0x100, cpuctl), (GSP + 0x048, 0), (GSP + 0x3c0, 0),
+                (SEC2 + 0x0f4, 0x8000_0000), (SEC2 + 0x100, 0x10), (SEC2 + 0x048, 0), (SEC2 + 0x3c0, 0),
             ];
             test_with_pci_register_writes(pci, regs, None, || {
                 let failed = finish_boot_failure(state, pci, 0, EIO);
-                let stopped = boot0 != u32::MAX;
-                assert_eq!(failed.cancelled_cleanly, stopped);
-                assert_eq!(failed.dma_leaked, !stopped);
+                assert_eq!(failed.cancelled_cleanly, stopped, "{case}");
+                assert_eq!(failed.dma_leaked, !stopped, "{case}");
+                assert_eq!(failed.error, if stopped { EIO } else { ENODEV }, "{case}");
                 let retained = if stopped { 0 } else { 2 };
                 assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, retained);
             });

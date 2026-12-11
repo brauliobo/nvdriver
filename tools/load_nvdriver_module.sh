@@ -62,7 +62,7 @@ case "$mode" in
     --restore-core|--restore-pair)
         restore_pair=0
         [ "$mode" != --restore-pair ] || restore_pair=1
-        if restore_dma_retention_core "$1" "${2:-}" "$restore_pair"; then
+        if restore_dma_retention_core "$1" "${2:-}" "$restore_pair" "${3:-}"; then
             echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
         else
             echo "ABORT: nvidia_rs core is unloaded; the previous module pair could not be restored." >&2
@@ -86,7 +86,7 @@ case "$mode" in
         activate_dma_retention_pair "$retention_ko" insmod "$module" "$@"
         ;;
     --staged|--retention)
-        retention_mode=preserve
+        retention_mode=dependency
         activate=activate_dma_retention_pair_preserving
         if [ "${1:-}" = --rollback-snapshot ]; then
             verify_retention_rollback_snapshot "$2"
@@ -111,6 +111,7 @@ case "$mode" in
     *)
         module=$mode
         retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
+        load_core_dependencies "$module"
         activate_dma_retention_pair_preserving "$retention_ko" insmod "$module" "$@"
         ;;
 esac

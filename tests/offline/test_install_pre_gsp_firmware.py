@@ -115,7 +115,7 @@ unbind() {
     read -r bdf
     printf '%s\n' "$bdf" >> /work/unbind-events
     [ "${FAIL_TEARDOWN:-}" != unbind ] || return 88
-    rmdir "/sys/bus/pci/drivers/nvidia_rs/$bdf"
+    rm "/sys/bus/pci/drivers/nvidia_rs/$bdf"
     if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
         printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
         if [ "${DROP_SAVED_CORE:-}" = 1 ]; then
@@ -139,7 +139,8 @@ insmod() {
     if [[ $module = nvidia_rs && ${FOREIGN_ACTIVATION:-} = "races staged load" &&
           $* == *activation_id=* ]]; then
         insmod "$filename" pci_target=0000:02:00.0 runtime_engines=1
-        mkdir -p /sys/bus/pci/drivers/nvidia_rs/0000:02:00.0
+        mkdir -p /sys/bus/pci/devices/0000:02:00.0
+        ln -s ../../devices/0000:02:00.0 /sys/bus/pci/drivers/nvidia_rs/0000:02:00.0
         touch /work/service-active /work/nvidiactl-mounted
         return 1
     fi
@@ -233,10 +234,11 @@ sudo() {
         tee:/sys/bus/pci/drivers/nvidia_rs/bind)
             read -r bdf
             [ "${FAIL_REBIND:-0}" = 0 ] || return 1
-            mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$bdf" ;;
+            ln -s "../../devices/$bdf" "/sys/bus/pci/drivers/nvidia_rs/$bdf" ;;
         rm:/run/nvdriver-activation.pending)
             if [ -n "${INTERRUPT_AFTER_ACTIVATION:-}" ]; then kill -KILL "$$"; fi
             "$@" ;;
+        install:/run/nvdriver-core-rollback) "$@" ;;
         install:/lib/modules/.nvdriver.*/|install:/lib/firmware/*|install:/lib/modules/*)
             if [[ ${FAIL_PAIR_STAGE:-0} = 1 && $4 = kernel-open/nvidia_rs.ko ]]; then
                 command install -m 0644 "$4" "${!#}"
@@ -335,7 +337,7 @@ class InstallGuide(unittest.TestCase):
         guide = (ROOT / "docs/INSTALL.md").read_text()
         early_boot = guide.split("## Step 5", 1)[1].split("\n## ", 1)[0]
         for tool in ("flock", "chmod", "find", "sha256sum", "mktemp", "cp", "readlink -f",
-                     "modinfo", "objcopy", "gzip", "xz", "zstd"):
+                     "modinfo", "objcopy", "gzip", "xz", "zstd", "awk", "grep", "cat", "tee", "stat"):
             with self.subTest(tool=tool):
                 self.assertIn(f"`{tool}`", early_boot)
 
@@ -398,7 +400,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "sys/module").mkdir(parents=True)
             (work / "kernel-open").mkdir()
             (work / "modules").mkdir()
-            built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat, depends=RETENTION)
+            built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat, depends=f"{RETENTION},hwmon" if settings.get("QUICK_LOADER") else RETENTION)
             for module in ("nvidia_rs", RETENTION):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
             first_activation_failure = settings.get("FAIL_NEW_CORE") and not working_core and retention_refs is None
@@ -443,7 +445,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
                 if settings.get("CHECK_RETENTION_PARAMETER"):
                     (retention / "parameters").mkdir()
-                    (retention / "parameters/retained_dma_flr").write_text("0000:02:00.0\n")
+                    (retention / "parameters/retained_dma_flr").write_text(
+                        "\n\n" if settings.get("FLR_DISABLED") else "0000:02:00.0\n")
             core_note = work / "sys/module/nvidia_rs/notes" / BUILD_ID
             binding = work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"
             if working_core:
@@ -506,6 +509,8 @@ class InstallPreGspFirmware(unittest.TestCase):
             pci_devices.mkdir(parents=True)
             for device in binding.parent.glob("????:*:*.*"):
                 (pci_devices / device.name).mkdir()
+                device.rmdir()
+                device.symlink_to(f"../../devices/{device.name}")
             if settings.get("RETENTION_OPTION"):
                 (modprobe_config / "15-retention.conf").write_text(
                     f"options {RETENTION} retained_dma_flr={settings['RETENTION_OPTION']}\n")
@@ -584,8 +589,47 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             if alias_mapping and alias_mapping != "sysfs":
                 sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl"]
                 shutil.copyfile(ROOT / "tools/read_nvdriver_gpu_minors.py", work / "tools/read_nvdriver_gpu_minors.py")
+            if settings.get("QUICK_LOADER"):
+                proc = subprocess.run(
+                    [*sandbox, "/bin/bash", "/work/tools/load_nvdriver_module.sh", "/work/kernel-open/nvidia_rs.ko"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(proc.returncode, int(settings.get("FAIL_NEW_CORE", "0")), proc.stderr)
+                self.assertEqual((work / "module-commands").read_text().splitlines(),
+                                 ["modprobe hwmon", "insmod nvidia_rs"])
+                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note)
+                expected = "\n\n" if proc.returncode else settings["RETENTION_OPTION"] + "\n"
+                self.assertEqual((retention / "parameters/retained_dma_flr").read_text(), expected)
+                return proc
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("CHECK_INVALID_RETENTION") or settings.get("CHECK_DISK_RECOVERY"):
+                pending = work / "run/nvdriver-activation.pending"
+                if settings.get("CHECK_DISK_RECOVERY"):
+                    self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
+                    self.assertTrue(pending.exists())
+                    snapshot = work / "run/nvdriver-core-rollback/module-installation"
+                    self.assertEqual(snapshot.read_text().split()[:2], ["v3", "disk"])
+                    self.assertFalse((installed / "previous-install").exists())
+                    self.assertFalse((work / "depmod-events").exists())
+                    recovery = [*sandbox, "--unsetenv", "INTERRUPT_PUBLISH", "--setenv", "FAIL_BUILD", "1"]
+                    proc = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
+                                          capture_output=True, text=True, timeout=15)
+                    self.assertIn("Previous driver installation restored", proc.stderr)
+                    self.assertEqual(len((work / "depmod-events").read_text().splitlines()), 1)
+                else:
+                    self.assertIn("retained_dma_flr requires a PCI address", proc.stderr)
+                    self.assertFalse((work / "depmod-events").exists())
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(pending.exists())
+                self.assertTrue((installed / "previous-install").exists())
+                self.assertEqual(core_note.read_bytes(), previous)
+                self.assertTrue(binding.is_dir())
+                self.assertTrue((work / "nvidiactl-mounted").exists())
+                self.assertTrue((work / "service-active").exists())
+                for name in ("module-commands", "alias-events", "service-events", "unbind-events"):
+                    self.assertFalse((work / name).exists(), name)
+                return proc
             if settings.get("INTERRUPT_RESTORING_CORE"):
                 self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
                 self.assertEqual(core_note.read_bytes(), previous)
@@ -631,7 +675,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                         (params / "pci_target").write_text("0000:01:00.0\n")
                         (params / "runtime_engines").write_text("N\n")
                         (params / "activation_id").write_text("independent-activation\n")
-                        binding.with_name("0000:02:00.0").mkdir()
+                        (pci_devices / "0000:02:00.0").mkdir(exist_ok=True)
+                        binding.with_name("0000:02:00.0").symlink_to("../../devices/0000:02:00.0")
                         (work / "service-active").touch()
                         (work / "nvidiactl-mounted").touch()
                     proc = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
@@ -679,7 +724,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings.get("LEGACY_JOURNAL"):
                     rollback = work / "run/nvdriver-core-rollback"
                     journal = rollback / "module-installation"
-                    fields = journal.read_text().split()[1:-1]
+                    fields = journal.read_text().split()[2:-1]
                     expected_restore_id = f"restore-{fields[-1]}"
                     journal.write_text(" ".join(fields) + "\n")
                     bindings = rollback / "pci-bindings"
@@ -757,7 +802,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 command = rule.replace("$CMDLINE_OPTS", "retained_dma_flr=0000:04:00.0").replace("/bin/sh", "/bin/bash")
                 proc = subprocess.run([*sandbox, "/bin/bash", "-c", command], capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertEqual(parameter.read_text(), "0000:04:00.0\n")
+                self.assertEqual(parameter.read_text(), settings["RETENTION_OPTION"] + "\n")
                 return proc
             if settings.get("CHECK_PCI_TARGET") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -965,6 +1010,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse(core_note.exists())
                 self.assertFalse((work / "nvidiactl-mounted").exists())
                 self.assertTrue((work / "run/nvdriver-core-rollback/device-aliases").exists())
+                if interrupted == "foreign retention":
+                    (retention / "notes").mkdir(parents=True)
+                    (retention / "notes" / BUILD_ID).write_bytes(previous)
+                    (retention / "refcnt").write_text("0\n")
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("loaded DMA retention module does not match", result.stderr)
+                    self.assertEqual((work / "module-commands").read_text().splitlines(), ["rmmod nvidia_rs"])
+                    self.assertTrue((work / "run/nvdriver-activation.pending").exists())
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+                    self.assertFalse(core_note.exists())
+                    return result
                 if interrupted == "zero refs":
                     self.assertEqual((retention / "refcnt").read_text(), "0\n")
                     result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
@@ -1414,6 +1471,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="same as replacement",
                       mounted_alias=True, BIND_DEV_NODES="1", INTERRUPT_AFTER_ACTIVATION="1", FAIL_RESTORE_DEPMOD="1")
 
+    def test_interrupted_deferred_publication_recovers_disk_only(self):
+        self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
+                      persistenced=True, mounted_alias=True, BIND_DEV_NODES="1",
+                      INTERRUPT_PUBLISH="after exchange", CHECK_DISK_RECOVERY="1")
+
+    def test_invalid_retention_policy_leaves_driver_active(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      persistenced=True, mounted_alias=True, BIND_DEV_NODES="1",
+                      RETENTION_OPTION="0000:01:00.8", CHECK_INVALID_RETENTION="1")
+
+    def test_quick_loader_applies_retention_policy_only_on_success(self):
+        for fails in ("0", "1"):
+            with self.subTest(fails=fails):
+                self.exercise(PACKS, retention_refs=0, matching_retention=True,
+                              CHECK_RETENTION_PARAMETER="1", FLR_DISABLED="1", QUICK_LOADER="1",
+                              RETENTION_OPTION="0000:04:00.0", FAIL_NEW_CORE=fails)
+
     def test_failed_deferred_publication_keeps_running_modules(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
                       FAIL_PAIR_SWITCH="1", CHECK_DEFERRED_SWITCH="1")
@@ -1518,6 +1592,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_failed_switch_restores_a_pre_retention_core(self):
         self.exercise(PACKS, working_core=True, previous_core="matching",
                       LEGACY_RUNNING_CORE="1", FAIL_PAIR_SWITCH="1")
+
+    def test_pair_restore_leaves_independently_loaded_retention_in_place(self):
+        self.exercise(PACKS, working_core=True, previous_core="matching", interrupted="foreign retention",
+                      LEGACY_RUNNING_CORE="1")
 
     def test_interrupted_same_build_activation_replays_saved_runtime_options(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,

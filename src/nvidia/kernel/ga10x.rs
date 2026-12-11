@@ -5735,8 +5735,8 @@ mod tests {
             gpu.get().gsp = gsp.into_raw();
             let regs = [
                 (0, if stopped { 0x1900_00a1 } else { u32::MAX }), (0x1f_a828, 0),
-                (0x11_00f4, 0x8000_0000), (0x11_0048, 0), (0x11_03c0, 0),
-                (0x84_00f4, 0x8000_0000), (0x84_0048, 0), (0x84_03c0, 0),
+                (0x11_00f4, 0x8000_0000), (0x11_0048, 0), (0x11_03c0, 0), (0x11_0100, 0x10), (0x11_1668, 0),
+                (0x84_00f4, 0x8000_0000), (0x84_0048, 0), (0x84_03c0, 0), (0x84_0100, 0x10), (0x84_1668, 0),
             ];
             test_with_pci_register_writes(pci, regs, None, || {
                 assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm)), if stopped { EIO } else { ENODEV });
@@ -5790,10 +5790,12 @@ mod tests {
                 (gsp + 0x1668, 0),
                 (gsp + 0x048, 0),
                 (gsp + 0x0f4, 0x8000_0000),
+                (gsp + 0x100, 0x10),
                 (gsp + 0x3c0, 0),
                 (sec2 + 0x1668, 0),
                 (sec2 + 0x048, 0),
                 (sec2 + 0x0f4, 0x8000_0000),
+                (sec2 + 0x100, 0x10),
                 (sec2 + 0x3c0, 0),
             ];
             let mut failed = None;
@@ -5909,10 +5911,12 @@ mod tests {
                 (gsp_base + 0x1000 + 0x668, 0),
                 (gsp_base + 0x048, 0),
                 (gsp_base + 0x0f4, 0x8000_0000),
+                (gsp_base + 0x100, 0x10),
                 (gsp_base + 0x3c0, 0),
                 (sec2_base + 0x1000 + 0x668, 0),
                 (sec2_base + 0x048, 0),
                 (sec2_base + 0x0f4, 0x8000_0000),
+                (sec2_base + 0x100, 0x10),
                 (sec2_base + 0x3c0, 0),
             ];
             let mut rc = -1;

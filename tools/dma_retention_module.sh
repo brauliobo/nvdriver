@@ -203,15 +203,7 @@ restore_saved_retention() (
     if [ -f "$dir/no-retention" ]; then
         [ -d "$sysfs" ] || return 0
         [ "$replace" = 1 ] || return 1
-        if [ -n "$introduced" ] && ! running_module_matches_build nvidia_rs_dma_retention "$introduced"; then
-            echo "ABORT: loaded DMA retention module does not match $introduced." >&2
-            return 1
-        fi
-        if ! retention_has_refcount 0; then
-            echo "ABORT: cannot remove DMA retention without a zero reference count." >&2
-            return 1
-        fi
-        rmmod nvidia_rs_dma_retention
+        remove_introduced_retention "$introduced"
         return
     fi
     if cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
@@ -222,7 +214,7 @@ restore_saved_retention() (
         [ "$replace" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
         [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
-        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention restore "$retention" || return
+        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention_with_policy restore "$retention" || return
         cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id" || return 1
     fi
     saved_module_parameters_match "$dir/retention-parameters" nvidia_rs_dma_retention ||
@@ -244,7 +236,7 @@ restore_dma_retention_core() (
     dir=$1 override=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
     [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
-    restore_saved_retention "$dir" "$restore_pair" || return 1
+    restore_saved_retention "$dir" "$restore_pair" "${4:-}" || return 1
     restore_saved_module "$dir" nvidia_rs "$override"
 )
 
@@ -274,17 +266,20 @@ saved_module_parameters_match() (
     done
 )
 
+read_module_parameter() {
+    parameter_value=$(cat "$1" && printf '.') || return
+    parameter_value=${parameter_value%.}
+    parameter_value=${parameter_value%'
+'}
+}
+
 with_saved_module_parameters() (
     dir=$1 override=$2
     shift 2
-    newline='
-'
     names=$(saved_module_parameter_names "$dir" "$override") || return
     for name in $names; do
-        value=$(cat "$dir/parameter.$name" && printf '.') || return
-        value=${value%.}
-        value=${value%"$newline"}
-        [ "$value" = '(null)' ] || set -- "$@" "$name=$value"
+        read_module_parameter "$dir/parameter.$name" || return
+        [ "$parameter_value" = '(null)' ] || set -- "$@" "$name=$parameter_value"
     done
     [ -z "$override" ] || set -- "$@" "$override"
     "$@"
@@ -342,6 +337,18 @@ retention_has_refcount() (
     [ "$refs" = "$1" ] || return 2
 )
 
+remove_introduced_retention() {
+    if [ -z "$1" ] || ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
+        echo "ABORT: loaded DMA retention module does not match the replacement image." >&2
+        return 1
+    fi
+    if ! retention_has_refcount 0; then
+        echo "ABORT: cannot remove DMA retention without a zero reference count." >&2
+        return 1
+    fi
+    rmmod nvidia_rs_dma_retention
+}
+
 configured_retention_policy() (
     config=$(modprobe -c) || return
     options=$(printf '%s\n' "$config" | awk '
@@ -376,28 +383,33 @@ apply_retention_policy() (
     fi
     parameter=/sys/module/nvidia_rs_dma_retention/parameters/retained_dma_flr
     value=${1#*=}
-    loaded=$(cat "$parameter") || return
-    [ "$loaded" != "$value" ] || return 0
+    read_module_parameter "$parameter" || return
+    [ "$parameter_value" != "$value" ] || return 0
     printf '%s\000' "$value" | tee "$parameter" >/dev/null || return
-    loaded=$(cat "$parameter") || return
-    [ "$loaded" = "$value" ]
+    read_module_parameter "$parameter" || return
+    [ "$parameter_value" = "$value" ]
 )
 
 prepare_dma_retention() (
+    mode=$1 staged=$2
+    shift 2
+    policy=$(configured_retention_policy "$@") || return
+    set --
+    [ -z "$policy" ] || set -- "$policy"
+    prepare_dma_retention_with_policy "$mode" "$staged" "$@"
+)
+
+prepare_dma_retention_with_policy() (
     mode=$1 staged=$2
     shift 2
     if [ ! -f "$staged" ] || [ ! -r "$staged" ]; then
         echo "ABORT: cannot read staged nvidia_rs_dma_retention module $staged." >&2
         return 1
     fi
-    if [ "$mode" != preflight ] && [ "$mode" != restore ]; then
-        policy=$(configured_retention_policy "$@") || return
-        set --
-        [ -z "$policy" ] || set -- "$policy"
-    fi
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -d "$sysfs" ]; then
         if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
+            case "$mode" in preflight|dependency) return 0 ;; esac
             apply_retention_policy "$@"
             return
         elif [ "$?" -ne 1 ]; then
@@ -420,7 +432,7 @@ prepare_dma_retention() (
             fi
             return 2
         fi
-        if [ "$mode" = preserve ]; then
+        if [ "$mode" = preserve ] || [ "$mode" = dependency ]; then
             echo "ABORT: use tools/dev_reload.sh to replace the loaded DMA retention module with rollback." >&2
             return 1
         fi
@@ -507,15 +519,34 @@ activate_dma_retention_pair() (
 activate_dma_retention_pair_preserving() (
     retention=$1
     shift
-    existed=0
-    [ ! -d /sys/module/nvidia_rs_dma_retention ] || existed=1
-    prepare_dma_retention preserve "$retention" || return "$?"
+    sysfs=/sys/module/nvidia_rs_dma_retention
+    policy=$(configured_retention_policy) || return
+    instance=
+    previous_policy=
+    if [ -d "$sysfs" ]; then
+        instance=$(stat -c '%d:%i' -- "$sysfs") || return
+        if [ -n "$policy" ] && [ -e "$sysfs/parameters/retained_dma_flr" ]; then
+            read_module_parameter "$sysfs/parameters/retained_dma_flr" || return
+            previous_policy="retained_dma_flr=$parameter_value"
+        fi
+    fi
+
     activation_status=0
-    "$@" || activation_status=$?
-    if [ "$activation_status" -ne 0 ] && [ "$existed" -eq 0 ]; then
-        if ! running_module_matches_build nvidia_rs_dma_retention "$retention" ||
-            ! retention_has_refcount 0 || ! rmmod nvidia_rs_dma_retention; then
-            echo "ABORT: activation failed and the newly loaded DMA retention module could not be removed." >&2
+    prepared=0
+    if prepare_dma_retention_with_policy preserve "$retention" ${policy:+"$policy"}; then
+        prepared=1
+        "$@" || activation_status=$?
+    else
+        activation_status=$?
+    fi
+    [ "$activation_status" -ne 0 ] || return 0
+    if [ -z "$instance" ] && [ "$prepared" -eq 1 ]; then
+        remove_introduced_retention "$retention" ||
+            echo "ABORT: could not remove DMA retention after failed core activation." >&2
+    elif [ -n "$previous_policy" ] && [ "$previous_policy" != "$policy" ]; then
+        if [ "$(stat -c '%d:%i' -- "$sysfs")" != "$instance" ] ||
+            ! apply_retention_policy "$previous_policy"; then
+            echo "ABORT: could not restore DMA retention policy after failed core activation." >&2
         fi
     fi
     return "$activation_status"

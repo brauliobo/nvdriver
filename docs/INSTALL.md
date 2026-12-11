@@ -178,11 +178,14 @@ module files, staging directory, and rollback journal available for the same boo
 
 ```sh
 (
-    set -e
+    set -ef
+    aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
     if systemctl is-active --quiet nvidia-persistenced; then
         sudo systemctl stop nvidia-persistenced
     fi
-    sudo bash tools/bind_dev_nodes.sh --unbind
+    if [ -n "$aliases" ]; then
+        sudo bash tools/bind_dev_nodes.sh --unbind --only $aliases
+    fi
     for device in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
         [ -e "$device" ] || continue
         printf '%s\n' "${device##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
@@ -194,6 +197,8 @@ module files, staging directory, and rollback journal available for the same boo
     done
 )
 ```
+
+If `--list-bound` fails, identify the unrelated mount before continuing.
 
 Rerun the installer with the same options in the current boot to restore the saved module pair,
 bindings, device aliases, and persistence service. New journals verify that each saved address still
@@ -319,7 +324,8 @@ DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
 `updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run
 `sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory. The
 image must provide `find`, `sha256sum`, `mktemp`, `cp`, `modinfo`,
-`objcopy`, `modprobe`, and `insmod`, plus `readlink -f` for a split DKMS install and the matching decompressor
+`objcopy`, `modprobe`, `insmod`, `awk`, `grep`, `cat`, `tee`, `stat`, `cmp`,
+`dirname`, `rm`, `rmmod`, and `sleep`, plus `readlink -f` for a split DKMS install and the matching decompressor
 for each compressed module (`gzip` for `.ko.gz`, `xz` for `.ko.xz`,
 and `zstd` for `.ko.zst`). The loader also needs `flock`, `chmod`, a writable
 temporary directory, and a writable `/run` carried over to the root filesystem

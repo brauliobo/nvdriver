@@ -546,9 +546,9 @@ restore_saved_aliases() {
 snapshot_bindings() {
   local dev bdf identity
   for dev in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
-    [ -e "$dev" ] || continue
+    [[ -L $dev || -e $dev ]] || continue
     bdf=${dev##*/}
-    identity=$(stat -Lc '%d:%i' -- "/sys/bus/pci/devices/$bdf") || return
+    identity=$(stat -Lc '%d:%i' -- "$dev") || return
     printf '%s %s\n' "$bdf" "$identity"
   done
 }
@@ -560,7 +560,7 @@ read_saved_bindings() {
   binding_devices=()
   while read -r bdf identity; do
     [ -n "$bdf" ] || continue
-    if [[ $journal_version = v2 && ! $identity =~ ^[0-9]+:[0-9]+$ ]]; then
+    if [[ $journal_version != v1 && ! $identity =~ ^[0-9]+:[0-9]+$ ]]; then
       echo "ABORT: the rollback journal has no PCI device identity for $bdf." >&2
       return 1
     fi
@@ -614,7 +614,8 @@ restore_previous_core() {
     else
       sudo touch "$legacy_restore_pending" || return
     fi
-    sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$override" || return
+    sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$override" \
+      "$stage_dir/nvidia_rs_dma_retention.ko" || return
     if [ -z "$override" ]; then
       installation_identity /sys/module/nvidia_rs | sudo tee "$restored_core_snapshot" >/dev/null || return
     fi
@@ -644,9 +645,7 @@ restore_installation() {
   live_identity=$(installation_identity "$INSTALL_DIR") || return
   displaced_identity=$(installation_identity "$stage_dir") || return
   if [[ $live_identity = "$staged_identity" && $displaced_identity = "$previous_identity" ]]; then
-    if [ -e "$activation_pending" ]; then
-      sudo touch "$dependency_restore_pending" || return
-    fi
+    sudo touch "$dependency_restore_pending" || return
     exchange_module_directories "$INSTALL_DIR" "$stage_dir" sudo || {
       echo "ABORT: could not restore the previous installation at $stage_dir." >&2
       return 1
@@ -666,9 +665,6 @@ restore_installation() {
 clean_install_stage() {
   local status=$?
   [ ! -e "$activation_pending" ] || return "$status"
-  if [[ $install_committed = 0 && -n $staged_identity ]]; then
-    restore_installation || return
-  fi
   sudo rm -rf -- "$stage_dir"
   return "$status"
 }
@@ -676,7 +672,16 @@ clean_install_stage() {
 read_installation_snapshot() {
   local journal
   journal=$(sudo cat "$installation_snapshot") || return
+  journal_kind=activation
   case "$journal" in
+    v3\ *)
+      read -r journal_version journal_kind stage_dir staged_identity previous_identity previous_core_instance \
+        activation_id restore_activation_id <<< "$journal"
+      if [[ $journal_kind = disk && -z $previous_core_instance && $stage_dir = /* &&
+            $staged_identity =~ ^[0-9]+:[0-9]+$ && $previous_identity =~ ^(-|[0-9]+:[0-9]+)$ ]]; then
+        return 0
+      fi
+      ;;
     v2\ *)
       read -r journal_version stage_dir staged_identity previous_identity previous_core_instance \
         activation_id restore_activation_id <<< "$journal"
@@ -688,7 +693,7 @@ read_installation_snapshot() {
       ;;
     *) journal_version=unknown ;;
   esac
-  if [[ $journal_version = unknown || ! $activation_id =~ ^[0-9a-f]{32}$ ||
+  if [[ $journal_version = unknown || $journal_kind != activation || ! $activation_id =~ ^[0-9a-f]{32}$ ||
         $restore_activation_id != "restore-$activation_id" ]]; then
     echo "ABORT: unrecognized nvdriver activation journal." >&2
     return 1
@@ -697,6 +702,10 @@ read_installation_snapshot() {
 
 finish_rollback() {
   restore_installation || return
+  if [[ $journal_kind = disk ]]; then
+    complete_installation_rollback
+    return
+  fi
   if sudo test -f "$restore_dir/no-core"; then
     sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" \
       "$stage_dir/nvidia_rs_dma_retention.ko" || {
@@ -707,7 +716,10 @@ finish_rollback() {
   else
     restore_previous_core || return
   fi
-  install_committed=1
+  complete_installation_rollback
+}
+
+complete_installation_rollback() {
   sudo rm -f "$activation_pending" || return
   sudo rm -rf -- "$stage_dir" || return
   sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" \
@@ -757,9 +769,11 @@ remove_replacement() {
 }
 
 rollback_pending_activation() {
-  verify_saved_bindings "${saved_bindings[@]}" || return
-  if [ -d /sys/module/nvidia_rs ] && ! previous_core_is_loaded; then
-    remove_replacement || return
+  if [[ $journal_kind = activation ]]; then
+    verify_saved_bindings "${saved_bindings[@]}" || return
+    if [ -d /sys/module/nvidia_rs ] && ! previous_core_is_loaded; then
+      remove_replacement || return
+    fi
   fi
   finish_rollback
 }
@@ -781,7 +795,8 @@ installation_snapshot=$restore_dir/module-installation
 dependency_restore_pending=$restore_dir/depmod-pending
 restored_core_snapshot=$restore_dir/restored-core-instance
 legacy_restore_pending=$restore_dir/legacy-restore-pending
-journal_version=v2
+journal_version=v3
+journal_kind=activation
 saved_bindings=()
 saved_aliases=()
 declare -A binding_devices=()
@@ -790,10 +805,16 @@ declare -A gpu_minors=()
 recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
   read_installation_snapshot
-  read_saved_aliases
-  read_saved_bindings
+  if [[ $journal_kind = activation ]]; then
+    read_saved_aliases
+    read_saved_bindings
+  fi
   rollback_pending_activation
-  echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
+  if [[ $journal_kind = disk ]]; then
+    echo "Previous driver installation restored. Rerun the installer to attempt the upgrade." >&2
+  else
+    echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
+  fi
   exit 1
 }
 
@@ -823,6 +844,10 @@ case "$preflight_status" in
   *) exit "$preflight_status" ;;
 esac
 previous_core_instance=$(installation_identity /sys/module/nvidia_rs)
+if [ "$preflight_status" = 2 ]; then
+  journal_kind=disk
+  sudo install -d -m 0700 "$restore_dir"
+fi
 if [ "$previous_core_instance" != - ]; then
   sudo sh tools/load_nvdriver_module.sh --locked --save-pair "$restore_dir" "$INSTALL_DIR" "$INSTALL_DIR/nvidia_rs.ko"
 elif [ "$preflight_status" = 0 ]; then
@@ -832,8 +857,6 @@ fi
 
 sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
 stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
-install_committed=0
-staged_identity=
 trap clean_install_stage EXIT
 sudo chmod 0755 "$stage_dir"
 stage_dma_retention_pair kernel-open "$stage_dir" sudo
@@ -908,28 +931,35 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
-previous_identity=$(installation_identity "$INSTALL_DIR")
-staged_identity=$(installation_identity "$stage_dir")
-if [ "$preflight_status" = 0 ]; then
-  if [ "$previous_core_instance" != - ]; then
-    snapshot_bindings | sudo tee "$binding_snapshot" >/dev/null
-    read_saved_bindings
-    snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null
-    read_saved_aliases
-  else
-    sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null
+publish_staged_install() {
+  local -a core_snapshot=()
+  previous_identity=$(installation_identity "$INSTALL_DIR") || return
+  staged_identity=$(installation_identity "$stage_dir") || return
+  if [[ $journal_kind = activation ]]; then
+    if [ "$previous_core_instance" != - ]; then
+      snapshot_bindings | sudo tee "$binding_snapshot" >/dev/null || return
+      read_saved_bindings || return
+      snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null || return
+      read_saved_aliases || return
+    else
+      sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null || return
+    fi
+    activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
+    restore_activation_id="restore-$activation_id"
+    core_snapshot=("$previous_core_instance" "$activation_id" "$restore_activation_id")
   fi
-  activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-  restore_activation_id="restore-$activation_id"
-  sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending"
-  printf '%s %s %s %s %s %s %s\n' "$journal_version" "$stage_dir" "$staged_identity" \
-    "$previous_identity" "$previous_core_instance" "$activation_id" "$restore_activation_id" |
-    sudo tee "$installation_snapshot" >/dev/null
-  sudo touch "$activation_pending"
-  unload_driver || rollback_activation "$?"
-fi
-exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || rollback_activation "$?"
-sudo depmod -a "$KREL" || rollback_activation "$?"
+  sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending" || return
+  printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity ${core_snapshot[*]}" |
+    sudo tee "$installation_snapshot" >/dev/null || return
+  sudo touch "$activation_pending" || return
+  if [[ $journal_kind = activation ]]; then
+    unload_driver || return
+  fi
+  exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || return
+  sudo depmod -a "$KREL"
+}
+
+publish_staged_install || rollback_activation "$?"
 
 activate_staged_install() {
   local -a rollback_args=(--rollback-snapshot "$restore_dir")
@@ -984,9 +1014,8 @@ if [ "$preflight_status" = 0 ]; then
   activate_staged_install
   activate_device_aliases || rollback_activation "$?"
   restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
-  install_committed=1
-  sudo rm -f "$activation_pending"
 fi
+sudo rm -f "$activation_pending"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
@@ -1113,8 +1142,8 @@ EOF
   fi
 fi
 
-install_committed=1
 if [ "$preflight_status" = 2 ]; then
+  sudo rm -f "$installation_snapshot" "$dependency_restore_pending"
   release_sudo_dma_retention_lock
   echo "WARN: nvdriver files updated on disk." \
     "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
@@ -1124,6 +1153,6 @@ fi
 
 echo "nvdriver installed and verified."
 
-sudo rm -rf -- "$restore_dir" "$activation_pending"
+sudo rm -rf -- "$restore_dir"
 release_sudo_dma_retention_lock
 install_volta_forever

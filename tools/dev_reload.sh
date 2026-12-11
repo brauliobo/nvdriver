@@ -361,7 +361,8 @@ else
     if [ -f "$restore_dir/core-build-id" ]; then
         owned=
         [ "$selected_bound" -eq 0 ] || owned=$NV_RS_DEV_RELOAD_BDF
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "pci_target=$owned"; then
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "pci_target=$owned" \
+                "$KO_DIR/nvidia_rs_dma_retention.ko"; then
             preserve_reload_snapshot "could not restore the saved core"
             exit 1
         fi
