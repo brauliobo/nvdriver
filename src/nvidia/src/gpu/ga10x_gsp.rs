@@ -942,7 +942,13 @@ pub struct FbLayout {
     pub wpr2_size: u64,
     pub nonwpr_addr: u64,
     pub nonwpr_size: u64,
+    pub vf_partitions: u8,
 }
+
+/// `kgspVgpuFwHeapSize_HAL` (`_nv041440rm`): the fixed GSP-RM heap once vGPU plugin offload is on.
+pub const VGPU_FW_HEAP_BYTES: u64 = 581 << 20;
+/// `kgspVgpuNumVgpuPartitions_HAL` (`_nv041443rm`): `GspFwWprMeta.gspFwHeapVfPartitionCount` (+0xf0) under offload.
+pub const VGPU_FW_HEAP_PARTITIONS: u8 = 32;
 
 /// Turing's FB size in MiB (`kmemsysReadUsableFbSize_GP102`): `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` (0x100ce0) gives
 /// `LOWER_MAG` (9:4) << (`LOWER_SCALE` (3:0) + 20) bytes, 15/16 of it with `ECC_MODE` (30) on. A priv error reads 0
@@ -1035,8 +1041,16 @@ impl FbLayout {
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
     /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
-    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
-    pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
+    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed. With vGPU
+    /// plugin offload (`_nv041332rm` testing `OBJGPU+0x543e`) the heap is [`VGPU_FW_HEAP_BYTES`], unclamped, split
+    /// into [`VGPU_FW_HEAP_PARTITIONS`] VF partitions (`_nv041392rm`).
+    pub fn place_wpr2(
+        &mut self,
+        boot_size: u64,
+        elf_size: u64,
+        libos2: bool,
+        vgpu: bool,
+    ) -> Result<()> {
         let gb = self.fb_size.div_ceil(1 << 30);
         let (carveout, min) = if libos2 {
             (0, 64u64 << 20)
@@ -1062,10 +1076,15 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
-        let scrubbed = (256u64 << 20)
-            .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
-            .ok_or(Error::BadLayout)?;
-        let heap = heap.min(align_down(scrubbed, 1 << 20));
+        let heap = if vgpu {
+            VGPU_FW_HEAP_BYTES
+        } else {
+            let scrubbed = (256u64 << 20)
+                .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
+                .ok_or(Error::BadLayout)?;
+            heap.min(align_down(scrubbed, 1 << 20))
+        };
+        self.vf_partitions = if vgpu { VGPU_FW_HEAP_PARTITIONS } else { 0 };
         self.heap_addr = align_down(
             self.elf_addr.checked_sub(heap).ok_or(Error::BadLayout)?,
             0x10_0000,
@@ -1125,6 +1144,7 @@ impl FbLayout {
         m.fb_size = self.fb_size;
         m.vga_workspace_offset = self.vga_addr;
         m.vga_workspace_size = self.vga_size;
+        m.gsp_fw_heap_vf_partition_count = self.vf_partitions;
     }
 }
 
@@ -2126,6 +2146,17 @@ pub struct SystemInfo {
     pub is_passthru: bool,
     pub link_cap: u32,
     pub host_page_size: u64,
+    pub vf: VfInfo,
+}
+
+/// `GSP_VF_INFO` from `kbifCacheVFInfo_TU102`: the PF's SR-IOV capability (`totalVFs`, `firstVFOffset`) and the
+/// first VF's BAR0, BAR1 and BAR2 (PCI VF BAR 0, 1 and 3) addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfInfo {
+    pub total_vfs: u32,
+    pub first_vf_offset: u32,
+    pub bar: [u64; 3],
+    pub bar_64b: [bool; 3],
 }
 
 impl Default for SystemInfo {
@@ -2157,6 +2188,7 @@ impl Default for SystemInfo {
             is_passthru: false,
             link_cap: 0,
             host_page_size: 0,
+            vf: VfInfo::default(),
         }
     }
 }
@@ -2198,6 +2230,12 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     write_bus_info(out, 0x94, &s.chipset_id_info)?; // chipsetIDInfo
     wr32(out, 0x344, s.hypervisor_type)?; // hypervisorType (4 = OS_HYPERVISOR_UNKNOWN)
     wr8(out, 0x34a, u8::from(s.is_passthru))?; // bIsPassthru
+    wr32(out, 0x358, s.vf.total_vfs)?; // gspVFInfo.totalVFs
+    wr32(out, 0x35c, s.vf.first_vf_offset)?; // gspVFInfo.firstVFOffset
+    for (i, (&bar, &wide)) in s.vf.bar.iter().zip(&s.vf.bar_64b).enumerate() {
+        wr64(out, 0x360 + i * 8, bar)?; // gspVFInfo.FirstVFBar{0,1,2}Address
+        wr8(out, 0x378 + i, u8::from(wide))?; // gspVFInfo.b64bitBar{0,1,2}
+    }
     wr32(out, 0x384, s.link_cap)?; // PCI_EXP_LNKCAP
     wr64(out, 0x398, s.host_page_size)
 }
@@ -2217,6 +2255,7 @@ pub struct BootRegistryOptions {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub sriov: bool,
 }
 
 impl Default for BootRegistryOptions {
@@ -2226,6 +2265,7 @@ impl Default for BootRegistryOptions {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            sriov: false,
         }
     }
 }
@@ -2237,9 +2277,10 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 
 /// Encodes [`REGISTRY`] plus opt-in/default feature-unlock keys (`EnableResizableBar`,
 /// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
-/// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
+/// `RMRestrictProfilingToAdminUsers`, `RMEnableEcc = 0` when `disable_ecc` is set, and `RMSetSriovMode = 1` for an
+/// SR-IOV PF, which GSP-RM's registry overrides turn into `bSriovEnabled` and vGPU plugin offload).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
+    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
     let mut n = 0usize;
     for &(name, val) in REGISTRY.iter() {
         entries[n] = (name, val);
@@ -2263,6 +2304,10 @@ pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -
     }
     if opts.disable_ecc {
         entries[n] = (b"RMEnableEcc\0", 0);
+        n += 1;
+    }
+    if opts.sriov {
+        entries[n] = (b"RMSetSriovMode\0", 1);
         n += 1;
     }
     write_registry_entries(out, &entries[..n])
@@ -3056,7 +3101,7 @@ mod tests {
         l.cap_wpr_end(0x9_fec0_0000);
         assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
         assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
-        l.place_wpr2(0x1000, 0x1d0_eea0, true).unwrap();
+        l.place_wpr2(0x1000, 0x1d0_eea0, true, false).unwrap();
         assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
@@ -3087,14 +3132,14 @@ mod tests {
         // an 8 GiB TU104 with the VGA workspace at the end of FB and a 30 MB GSP-RM image
         let mut l = fb_layout(8192, 0).unwrap();
         assert_eq!(l.frts_addr, 0x1_ffe0_0000);
-        l.place_wpr2(0x1000, 30_000_000, true).unwrap();
+        l.place_wpr2(0x1000, 30_000_000, true, false).unwrap();
         assert_eq!((l.boot_addr, l.elf_addr), (0x1_ffdf_f000, 0x1_fe16_0000));
         // 0 + 8 + 1 + 96 MiB
         assert_eq!((l.heap_addr, l.heap_size), (0x1_f780_0000, 0x690_0000));
         assert_eq!((l.wpr2_addr, l.nonwpr_addr), (0x1_f770_0000, 0x1_f760_0000));
         // a heap that would reach below the scrubbed 256 MiB is cut to fit
         let mut l = fb_layout(8192, 0).unwrap();
-        l.place_wpr2(0x1000, 200 << 20, true).unwrap();
+        l.place_wpr2(0x1000, 200 << 20, true, false).unwrap();
         assert_eq!(l.heap_size, 51 << 20);
     }
 
@@ -3127,13 +3172,27 @@ mod tests {
         let mut l = fb_layout(24576, 1).unwrap();
         assert_eq!((l.vga_addr, l.vga_size), (0x5_fff0_0000, 0x10_0000));
         assert_eq!(l.frts_addr, 0x5_ffe0_0000);
-        l.place_wpr2(0x6000, 74_985_472, false).unwrap();
+        l.place_wpr2(0x6000, 74_985_472, false, false).unwrap();
         assert_eq!(l.boot_addr, 0x5_ffdf_a000);
         assert_eq!(l.elf_addr, 0x5_fb67_0000);
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+    }
+
+    #[test]
+    fn vgpu_offload_sizes_the_heap_and_vf_partitions_as_stock() {
+        let mut l = fb_layout(12288, 1).unwrap();
+        l.place_wpr2(0x6000, 74_985_472, false, true).unwrap();
+        assert_eq!(l.heap_size, VGPU_FW_HEAP_BYTES);
+        let mut m = GspFwWprMeta::zeroed();
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut bytes = [0u8; 256];
+        m.write_le_bytes(&mut bytes).unwrap();
+        assert_eq!(bytes[0xf0], 32);
+        l.place_wpr2(0x6000, 74_985_472, false, false).unwrap();
+        assert_eq!(l.vf_partitions, 0);
     }
 
     #[test]
@@ -3430,6 +3489,22 @@ mod tests {
         assert_eq!(rd32(&buf, 0x344).unwrap(), HYPERVISOR_KVM);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
+        assert_eq!(rd32(&buf, 0x358).unwrap(), 0);
+
+        let vf = VfInfo {
+            total_vfs: 16,
+            first_vf_offset: 4,
+            bar: [0xfb00_0000, 0x60_0000_0000, 0x70_0000_0000],
+            bar_64b: [false, true, true],
+        };
+        write_system_info(&mut buf, &SystemInfo { vf, ..s }).unwrap();
+        assert_eq!(rd32(&buf, 0x358).unwrap(), 16);
+        assert_eq!(rd32(&buf, 0x35c).unwrap(), 4);
+        assert_eq!(rd64(&buf, 0x360).unwrap(), 0xfb00_0000);
+        assert_eq!(rd64(&buf, 0x368).unwrap(), 0x60_0000_0000);
+        assert_eq!(rd64(&buf, 0x370).unwrap(), 0x70_0000_0000);
+        assert_eq!(&buf[0x378..0x37b], &[0, 1, 1]);
+        assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
 
         // Bare-metal default must encode OS_HYPERVISOR_UNKNOWN (4), never OS_HYPERVISOR_XEN (0).
         let mut bm = vec![0u8; SYSTEM_INFO_BYTES];
@@ -3463,7 +3538,9 @@ mod tests {
             assert_eq!(layout.fb_size, u64::from(mb) << 20);
             assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
             let libos2 = mb == 22_528;
-            layout.place_wpr2(64 << 10, 64 << 20, libos2).unwrap();
+            layout
+                .place_wpr2(64 << 10, 64 << 20, libos2, false)
+                .unwrap();
             assert!(layout.wpr2_addr < layout.fb_size);
             assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
             assert!(layout.heap_size >= if libos2 { 64 << 20 } else { 128 << 20 });
@@ -3472,7 +3549,7 @@ mod tests {
         // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
         // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
         let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
-        phys.place_wpr2(64 << 10, 64 << 20, false).unwrap();
+        phys.place_wpr2(64 << 10, 64 << 20, false, false).unwrap();
         let heap_base = 0x20_0000u64;
         let natural_last = phys.nonwpr_addr - 1;
         let clamped_last =
@@ -3633,18 +3710,20 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: true,
+            sriov: true,
         };
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
         assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
-        assert_eq!(rd32(&full, 4).unwrap(), 9);
+        assert_eq!(rd32(&full, 4).unwrap(), 10);
         assert!(full_len <= 512);
 
         // Decode every entry and confirm names + DWORD values match.
         let mut found_ecc = false;
         let mut found_p2p = false;
         let mut found_prof = false;
-        for i in 0..9usize {
+        let mut found_sriov = false;
+        for i in 0..10usize {
             let e = 8 + i * 16;
             let name_off = rd32(&full, e).unwrap() as usize;
             let ty = rd8(&full, e + 4).unwrap();
@@ -3666,9 +3745,12 @@ mod tests {
             } else if name == b"RMRestrictProfilingToAdminUsers" {
                 assert_eq!(val, 0);
                 found_prof = true;
+            } else if name == b"RMSetSriovMode" {
+                assert_eq!(val, 1);
+                found_sriov = true;
             }
         }
-        assert!(found_ecc && found_p2p && found_prof);
+        assert!(found_ecc && found_p2p && found_prof && found_sriov);
 
         // Buffer smaller than encoded size fails cleanly with Truncated.
         let mut small = [0u8; 64];
@@ -3981,7 +4063,7 @@ mod tests {
         assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
 
         let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
-        l.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l.place_wpr2(boot_len, 74_985_472, false, false).unwrap();
         assert!(l.nonwpr_addr < l.wpr2_addr);
         assert!(l.wpr2_addr < l.heap_addr);
         assert!(l.heap_addr + l.heap_size <= l.elf_addr);
@@ -3993,7 +4075,9 @@ mod tests {
 
         // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
         let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
-        l_trim.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l_trim
+            .place_wpr2(boot_len, 74_985_472, false, false)
+            .unwrap();
         assert_eq!(l_trim.fb_size, 4092u64 << 20);
         assert!(l_trim.nonwpr_addr > (3500u64 << 20));
 

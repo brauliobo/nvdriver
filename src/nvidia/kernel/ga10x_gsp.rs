@@ -231,6 +231,11 @@ pub(crate) struct PciInfo {
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
     pub pad2: [u8; 6],
+    pub total_vfs: u32,
+    pub first_vf_offset: u32,
+    pub vf_bar: [u64; 3],
+    pub vf_bar_64b: [u8; 3],
+    pub pad3: [u8; 5],
 }
 
 // ---- logging: a static message and up to four values ----
@@ -672,6 +677,8 @@ pub(crate) struct Ga10xGsp {
     posted_count: u16,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
+    /// An SR-IOV PF: GSP-RM boots with vGPU plugin offload (`RMSetSriovMode`, `gspVFInfo`, the vGPU WPR heap).
+    vgpu_host: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: DmaBuf,
     ucodes: [DmaBuf; MAX_UCODE_RUNS],
@@ -3309,7 +3316,14 @@ impl Ga10xGsp {
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
             host_page_size: info.page_size,
+            vf: fw::VfInfo {
+                total_vfs: info.total_vfs,
+                first_vf_offset: info.first_vf_offset,
+                bar: info.vf_bar,
+                bar_64b: info.vf_bar_64b.map(|b| b != 0),
+            },
         };
+        self.vgpu_host = info.total_vfs != 0;
         note(
             self.pci,
             b"sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis)\0",
@@ -3335,6 +3349,7 @@ impl Ga10xGsp {
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
+            sriov: self.vgpu_host,
         };
         if reg_opts.disable_ecc {
             self.note(
@@ -3581,7 +3596,7 @@ impl Ga10xGsp {
         }
         let boot_len = self.boot.backing.bytes;
         self.layout
-            .place_wpr2(boot_len, self.image_len, self.tu_falcons())
+            .place_wpr2(boot_len, self.image_len, self.tu_falcons(), self.vgpu_host)
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",

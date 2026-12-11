@@ -245,7 +245,38 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
     u8 pad2[6];
+    u32 total_vfs;
+    u32 first_vf_offset;
+    u64 vf_bar[3];
+    u8 vf_bar_64b[3];
+    u8 pad3[5];
 };
+
+/* kbifCacheVFInfo_TU102: TotalVFs, First VF Offset and the first VF's BAR0, BAR1 and BAR2 (VF BARs 0, 1 and 3) from
+ * the PF's SR-IOV capability, which the GA10x reveal exposes during PCI discovery. */
+static void nv_rs_ga10x_vf_info(struct pci_dev *pdev, struct nv_rs_ga10x_pci_info *out)
+{
+    static const u8 bar_reg[3] = { PCI_SRIOV_BAR, PCI_SRIOV_BAR + 4, PCI_SRIOV_BAR + 12 };
+    int pos = pdev->is_physfn ? pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV) : 0;
+    u32 lo, hi;
+    u16 word;
+    int i;
+
+    if (!pos)
+        return;
+    pci_read_config_word(pdev, pos + PCI_SRIOV_TOTAL_VF, &word);
+    out->total_vfs = word;
+    pci_read_config_word(pdev, pos + PCI_SRIOV_VF_OFFSET, &word);
+    out->first_vf_offset = word;
+    for (i = 0; i < 3; i++) {
+        pci_read_config_dword(pdev, pos + bar_reg[i], &lo);
+        hi = 0;
+        if (i > 0)
+            pci_read_config_dword(pdev, pos + bar_reg[i] + 4, &hi);
+        out->vf_bar[i] = ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK);
+        out->vf_bar_64b[i] = i > 0 && (lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64;
+    }
+}
 
 /* Match 580.178.04 hypervisor.c:_hypervisorDetection_HVM & nv-hypervisor.h:
  * 0 = XEN, 1 = VMWARE, 2 = HYPERV, 3 = KVM, 4 = OS_HYPERVISOR_UNKNOWN (bare metal). */
@@ -356,6 +387,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
 #endif
     if (gsp_passthru >= 0)
         out->is_passthru = gsp_passthru != 0;
+    nv_rs_ga10x_vf_info(pdev, out);
     return 0;
 }
 
