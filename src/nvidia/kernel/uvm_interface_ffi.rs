@@ -605,7 +605,12 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_swap_pending_backings(pending: bool) -> bool {
+    HAS_PENDING_BACKINGS.swap(pending, Ordering::Relaxed)
+}
+
+#[cfg(all(not(nv_rs_edu_guest), any(test, not(feature = "host"))))]
 pub(crate) fn notify_backing_retirement() {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         queue_backing_reclaim();
