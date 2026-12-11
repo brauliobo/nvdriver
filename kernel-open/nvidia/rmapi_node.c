@@ -745,9 +745,17 @@ static void nv_rs_rmapi_context_put(struct nv_rs_rmapi_file *context)
 
 static void nv_rs_semsurf_event_free(struct nv_rs_semsurf_event *event)
 {
-    lockdep_assert_held(&nv_rs_rmapi_lock);
     nv_rs_rmapi_context_put(event->context);
     kfree(event);
+}
+
+static void nv_rs_semsurf_events_free(struct list_head *events)
+{
+    struct nv_rs_semsurf_event *event, *next;
+    list_for_each_entry_safe(event, next, events, link) {
+        list_del(&event->link);
+        nv_rs_semsurf_event_free(event);
+    }
 }
 
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
@@ -8537,7 +8545,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
-    struct nv_rs_semsurf_event *event, *next;
+    LIST_HEAD(unread_events);
     bool had_map;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
@@ -8560,11 +8568,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
-    list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
-        list_del(&event->link);
-        nv_rs_semsurf_event_free(event);
-    }
+    list_splice_init(&context->semsurf_events, &unread_events);
     mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_semsurf_events_free(&unread_events);
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);

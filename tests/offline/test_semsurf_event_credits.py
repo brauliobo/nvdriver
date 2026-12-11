@@ -46,6 +46,12 @@ struct list_head { struct list_head *next, *prev; };
 #define list_empty(head) ((head)->next == (head))
 #define list_first_entry_or_null(head, type, member) \
     (list_empty(head) ? NULL : (type *)((char *)(head)->next - offsetof(type, member)))
+#define list_entry(node, type, member) ((type *)((char *)(node) - offsetof(type, member)))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member), \
+         n = list_entry(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = list_entry(n->member.next, __typeof__(*n), member))
 
 struct nv_rs_rmapi_file {
     struct list_head semsurf_events;
@@ -182,6 +188,17 @@ static void check_independent_backlog(void)
     assert(backlog.semsurf_event_refs == 1);
 }
 
+static void check_unread_events_free(void)
+{
+    struct nv_rs_rmapi_file file;
+    init(&file);
+    fill(&file, 3);
+    assert(file.semsurf_event_refs == 4);
+    nv_rs_semsurf_events_free(&file.semsurf_events);
+    assert(list_empty(&file.semsurf_events));
+    assert(file.semsurf_event_refs == 1);
+}
+
 static void check_poll_readiness(void)
 {
     struct nv_rs_rmapi_file context;
@@ -205,6 +222,7 @@ int main(void)
     check_event_data_copy_fault();
     check_independent_backlog();
     check_allocation_failure();
+    check_unread_events_free();
     check_poll_readiness();
 }
 """
@@ -216,6 +234,7 @@ def main():
     names = (
         "nv_rs_rmapi_context_put",
         "nv_rs_semsurf_event_free",
+        "nv_rs_semsurf_events_free",
         "nv_rs_rmapi_semsurf_event_reserve",
         "nv_rs_rmapi_semsurf_event_release",
         "nv_rs_rmapi_semsurf_event_post",
@@ -226,6 +245,11 @@ def main():
         re.search(rf"(?m)^(?:static )?(?:void|u64|int|__poll_t) {name}\([^\n]*\)\n\{{[\s\S]*?\n\}}", source)[0]
         for name in names
     ]
+    release = re.search(r"(?m)^static int nv_rs_rmapi_release\([^\n]*\)\n\{[\s\S]*?\n\}", source)[0]
+    detach = release.index("list_splice_init(&context->semsurf_events, &unread_events);")
+    unlock = release.index("mutex_unlock(&nv_rs_rmapi_lock);", detach)
+    assert release.index("nv_rs_semsurf_events_free(&unread_events);") > unlock, \
+        "release must free unread semaphore records after dropping nv_rs_rmapi_lock, as nv_free_file_private"
     statuses = re.findall(r"(?m)^#define NV_RS_STATUS_(?:INVALID_ADDRESS|OBJECT_NOT_FOUND) .+$", source)
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "fixture.c"
@@ -237,7 +261,7 @@ def main():
             check=True,
         )
         subprocess.run([binary], check=True)
-    print("Semaphore event FIFO isolation, allocation failure, release, payload-copy fault and poll passed")
+    print("Semaphore event FIFO isolation, allocation failure, release, payload-copy fault and unlocked release free and poll passed")
 
 
 if __name__ == "__main__":
