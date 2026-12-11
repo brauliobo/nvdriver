@@ -21,17 +21,25 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint16_t u16;
 typedef unsigned int refcount_t;
+typedef unsigned int __poll_t;
+typedef void poll_table;
 static bool fail_alloc;
 struct list_head { struct list_head *next, *prev; };
 
 #define GFP_KERNEL 0
 #define kmalloc(size, flags) (fail_alloc ? NULL : malloc(size))
 #define kfree free
+#define kfree_rcu(pointer, member) free(pointer)
 #define lockdep_assert_held(lock) ((void)0)
 #define wake_up_interruptible(wait) ((void)0)
 #define refcount_inc(refs) (++*(refs))
 #define refcount_dec_and_test(refs) (--*(refs) == 0)
 #define ERESTARTSYS 512
+#define O_NONBLOCK 1
+#define EPOLLIN 1
+#define EPOLLPRI 2
+#define poll_wait(file, queue, wait) ((void)0)
+#define smp_mb() ((void)0)
 #define mutex_lock_interruptible(lock) 0
 #define mutex_unlock(lock) ((void)0)
 #define u64_to_user_ptr(address) ((void *)(uintptr_t)(address))
@@ -44,6 +52,16 @@ struct nv_rs_rmapi_file {
     refcount_t semsurf_event_refs;
     unsigned long events;
 };
+
+struct file {
+    struct nv_rs_rmapi_file *private_data;
+    unsigned int f_flags;
+};
+
+static bool test_bit(unsigned int bit, const unsigned long *value)
+{
+    return (*value & (1UL << bit)) != 0;
+}
 
 static bool test_and_clear_bit(unsigned int bit, unsigned long *value)
 {
@@ -164,11 +182,30 @@ static void check_independent_backlog(void)
     assert(backlog.semsurf_event_refs == 1);
 }
 
+static void check_poll_readiness(void)
+{
+    struct nv_rs_rmapi_file context;
+    struct file file = { .private_data = &context };
+    init(&context);
+    assert(!nv_rs_rmapi_poll(&file, NULL));
+
+    fill(&context, 1);
+    assert(nv_rs_rmapi_poll(&file, NULL) == (EPOLLPRI | EPOLLIN));
+    assert(nv_rs_rmapi_poll(&file, NULL) == (EPOLLPRI | EPOLLIN));
+    drain_one(&context);
+    assert(!nv_rs_rmapi_poll(&file, NULL));
+
+    context.events = 1;
+    assert(nv_rs_rmapi_poll(&file, NULL) == (EPOLLPRI | EPOLLIN));
+    assert(!nv_rs_rmapi_poll(&file, NULL));
+}
+
 int main(void)
 {
     check_event_data_copy_fault();
     check_independent_backlog();
     check_allocation_failure();
+    check_poll_readiness();
 }
 """
 
@@ -183,9 +220,10 @@ def main():
         "nv_rs_rmapi_semsurf_event_release",
         "nv_rs_rmapi_semsurf_event_post",
         "nv_rs_rmapi_get_event_data",
+        "nv_rs_rmapi_poll",
     )
     definitions = [
-        re.search(rf"(?m)^(?:static )?(?:void|u64|int) {name}\([^\n]*\)\n\{{[\s\S]*?\n\}}", source)[0]
+        re.search(rf"(?m)^(?:static )?(?:void|u64|int|__poll_t) {name}\([^\n]*\)\n\{{[\s\S]*?\n\}}", source)[0]
         for name in names
     ]
     statuses = re.findall(r"(?m)^#define NV_RS_STATUS_(?:INVALID_ADDRESS|OBJECT_NOT_FOUND) .+$", source)
@@ -199,7 +237,7 @@ def main():
             check=True,
         )
         subprocess.run([binary], check=True)
-    print("Semaphore event FIFO isolation, allocation failure, release and payload-copy fault passed")
+    print("Semaphore event FIFO isolation, allocation failure, release, payload-copy fault and poll passed")
 
 
 if __name__ == "__main__":

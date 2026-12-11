@@ -2173,9 +2173,6 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     }
 }
 
-pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
-    fw::nv2080_to_rm_engine_type(nv2080)
-}
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
@@ -2200,14 +2197,8 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     } else {
         1
     };
-    let engine = nv2080_to_rm_engine_type(engine_nv2080)?;
-    if engine >= g.runlist.len() || !g.runlist_valid[engine] {
-        return None;
-    }
-    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
-    let gb20x =
-        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
-    let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
         && notif_off
@@ -2330,13 +2321,7 @@ pub(crate) fn channel_info(
     let c = g.objs.chan(client, handle)?;
     let t = g.objs.chan_tsg(c)?;
     let tsg = g.objs.tsg[t];
-    let engine =
-        nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);
-    let runlist = if engine < g.runlist.len() {
-        u32::from(g.runlist[engine])
-    } else {
-        0
-    };
+    let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
