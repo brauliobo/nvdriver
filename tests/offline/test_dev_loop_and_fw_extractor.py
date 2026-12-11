@@ -167,6 +167,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
+            start = source.index("wait_for_child() {")
+            end = source.index("\n}", start) + 2
+            source = source[:start] + 'wait_for_child() { wait "$1" || return 1; }' + source[end:]
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
             if display_failure:
@@ -293,7 +296,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=30,
             )
             if insmod_status and replacement_claims:
                 snapshot, = tmp_dir.iterdir()

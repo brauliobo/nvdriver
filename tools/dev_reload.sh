@@ -105,22 +105,31 @@ holders() {
     done
 }
 
+wait_for_child() {
+    pid="$1"
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+        return 124
+    fi
+    wait "$pid" || return 1
+}
+
 rmmod_wait() {
     mod="$1"
     sudo rmmod "$mod" &
-    RMMOD=$!
-    i=0
-    while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
-    if kill -0 "$RMMOD" 2>/dev/null; then
+    child_rc=0
+    wait_for_child "$!" || child_rc=$?
+    if [ "$child_rc" -eq 124 ]; then
         echo "rmmod $mod has not returned after 60 s."
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
         return 124
     fi
-    wait "$RMMOD" || {
+    if [ "$child_rc" -ne 0 ]; then
         echo "rmmod $mod failed"
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
         return 1
-    }
+    fi
     [ -e "/sys/module/$mod" ] && { echo "$mod is still loaded"; return 1; }
     return 0
 }
@@ -287,15 +296,14 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
     if [ "$selected_bound" -ne 0 ]; then
         printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
-        UNBIND=$!
-        i=0
-        while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
-        if kill -0 "$UNBIND" 2>/dev/null; then
+        unbind_rc=0
+        wait_for_child "$!" || unbind_rc=$?
+        if [ "$unbind_rc" -eq 124 ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if ! wait "$UNBIND" || [ -e "$binding" ]; then
+        if [ "$unbind_rc" -ne 0 ] || [ -e "$binding" ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             recover_loaded_core
