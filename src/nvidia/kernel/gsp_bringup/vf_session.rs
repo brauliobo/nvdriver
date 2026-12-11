@@ -41,6 +41,9 @@ const COPY_PDES_BYTES: usize = 184;
 const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 const GR_ENGINES: usize = 8;
 const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+const STATIC_KGR_GET_FLOORSWEEPING_MASKS: u32 = 0x2080_0a26;
+/// The guest's `NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS`: 64 GPCs, no gfx fields.
+const FLOORSWEEPING_GUEST_STRIDE: usize = 1416;
 const GR_INFO_GUEST_BYTES: usize = 0xfc0;
 const SM_ORDER_580_ENTRIES: usize = 240;
 const SM_ORDER_580_ENTRY_BYTES: usize = 18;
@@ -2218,17 +2221,12 @@ fn populate_vgpu_intr_tables_from_kernel(
     notif_count: usize,
 ) {
     let len = nv_rs_core::gpu::ga10x_gsp::intr_kernel_table_param_size(gpu.gmc());
-    let mut p = match ga10x_mem::params(len) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let table = p.get();
+    let mut p = ga10x_mem::params(len).ok();
     let mut max_notif_vec = 0u32;
-    let table_info = if query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK {
-        encode_vf_intr_tables(table, sd, notif_count)
-    } else {
-        None
-    };
+    let table_info = p.as_mut().map(|p| p.get()).and_then(|table| {
+        let answered = query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK;
+        answered.then(|| encode_vf_intr_tables(table, sd, notif_count)).flatten()
+    });
     if let Some((static_cnt, table_len, max_static_vec, safe_gin, max_notif)) = table_info {
         max_notif_vec = max_notif;
         trace(
@@ -2374,6 +2372,30 @@ fn encode_vf_ce_caps(reply: &[u8], sd: &mut [u8]) {
     }
 }
 
+/// The GPC count of a firmware's per-engine floorsweeping block, from its stride. The fields are
+/// gpcMask, tpcMask[G], tpcCount[G], physGpcMask, mmuPerGpc[G], tpcToPesMap[32], numPesPerGpc[G],
+/// zcullMask[G], then on 620 physGfxGpcMask and numGfxTpc (620 `ctrl2080internal.h`): 376 bytes
+/// is the R580 table's 12 GPCs (3008 / 8), 1424 the 620 SDK's 64. Any other layout is unknown.
+fn floorsweeping_gpcs(stride: usize) -> Option<usize> {
+    match stride {
+        376 => Some(12),
+        1424 => Some(64),
+        _ => None,
+    }
+}
+
+/// Re-lays one engine's floorsweeping block from `gpcs` GPCs to the guest's 64, zero-filling.
+fn encode_floorsweeping(src: &[u8], gpcs: usize, dst: &mut [u8]) {
+    const TPC_PER_GPC: usize = 32;
+    zero(dst);
+    let (mut from, mut to) = (0, 0);
+    for (count, guest) in [(1, 1), (gpcs, 64), (gpcs, 64), (1, 1), (gpcs, 64), (TPC_PER_GPC, TPC_PER_GPC), (gpcs, 64), (gpcs, 64)] {
+        copy(&mut dst[to..to + count * 4], &src[from..from + count * 4]);
+        from += count * 4;
+        to += guest * 4;
+    }
+}
+
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
@@ -2483,18 +2505,24 @@ pub(crate) fn populate_vgpu_static_blobs(
     if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out)) {
         return false;
     }
-    // STATIC_KGR_GET_FLOORSWEEPING_MASKS: SDK stride 1424 -> wire v30_00 stride 1416 (8 engines)
+    // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine
     {
-        let Ok(mut p) = ga10x_mem::params(11_392) else {
+        let Some(info) = nv_rs_core::rmapi::server::control_info_in(abi, STATIC_KGR_GET_FLOORSWEEPING_MASKS) else {
+            return false;
+        };
+        let Some(gpcs) = floorsweeping_gpcs(info.param_size as usize / GR_ENGINES) else {
+            return false;
+        };
+        let Ok(mut p) = ga10x_mem::params(info.param_size as usize) else {
             return false;
         };
         let p = p.get();
-        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a26, p) == NvStatus::OK {
-            for e in 0..8 {
-                let src = e * 1424;
-                let dst = 0x19ee8 + e * 1416;
-                copy(&mut gr[dst..dst + 1416], &p[src..src + 1416]);
-            }
+        if query_pf_ctrl_into(gpu, client, subdev, STATIC_KGR_GET_FLOORSWEEPING_MASKS, p) != NvStatus::OK {
+            return false;
+        }
+        let guest = &mut gr[0x19ee8..0x19ee8 + GR_ENGINES * FLOORSWEEPING_GUEST_STRIDE];
+        for (src, dst) in p.chunks_exact(p.len() / GR_ENGINES).zip(guest.chunks_exact_mut(FLOORSWEEPING_GUEST_STRIDE)) {
+            encode_floorsweeping(src, gpcs, dst);
         }
     }
 
@@ -3698,5 +3726,28 @@ mod tests {
                 gpu.vf.slots[G1].control_publication = None;
             });
         });
+    }
+
+    #[test]
+    fn floorsweeping_masks_are_re_laid_out_from_the_firmware_gpc_count() {
+        assert_eq!((floorsweeping_gpcs(376), floorsweeping_gpcs(1424), floorsweeping_gpcs(1356)), (Some(12), Some(64), None));
+        let mut r580 = [0u8; 376];
+        for (i, word) in r580.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        }
+        let mut guest = [0xffu8; FLOORSWEEPING_GUEST_STRIDE];
+        encode_floorsweeping(&r580, 12, &mut guest);
+        let word = |off: usize| rd32(&guest, off);
+        assert_eq!(word(0), 1);
+        assert_eq!((word(4), word(4 + 11 * 4), word(4 + 12 * 4)), (2, 13, 0));
+        assert_eq!(word(260), 14);
+        assert_eq!(word(516), 26);
+        assert_eq!(word(520), 27);
+        assert_eq!((word(776), word(776 + 31 * 4)), (39, 70));
+        assert_eq!(word(904), 71);
+        assert_eq!((word(1160), word(1160 + 11 * 4), word(1412)), (83, 94, 0));
+        let sdk = [7u8; 1424];
+        encode_floorsweeping(&sdk, 64, &mut guest);
+        assert_eq!(&guest[..], &sdk[..FLOORSWEEPING_GUEST_STRIDE]);
     }
 }
