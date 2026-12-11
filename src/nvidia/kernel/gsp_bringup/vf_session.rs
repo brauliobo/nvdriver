@@ -29,6 +29,9 @@ const PF_CHIDS: u32 = 128;
 const VF_CHIDS: u32 = 256;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+/// `NV_RAMFC_USERD` and `NV_RAMFC_USERD_HI` (RAMFC words 2 and 3 of the instance block, published `dev_ram.h`).
+const RAMFC_USERD: u64 = 0x08;
+const FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
 const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 const GA100_RUNLIST_CFG: u32 = 0x280;
 const GA10X_RUNLIST_CFG: u32 = 0x300;
@@ -1343,6 +1346,11 @@ fn forward_vf_control(
     } else {
         rm_status(gpu.rm_control(client, object, cmd, p))
     };
+    let channel = if st == NvStatus::OK && cmd == FIFO_UPDATE_CHANNEL_INFO {
+        follow_vf_userd_update(gpu, slot, rd32(p, 0), rd32(p, 4))
+    } else {
+        channel
+    };
     if st == NvStatus::OK
         && let Some(ch) = channel
         && !patch_vf_channel_hw_gfid(gpu, ch)
@@ -1350,6 +1358,25 @@ fn forward_vf_control(
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
     }
     st
+}
+
+/// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
+/// rebuilds that channel's USERD descriptor once GSP-RM accepts the control
+/// (`subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL`); the VF record follows the RAMFC USERD GSP-RM
+/// wrote, so the runlist is patched with it. A USERD outside the VF leaves none, and the runlist
+/// patch stays pending.
+fn follow_vf_userd_update(gpu: &mut Ga10xGpu, slot: VfVmmuSlot, client: u32, handle: u32) -> Option<VfChannel> {
+    let ch = gpu.vf.channels.iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
+    let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
+    ch.userd = ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)).unwrap_or(VfChannelBacking::EMPTY);
+    Some(*ch)
+}
+
+/// The VF USERD block a RAMFC USERD names: video memory (target 0), its address in bits 39:9.
+fn ramfc_userd(slot: VfVmmuSlot, ramfc: u64) -> Option<VfChannelBacking> {
+    let spa = ramfc & 0xff_ffff_fe00;
+    let gpa = spa.checked_sub(slot.base).filter(|_| ramfc & 3 == 0)?;
+    slot.channel_backing(gpa, VF_CHANNEL_USERD_BYTES, VF_CHANNEL_USERD_BYTES)
 }
 
 fn translate_context_control(slot: VfVmmuSlot, cmd: u32, p: &mut [u8]) -> Result<(), NvStatus> {
@@ -3598,5 +3625,16 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn a_moved_userd_is_followed_only_inside_the_vf() {
+        let slot = ready_slot();
+        let gpa = 0x1000;
+        let userd = ramfc_userd(slot, slot.base + gpa).unwrap();
+        assert_eq!((userd.gpa, userd.spa, userd.bytes), (gpa, slot.base + gpa, VF_CHANNEL_USERD_BYTES));
+        assert!(ramfc_userd(slot, slot.base + gpa + 2).is_none());
+        assert!(ramfc_userd(slot, slot.base - 0x200).is_none());
+        assert!(ramfc_userd(slot, slot.base + slot.bytes).is_none());
     }
 }
