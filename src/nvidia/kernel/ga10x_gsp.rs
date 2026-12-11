@@ -2,7 +2,7 @@
 //!
 //! Boot order (nouveau `ga102_gsp` / `r535_gsp_oneinit`, checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090): the VBIOS is read through the PROM window and FWSEC located in it; the bootloader, the
-//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin` in 2 MiB runs under a radix3 table), the LibOS arguments and the two
+//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin`, page by page under a radix3 table), the LibOS arguments and the two
 //! message queues go to system memory; `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are queued; FWSEC-FRTS runs on the
 //! GSP falcon and carves WPR2; the GSP core is reset into RISC-V and Booter Load runs on SEC2 with the WPR metadata;
 //! GSP-RM then runs the CPU sequencer through us and sends `GSP_INIT_DONE`. Unload: `UNLOADING_GUEST_DRIVER`,
@@ -43,7 +43,15 @@ unsafe extern "C" {
     fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
     fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
                                handle: *const c_void, version: *const u8, version_len: u32);
-
+    fn nv_rs_gsp_radix3_alloc(
+        pci: *mut c_void,
+        fw: *const u8,
+        len: usize,
+        out_lvl0: *mut u64,
+        out_handle: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_gsp_radix3_free(handle: *mut c_void);
+    fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_text(
@@ -142,8 +150,8 @@ const RV: u32 = 0x1000;
 const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
     nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
 const QUEUE_BYTES: u64 = 0x4_0000;
-const IMAGE_RUN: u64 = 0x20_0000;
-const MAX_IMAGE_RUNS: usize = 48;
+/// GSP pages per radix3 level-2 table page.
+const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
@@ -157,8 +165,6 @@ fn profile_fw(z: &'static [u8]) -> &'static [u8] {
         _ => z,
     }
 }
-/// 2 MiB runs of `ucodes_ga10x.bin` (up to 96 MiB; the 615.71.09 file is 58,215,936 bytes = 28 runs).
-const MAX_UCODE_RUNS: usize = 48;
 /// 615: the LibOS log regions stock 615.71.09 maps on AD10x (LibOS 3), in its order
 /// (`_kgspInitLibosLoggingStructures`: task logs with the default registry sizes, then `LOGKRNL`;
 /// `nv_firmware_get_task_log_infos`). The 580 path keeps its three.
@@ -392,6 +398,72 @@ impl Drop for Bytes {
     }
 }
 
+// ---- radix3 tables ----
+
+/// The GSP-RM image under a LibOS radix3 table (`kgspCreateRadix3`): the table pages and one host page
+/// per data page, allocated page by page by `kernel-open/nvidia/gsp_dma_adapter.c`. No contiguous run of
+/// any size is needed, so a fragmented ZONE_DMA32 cannot fail the boot (#1193); stock falls back the same
+/// way when its `RM_PAGE_SIZE_HUGE` request fails.
+#[derive(Clone, Copy)]
+pub(crate) struct Radix3 {
+    addr: u64,
+    bytes: u64,
+    handle: *mut c_void,
+}
+
+impl Radix3 {
+    fn alloc(pci: *mut c_void, bytes: &[u8]) -> Result<Self, i32> {
+        let mut addr = 0u64;
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            nv_rs_gsp_radix3_alloc(pci, bytes.as_ptr(), bytes.len(), &mut addr, &mut handle)
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self {
+            addr,
+            bytes: bytes.len() as u64,
+            handle,
+        })
+    }
+
+    fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    fn pages(&self) -> u64 {
+        self.bytes.div_ceil(GSP_PAGE)
+    }
+
+    /// Level-2 table pages (the `.fwimage`'s page count over 512 entries per table page).
+    fn table_pages(&self) -> u64 {
+        self.pages().div_ceil(RADIX3_L2_PAGES)
+    }
+
+    fn free(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { nv_rs_gsp_radix3_free(self.handle) };
+            self.handle = ptr::null_mut();
+            self.addr = 0;
+            self.bytes = 0;
+        }
+    }
+
+    /// Drops the image's PCI lease without freeing it, for a teardown that could not prove the falcons
+    /// stopped: firmware may still read the pages, so they stay mapped, but BAR0 must not stay claimed
+    /// or the slot cannot be rebound. The caller has already verified PCIe DMA quiescence.
+    fn abandon_pci(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        unsafe { nv_rs_gsp_radix3_abandon_pci(self.handle) };
+        self.handle = ptr::null_mut();
+        self.addr = 0;
+        self.bytes = 0;
+    }
+}
+
 // ---- DMA buffers ----
 
 /// One coherent system-memory buffer of a [`LinuxDma`] context; `live` false = none (valid all-zero).
@@ -492,50 +564,6 @@ impl msgq_gmc::QueueMem for ShmMem<'_> {
     }
 }
 
-/// `data` in system memory under a LibOS radix3 table (`kgspCreateRadix3`): the table in `table`, the data in
-/// 2 MiB runs in `runs`. Returns (data pages, runs used).
-#[inline(never)]
-fn radix3_load(
-    dma: &mut LinuxDma,
-    elem: *mut u8,
-    table: &mut DmaBuf,
-    runs: &mut [DmaBuf],
-    data: &[u8],
-) -> Result<(u64, usize), i32> {
-    let r3 = fw::Radix3::new(data.len() as u64).map_err(fw_errno)?;
-    let n = (data.len() as u64).div_ceil(IMAGE_RUN) as usize;
-    if n > runs.len() {
-        return Err(E2BIG);
-    }
-    table.alloc_into(dma, r3.table_bytes())?;
-    let table_dma = table.addr();
-    {
-        let elem = unsafe { core::slice::from_raw_parts_mut(elem, fw::MAX_ELEMENT_BYTES) };
-        let upper = &mut elem[..2 * GSP_PAGE as usize];
-        fw::zero(upper);
-        r3.write_upper(upper, table_dma).map_err(fw_errno)?;
-        table.write(dma, 0, upper)?;
-    }
-    // each run's pages into level 2 (one table page at a time)
-    let mut page = 0u64;
-    for (run, buf) in runs.iter_mut().enumerate().take(n) {
-        let off = run as u64 * IMAGE_RUN;
-        let len = (data.len() as u64 - off).min(IMAGE_RUN);
-        buf.alloc_into(dma, len)?;
-        buf.write(dma, 0, &data[off as usize..(off + len) as usize])?;
-        let base = buf.addr();
-        let pages = len.div_ceil(GSP_PAGE);
-        let elem = unsafe { core::slice::from_raw_parts_mut(elem, fw::MAX_ELEMENT_BYTES) };
-        let ptes = &mut elem[..(pages * 8) as usize];
-        for i in 0..pages {
-            fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
-        }
-        table.write(dma, r3.l2_entry(page), ptes)?;
-        page += pages;
-    }
-    Ok((page, n))
-}
-
 /// A heavy-secure ucode ready to run: its image in system memory and where its signatures are.
 #[derive(Clone, Copy)]
 struct Hs {
@@ -626,8 +654,7 @@ pub(crate) struct Ga10xGsp {
     boot_manifest: u32,
     sig: DmaBuf,
     sig_len: u64,
-    radix3: DmaBuf,
-    image: [DmaBuf; MAX_IMAGE_RUNS],
+    radix3: Radix3,
     image_len: u64,
     wpr_meta: DmaBuf,
     libos: DmaBuf,
@@ -673,8 +700,7 @@ pub(crate) struct Ga10xGsp {
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
-    ucodes_radix3: DmaBuf,
-    ucodes: [DmaBuf; MAX_UCODE_RUNS],
+    ucodes_radix3: Radix3,
     ucodes_len: u64,
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
     mq: msgq_gmc::Msgq,
@@ -1634,18 +1660,8 @@ impl Ga10xGsp {
             )
         })?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
-        let r = radix3_load(
-            &mut self.dma,
-            self.elem,
-            &mut self.ucodes_radix3,
-            &mut self.ucodes,
-            bytes,
-        );
-        if r.is_ok() {
-            self.observe_staged(1, handle);
-        }
-        unsafe { nv_rs_firmware_release(handle) };
-        let (pages, runs) = r.inspect_err(|&e| {
+        self.ucodes_radix3.free();
+        let r = Radix3::alloc(self.pci, bytes).inspect_err(|&e| {
             self.error(
                 b"ucodes_ga10x.bin: radix3 (error, bytes)\0",
                 e as u64,
@@ -1653,14 +1669,20 @@ impl Ga10xGsp {
                 0,
                 0,
             )
-        })?;
+        });
+        if r.is_ok() {
+            self.observe_staged(1, handle);
+        }
+        unsafe { nv_rs_firmware_release(handle) };
+        let radix3 = r?;
+        self.ucodes_radix3 = radix3;
         self.ucodes_len = size as u64;
         self.note(
-            b"ucodes_ga10x.bin: bytes, pages, runs, radix3\0",
+            b"ucodes_ga10x.bin: bytes, pages, table pages, radix3\0",
             self.ucodes_len,
-            pages,
-            runs as u64,
-            self.ucodes_radix3.addr(),
+            radix3.pages(),
+            radix3.table_pages(),
+            radix3.addr(),
         );
         Ok(())
     }
@@ -1686,22 +1708,18 @@ impl Ga10xGsp {
         let image = elf.fwimage().ok_or(EINVAL)?;
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
-        let (page, runs) = radix3_load(
-            &mut self.dma,
-            self.elem,
-            &mut self.radix3,
-            &mut self.image,
-            image,
-        )?;
+        self.radix3.free();
+        let radix3 = Radix3::alloc(self.pci, image)?;
+        self.radix3 = radix3;
         self.image_len = image.len() as u64;
         self.sig_len = fw::align_up(sig.len() as u64, 256);
         self.sig.alloc_into(&mut self.dma, self.sig_len)?;
         self.sig.write(&mut self.dma, 0, sig)?;
         self.note(
-            b"gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes\0",
+            b"gsp_ga10x.bin: .fwimage bytes, pages, table pages, signature bytes\0",
             self.image_len,
-            page,
-            runs as u64,
+            radix3.pages(),
+            radix3.table_pages(),
             sig.len() as u64,
         );
         Ok(())
@@ -4159,10 +4177,11 @@ impl Ga10xGsp {
         ] {
             hs.buf.free(dma);
         }
+        self.radix3.free();
+        self.ucodes_radix3.free();
         for b in [
             &mut self.boot,
             &mut self.sig,
-            &mut self.radix3,
             &mut self.wpr_meta,
             &mut self.libos,
             &mut self.rmargs,
@@ -4176,14 +4195,7 @@ impl Ga10xGsp {
         for b in self.logs.iter_mut() {
             b.free(dma);
         }
-        for b in self.image.iter_mut() {
-            b.free(dma);
-        }
-        self.ucodes_radix3.free(dma);
         self.rm_state_monitor.free(dma);
-        for b in self.ucodes.iter_mut() {
-            b.free(dma);
-        }
     }
 
     pub(crate) fn release_os(&mut self) {
@@ -4254,16 +4266,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// Abandons the DMA context and the radix3 images after PCIe DMA quiescence was verified: their
+    /// PCI leases are dropped, the memory stays (a leaked image, not a freed one). The radix3 handover
+    /// cannot fail; `false` means the DMA context could not be abandoned, so BAR0 may stay claimed.
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
-        if !self.dma_open {
-            return true;
-        }
-        if self.dma.abandon_pci().is_ok() {
+        if self.dma_open {
+            if self.dma.abandon_pci().is_err() {
+                return false;
+            }
             self.dma_open = false;
-            true
-        } else {
-            false
         }
+        self.radix3.abandon_pci();
+        self.ucodes_radix3.abandon_pci();
+        true
     }
 }
 
