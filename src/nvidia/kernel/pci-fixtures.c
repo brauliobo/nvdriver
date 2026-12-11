@@ -301,7 +301,10 @@ int main(void){
      p.flr_error=-ENOTTY;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENOTTY&&p.flrs==1);
      CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
      p.flr_error=0;mmio[0]=0x1b7000a1;
-     CHECK(!nv_rs_pci_reset_removed_pf(lease,&boot0)&&boot0==0x1b7000a1&&p.flrs==2&&!p.master);
+     p.pending_timeout=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ETIMEDOUT&&p.flrs==2&&!lease->removed_dma_drained);
+     p.pending_timeout=false;p.flrs=1;
+     CHECK(!lease->removed_dma_drained);
+     CHECK(!nv_rs_pci_reset_removed_pf(lease,&boot0)&&boot0==0x1b7000a1&&p.flrs==2&&!p.master&&lease->removed_dma_drained);
      CHECK(!nv_rs_pci_reset_read32(lease,0,&v)&&v==0x1b7000a1);
      CHECK(nv_rs_pci_reset_read32(lease,2,&v)==-EINVAL&&nv_rs_pci_reset_read32(lease,sizeof mmio,&v)==-ERANGE);
      CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV&&nv_rs_pci_write32(lease,0,0)==-ENODEV);

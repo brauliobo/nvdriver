@@ -34,7 +34,9 @@ the command/class or node/request fields present in the step, and status.
 RM control and allocation signatures also include parameter size, regardless
 of other calls in the trace. Legacy size-free RM entries cannot identify the
 accepted size; review these newly reported divergences before explicitly
-updating the baseline. Generic ioctl signatures are unchanged.
+updating the baseline. For extra or missing UVM calls with a successful ioctl,
+the signature includes `rm_status` when the trace recorded it. A baseline
+entry without that field matches only another call without it.
 
 Baseline matching ignores occurrence counts. One accepted extra control
 can suppress multiple identical extras, so a passing comparison may miss
@@ -63,7 +65,9 @@ Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
 Parameter size is part of alignment and the extra or missing step signatures
 for `RM_CONTROL` and `RM_ALLOC`. Generic
-ioctl steps compare their normalized node kind, request number, and status only.
+ioctl steps compare their normalized node kind, request number, and status.
+For aligned UVM calls that succeeded, the comparator also checks the embedded
+RM status when the stock trace recorded it.
 An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` becomes a generic
 ioctl step: its command or class and parameter size are omitted. Such calls
 can compare equal when their node kind, request number, and errno match,
