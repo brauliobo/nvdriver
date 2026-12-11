@@ -54,9 +54,10 @@ pub struct DisplayFuse {
 }
 
 impl DisplayFuse {
-    /// `_nv028946rm`: the display engines are present when the fuse field is 0.
+    /// `_nv028946rm`: the display engines are present when the fuse field is 0
+    /// and is not a PCIe bus-loss / PRI fault word (`0xffff_ffff` / `0xbad0_0000..=0xbadf_ffff`).
     pub const fn display_present(&self) -> bool {
-        self.fuse & 1 == 0
+        !crate::gpu::bar0_poll::is_pri_fault_word(self.fuse) && (self.fuse & 1 == 0)
     }
 }
 

@@ -77,6 +77,7 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 - **CMP 100-210 (`10de:1df4`):** Unlocked in `CMP_UNLOCK_PRODUCTS`, verified live with HBM2 unlock and `96.8 TFLOPS` FP16 GEMM ([#399](https://github.com/nvdriver/nvdriver/issues/399)); `0x1d84` WPR1 unload remains open ([#558](https://github.com/nvdriver/nvdriver/issues/558)).
 - **Remaining non-compute items on `GV100`:**
   - Full **Vulkan / OpenGL 3D** and **desktop Wayland/KMS display scanout** on display-equipped `GV100` cards (Quadro GV100 / TITAN V, [#994](https://github.com/nvdriver/nvdriver/issues/994)) remain pending; headless compute, CUDA, NVLink, and NVENC/NVDEC are unaffected.
+  - **Pre-GSP display RM fail-closed boundary (`display_fuse`):** Admitting Volta display RM objects (`0x0073`, `0xc370`, `0xc371`, `0xc372`, `0xc373`, and NvDisplay channels) requires a confirmed non-fused `NV_FUSE_STATUS_OPT_DISPLAY` snapshot (`display_fuse == Some(fuse)` with `fuse.display_present()`). When no attach snapshot has completed yet (`None`) or a PRI-fault word was read, RM admission fails closed with `NV_ERR_NOT_SUPPORTED` so headless Tesla V100 never admits display objects.
   - **TITAN V (`10de:1d81`)** physical silicon validation remains pending.
 
 ---

@@ -940,6 +940,21 @@ pub trait Engine {
     fn has_engine(&self) -> bool {
         true
     }
+
+    /// Binds a display `NV01_CONTEXT_DMA` (`0x0002`) onto a display channel / NvDisplay
+    /// object (`NV_ESC_RM_BIND_CONTEXT_DMA`, `0x59`) in the GPU's hardware display runtime.
+    ///
+    /// Defaults to `status::NOT_SUPPORTED` when no display-bind writer is active for `gpu`
+    /// so RMAPI never reports `OK` without completing the hardware bind.
+    fn bind_display_context_dma(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _channel: u32,
+        _ctx_dma: u32,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

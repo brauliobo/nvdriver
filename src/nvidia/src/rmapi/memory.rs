@@ -1546,6 +1546,9 @@ pub struct System {
     /// What the original answers after it has allocated the pages, which it then gives
     /// back: a display surface without a display engine, or SMMU mapping on the GPU.
     pub refused: Option<NvStatus>,
+    /// Independent `SMMU_ON_GPU=ENABLE` refusal (`NOT_SUPPORTED`), preserved even when
+    /// a display-enabled GPU clears the NISO display refusal (`INVALID_STATE`).
+    pub smmu_refused: bool,
 }
 
 /// The attribute words a memory-class constructor derives from the request flags
@@ -1661,6 +1664,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
         } else {
             None
         },
+        smmu_refused: params.attr2 >> 8 & 3 == 2,
     };
     params.write(block);
     Ok(request)
