@@ -111,6 +111,10 @@ impl Slot {
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
         let previous = self.state.swap(state, Ordering::Release);
+        #[cfg(any(test, not(feature = "host")))]
+        if previous == ENDING || (!dma_leaked && matches!(previous, QUARANTINED | BOOTING_SUSPEND_LOST)) {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
         #[cfg(not(any(test, feature = "host")))]
         if previous == BOOTING_SUSPEND_LOST {
             unsafe { nv_rs_pci_notify_boot_ended() };
@@ -2679,8 +2683,6 @@ fn end_with_restore(
             }
             let token = if removing { 0 } else { pci_raw as usize };
             s.finish_teardown(token, dsn, dma_leaked, pending_hbm);
-            #[cfg(not(feature = "host"))]
-            crate::uvm_interface_ffi::notify_backing_retirement();
             continue;
         }
         if s.state.load(Ordering::Acquire) == QUARANTINED
@@ -3121,6 +3123,26 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn verified_retry_notifies_uvm_when_quarantine_clears() {
+        let _guard = test_quarantine_lock();
+        let slot = EMPTY;
+        slot.finish_teardown(0, 0, true, 0);
+        let count = &crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT;
+        let before = count.with(core::cell::Cell::get);
+        let pending = crate::uvm_interface_ffi::test_swap_pending_backings(true);
+
+        slot.finish_teardown(0, 0, true, 0);
+        let still_quarantined = count.with(core::cell::Cell::get);
+        slot.finish_teardown(0, 0, false, 0);
+        let after = count.with(core::cell::Cell::get);
+        crate::uvm_interface_ffi::test_swap_pending_backings(pending);
+
+        assert_eq!(still_quarantined, before);
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+        assert_eq!(after, before + 1);
     }
 
     #[test]
