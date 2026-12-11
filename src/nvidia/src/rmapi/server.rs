@@ -1270,24 +1270,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         held: &dyn Fn(u32) -> bool,
     ) -> Result<u32, NvStatus> {
         let client = self.clients[slot].expect("client slot is live");
-        let mut generator = client.generator;
-        let mut first = None;
-        let result = loop {
-            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
-            generator = generator.wrapping_add(1);
-            if !self.object_exists(client.handle, handle) && !held(handle) {
-                break Ok(handle);
-            }
-            match first {
-                None => first = Some(handle),
-                Some(start) if start == handle => break Err(status::INSUFFICIENT_RESOURCES),
-                Some(_) => {}
-            }
-        };
+        let (handle, generator) = self.next_resource_handle(client.handle, client.generator, held);
         if let Some(entry) = self.clients[slot].as_mut() {
             entry.generator = generator;
         }
-        result
+        handle.ok_or(status::INSUFFICIENT_RESOURCES)
+    }
+
+    /// `clientGenResourceHandle` (rs_client.c:949): from `generator`, the first handle that
+    /// `clientValidateNewResourceHandle` accepts in `client`, and the generator after the search.
+    fn next_resource_handle(
+        &self,
+        client: u32,
+        mut generator: u32,
+        held: &dyn Fn(u32) -> bool,
+    ) -> (Option<u32>, u32) {
+        let mut first = None;
+        loop {
+            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
+            generator = generator.wrapping_add(1);
+            if !self.object_exists(client, handle) && !held(handle) {
+                return (Some(handle), generator);
+            }
+            match first {
+                None => first = Some(handle),
+                Some(start) if start == handle => return (None, generator),
+                Some(_) => {}
+            }
+        }
     }
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
@@ -1420,51 +1430,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     }
                 })
         };
-        // Internal allocations of the constructor: handles come from the client's
-        // generator (`_nv019538rm`), in the order the constructor asks.
-        let generator = core::cell::Cell::new(
-            self.clients[client_slot].map_or(client.generator, |entry| entry.generator),
-        );
+        // Internal allocations of the constructor: handles come from the client's generator
+        // (`_nv019538rm`), in the order the constructor asks. They are planned here, before the
+        // constructor borrows `objects`, exactly as successive `clientGenResourceHandle` calls
+        // would produce them.
+        let start = self.clients[client_slot].map_or(client.generator, |entry| entry.generator);
+        let mut planned = [(0u32, 0u32); INTERNAL_PER_REQUEST];
+        let mut planned_len = 0;
+        let mut next = start;
+        while planned_len < INTERNAL_PER_REQUEST {
+            let chosen = &planned[..planned_len];
+            let taken = |h: u32| {
+                h == handle || chosen.iter().any(|&(c, _)| c == h) || objects.holds(request.root, h)
+            };
+            let (Some(found), after) = self.next_resource_handle(request.root, next, &taken) else {
+                break;
+            };
+            planned[planned_len] = (found, after);
+            planned_len += 1;
+            next = after;
+        }
+        let generator = core::cell::Cell::new(start);
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
-        let resources = &self.resources;
-        let res_index = &self.res_index;
-        let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
-        let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
+        let free_slots = self.resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let internal = |parent: u32, class: u32| {
-            if count.get() >= INTERNAL_PER_REQUEST || count.get() + 1 >= free_slots {
+            let index = count.get();
+            if index >= planned_len || index + 1 >= free_slots {
                 return None;
             }
-            let mut tries = 0;
-            let found = loop {
-                let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
-                generator.set(generator.get().wrapping_add(1));
-                let used = candidate == handle
-                    || if res_index.is_active() {
-                        res_index
-                            .find(request.root, candidate, |s| {
-                                resources[s].is_some_and(|resource| {
-                                    resource.client == request.root && resource.handle == candidate
-                                })
-                            })
-                            .is_some()
-                    } else {
-                        resources.iter().flatten().any(|resource| {
-                            resource.client == request.root && resource.handle == candidate
-                        })
-                    };
-                if !used {
-                    break candidate;
-                }
-                tries += 1;
-                if tries > max_tries {
-                    return None;
-                }
-            };
+            let (found, after) = planned[index];
+            generator.set(after);
             let mut list = pending.get();
-            list[count.get()] = (found, parent, class);
+            list[index] = (found, parent, class);
             pending.set(list);
-            count.set(count.get() + 1);
+            count.set(index + 1);
             Some(found)
         };
         let scope = Scope {

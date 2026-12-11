@@ -965,3 +965,66 @@ fn global_control_index_preserves_first_match_and_misses() {
         );
     }
 }
+
+/// A provider that holds `held` outside the server and makes two internal children.
+struct HeldInternal {
+    held: u32,
+    internal: Vec<u32>,
+}
+impl Objects for HeldInternal {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if object.class == 0x80 {
+            for _ in 0..2 {
+                self.internal
+                    .push((scope.internal)(object.handle, 0x2080).unwrap());
+            }
+        }
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn holds(&self, _: u32, handle: u32) -> bool {
+        handle == self.held
+    }
+}
+
+#[test]
+fn constructor_internal_handles_skip_handles_the_provider_holds() {
+    let mut server = std::boxed::Box::new(Server::<2, 8>::new());
+    let mut objects = HeldInternal {
+        held: RESOURCE_HANDLE_BASE,
+        internal: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x1, 0x80),
+        status::OK
+    );
+    assert_eq!(
+        objects.internal,
+        [RESOURCE_HANDLE_BASE + 1, RESOURCE_HANDLE_BASE + 2]
+    );
+    assert!(server.resource_meta(root, RESOURCE_HANDLE_BASE).is_none());
+    let mut request = Alloc {
+        root,
+        parent: root,
+        new: 0,
+        class: 0x80,
+        flags: 0,
+    };
+    let mut params = std::vec![0u8; resources::parameter_size(0x80, true).unwrap() as usize];
+    objects.internal.clear();
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, true, &mut params, &mut objects),
+        status::OK
+    );
+    assert_eq!(request.new, RESOURCE_HANDLE_BASE + 3);
+}
