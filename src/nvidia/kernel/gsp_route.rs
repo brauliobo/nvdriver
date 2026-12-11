@@ -1465,7 +1465,7 @@ pub(crate) fn pre(
         if accepted
             && caller_owns_client
             && node.classes.find(client, object).is_none()
-            && let Some(device) = retiring_device(client, object).filter(|m| m.object == object)
+            && let Some(device) = owned_retiring_device(owner, client, object).filter(|m| m.object == object)
         {
             wr(top, 12, retry_device_free(&mut node.gpu_nice, device));
             return Some(0);
@@ -1520,7 +1520,7 @@ pub(crate) fn pre(
         let (client, object) = (rd(top, 0), rd(top, 8));
         if accepted_escape(escape, top, control_node)
             && owns_client(node, owner, client)
-            && let Some(device) = retiring_device(client, object)
+            && let Some(device) = owned_retiring_device(owner, client, object)
         {
             let st = retry_device_free(&mut node.gpu_nice, device);
             if st != 0 {
@@ -6086,6 +6086,12 @@ fn mark_retiring(m: Mirror) {
 }
 
 /// The retiring device that `object` of `client` is, or is below.
+/// The retiring device above `object` when `owner`'s file allocated it: a client handle the server reassigned to
+/// another file names a different client, which must not retry the retired one's FREE.
+fn owned_retiring_device(owner: u64, client: u32, object: u32) -> Option<Mirror> {
+    retiring_device(client, object).filter(|m| m.owner == owner)
+}
+
 fn retiring_device(client: u32, object: u32) -> Option<Mirror> {
     let mut m = table()[slot_of(client, object)?];
     for _ in 0..mirror_hi() {
@@ -9624,6 +9630,8 @@ mod tests {
                 free_client(&mut node.gpu_nice, client);
                 assert!(find_root(gpu, client).is_none() && slot_of(client, other).is_none());
                 assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(owned_retiring_device(owner, client, subdevice).map(|m| m.object), Some(device));
+                assert!(owned_retiring_device(owner + 1, client, device).is_none());
 
                 sync_gpu(&mut node, gpu);
                 assert!(slot_of(client, device).is_none() && slot_of(client, subdevice).is_none());
