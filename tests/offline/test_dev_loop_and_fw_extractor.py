@@ -1519,6 +1519,9 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_verified_gpu_alias_mounts_the_pinned_node_and_rejects_a_replacement(self):
+        real_stat = shutil.which("stat")
+        if real_stat is None:
+            self.skipTest("requires stat")
         cases = [
             ("new mount", "none"), ("new mount", "before bind"), ("new mount", "during mount"),
             ("new mount", "source replaced"),
@@ -1573,7 +1576,7 @@ if [ "$TEST_KIND" = "native node" ] && [ "$2" = "%t:%T" ]; then
     [ "$TEST_RACE" != reuse ] || replace-device || exit
     printf 'c3:c\n'
 else
-    exec /usr/bin/stat "$@"
+    exec "$TEST_REAL_STAT" "$@"
 fi
 ''',
                     "mknod": "exit 2\n",
@@ -1601,7 +1604,7 @@ fi
                 mounted_source = root / "mounted-source"
                 env = dict(os.environ, PATH=f"{tools}:{os.defpath}", TEST_KIND=kind, TEST_RACE=race,
                            TEST_DEVICE=str(device), TEST_SOURCE=str(source), TEST_LOG=str(log),
-                           TEST_MOUNTED=str(mounted_source))
+                           TEST_MOUNTED=str(mounted_source), TEST_REAL_STAT=real_stat)
                 proc = subprocess.run(["bash", str(script), "--bind", "--only", "--gpu-binding", record],
                                       env=env, capture_output=True, text=True, timeout=10)
                 if race == "none":
