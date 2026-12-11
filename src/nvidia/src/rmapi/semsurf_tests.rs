@@ -1856,6 +1856,7 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
     os.write_u64(tok_alias64, 0, wait_t);
     os.race_before_cmpxchg_u64 = Some((tok_alias64, 0, race_t));
     node.semsurf_event_callback(&mut os, gpu_id, 0);
+    assert!(os.race_before_cmpxchg_u64.is_none());
     assert_eq!(os.read_u64(tok_alias64, 0), new_t);
     // (b) Split 32-bit surface (`service_user_semsurf_waiters`) on a pre-Ampere split-mode GPU.
     node.gpus.add(gv100_split(1, 0x0001_1051)).unwrap();
@@ -1904,6 +1905,7 @@ fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
     os.write_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF, 30);
     os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 30));
     node.semsurf_event_callback(&mut os, 0x0001_1051, 0);
+    assert!(os.race_before_cmpxchg_u32.is_none());
     assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 20);
     assert_eq!(os.read_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF), 30);
 
@@ -3786,6 +3788,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
             .set_semsurf_value(&rec_raise, 2, 20, &mut fault),
         status::OK
     );
+    assert!(fault.inner.race_before_cmpxchg_u32.is_none());
     assert_eq!(fault.u64_cas_calls, 1);
     assert_eq!(
         node.classes.peek_semsurf_value(&rec_raise, 2, &fault),
@@ -9780,6 +9783,25 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     );
     let dup_entry = node.classes.find(cl, alias).unwrap();
     assert_eq!((dup_entry.parent, dup_entry.gpu_id), (sub_a, gpu_b));
+    let nested = 0x4fc3u32;
+    let mut dup = [0u8; 28];
+    for (i, value) in [cl, alias, nested, cl, surface].into_iter().enumerate() {
+        dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_DUP_OBJECT,
+            &mut dup,
+            &mut []
+        ),
+        0
+    );
+    let nested_entry = node.classes.find(cl, nested).unwrap();
+    assert_eq!((nested_entry.parent, nested_entry.gpu_id), (alias, gpu_b));
     let mut top = [0u8; 32];
     top[0..4].copy_from_slice(&cl.to_le_bytes());
     top[4..8].copy_from_slice(&alias.to_le_bytes());
@@ -9808,6 +9830,7 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     node.classes
         .remove_gpu_except(gpu_a, |_| false, &mut os, &mut eng);
     assert!(node.classes.find(cl, alias).is_none());
+    assert!(node.classes.find(cl, nested).is_none());
     assert!(node.classes.find(cl, sub_a).is_none());
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.atomic_unpins.iter().filter(|&&t| t == tok).count(), 1);
