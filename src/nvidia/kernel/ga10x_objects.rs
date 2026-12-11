@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 
 use crate::dma::LinuxDma;
-use crate::ga10x::Ga10xGpu;
+use crate::ga10x::{Ga10xGpu, RmObjectLifetime};
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -102,7 +102,7 @@ struct Tsg {
     client: u32,
     handle: u32,
     parent: u32,
-    free_unconfirmed: bool,
+    lifetime: RmObjectLifetime,
     /// True for kernel-synthesized implicit TSGs created for standalone channels;
     /// excluded from explicit handle lookups so client TSG handles can never collide.
     implicit: bool,
@@ -276,15 +276,12 @@ impl Objects {
     }
 
     pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
-        self.tsg(client, handle).is_some_and(|index| self.tsg[index].free_unconfirmed)
+        self.tsg(client, handle).is_some_and(|index| self.tsg[index].lifetime != RmObjectLifetime::Live)
     }
 
     pub(crate) fn observe_vf_tsg_free(&mut self, client: u32, handle: u32, ambiguous: bool) -> bool {
         let Some(index) = self.tsg(client, handle) else { return false };
-        let pending = &mut self.tsg[index].free_unconfirmed;
-        let retry = *pending;
-        *pending |= ambiguous;
-        retry
+        self.tsg[index].lifetime.observe_free(ambiguous)
     }
 }
 
@@ -1038,7 +1035,7 @@ pub(crate) fn tsg_alloc(
         t.client = client;
         t.handle = object;
         t.parent = parent;
-        t.free_unconfirmed = false;
+        t.lifetime = RmObjectLifetime::Live;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
