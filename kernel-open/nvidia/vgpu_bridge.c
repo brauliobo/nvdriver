@@ -205,8 +205,9 @@ int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_fence_vf_dma);
 
-/* Reset methods come back under the device lock while the slot still refuses the
- * variant, so no probe can save the suppressed ones as its own. */
+/* Reset methods come back, and the old binding releases the VF's DMA ownership, under the
+ * device lock while the slot still refuses the variant, so no probe can save the suppressed
+ * reset methods as its own or take the VF before that binding is gone. */
 static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 {
 	struct pci_dev *vf = ctx->retained_vf;
@@ -217,14 +218,14 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 		if (!ctx->no_flr_reset)
 			vf->dev_flags &= ~PCI_DEV_FLAGS_NO_FLR_RESET;
 	}
-	mutex_lock(&nv_rs_vgpu_lock);
-	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
-	mutex_unlock(&nv_rs_vgpu_lock);
-	device_unlock(&vf->dev);
 #ifdef NV_RS_VGPU_IOMMUFD
 	if (ctx->binding)
 		iommufd_device_unbind(ctx->binding);
 #endif
+	mutex_lock(&nv_rs_vgpu_lock);
+	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	device_unlock(&vf->dev);
 	pci_info(vf, "nvidia_rs: PF confirmed VF retirement; releasing the VF\n");
 	pci_dev_put(vf);
 	kfree(ctx);

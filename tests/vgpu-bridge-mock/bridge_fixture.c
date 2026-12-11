@@ -11,6 +11,7 @@ static struct pci_dev vf;
 static int watched_handle = -1;
 static bool watching = true;
 static bool released_in_order;
+static struct iommufd_device *watched_binding;
 static const u8 saved_methods[PCI_NUM_RESET_METHODS] = {1, 2, 3};
 #define CHECK(v) do { assert(v); checks++; } while (0)
 
@@ -21,7 +22,8 @@ void mutex_unlock(struct mutex *m)
 	assert(m->held);
 	m->held = false;
 	if (watching && watched_handle >= 0 && !nv_rs_vgpu_ctxs[watched_handle])
-		released_in_order = vf.dev.locked && !memcmp(vf.reset_methods, saved_methods, sizeof(saved_methods));
+		released_in_order = vf.dev.locked && !memcmp(vf.reset_methods, saved_methods, sizeof(saved_methods)) &&
+				    (!watched_binding || watched_binding->unbinds == 1);
 }
 
 void iommufd_device_unbind(struct iommufd_device *idev) { assert(!idev->unbinds); idev->unbinds++; }
@@ -199,9 +201,11 @@ int main(void)
 	CHECK(!memcmp(vf.reset_methods, (u8[PCI_NUM_RESET_METHODS]){0}, PCI_NUM_RESET_METHODS));
 	CHECK(!binding.unbinds);
 
-	/* Both confirmed: reset methods return under the device lock before the slot clears. */
+	/* Both confirmed: reset methods return and the old binding is released under the device lock before the
+	 * slot clears, so a reprobe cannot pass the retirement gate while that binding still owns the VF's DMA. */
 	vf.command_read_error = 0;
 	watched_handle = handle;
+	watched_binding = &binding;
 	run_pending();
 	CHECK(!pending && released_in_order && !vf.master && !vf.dev.locked);
 	CHECK(!(vf.dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET));
