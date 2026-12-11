@@ -62,6 +62,9 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 /* FLR of a removed binding's PF; then only its BAR0 reads verify the reset. */
 int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *pci, u32 *boot0);
 int nv_rs_pci_reset_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+/* Disables the SR-IOV of a PF that has no driver: -EAGAIN while the PF's device lock is busy, -EBUSY while a VF
+ * is assigned or bound to a driver. */
+int nv_rs_pci_disable_unheld_sriov(struct pci_dev *pdev);
 /* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
 void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
