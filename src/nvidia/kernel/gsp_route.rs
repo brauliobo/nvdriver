@@ -3355,6 +3355,7 @@ fn map_dma_ga10x(
             pages,
             gpu_cacheable,
             shared,
+            pte_kind,
             ..
         } => {
             let Ok((kind, read_only, volatile)) =
@@ -3364,7 +3365,7 @@ fn map_dma_ga10x(
                     kind_override,
                     true,
                     gpu_cacheable,
-                    0,
+                    pte_kind,
                     dma_pte_kind,
                 )
             else {

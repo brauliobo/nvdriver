@@ -65,7 +65,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         restore_state="live", unbind_status=0, pci_unbind_status=0, replacement_claims=0,
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
-                        corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False):
+                        corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False,
+                        load_state="loaded", activity=None, stop_status=0):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -255,16 +256,25 @@ class TestDevLoopScripts(unittest.TestCase):
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
                              'case "$1" in\n'
+                             'show) case "$3" in\n'
+                             '  LoadState) echo "$TEST_LOAD_STATE" ;;\n'
+                             '  ActiveState) if [ -n "$TEST_ACTIVITY" ]; then echo "$TEST_ACTIVITY";\n'
+                             '    elif [ -e "$TEST_ROOT/service-active" ]; then echo active; else echo inactive; fi ;;\n'
+                             '  *) exit 97 ;; esac ;;\n'
                              'is-active)\n'
                              '  if [ -e "$TEST_ROOT/restarted" ]; then exit "$TEST_VERIFY_STATUS"; fi\n'
                              '  test -e "$TEST_ROOT/service-active" ;;\n'
-                             'stop) printf "service:stop\\n"; rm -f "$TEST_ROOT/service-active" ;;\n'
+                             'stop)\n'
+                             '  printf "service:stop\\n"\n'
+                             '  [ "$TEST_STOP_STATUS" -eq 0 ] || exit "$TEST_STOP_STATUS"\n'
+                             '  rm -f "$TEST_ROOT/service-active" ;;\n'
                              'start)\n'
                              '  printf "service:start\\n"\n'
                              '  [ "$TEST_START_STATUS" -eq 0 ] || exit "$TEST_START_STATUS"\n'
                              '  touch "$TEST_ROOT/service-active" "$TEST_ROOT/restarted" ;;\n'
                              'esac\n',
-                "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                "timeout": 'printf "timeout:%s %s %s\\n" "$1" "$2" "$4" >> "$TEST_ROOT/services.log"\n'
+                           'if [ "$*" = "--kill-after=5s 30s systemctl stop nvidia-persistenced" ]; then shift 2; exec "$@"; fi\n'
                            '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
                            'shift 2\n'
                            'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
@@ -292,7 +302,9 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
-                       TEST_RESTORE_STATE=restore_state,
+                       TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
+                       TEST_ACTIVITY=activity or "",
+                       TEST_STOP_STATUS=str(stop_status),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             if quick_load:
                 script = tools / "load_nvdriver_module.sh"
@@ -437,7 +449,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 proc, calls = self.exercise_reload(retention_build="pins on unbind", previous_core=previous_core,
                                                    persistenced=persistenced)
                 self.assertEqual(calls.count("health:pre"), 1 + (previous_core and persistenced), calls)
-                self.assertEqual("timeout:--kill-after=5s 30s" in calls, previous_core and persistenced, calls)
+                self.assertEqual("timeout:--kill-after=5s 30s start" in calls, previous_core and persistenced, calls)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual("rmmod nvidia_rs\n" in proc.stdout, previous_core)
                 self.assertNotIn("rmmod nvidia_rs_dma_retention", proc.stdout)
@@ -486,7 +498,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("nvidia_rs_drm.ko", proc.stdout)
         self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12\n", proc.stdout)
         self.assertEqual(calls.count("health:pre"), 2, calls)
-        self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+        self.assertEqual(calls.count("timeout:--kill-after=5s 30s start"), 1, calls)
 
     def test_refused_core_removal_skips_persistence_when_pci_rebind_fails(self):
         proc, calls = self.exercise_reload(retention_build="matching", persisted=True,
@@ -494,7 +506,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("failed to restore the binding", proc.stderr)
         self.assertIn("pci:bind 0000:01:00.0", calls)
-        self.assertNotIn("timeout:", calls)
+        self.assertNotIn("timeout:--kill-after=5s 30s start", calls)
         self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_failed_companion_restore_keeps_aliases_and_skips_drm_without_modeset(self):
@@ -525,7 +537,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("persistence start timed out", proc.stderr)
         self.assertEqual(calls.count("health:pre"), 2)
-        self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1)
+        self.assertEqual(calls.count("timeout:--kill-after=5s 30s start"), 1)
         self.assertNotIn("health:post", calls)
 
     def test_unbind_failure_restarts_original_persistence_before_core_replacement(self):
@@ -536,7 +548,33 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("failed", proc.stderr)
                 self.assertNotIn("rmmod nvidia_rs", proc.stdout)
                 self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s start"), 1, calls)
+
+    def test_persistence_must_be_stoppable_before_teardown(self):
+        for options in ({"load_state": "masked"}, {"load_state": "not-found"}, {"load_state": "error"},
+                        {"activity": "activating"}, {"activity": "deactivating"},
+                        {"stop_status": 1}, {"stop_status": 124}, {"stop_status": 137}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia-persistenced", proc.stderr)
+                self.assertEqual(calls.count("service:stop nvidia-persistenced"), int("stop_status" in options))
+                if "stop_status" in options:
+                    self.assertIn("nvidia-persistenced was active", proc.stderr)
+                    self.assertIn("Wait for the stop job to finish", proc.stderr)
+                    self.assertIn("restore and verify the service before retrying", proc.stderr)
+                else:
+                    self.assertNotIn("was active", proc.stderr)
+                for action in ("--unbind", "rmmod ", "insmod ", "service:start", "health:post"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_absent_or_inactive_persistence_needs_no_service_change(self):
+        for options in ({"load_state": "not-found"}, {"load_state": "masked"}, {}, {"activity": "failed"}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(**options)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("service:stop", calls)
+                self.assertNotIn("service:start", calls)
 
     def test_restores_original_persistence_after_core_load(self):
         for options, expected in (
@@ -550,7 +588,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected, proc.stderr)
                 self.assertEqual(calls.count("start nvidia-persistenced"), int(not options.get("bind_status")), calls)
                 if not options.get("start_status") and not options.get("bind_status"):
-                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
+                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1)
                 if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
                     self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
                 else:
@@ -582,8 +620,8 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
-                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1, calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 0, calls)
                 self.assertNotIn("health:post", calls)
                 self.assertIn("systemd job may still be running", proc.stderr)
 
@@ -593,7 +631,7 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, settle_status=1, **options)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), int(not options.get("bind_status")), calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1 + int(not options.get("bind_status")), calls)
                 if not options.get("start_timeout") and not options.get("bind_status"):
                     self.assertIn("start nvidia-persistenced", calls)
                 self.assertNotIn("health:post", calls)
@@ -717,7 +755,9 @@ class TestDevLoopScripts(unittest.TestCase):
                     (root / "tools/ioctl_capture").mkdir(parents=True)
                     (root / "bin").mkdir()
                     (root / "dev").mkdir()
+                    (root / "dev/nvidia0").touch()
                     if state is not None:
+                        (root / "sys/module/nvidia").mkdir(parents=True)
                         module = root / "sys/module/nvidia_rs"
                         module.mkdir(parents=True)
                         (module / "initstate").write_text(state + "\n")
@@ -733,7 +773,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         "sync": "exit 0\n",
                         "sudo": 'case "$1" in\n'
                         'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
-                        'sh|rm) exit 0 ;;\n'
+                        'sh) printf "prepare-memory\\n"; exit 0 ;;\n'
+                        'rm|rmmod) echo "cleanup:$*" ;;\n'
                         '*) exit 97 ;;\nesac\n',
                     }.items():
                         path = root / "bin" / name
@@ -745,6 +786,12 @@ class TestDevLoopScripts(unittest.TestCase):
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    self.assertIn("prepare-memory", proc.stdout)
+                    if state is None:
+                        self.assertIn("cleanup:rm", proc.stdout)
+                        self.assertIn(str(root / "dev/nvidia0"), proc.stdout)
+                    else:
+                        self.assertNotIn("cleanup:", proc.stdout)
                     self.assertEqual("misc-replay" in proc.stdout,
                                      reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
                     self.assertEqual("health:pre" in proc.stdout, reload_rc == 3 and state == "live")
@@ -753,11 +800,12 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_snapshot_failure_stops_reload_before_teardown(self):
         for status in (1, 126):
             with self.subTest(status=status):
-                proc, calls = self.exercise_reload("nvidia12", snapshot_status=status)
+                proc, calls = self.exercise_reload("nvidia12", snapshot_status=status, persisted=True)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("cannot snapshot device aliases; no reload attempted", proc.stderr)
                 self.assertIn("sudo:bash tools/bind_dev_nodes.sh --list-bound", proc.stderr)
-                for action in ("service:stop", "rmmod ", "insmod ", "--unbind"):
+                self.assertNotIn("service:", calls)
+                for action in ("rmmod ", "insmod ", "--unbind"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
 
     def test_failed_unbind_restores_saved_aliases_without_unloading(self):

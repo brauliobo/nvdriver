@@ -6509,6 +6509,7 @@ mod unit_tests {
                     gpu_cacheable: false,
                     kernel_mapped: false,
                     shared: false,
+                    pte_kind: 0,
                 },
             })
             .unwrap();

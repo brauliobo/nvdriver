@@ -247,6 +247,29 @@ recover_loaded_core() {
     abort_reload
 }
 
+stop_persistence() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
+    case "$load_state" in
+        loaded|masked|not-found) ;;
+        *) return 1 ;;
+    esac
+    # Removing or masking a unit file does not stop an already active daemon.
+    activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
+    case "$activity" in
+        inactive|failed) return 0 ;;
+        active) [ "$load_state" = loaded ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    # A timed-out stop job may still be running. Never race it with teardown or restart.
+    if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
+        echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
+        echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
+        return 1
+    fi
+    PERSISTED=1
+}
+
 PERSISTED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
@@ -254,10 +277,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
-    if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-        PERSISTED=1
-        sudo systemctl stop nvidia-persistenced 2>/dev/null
-    fi
+    stop_persistence || {
+        echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
+        exit 1
+    }
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
