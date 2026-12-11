@@ -289,29 +289,27 @@ restore_reload_devices() {
     return "$status"
 }
 
+unbind_replacement_gpu() {
+    printf '%s\n' "$1" | sudo tee "$driver/unbind" >/dev/null &
+    wait_for_child "$!" || return
+    [ ! -e "$driver/$1" ]
+}
+
 remove_reload_core() {
-    local device
-    for device in "$driver"/*:*:*.*; do
-        [ -e "$device" ] || continue
-        if [ "${device##*/}" != "$NV_RS_DEV_RELOAD_BDF" ]; then
-            echo "refusing rollback: rerun with NV_RS_DEV_RELOAD_BDF=${device##*/} to authorize unbinding the replacement GPU." >&2
-            return 1
-        fi
-    done
+    local records current module
+    records=$(activation_authorized_bindings "${NV_RS_DEV_RELOAD_RECOVERY_BDFS:-$NV_RS_DEV_RELOAD_BDF}" \
+        "$replacement_target") || return
     stop_persistence rollback || return
-    local aliases
-    aliases=$(activation_snapshot_aliases) || return
-    if [ -n "$aliases" ]; then
-        (set -f; activation_bind_aliases --unbind $aliases) || return
-    fi
+    activation_unbind_current_aliases || return
     for module in nvidia_rs_drm nvidia_rs_modeset; do
         [ ! -e "/sys/module/$module" ] || rmmod_wait "$module" || return
     done
-    if [ -e "$binding" ]; then
-        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
-        wait_for_child "$!" || return
-        [ ! -e "$binding" ] || return 1
-    fi
+    current=$(activation_snapshot_bindings) || return
+    [ "$records" = "$current" ] || { echo "ABORT: replacement bindings changed during recovery." >&2; return 1; }
+    activation_unbind_replacement "$records" unbind_replacement_gpu || return
+    current=$(activation_snapshot_bindings) || return
+    [ -z "$current" ] || { echo "ABORT: replacement GPUs are still bound during rollback." >&2; return 1; }
+    activation_core_has_id "$activation_id" || return
     rmmod_wait nvidia_rs
 }
 
@@ -376,8 +374,12 @@ activation_restore_target=pci_target=
 if [ -n "$resume_dir" ]; then
     activation_read_journal || exit 1
     read -r original_bdf previous_binding_identity < "$binding_snapshot" || exit 1
+    replacement_target=$original_bdf
+    if [ -f "$restore_dir/replacement-target" ]; then
+        replacement_target=$(cat "$restore_dir/replacement-target") || exit 1
+    fi
     if [ "$original_bdf" != "$NV_RS_DEV_RELOAD_BDF" ]; then
-        PCI_TARGET=$(cat "$restore_dir/replacement-target") || exit 1
+        PCI_TARGET=$replacement_target
         if ! activation_core_has_id "$activation_id" || ! target_selects "$NV_RS_DEV_RELOAD_BDF" || [ ! -e "$binding" ]; then
             echo "ABORT: rerun the interrupted reload with NV_RS_DEV_RELOAD_BDF=$original_bdf." >&2
             exit 1

@@ -378,18 +378,7 @@ unload_driver() {
   activation_bind_aliases --unbind "${saved_aliases[@]}" || return
   unbind_nvdriver || return
   if [ "$UNLOAD_STOCK" = "1" ]; then
-    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-      # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-      # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-      module_list=$(lsmod) || return
-      if grep -q "^$m " <<<"$module_list"; then
-        if [ "$CONFIGURE_MODPROBE" = "1" ]; then
-          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
-        else
-          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
-        fi
-      fi
-    done
+    activation_unload_stock || return
   else
     echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
   fi
@@ -620,22 +609,16 @@ complete_installation_rollback() {
   activation_commit || return
   sudo rm -rf -- "$stage_dir" || return
   sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" \
-    "$restored_core_snapshot" "$legacy_restore_pending" || return
+    "$restored_core_snapshot" "$legacy_restore_pending" "$stock_modules_snapshot" || return
   sudo rm -rf -- "$configuration_snapshot"
 }
 
 teardown_replacement() {
-  local mounted
-  local -a aliases=()
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
     sudo touch "$persistenced_pending" || return
     sudo systemctl stop nvidia-persistenced || return
   fi
-  mounted=$(activation_snapshot_aliases) || return
-  if [ -n "$mounted" ]; then
-    mapfile -t aliases <<< "$mounted"
-    activation_bind_aliases --unbind "${aliases[@]}" || return
-  fi
+  activation_unbind_current_aliases || return
   unbind_nvdriver || return
   unload_nvdriver
 }
@@ -645,6 +628,7 @@ verify_activation_bindings() {
 }
 
 restore_activation_devices() {
+  activation_restore_stock || return
   if sudo test -f "$restore_dir/no-core"; then
     restart_persistenced
     return
@@ -823,6 +807,7 @@ publish_staged_install() {
     else
       sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null || return
     fi
+    activation_snapshot_stock "$UNLOAD_STOCK" | activation_root tee "$stock_modules_snapshot" >/dev/null || return
   fi
   activation_stage_transaction teardown_install_snapshot
 }
@@ -889,7 +874,6 @@ activate_staged_install() {
 if [ "$preflight_status" = 0 ]; then
   activate_staged_install
   activate_device_aliases || rollback_activation "$?"
-  restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
 fi
 
 write_install_configuration() {
@@ -1017,11 +1001,7 @@ EOF
   sudo systemctl enable nvdriver-devnodes.service || return
 fi
 if [ "$CONFIGURE_UDEV" = "1" ]; then
-  sudo udevadm control --reload-rules || return
-  if [[ $journal_kind = activation ]]; then
-    sudo udevadm trigger --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
-    sudo udevadm settle || return
-  fi
+  activation_reload_udev_rules "$journal_kind" || return
 fi
 }
 
@@ -1029,6 +1009,7 @@ write_install_configuration || rollback_activation "$?"
 if [[ $journal_kind = disk ]]; then
   activation_commit
 else
+  restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
   activation_commit activation_core_has_id "$activation_id" || rollback_activation "$?"
 fi
 if [ "$preflight_status" = 2 ]; then

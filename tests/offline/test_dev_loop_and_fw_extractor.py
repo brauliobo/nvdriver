@@ -190,6 +190,41 @@ activation_recover verify teardown files devices
                 count = len(stages) if failure == "none" else 1 if failure == "foreign" else stages.index(failure) + 1
                 self.assertEqual(proc.stdout.splitlines(), list(stages[:count]))
 
+    def test_activation_reloads_systemd_before_recovery_can_finish(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            configuration = root / "etc/systemd/system/service.d"
+            configuration.mkdir(parents=True)
+            unit = configuration / "override.conf"
+            unit.write_text("original\n")
+            helper = root / "activation.sh"
+            helper.write_text((REPO / "tools/dma_retention_module.sh").read_text()
+                              .replace("/etc/systemd/system/", f"{root}/etc/systemd/system/"))
+            command = r'''
+set -eu
+. ./activation.sh
+activation_configure_journal "$PWD/rollback"
+journal_kind=disk
+activation_pending="$PWD/pending"
+touch "$activation_pending"
+unit=$1
+systemctl() {
+    [ "$1" = daemon-reload ] && [ "$(cat "$unit")" = original ] || return 9
+    [ -f manager-ready ]
+}
+printf 'replacement\n' | activation_write_configuration "$unit"
+! activation_recover true true true true
+test -f "$activation_pending"
+touch manager-ready
+activation_recover true true true true
+activation_commit
+test ! -e "$activation_pending"
+'''
+            proc = subprocess.run(["sh", "-c", command, "sh", str(unit)], cwd=root,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(unit.read_text(), "original\n")
+
     def test_stage1_reverses_publication_if_the_owned_core_cannot_be_torn_down(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -263,7 +298,8 @@ activation_verify_kmod_selection "$PWD"
                         keeps_snapshot=False,
                         loaded_companions=None,
                         load_state="loaded", activity=None, stop_status=0,
-                        interrupt=None, foreign_after_interrupt=False, rebuild_retention=False, resume_bdf=None):
+                        interrupt=None, foreign_after_interrupt=False, rebuild_retention=False, resume_bdf=None,
+                        recovery_bdfs=()):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -283,6 +319,8 @@ activation_verify_kmod_selection "$PWD"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             if second_gpu:
                 (root / "sys/bus/pci/devices/0000:02:00.0").mkdir()
+            for device in recovery_bdfs:
+                (root / "sys/bus/pci/devices" / device).mkdir(exist_ok=True)
             binding = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
             if not fresh and selected_bound:
                 binding.parent.mkdir(parents=True)
@@ -577,6 +615,20 @@ activation_verify_kmod_selection "$PWD"
                     self.assertIn(f"NV_RS_DEV_RELOAD_BDF={resume_bdf}", refused.stderr)
                     self.assertTrue(pending.exists())
                     env["NV_RS_DEV_RELOAD_BDF"] = resume_bdf
+                    if recovery_bdfs:
+                        env["NV_RS_DEV_RELOAD_RECOVERY_BDFS"] = resume_bdf
+                        before = (root / "services.log").read_text()
+                        partial = subprocess.run(["sh", str(script), "driver.ko"], env=env,
+                                                 capture_output=True, text=True, timeout=30)
+                        self.assertEqual(partial.returncode, 1, partial.stdout + partial.stderr)
+                        self.assertIn("NV_RS_DEV_RELOAD_RECOVERY_BDFS", partial.stderr)
+                        after = (root / "services.log").read_text()
+                        self.assertTrue(after.startswith(before))
+                        self.assertNotIn("pci:", after[len(before):])
+                        self.assertNotIn("service:stop", after[len(before):])
+                        for device in recovery_bdfs:
+                            self.assertTrue((binding.parent / device).is_dir())
+                        env["NV_RS_DEV_RELOAD_RECOVERY_BDFS"] = ",".join(recovery_bdfs)
                 proc = subprocess.run(["sh", str(script), "driver.ko"], env=env,
                                       capture_output=True, text=True, timeout=30)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -808,6 +860,12 @@ activation_verify_kmod_selection "$PWD"
         self.exercise_reload(retention_build="matching", probe_binds="target", second_gpu=True,
                              module_args=("pci_target=0000:02:00.0",), interrupt="after load",
                              resume_bdf="0000:02:00.0")
+
+    def test_interrupted_move_requires_authorizing_every_replacement_gpu(self):
+        targets = ("0000:02:00.0", "0000:03:00.0")
+        self.exercise_reload(retention_build="matching", probe_binds="target", second_gpu=True,
+                             module_args=("pci_target=" + ",".join(targets),), interrupt="after load",
+                             resume_bdf=targets[0], recovery_bdfs=targets)
 
     def test_refuses_while_an_install_activation_is_pending(self):
         proc, calls = self.exercise_reload(retention_build="matching", persisted=True, install_pending=True)
@@ -1371,7 +1429,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
-                 modeset_entry=None):
+                 modeset_entry=None, stock_modules=()):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -1384,6 +1442,8 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 else:
                     (modules / modeset_entry).mkdir(exist_ok=True)
                     (modules / "nvidia_modeset").symlink_to(modeset_entry)
+            for name in stock_modules:
+                (root / "sys/module" / name).mkdir(parents=True, exist_ok=True)
             (root / "proc/devices").write_text("Character devices:\n246 nvidia-caps\n" if caps else "")
             sources = {"nvidiactl": "nvidia-rs-rmapi-ctl", "nvidia12": "nvidia-rs-rmapi-gpu12",
                        "nvidia-uvm": "nvidia-rs-uvm", "nvidia-modeset": "nvidia-rs-modeset"}
@@ -1516,6 +1576,21 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             proc, calls = self.exercise([mode, "--only"])
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(calls, [])
+
+    def test_hybrid_drm_allows_only_compatible_selected_aliases(self):
+        driver = ("nvidia_drm",)
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], stock_modules=driver)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(any(line.startswith("mount --bind ") and line.endswith("/dev/nvidia-uvm")
+                            for line in calls), calls)
+        for stock in ("nvidia", "nvidia_uvm"):
+            proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], stock_modules=(*driver, stock))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(calls, [])
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-modeset"],
+                                    stock_modules=driver, modeset_entry="stock")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(any(line.startswith("mount --bind ") for line in calls))
 
     def test_modeset_sysfs_compat_allows_bind_while_stock_blocks(self):
         for args in (["--bind", "--only", "nvidia-modeset"], ["--bind"]):

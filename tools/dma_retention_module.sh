@@ -344,8 +344,15 @@ remove_introduced_retention() {
     rmmod nvidia_rs_dma_retention
 }
 
+activation_modprobe_config() {
+    if ! modprobe -c; then
+        echo "ABORT: nvdriver requires modprobe with configuration dump support (-c)." >&2
+        return 1
+    fi
+}
+
 configured_retention_policy() (
-    config=$(modprobe -c) || return
+    config=$(activation_modprobe_config) || return
     options=$(printf '%s\n' "$config" | awk '
         $1 == "options" && $2 ~ /^nvidia[-_]rs[-_]dma[-_]retention$/ {
             for (i = 3; i <= NF; i++) print $i
@@ -460,20 +467,22 @@ activation_loader() {
 }
 
 activation_verify_kmod_softdeps() {
-    local type module rest
-    while read -r type module rest; do
+    local type pattern rest module
+    while read -r type pattern rest; do
         [ "$type" = softdep ] || continue
-        case "$module" in
-            nvidia[_-]rs|nvidia[_-]rs[_-]dma[_-]retention)
-                echo "ABORT: modprobe soft dependencies override the managed install hook for $module." >&2
-                return 1 ;;
-        esac
+        for module in nvidia_rs nvidia_rs_dma_retention; do
+            case "$module" in
+                $pattern)
+                    echo "ABORT: modprobe soft dependencies override the managed install hook for $module ($pattern)." >&2
+                    return 1 ;;
+            esac
+        done
     done
 }
 
 activation_verify_kmod_selection() (
     local member expected selected plan action path rest config
-    config=$(modprobe -c) || return
+    config=$(activation_modprobe_config) || return
     activation_verify_kmod_softdeps <<CONFIG || return
 $config
 CONFIG
@@ -552,6 +561,7 @@ activation_configure_journal() {
     restored_core_snapshot=$restore_dir/restored-core-instance
     legacy_restore_pending=$restore_dir/legacy-restore-pending
     configuration_snapshot=$restore_dir/configuration
+    stock_modules_snapshot=$restore_dir/stock-modules
     journal_version=v3
     journal_kind=activation
 }
@@ -614,6 +624,39 @@ activation_snapshot_bindings() (
     done
 )
 
+activation_authorized_bindings() (
+    local allowed=$1 target=$2 records bdf identity
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf identity; do
+        [ -n "$bdf" ] || continue
+        case ",$target," in
+            ",*,"|*",$bdf,"*) ;;
+            *) echo "ABORT: $bdf is outside the recorded replacement binding targets." >&2; return 1 ;;
+        esac
+        case ",$allowed," in
+            *",$bdf,"*) ;;
+            *)
+                echo "Refusing rollback: rerun with NV_RS_DEV_RELOAD_BDF=$bdf for a single GPU, or authorize all replacement GPUs with NV_RS_DEV_RELOAD_RECOVERY_BDFS." >&2
+                return 1 ;;
+        esac
+    done <<RECORD
+$records
+RECORD
+    [ -z "$records" ] || printf '%s\n' "$records"
+)
+
+activation_unbind_replacement() (
+    local records=$1 unbind=$2 bdf identity
+    while read -r bdf identity; do
+        [ -n "$bdf" ] || continue
+        activation_core_has_id "$activation_id" || return
+        activation_verify_binding "$bdf" "$identity" "/sys/bus/pci/drivers/nvidia_rs/$bdf" || return
+        "$unbind" "$bdf" || return
+    done <<RECORD
+$records
+RECORD
+)
+
 activation_snapshot_aliases() {
     activation_root bash "${activation_tools_dir:-tools}/bind_dev_nodes.sh" --list-bound
 }
@@ -624,6 +667,24 @@ activation_bind_aliases() {
     [ "$#" -gt 0 ] || return 0
     activation_root bash "${activation_tools_dir:-tools}/bind_dev_nodes.sh" "$mode" --only "$@"
 }
+
+activation_unbind_current_aliases() (
+    local aliases
+    aliases=$(activation_snapshot_aliases) || return
+    set -f
+    activation_bind_aliases --unbind $aliases
+)
+
+activation_restore_alias_snapshot() (
+    local aliases alias native_alias=${1:-}
+    aliases=$(activation_root cat "$alias_snapshot") || return
+    set -f
+    set --
+    for alias in $aliases; do
+        [ "$alias" = "$native_alias" ] || set -- "$@" "$alias"
+    done
+    activation_bind_aliases --bind "$@"
+)
 
 activation_write_journal() {
     activation_root rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending" || return
@@ -828,6 +889,67 @@ activation_recover() {
     "$restore_devices"
 }
 
+activation_reload_udev_rules() (
+    local records bdf identity device
+    activation_root udevadm control --reload-rules || return
+    [ "$1" = activation ] || return 0
+    activation_root udevadm trigger --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf identity; do
+        [ -n "$bdf" ] || continue
+        device=$(readlink -f "/sys/bus/pci/drivers/nvidia_rs/$bdf") || return
+        activation_root udevadm trigger --action=add --subsystem-match=drm --parent-match="$device" \
+            --sysname-match='card[0-9]*' --sysname-match='renderD[0-9]*' || return
+    done <<RECORD
+$records
+RECORD
+    activation_root udevadm settle
+)
+
+activation_stock_module_order() {
+    printf '%s\n' nvidia nvidia_uvm nvidia_modeset nvidia_drm
+}
+
+activation_snapshot_stock() (
+    [ "$1" = 1 ] || return 0
+    local loaded module
+    loaded=$(lsmod) || return
+    for module in $(activation_stock_module_order); do
+        if printf '%s\n' "$loaded" | grep -q "^$module "; then
+            printf '%s\n' "$module"
+        fi
+    done
+)
+
+activation_unload_stock() (
+    local module modules
+    modules=$(activation_root cat "$stock_modules_snapshot") || return
+    set --
+    for module in $modules; do set -- "$module" "$@"; done
+    for module do
+        activation_root rmmod "$module" || echo "WARN: stock $module could not be removed." >&2
+    done
+)
+
+activation_restore_stock() (
+    local module modules loaded
+    activation_root test -f "$stock_modules_snapshot" || return 0
+    modules=$(activation_root cat "$stock_modules_snapshot") || return
+    for module in $modules; do
+        loaded=$(lsmod) || return
+        if printf '%s\n' "$loaded" | grep -q "^$module "; then continue; fi
+        activation_root modprobe "$module" || {
+            echo "ABORT: recovery could not restore stock module $module." >&2
+            return 1
+        }
+        loaded=$(lsmod) || return
+        if ! printf '%s\n' "$loaded" | grep -q "^$module "; then
+            echo "ABORT: stock module $module did not load during recovery." >&2
+            return 1
+        fi
+    done
+)
+
 activation_save_configuration() {
     local path=$1
     activation_root install -d -m 0700 "$configuration_snapshot" || return
@@ -855,7 +977,7 @@ activation_install_configuration() {
 }
 
 activation_restore_configuration() {
-    local paths path
+    local paths path reload_systemd=0
     if ! activation_root test -f "$configuration_snapshot/paths"; then
         return 0
     fi
@@ -868,9 +990,15 @@ activation_restore_configuration() {
         else
             activation_root rm -f -- "$path" || return
         fi
+        case "$path" in
+            /etc/systemd/system/*|/run/systemd/system/*|/usr/lib/systemd/system/*) reload_systemd=1 ;;
+        esac
     done <<RECORD
 $paths
 RECORD
+    if [ "$reload_systemd" -eq 1 ]; then
+        activation_root systemctl daemon-reload
+    fi
 }
 
 activation_stage_reload_pair() (

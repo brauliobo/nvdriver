@@ -337,6 +337,7 @@ report_incomplete_stage1_rollback() {
 teardown_stage1_activation() {
     local mod
     systemctl stop gdm3 || return
+    activation_unbind_current_aliases || return
     for mod in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
         if [ -d "/sys/module/${mod}" ]; then rmmod "${mod}" || return; fi
     done
@@ -358,15 +359,9 @@ restore_stage1_devices() {
         activation_verify_binding "$PCI_BDF" "$binding_identity" "/sys/bus/pci/drivers/nvidia_rs/$PCI_BDF" || return
     fi
     restore_removed_modules || status=1
-    restore_stage1_aliases || status=1
+    activation_restore_alias_snapshot || status=1
     restart_stage1_gdm || status=1
     return "$status"
-}
-
-restore_stage1_aliases() {
-    local aliases
-    aliases=$(cat "$alias_snapshot") || return
-    (set -f; activation_bind_aliases --bind $aliases)
 }
 
 recover_stage1_activation() {
@@ -488,6 +483,7 @@ activation_loader --replace-retention "$RUNNING" "$SIGNED/nvidia_rs.ko" \
 bind_nvidia_rs
 
 chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
+activation_restore_alias_snapshot nvidia-modeset
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
@@ -504,7 +500,6 @@ insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
-restore_stage1_aliases
 
 echo "=== 4. Starting gdm3 ==="
 systemctl start gdm3

@@ -32,7 +32,7 @@ make() {
 }
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() {
-    for module in nvidia nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
+    for module in nvidia nvidia_uvm nvidia_modeset nvidia_drm nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
         if [ -d "/sys/module/$module" ]; then printf '%s 0 0\n' "$module"; fi
     done
 }
@@ -50,6 +50,9 @@ systemctl() {
     case "$1" in
         is-active) test -e /work/service-active ;;
         stop|start)
+            if [ "$1" = start ] && [ -n "${CHECK_STOCK_ROLLBACK:-}" ]; then
+                [ -d /sys/module/nvidia_drm ] || return 1
+            fi
             printf '%s\n' "$1" >> /work/service-events
             if [ "$1" = stop ]; then rm /work/service-active; else touch /work/service-active; fi ;;
     esac
@@ -72,6 +75,12 @@ modprobe() {
             fi
             /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
+        nvidia|nvidia_uvm|nvidia_modeset|nvidia_drm)
+            printf 'modprobe %s\n' "$1" >> /work/module-commands
+            [ "${FAIL_STOCK_RELOAD:-}" != "$1" ] || return 1
+            mkdir "/sys/module/$1"
+            printf '0\n' > "/sys/module/$1/refcnt" ;;
+        nvidia_rs_drm) insmod "/lib/modules/test-kernel/updates/nvdriver/$1.ko" "${@:2}" ;;
         nvidia_rs)
             shift
             local -a policy=()
@@ -193,6 +202,10 @@ insmod() {
         mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
         ln -sfn "/sys/bus/pci/drivers/nvidia_rs/$gpu_b" /sys/class/misc/nvidia-rs-rmapi-gpu0/device
     fi
+    if [ "$module" = nvidia_rs ] && [ -n "${CHECK_DRM_UDEV:-}" ]; then
+        mkdir -p /sys/bus/pci/devices/0000:01:00.0 /sys/bus/pci/drivers/nvidia_rs
+        ln -sfn ../../devices/0000:01:00.0 /sys/bus/pci/drivers/nvidia_rs/0000:01:00.0
+    fi
     mkdir -p "/sys/module/$module/notes"
     if [ "$module" = nvidia_rs_dma_retention ]; then printf '0\n' > "/sys/module/$module/refcnt"; fi
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
@@ -229,7 +242,7 @@ sudo() {
         rmmod:nvidia_rs)
             if [ "${INTERRUPT_BEFORE_CORE_UNLOAD:-0}" = 1 ]; then kill -KILL "$$"; fi
             "$@" ;;
-        modprobe:-c|rmmod:*) "$@" ;;
+        modprobe:-c|modprobe:nvidia|modprobe:nvidia_uvm|modprobe:nvidia_modeset|modprobe:nvidia_drm|modprobe:modeset=1|rmmod:*) "$@" ;;
         tee:/run/nvdriver-core-rollback/restored-core-instance)
             if [ "${INTERRUPT_RESTORING_CORE:-}" = legacy ]; then
                 kill -KILL "$$"
@@ -285,7 +298,9 @@ sudo() {
             cat >/dev/null ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
         tee:/etc/udev/rules.d/*) "$@" ;;
-        udevadm:*) printf '%s\n' "$*" >> /work/udev-events ;;
+        udevadm:*)
+            printf '%s\n' "$*" >> /work/udev-events
+            [ -z "${CHECK_STOCK_ROLLBACK:-}" ] || return 89 ;;
         readlink:/etc/*|cp:/run/*|cp:/etc/*) "$@" ;;
         test:/usr/local/sbin/*|rm:/usr/local/sbin/*|systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|test:/etc/*|rm:/etc/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
         bash:*)
@@ -447,6 +462,13 @@ class InstallPreGspFirmware(unittest.TestCase):
                 )
                 shutil.copyfile(core, work / "kernel-open/nvidia_rs.ko")
                 shutil.copyfile(dependency, work / f"kernel-open/{RETENTION}.ko")
+            if settings.get("CHECK_STOCK_ROLLBACK"):
+                for name in ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm"):
+                    stock = work / "sys/module" / name
+                    stock.mkdir()
+                    (stock / "refcnt").write_text("0\n")
+            if settings.get("CHECK_DRM_UDEV"):
+                shutil.copyfile(built, work / "kernel-open/nvidia_rs_drm.ko")
             previous_module, previous = self.module_with_build_id(work, "previous", uvm_sysfs_compat=True)
             self.assertNotEqual(previous, note)
             if missing_note == "kernel":
@@ -639,14 +661,39 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("CHECK_STOCK_ROLLBACK"):
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                commands = (work / "module-commands").read_text().splitlines()
+                self.assertEqual(commands[:4], [f"rmmod {name}" for name in
+                                                ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia")])
+                restored = [line for line in commands if line.startswith("modprobe nvidia")]
+                failed = settings.get("FAIL_STOCK_RELOAD")
+                if failed:
+                    self.assertEqual(restored, ["modprobe nvidia", "modprobe nvidia_uvm"])
+                    self.assertIn(f"could not restore stock module {failed}", proc.stderr)
+                else:
+                    self.assertEqual(restored, [f"modprobe {name}" for name in
+                                                ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")])
+                self.assertFalse((work / "sys/module/nvidia_rs").exists())
+                self.assertEqual((work / "service-events").read_text().splitlines(),
+                                 ["stop"] if failed else ["stop", "start"])
+                self.assertEqual((work / "run/nvdriver-activation.pending").exists(), bool(failed))
+                return proc
             if settings.get("CONFIGURE_UDEV") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertTrue((udev_rules / "70-nvdriver.rules").is_file())
-                self.assertEqual((work / "udev-events").read_text().splitlines(), [
+                events = [
                     "udevadm control --reload-rules",
                     "udevadm trigger --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
-                    "udevadm settle",
-                ])
+                ]
+                if settings.get("CHECK_DRM_UDEV"):
+                    self.assertIn("insmod nvidia_rs_drm", (work / "module-commands").read_text())
+                    events.append("udevadm trigger --action=add --subsystem-match=drm "
+                                  "--parent-match=/sys/bus/pci/devices/0000:01:00.0 "
+                                  "--sysname-match=card[0-9]* --sysname-match=renderD[0-9]*")
+                self.assertEqual((work / "udev-events").read_text().splitlines(), [*events, "udevadm settle"])
+                if settings.get("CHECK_DRM_UDEV"):
+                    return proc
             if settings.get("CHECK_DISK_CONFIG"):
                 pending = work / "run/nvdriver-activation.pending"
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1548,6 +1595,15 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_runtime_install_replays_udev_for_the_already_created_device_nodes(self):
         self.exercise(PACKS, CONFIGURE_UDEV="1")
 
+    def test_first_desktop_activation_replays_udev_for_its_drm_nodes(self):
+        self.exercise(PACKS, CONFIGURE_UDEV="1", LOAD_DESKTOP_KMS="1", CHECK_DRM_UDEV="1")
+
+    def test_failed_first_stock_migration_restores_modules_before_persistence(self):
+        for failed in (None, "nvidia_uvm"):
+            with self.subTest(failed=failed):
+                self.exercise(PACKS, UNLOAD_STOCK="1", CONFIGURE_UDEV="1", persistenced=True,
+                              CHECK_STOCK_ROLLBACK="1", FAIL_STOCK_RELOAD=failed)
+
     def test_managed_retention_rejects_a_soft_dependency_before_teardown(self):
         result = self.exercise(
             PACKS, saved_options=f"softdep {RETENTION} pre: hwmon\n", refuse_policy=True,
@@ -1571,16 +1627,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 shutil.move(image, modules / image.name)
             subprocess.run([depmod, "-b", str(root), release], check=True)
             conf = root / "modprobe.conf"
-            conf.write_text(f"install {RETENTION} /bin/false\nsoftdep {RETENTION} pre: hwmon\n")
-            plan = subprocess.check_output(
-                [self.modprobe, "-d", str(root), "-S", release, "-C", str(conf), "--show-depends", RETENTION],
-                text=True,
-            )
-            self.assertEqual(
-                [Path(line.split()[1]).name for line in plan.splitlines() if line.startswith("insmod ")],
-                ["hwmon.ko", RETENTION + ".ko"],
-            )
-            self.assertNotIn("/bin/false", plan)
+            library = ROOT / "tools/dma_retention_module.sh"
+            for pattern, matches in ((RETENTION, True), ("nvidia-rs-dma_*", True),
+                                     ("nvidia_r[s-t]_dma_*", True), ("nvidia_rs_other_*", False)):
+                with self.subTest(pattern=pattern):
+                    conf.write_text(f"install {RETENTION} /bin/false\nsoftdep {pattern} pre: hwmon\n")
+                    args = [self.modprobe, "-d", str(root), "-S", release, "-C", str(conf)]
+                    plan = subprocess.check_output([*args, "--show-depends", RETENTION], text=True)
+                    if matches:
+                        self.assertEqual(
+                            [Path(line.split()[1]).name for line in plan.splitlines() if line.startswith("insmod ")],
+                            ["hwmon.ko", RETENTION + ".ko"],
+                        )
+                    self.assertEqual("/bin/false" in plan, not matches)
+                    config = subprocess.check_output([*args, "-c"], text=True)
+                    result = subprocess.run(["sh", "-c", '. "$1"; activation_verify_kmod_softdeps',
+                                             "sh", str(library)], input=config, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(matches), result.stderr)
 
     def test_invalid_retention_policy_leaves_driver_active(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",

@@ -669,11 +669,20 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def check_rust_guest_modules(pair: Path, release: str) -> None:
+GUEST_KMOD_PATH = "/usr/bin:/usr/sbin"
+
+
+def check_rust_guest_tools(loader: Path, path: str = GUEST_KMOD_PATH) -> None:
+    subprocess.run(["/bin/sh", str(loader), "--check-tools"], env={**os.environ, "PATH": path},
+                   capture_output=True, text=True, check=True)
+
+
+def check_rust_guest_modules(pair: Path, release: str, path: str | None = None) -> None:
     loader = pair / "load_nvdriver_module.sh"
     for script in (loader, pair / "dma_retention_module.sh"):
         subprocess.run(["sh", "-n", str(script)], check=True)
     subprocess.run(["sh", str(loader), "--check-pair", str(pair / "nvidia_rs.ko"), release],
+                   env=None if path is None else {**os.environ, "PATH": path},
                    capture_output=True, text=True, check=True)
 
 
@@ -707,7 +716,8 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
             shutil.copyfile(ROOT / "tools" / name, pair / name)
         try:
-            check_rust_guest_modules(pair, kver)
+            check_rust_guest_tools(pair / "load_nvdriver_module.sh")
+            check_rust_guest_modules(pair, kver, GUEST_KMOD_PATH)
         except subprocess.CalledProcessError as error:
             raise RuntimeError(error.stderr.strip()) from error
     kbase = Path(f"/lib/modules/{kver}")
@@ -767,7 +777,7 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if sh /kmods/load_nvdriver_module.sh /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if PATH="{GUEST_KMOD_PATH}:/bin" /bin/sh /kmods/load_nvdriver_module.sh /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -1441,7 +1451,32 @@ def run_self_check() -> int:
             else:
                 raise AssertionError("guest loader accepted retention for a different kernel")
 
-    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
+    # 9. The mounted /usr tools take precedence over the BusyBox applets for this load.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        usr_tools = root / "usr/bin"
+        applets = root / "bin"
+        usr_tools.mkdir(parents=True)
+        applets.mkdir()
+        for name in ("modprobe", "modinfo", "objcopy"):
+            tool = usr_tools / name
+            tool.write_text('#!/bin/sh\ntest "$1" = -c\n')
+            tool.chmod(0o755)
+        small_modprobe = applets / "modprobe"
+        small_modprobe.write_text("#!/bin/sh\nexit 1\n")
+        small_modprobe.chmod(0o755)
+        loader = ROOT / "tools/load_nvdriver_module.sh"
+        path = f"{usr_tools}:{applets}:{os.defpath}"
+        check_rust_guest_tools(loader, path)
+        try:
+            check_rust_guest_tools(loader, f"{applets}:{usr_tools}:{os.defpath}")
+        except subprocess.CalledProcessError as error:
+            _check("requires modprobe with configuration dump support" in error.stderr,
+                   "diagnostic identifies incompatible modprobe")
+        else:
+            raise AssertionError("guest loader accepted a modprobe without configuration dump support")
+
+    print(json.dumps({"self_check": "PASS", "checks": 9}, indent=2))
     return 0
 
 

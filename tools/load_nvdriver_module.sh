@@ -9,6 +9,15 @@ tool_dir=$(dirname "$tool_path")
 . "$tool_dir/dma_retention_module.sh"
 
 case "$1" in
+    --check-tools)
+        for tool in modprobe modinfo objcopy; do
+            if ! command -v "$tool" >/dev/null; then
+                echo "ABORT: nvdriver requires $tool in the loader PATH." >&2
+                exit 1
+            fi
+        done
+        activation_modprobe_config >/dev/null
+        exit ;;
     --check-pair)
         retention="$(dirname "$2")/nvidia_rs_dma_retention.ko"
         for image in "$2" "$retention"; do

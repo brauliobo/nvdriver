@@ -153,7 +153,7 @@ case "$MODE" in
     --bind)
         if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
-            || [ -d /sys/module/nvidia_drm ]; then
+            || { [ "$SELECTIVE" -eq 0 ] && [ -d /sys/module/nvidia_drm ]; }; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi

@@ -209,7 +209,9 @@ GPUs before resuming an earlier journal.
 
 If a development reload was interrupted after `pci_target` moved the binding to another GPU,
 rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the
-recovery message. This authorizes unbinding that GPU so rollback can restore the original binding.
+recovery message. If the replacement owns several GPUs, also set
+`NV_RS_DEV_RELOAD_RECOVERY_BDFS` to the comma-separated list of all replacement GPUs you authorize
+rollback to unbind. Rollback checks the list before unbinding any GPU.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
