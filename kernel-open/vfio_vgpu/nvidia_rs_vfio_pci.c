@@ -698,8 +698,6 @@ static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 	}
 #endif
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
-	if (owner->removed)
-		nv_rs_vfio_unregister_retirement(owner);
 }
 
 static void nv_rs_vfio_queue_retirement_locked(struct nv_rs_vfio_retirement *owner)
@@ -772,7 +770,7 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 	struct vfio_device *core_vdev = &nv_vdev->core_vdev.vdev;
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
-	bool keep_reference;
+	bool keep_reference, removed;
 
 	mutex_lock(&nv_vdev->lock);
 	if (nv_rs_vfio_retire_pf_locked(owner)) {
@@ -781,9 +779,19 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 		return;
 	}
 	nv_rs_vfio_finish_retirement_locked(owner);
+	removed = owner->removed;
+	owner->removed = false;
 	keep_reference = delayed_work_pending(&owner->work);
 	owner->worker_armed = keep_reference;
 	mutex_unlock(&nv_vdev->lock);
+
+	if (removed) {
+		device_lock(&pdev->dev);
+		if (!pdev->driver)
+			nv_rs_vfio_restore_hw_reset(nv_vdev);
+		nv_rs_vfio_unregister_retirement(owner);
+		device_unlock(&pdev->dev);
+	}
 
 	if (keep_reference)
 		return;
@@ -1238,6 +1246,7 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = pci_get_drvdata(pdev);
 	struct vfio_device *core_vdev;
+	int ret;
 
 	if (!nv_vdev)
 		return;
@@ -1246,12 +1255,15 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	core_vdev = &nv_vdev->core_vdev.vdev;
 	mutex_lock(&core_vdev->dev_set->lock);
 	mutex_lock(&nv_vdev->lock);
-	nv_vdev->retirement->removed = true;
-	nv_rs_vfio_request_retirement_locked(nv_vdev, NV_RS_VFIO_UNBIND_IOMMUFD);
+	ret = nv_rs_vfio_request_retirement_locked(nv_vdev, NV_RS_VFIO_UNBIND_IOMMUFD);
+	nv_vdev->retirement->removed = ret != 0;
 	mutex_unlock(&nv_vdev->lock);
 	mutex_unlock(&core_vdev->dev_set->lock);
 
-	nv_rs_vfio_restore_hw_reset(nv_vdev);
+	if (!ret) {
+		nv_rs_vfio_restore_hw_reset(nv_vdev);
+		nv_rs_vfio_unregister_retirement(nv_vdev->retirement);
+	}
 	vfio_put_device(core_vdev);
 }
 
