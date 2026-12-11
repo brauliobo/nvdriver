@@ -160,6 +160,14 @@ Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binar
 
 ---
 
+## Compatibility Changes From Earlier nvdriver Releases
+
+| Change | Stock 580.178.04 Mechanism | `nvidia_rs.ko` Behavior |
+|---|---|---|
+| **Non-admin CPU map of class `0x3f` (`NV01_MEMORY_LOCAL_PRIVILEGED`) removed** ([#862](https://github.com/nvdriver/nvdriver/pull/862)). Earlier nvdriver releases let non-admin callers CPU-map the first 64 KiB of the BAR0 aperture; stock never did. | `regmemConstruct_IMPL` (`_nv054035rm`) creates an `ADDR_REGMEM` descriptor without `MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`; `memMap_IMPL` (`_nv043676rm`) returns `NV_ERR_PROTECTION_FAULT` (`0x5f`) to a non-admin client after the range checks, for any range. Stock's only non-admin BAR0 register windows are the timer, usermode and MC windows (`rm_create_mmap_context` `_nv054155rm` -> `VALIDATE_MEM_MAP_REQUEST` `_nv058665rm`). Stock GL (`eglCreateContext`) only allocates `0x3f` and does not map it. | **Matches stock:** non-admin callers can still allocate `0x3f`; a non-admin CPU map returns `0x5f`. Admin maps are unchanged. |
+
+---
+
 ## 3. Bare-Metal 8× Tesla V100-SXM2-32GB Milestone (`geodd03`)
 
 Measured live on an 8× Tesla V100-SXM2-32GB (256 GiB total HBM2) server running `nvidia_rs.ko` across all 8 GPUs (`nvdriver.service`, VBIOS `88.00.80.00.01` read live from PROM BIT `'B'` `BIOSDATA`, `TAINT = 12288` with zero kernel oops):

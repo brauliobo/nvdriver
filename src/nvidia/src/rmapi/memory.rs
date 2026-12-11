@@ -2393,7 +2393,8 @@ pub enum Backing {
         /// head slot index into [`Table::scatter_segments`].
         scatter_id: u32,
     },
-    /// A BAR0 register window (`0xc361` VOLTA_USERMODE_A or `0x90e6` GF100_SUBDEVICE_MASTER).
+    /// A BAR0 register window (`0xc361` VOLTA_USERMODE_A, `0x90e6` GF100_SUBDEVICE_MASTER or
+    /// `0x3f` NV01_MEMORY_LOCAL_PRIVILEGED).
     Register {
         offset: u64,
         bytes: u64,

@@ -9744,7 +9744,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // allocation (RM_ALLOC_MEMORY class 0x3f, 0x10000 bytes) inside
             // eglCreateContext for every unprivileged client, and stock RM allows it
             // ([O] ioctl trace, round 38: root status 0x0, uid-1000 status 0x1b here
-            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL.
+            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL. A non-admin CPU map of
+            // it fails with PROTECTION_FAULT (`memMap_IMPL` REGMEM branch); GL never maps it.
             memory::CLASS_LOCAL_PRIVILEGED => {
                 let bar0_size = self
                     .device_above(object)
