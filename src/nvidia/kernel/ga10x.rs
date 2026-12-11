@@ -601,12 +601,17 @@ impl Ga10xGpu {
     }
 
     pub(crate) fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
+        self.scratch_with_vf(len).map(|(s, _)| s)
+    }
+
+    /// The zeroed scratch request next to the VF session, for requests built from VF state.
+    pub(crate) fn scratch_with_vf(&mut self, len: usize) -> Result<(&mut [u8], &crate::gsp_bringup::VfSession), i32> {
         if len > SCRATCH_BYTES {
             return Err(EINVAL);
         }
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         fw::zero(&mut s[..len]);
-        Ok(&mut s[..len])
+        Ok((&mut s[..len], &self.vf))
     }
 
     /// The RPC with the payload in `scratch[..tx_len]`; the reply replaces it. `(rpc_result, reply bytes)`.
