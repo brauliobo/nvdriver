@@ -503,7 +503,7 @@ impl Ga10xGsp {
     @HS_SELECT@
     @HS_AND_DMA@
 
-    fn begin_provenance(&mut self) {}
+    fn observe_aux(&self, _: u32, _: u32, _: &[u8]) {}
     fn observe_staged(&self, role: u32, handle: *mut c_void) {
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
@@ -684,6 +684,7 @@ mod attach {
         gpu_id: u32, boot_generation: u64, suspend_gen: u64,
     }
     impl Ga10xGsp {
+        fn begin_provenance(&mut self) {}
         @NEW_INTO@
         @READ_REG@
         @SETUP_SYSMEM_FLUSH@

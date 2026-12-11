@@ -519,6 +519,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
+            0x2a => {
+                !(top.len() >= 12
+                    && server::gsp_host_side_control(word(top, 8))
+                    && !super::abi::gss_legacy(super::abi::current(), word(top, 8)))
+            }
             0x34 => {
                 top.len() >= 20
                     && self
@@ -2999,6 +3004,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
+    fn record_pending_dma_cleanup(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+    ) {
+        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
+        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
+        let existing_live =
+            self.classes
+                .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
+        self.classes
+            .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+        match self
+            .classes
+            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                client: pending_client,
+                dma: pending_dma,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: plan.gpu,
+                space_pdb: plan.space_pdb,
+                space_id: plan.space_id,
+                va: plan.va_aligned,
+                size: plan.map_len_aligned,
+                phys_gpu: plan.phys_gpu,
+                phys_size: plan.size,
+                phys_backing: Some(plan.mem.backing),
+                pending_cleanup: true,
+                hw_mapped: engine.has_engine(),
+                mem_mapper_cleanup: false,
+                dma_sparse: plan.dma_sparse,
+            }) {
+            Ok(Some(old)) => {
+                self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
+                if let Some(old_backing) = old.phys_backing {
+                    self.classes.unpin_and_release_backing(
+                        os,
+                        engine,
+                        old.phys_gpu,
+                        old.phys_size,
+                        old_backing,
+                    );
+                }
+            }
+            Ok(None) => {
+                self.rollback_dma_va_table_after_pending(plan.dma_va_slot, existing_live.as_ref());
+            }
+            Err(_) => {
+                self.rollback_dma_va_table_after_pending(plan.dma_va_slot, None);
+            }
+        }
+    }
+
+    #[inline(never)]
     fn finish_map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -3016,8 +3076,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Err(early) => return early,
         };
         let backing = plan.mem.backing;
-        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         if st == status::OK {
             top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
             if plan.map_len_aligned != 0 {
@@ -3090,62 +3148,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             rollback_va_table(self);
                             return rec_st;
                         } else {
-                            let existing_live = self.classes.find_dma_map(
-                                plan.client,
-                                plan.dma,
-                                plan.handle,
-                                plan.va_aligned,
-                            );
-                            self.classes
-                                .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                            match self
-                                .classes
-                                .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                    client: pending_client,
-                                    dma: pending_dma,
-                                    memory: 0,
-                                    resolved_mem: 0,
-                                    gpu: plan.gpu,
-                                    space_pdb: plan.space_pdb,
-                                    space_id: plan.space_id,
-                                    va: plan.va_aligned,
-                                    size: plan.map_len_aligned,
-                                    phys_gpu: plan.phys_gpu,
-                                    phys_size: plan.size,
-                                    phys_backing: Some(backing),
-                                    pending_cleanup: true,
-                                    hw_mapped: engine.has_engine(),
-                                    mem_mapper_cleanup: false,
-                                    dma_sparse: plan.dma_sparse,
-                                }) {
-                                Ok(Some(old)) => {
-                                    self.rollback_dma_va_table_after_pending(
-                                        plan.dma_va_slot,
-                                        Some(&old),
-                                    );
-                                    if let Some(old_backing) = old.phys_backing {
-                                        self.classes.unpin_and_release_backing(
-                                            os,
-                                            engine,
-                                            old.phys_gpu,
-                                            old.phys_size,
-                                            old_backing,
-                                        );
-                                    }
-                                }
-                                Ok(None) => {
-                                    self.rollback_dma_va_table_after_pending(
-                                        plan.dma_va_slot,
-                                        existing_live.as_ref(),
-                                    );
-                                }
-                                Err(_) => {
-                                    self.rollback_dma_va_table_after_pending(
-                                        plan.dma_va_slot,
-                                        None,
-                                    );
-                                }
-                            }
+                            self.record_pending_dma_cleanup(os, engine, plan);
                             return undo;
                         }
                     }
@@ -3156,56 +3159,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
                 if failed_unconfirmed {
-                    let existing_live = self.classes.find_dma_map(
-                        plan.client,
-                        plan.dma,
-                        plan.handle,
-                        plan.va_aligned,
-                    );
-                    self.classes
-                        .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                    match self
-                        .classes
-                        .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                            client: pending_client,
-                            dma: pending_dma,
-                            memory: 0,
-                            resolved_mem: 0,
-                            gpu: plan.gpu,
-                            space_pdb: plan.space_pdb,
-                            space_id: plan.space_id,
-                            va: plan.va_aligned,
-                            size: plan.map_len_aligned,
-                            phys_gpu: plan.phys_gpu,
-                            phys_size: plan.size,
-                            phys_backing: Some(backing),
-                            pending_cleanup: true,
-                            hw_mapped: engine.has_engine(),
-                            mem_mapper_cleanup: false,
-                            dma_sparse: plan.dma_sparse,
-                        }) {
-                        Ok(Some(old)) => {
-                            self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
-                            if let Some(old_backing) = old.phys_backing {
-                                self.classes.unpin_and_release_backing(
-                                    os,
-                                    engine,
-                                    old.phys_gpu,
-                                    old.phys_size,
-                                    old_backing,
-                                );
-                            }
-                        }
-                        Ok(None) => {
-                            self.rollback_dma_va_table_after_pending(
-                                plan.dma_va_slot,
-                                existing_live.as_ref(),
-                            );
-                        }
-                        Err(_) => {
-                            self.rollback_dma_va_table_after_pending(plan.dma_va_slot, None);
-                        }
-                    }
+                    self.record_pending_dma_cleanup(os, engine, plan);
                 } else if failed_touched {
                     let existing_live = self.classes.find_dma_map(
                         plan.client,
@@ -4794,8 +4748,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // 0x59 NV_ESC_RM_BIND_CONTEXT_DMA (`RmDeprecatedBindContextDma`): NVOS49_PARAMETERS (0x10 B, status at +0x0c).
             // Matches 580 `rmapi_deprecated_misc.c:RmDeprecatedBindContextDma`: promoted
             // `NV01_MEMORY_SYSTEM_DYNAMIC` (0x70) binds silently with OK; `NV01_CONTEXT_DMA` (0x0002)
-            // requires a valid `hChannel` (+0x04) and returns NOT_SUPPORTED while hardware display
-            // hash-table bind is unavailable.
+            // onto same-GPU NvDisplay channels on display-enabled GPUs delegates to
+            // `engine.bind_display_context_dma` (returning NOT_SUPPORTED unless a runtime provider
+            // completes the hardware bind), while compute channels or headless GPUs return
+            // NOT_SUPPORTED and non-channel, cross-GPU, or inconsistent-ancestry handles return
+            // INVALID_OBJECT_HANDLE.
             escape::RM_BIND_CONTEXT_DMA => {
                 let h_client = word(top, 0);
                 let h_channel = word(top, 4);
@@ -4806,7 +4763,50 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match self.server.object(h_client, h_ctx_dma) {
                         Some(obj) if obj.class == 0x70 => status::OK,
                         Some(obj) if obj.class == 0x0002 => {
-                            if self.classes.is_channel(h_client, h_channel) {
+                            let is_disp_ch =
+                                self.server.object(h_client, h_channel).is_some_and(|ch| {
+                                    crate::gpu::display::display_channels::DispChannelClass::from_rm_class(
+                                        ch.class,
+                                    )
+                                    .is_ok()
+                                        || matches!(
+                                            ch.class,
+                                            0xc370
+                                                | 0xc570
+                                                | 0xc670
+                                                | 0xc770
+                                                | 0xc970
+                                                | 0xca70
+                                                | 0xcb70
+                                        )
+                                });
+                            if is_disp_ch {
+                                let ctx_gpu =
+                                    self.classes.find(h_client, h_ctx_dma).map(|e| e.gpu_id);
+                                let ch_gpu = self.classes.find(h_client, h_channel).and_then(|e| {
+                                    let anc_gpu = self
+                                        .classes
+                                        .ancestor_device(h_client, h_channel)
+                                        .map(|d| d.gpu_id);
+                                    (anc_gpu == Some(e.gpu_id)).then_some(e.gpu_id)
+                                });
+                                match (ctx_gpu, ch_gpu) {
+                                    (Some(a), Some(b)) if a == b => {
+                                        if self
+                                            .gpus
+                                            .facts_mut(a)
+                                            .is_some_and(|f| f.allows_display_rm_objects())
+                                        {
+                                            engine.bind_display_context_dma(
+                                                a, h_client, h_channel, h_ctx_dma,
+                                            )
+                                        } else {
+                                            status::NOT_SUPPORTED
+                                        }
+                                    }
+                                    _ => status::INVALID_OBJECT_HANDLE,
+                                }
+                            } else if self.classes.is_channel(h_client, h_channel) {
                                 status::NOT_SUPPORTED
                             } else {
                                 status::INVALID_OBJECT_HANDLE
@@ -4872,13 +4872,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None
         };
         if request.object != request.client
-            && crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+            && (server::gsp_host_side_control(request.cmd)
+                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd))
             && matches!(
                 self.server.control_plan(caller, request),
                 ControlPlan::Copy(size) if params.len() == size
             )
         {
-            let st = self.ensure_server_subdevice(caller, request.client, request.object);
+            let st = self.ensure_server_host_target(caller, request.client, request.object);
             if st != status::OK {
                 return st;
             }
@@ -5468,45 +5469,54 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// Mirrors a forwarded GSP-RM `0x2080` subdevice (recorded only in `self.classes` by
-    /// `on_gsp_legacy_object_alloc`) and its parent `0x0080` device into `self.server` so
-    /// local host-only subdevice controls (`KernelWatchdog` `0x2080_22xx`) resolve through
-    /// `Server::control_with_version` without reconstructing hardware objects.
-    fn ensure_server_subdevice(
-        &mut self,
-        caller: &Caller,
-        client: u32,
-        subdevice: u32,
-    ) -> NvStatus {
-        if self.server.resource_meta(client, subdevice).is_none()
-            && let Some(entry) = self
-                .classes
-                .find(client, subdevice)
-                .filter(|e| e.kind == Kind::Subdevice)
-        {
-            let parent_dev = entry.parent;
-            let had_parent = self.server.resource_meta(client, parent_dev).is_some();
-            let st = self.ensure_server_device(caller, client, parent_dev);
-            if st != status::OK {
-                return st;
-            }
-            let mut sub_h = subdevice;
-            if let Err(st) = self.server.import_resource(
-                caller,
-                client,
-                parent_dev,
-                &mut sub_h,
-                crate::rmapi::gpu::CLASS_SUBDEVICE,
-                0x4b01b3,
-                false,
-            ) {
-                if !had_parent {
-                    self.server.remove_resource(client, parent_dev);
-                }
-                return st;
-            }
+    /// Mirrors a forwarded GSP-RM `0x0080` device or `0x2080` subdevice (recorded only in
+    /// `self.classes` by `on_gsp_legacy_object_alloc`) into `self.server` so host-side controls
+    /// (`server::gsp_host_side_control` and `KernelWatchdog` `0x2080_22xx`) resolve through
+    /// `Server::control_plan` and `Server::control_with_version` without reconstructing hardware
+    /// objects.
+    fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
+        if self.server.resource_meta(client, object).is_some() {
+            return status::OK;
         }
-        status::OK
+        let Some(entry) = self.classes.find(client, object) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        match entry.kind {
+            Kind::Device => self.ensure_server_device(caller, client, object),
+            Kind::Subdevice => {
+                let parent_dev = entry.parent;
+                let had_parent = self.server.resource_meta(client, parent_dev).is_some();
+                if !had_parent
+                    && !self
+                        .classes
+                        .find(client, parent_dev)
+                        .is_some_and(|p| p.kind == Kind::Device)
+                {
+                    return status::INVALID_OBJECT_PARENT;
+                }
+                let st = self.ensure_server_device(caller, client, parent_dev);
+                if st != status::OK {
+                    return st;
+                }
+                let mut sub_h = object;
+                if let Err(st) = self.server.import_resource(
+                    caller,
+                    client,
+                    parent_dev,
+                    &mut sub_h,
+                    crate::rmapi::gpu::CLASS_SUBDEVICE,
+                    0x4b01b3,
+                    false,
+                ) {
+                    if !had_parent {
+                        self.server.remove_resource(client, parent_dev);
+                    }
+                    return st;
+                }
+                status::OK
+            }
+            _ => status::OK,
+        }
     }
 
     /// Recursively frees `(client, object)` and any locally registered child handles (such as
@@ -6453,12 +6463,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
+    /// or cached a PCIe bus-loss / PRI fault word.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
+            .is_some_and(|facts| {
+                facts.is_pre_gsp()
+                    && facts
+                        .display_fuse
+                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+            })
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.

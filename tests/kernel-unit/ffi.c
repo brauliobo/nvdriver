@@ -299,7 +299,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_fill_acpi_sysinfo, struct nv_rs_pci *, 
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_disable_ecc, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_dyn_bar1_p2p, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_unpriv_profiling, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)

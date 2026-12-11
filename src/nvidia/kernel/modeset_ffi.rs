@@ -3485,3 +3485,241 @@ pub unsafe extern "C" fn nv_rs_nvkms_state_rel_file(file_id: u64) {
         (*core::ptr::addr_of_mut!(NVKMS_DISP_CTRL)).release_file(file_id);
     }
 }
+
+/// Mode & sink descriptor passed to [`nv_rs_modeset_plan_dp_dsc`].
+/// Layout matches `struct nv_rs_dp_dsc_mode` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NvRsDpDscMode {
+    pub pclk_hz: u64,
+    pub core_class: u32,
+    pub hactive: u32,
+    pub htotal: u32,
+    pub vactive: u32,
+    pub bpc: u32,
+    pub override_bpp_x16: u32,
+    pub sink_fec_cap: u8,
+    pub dual_mode: u8,
+    pub sink_max_link_bw: u8,
+    pub sink_max_lanes: u8,
+    pub pad: [u8; 4],
+}
+
+/// Complete DP 1.4a DSC link, SST watermark, EVO3/EVO4 Core register, and 128-byte PPS plan.
+/// Layout matches `struct nv_rs_dp_dsc_plan` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NvRsDpDscPlan {
+    pub dsc_enabled: u32,
+    pub dual_mode: u32,
+    pub bpp_x16: u32,
+    pub slice_count: u32,
+    pub slice_width: u32,
+    pub slice_height: u32,
+    pub slice_count_mask: u32,
+    pub link_bw: u32,
+    pub lane_count: u32,
+    pub tu_size: u32,
+    pub watermark: u32,
+    pub hblank_sym: u32,
+    pub vblank_sym: u32,
+    pub dsc_ctrl_val: u32,
+    pub dsc_pps_ctrl_val: u32,
+    pub dsc_pps_head_val: u32,
+    pub pps: [u32; 32],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NvRsDpDscMode>() == 40);
+    assert!(core::mem::size_of::<NvRsDpDscPlan>() == 192);
+};
+
+/// Pure DP 1.4a DSC planner exported to `nvidia_rs_modeset.ko`.
+///
+/// Parses GPU `NV0073_CTRL_CMD_DP_GET_CAPS` (60 B R580 or 64 B R620+) and Sink DPCD
+/// `0x00060..=0x0006f` + `0x00090`, computes the exact stock VESA DSC 1.2a PPS and
+/// SST FEC watermarks (`tuSize`/`waterMark`/`hBlankSym`/`vBlankSym`), and encodes
+/// EVO3/EVO4 `HEAD_SET_DSC_*` words directly into `out_plan` without extra stack copies.
+///
+/// Returns `0` on success, `-22` (`-EINVAL`) on bad arguments, `-95` (`-EOPNOTSUPP`) when
+/// GPU/sink/FEC/format/bpc is unsupported, or `-34` (`-ERANGE`) on bandwidth/watermark failure.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_plan_dp_dsc(
+    dp_caps_raw: *const u8,
+    dp_caps_len: u32,
+    sink_dpcd_60: *const u8,
+    sink_dpcd_60_len: u32,
+    mode: *const NvRsDpDscMode,
+    out_plan: *mut NvRsDpDscPlan,
+) -> i32 {
+    use nv_rs_core::gpu::dp_dsc::{
+        plan_dp14_dsc_into_pps, DpGpuDscCaps, DpSinkDscCaps, DscError, DscModeConfig,
+        DPCD_DSC_CAPS_LEN,
+    };
+
+    if dp_caps_raw.is_null()
+        || sink_dpcd_60.is_null()
+        || mode.is_null()
+        || out_plan.is_null()
+        || (sink_dpcd_60_len as usize) < DPCD_DSC_CAPS_LEN
+    {
+        return -22; // -EINVAL
+    }
+
+    let out = unsafe { &mut *out_plan };
+    out.dsc_enabled = 0;
+    out.dual_mode = 0;
+    out.bpp_x16 = 0;
+    out.slice_count = 0;
+    out.slice_width = 0;
+    out.slice_height = 0;
+    out.slice_count_mask = 0;
+    out.link_bw = 0;
+    out.lane_count = 0;
+    out.tu_size = 0;
+    out.watermark = 0;
+    out.hblank_sym = 0;
+    out.vblank_sym = 0;
+    out.dsc_ctrl_val = 0;
+    out.dsc_pps_ctrl_val = 0;
+    out.dsc_pps_head_val = 0;
+
+    let caps_slice = unsafe { slice::from_raw_parts(dp_caps_raw, dp_caps_len as usize) };
+    let dpcd_slice = unsafe { slice::from_raw_parts(sink_dpcd_60, DPCD_DSC_CAPS_LEN) };
+    let m = unsafe { *mode };
+
+    let gpu = match DpGpuDscCaps::parse_dp_get_caps(caps_slice) {
+        Ok(g) => g,
+        Err(DscError::InvalidParameter) => return -22,
+        Err(_) => return -95,
+    };
+    let sink = match DpSinkDscCaps::parse_dpcd(dpcd_slice, m.sink_fec_cap)
+        .and_then(|s| s.with_link_caps(m.sink_max_link_bw, m.sink_max_lanes))
+    {
+        Ok(s) => s,
+        Err(DscError::InvalidParameter) => return -22,
+        Err(_) => return -95,
+    };
+
+    let cfg = DscModeConfig {
+        active_width: m.hactive,
+        active_height: m.vactive,
+        htotal: m.htotal,
+        pclk_hz: m.pclk_hz,
+        bpc: m.bpc,
+        convert_rgb: true,
+        dual_mode: m.dual_mode != 0,
+        override_bpp_x16: m.override_bpp_x16,
+        forced_slice_count: 0,
+    };
+
+    match plan_dp14_dsc_into_pps(&gpu, &sink, m.core_class, &cfg, &mut out.pps) {
+        Ok(meta) => {
+            out.dsc_enabled = 1;
+            out.dual_mode = u32::from(meta.dual_mode);
+            out.bpp_x16 = meta.bpp_x16;
+            out.slice_count = meta.slice_count;
+            out.slice_width = meta.slice_width;
+            out.slice_height = meta.slice_height;
+            out.slice_count_mask = meta.slice_count_mask;
+            out.link_bw = meta.link_bw;
+            out.lane_count = meta.lane_count;
+            out.tu_size = meta.watermark.tu_size;
+            out.watermark = meta.watermark.watermark;
+            out.hblank_sym = meta.watermark.hblank_sym;
+            out.vblank_sym = meta.watermark.vblank_sym;
+            out.dsc_ctrl_val = meta.dsc_ctrl_val;
+            out.dsc_pps_ctrl_val = meta.dsc_pps_ctrl_val;
+            out.dsc_pps_head_val = meta.dsc_pps_head_val;
+            0
+        }
+        Err(
+            DscError::UnsupportedByGpu
+            | DscError::UnsupportedBySink
+            | DscError::FecUnsupported
+            | DscError::UnsupportedColorFormat
+            | DscError::UnsupportedBpc
+            | DscError::NoCommonSliceCount,
+        ) => -95, // -EOPNOTSUPP
+        Err(
+            DscError::InsufficientBandwidth
+            | DscError::WatermarkFailed
+            | DscError::InvalidBpp
+            | DscError::InvalidPeakThroughput
+            | DscError::InvalidSliceWidth
+            | DscError::InvalidSliceHeight,
+        ) => -34, // -ERANGE
+        Err(DscError::InvalidParameter) => -22, // -EINVAL
+    }
+}
+
+/// Computes exact DP 1.4a uncompressed SST watermarks (`dp_watermark.cpp:isModePossibleSSTWithFEC`)
+/// for `NV0073_CTRL_CMD_DP_CONFIG_STREAM` (`0x00731362`) when `DP_SET_MANUAL_DISPLAYPORT`
+/// (`0x00731365`) is active on GSP-RM.
+///
+/// Returns `0` on success, `-22` (`-EINVAL`) on bad arguments, or `-34` (`-ERANGE`) on
+/// insufficient bandwidth / watermark failure.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
+    dp_caps_raw: *const u8,
+    dp_caps_len: u32,
+    link_bw: u32,
+    lanes: u32,
+    pclk_hz: u64,
+    hactive: u32,
+    htotal: u32,
+    bpc: u32,
+    out_tu_size: *mut u32,
+    out_watermark: *mut u32,
+    out_hblank_sym: *mut u32,
+    out_vblank_sym: *mut u32,
+) -> i32 {
+    use nv_rs_core::gpu::dp_dsc::{
+        calc_sst_watermark, dp14_rate_10m, DscError, DP_GET_CAPS_SIZE_580,
+    };
+
+    if out_tu_size.is_null()
+        || out_watermark.is_null()
+        || out_hblank_sym.is_null()
+        || out_vblank_sym.is_null()
+        || (bpc != 6 && bpc != 8 && bpc != 10 && bpc != 12)
+    {
+        return -22; // -EINVAL
+    }
+    let Some(rate_10m) = dp14_rate_10m(link_bw) else {
+        return -22; // -EINVAL
+    };
+    let increased_wm = if !dp_caps_raw.is_null() && (dp_caps_len as usize) >= DP_GET_CAPS_SIZE_580 {
+        let caps = unsafe { slice::from_raw_parts(dp_caps_raw, dp_caps_len as usize) };
+        caps[0x16] != 0
+    } else {
+        false
+    };
+    match calc_sst_watermark(
+        rate_10m,
+        lanes,
+        false,
+        true,
+        pclk_hz,
+        hactive,
+        htotal,
+        3 * bpc,
+        false,
+        false,
+        increased_wm,
+    ) {
+        Ok(w) => {
+            unsafe {
+                *out_tu_size = w.tu_size;
+                *out_watermark = w.watermark;
+                *out_hblank_sym = w.hblank_sym;
+                *out_vblank_sym = w.vblank_sym;
+            }
+            0
+        }
+        Err(DscError::InvalidParameter) => -22,
+        Err(_) => -34, // -ERANGE
+    }
+}

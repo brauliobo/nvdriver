@@ -826,13 +826,19 @@ fn add(m: Mirror) -> bool {
     true
 }
 
+#[inline]
+fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
+    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
+}
+
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
 fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     if add(m) {
         return Ok(());
     }
-    let _ = g.rm_free(m.client, m.parent, m.object);
-    objs::obj_free(g, m.client, m.object);
+    if rm_free_confirmed(g.rm_free(m.client, m.parent, m.object)) {
+        objs::obj_free(g, m.client, m.object);
+    }
     Err(ST_NO_MEMORY)
 }
 
@@ -860,6 +866,8 @@ fn drop_mirror_slot(
         }
         if release_fw {
             objs::obj_free(g, client, e.object);
+        } else {
+            objs::mark_vas_retained(g, client, e.object);
         }
     }
 }
@@ -3658,6 +3666,11 @@ fn post_dup_object(
         node.drop_failed_alloc(os, engine, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     };
+    let need = 1 + usize::from(find_root(src_m.gpu, dst_client).is_none());
+    if !has_mirror_slots(need) {
+        node.drop_failed_alloc(os, engine, owner, dst_client, dst_handle);
+        return Some(ST_NO_MEMORY);
+    }
     if !ensure_client(g, dst_client, owner) {
         node.drop_failed_alloc(os, engine, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
@@ -3695,13 +3708,13 @@ fn post_dup_object(
         return Some(st);
     }
     if src_m.class == 0x90f1
-        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_handle).is_err()
+        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
     {
-        let _ = g.rm_free(dst_client, dst_parent, dst_handle);
+        let freed = rm_free_confirmed(g.rm_free(dst_client, dst_parent, dst_handle));
         drop_subtree(
             &mut node.gpu_nice,
             Some(g),
-            false,
+            freed,
             src_m.gpu,
             dst_client,
             dst_handle,
@@ -5336,6 +5349,10 @@ fn post_alloc(
         0x80 => {
             let gpu = node.classes.find(client, object)?.gpu_id;
             let g = ga10x::get(gpu)?;
+            let need = 1 + usize::from(find_root(gpu, client).is_none());
+            if !has_mirror_slots(need) {
+                return Some(ST_NO_MEMORY);
+            }
             if !ensure_client(g, client, owner) {
                 return Some(ST_INVALID_STATE);
             }
@@ -5378,6 +5395,9 @@ fn post_alloc(
         0x2080 => {
             let dev = find(client, parent)?;
             let g = ga10x::get(dev.gpu)?;
+            if !has_mirror_slots(1) {
+                return Some(ST_NO_MEMORY);
+            }
             let p = scratch(4); // NV2080_ALLOC_PARAMETERS: subDeviceId 0
             let r = g.rm_alloc(client, parent, object, class, p);
             trace(
@@ -5398,6 +5418,9 @@ fn post_alloc(
         0x90f1 => {
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
+            if !has_mirror_slots(1) {
+                return Some(ST_NO_MEMORY);
+            }
             let p = scratch(0x38);
             let n = params.len().min(0x38);
             fw::copy(&mut p[..n], &params[..n]);
@@ -5418,7 +5441,7 @@ fn post_alloc(
             }
             if flags & 0x8 == 0 {
                 let space_id = node.classes.space_id_of(client, object);
-                let k = objs::vas_kernel_side(g, client, object, space_id);
+                let k = objs::vas_kernel_side(g, client, parent, object, space_id);
                 trace(
                     b"VA space directories (object, root, status)\0",
                     object,
@@ -5427,9 +5450,10 @@ fn post_alloc(
                     0,
                 );
                 if k.map(|(st, _)| st) != Ok(0) {
-                    // both go: GSP-RM's object and the mirror
-                    let _ = g.rm_free(client, parent, object);
-                    drop_subtree(&mut node.gpu_nice, Some(g), true, par.gpu, client, object);
+                    // Only release kernel-side VA tables if GSP-RM confirmed freeing the VA space;
+                    // otherwise keep any retained PD root until client free / GPU stop.
+                    let freed = rm_free_confirmed(g.rm_free(client, parent, object));
+                    drop_subtree(&mut node.gpu_nice, Some(g), freed, par.gpu, client, object);
                     return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
                 }
                 if let Ok((0, root)) = k {
@@ -5466,6 +5490,9 @@ fn post_alloc(
                     .map(|_| ST_INVALID_STATE);
             };
             let g = ga10x::get(par.gpu)?;
+            if !has_mirror_slots(1) {
+                return Some(ST_NO_MEMORY);
+            }
             let len = params.len().min(0x400);
             let p = scratch(len);
             // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
@@ -5671,6 +5698,9 @@ fn post_alloc(
             if is_subdev_nonstall {
                 return Some(0);
             }
+            if !has_mirror_slots(1) {
+                return Some(ST_NO_MEMORY);
+            }
             let len = params.len().min(0x400);
             let p = scratch(len);
             fw::copy(p, &params[..len]);
@@ -5719,6 +5749,9 @@ fn post_alloc(
         c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
+            if !has_mirror_slots(1) {
+                return Some(ST_NO_MEMORY);
+            }
             if is_disp_channel_class(class) {
                 let pb_st = set_disp_channel_pushbuf(g, node, par.gpu, client, class, params);
                 trace(
@@ -8436,8 +8469,21 @@ impl ModesetCtxRec {
 static mut MODESET_MEMS: [ModesetMemRec; 128] = [ModesetMemRec::EMPTY; 128];
 static mut MODESET_CTXS: [ModesetCtxRec; 128] = [ModesetCtxRec::EMPTY; 128];
 
+fn has_mirror_slots(need: usize) -> bool {
+    let mut free = 0usize;
+    for e in table().iter() {
+        if !e.used {
+            free += 1;
+            if free >= need {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_mirror_capacity() -> bool {
-    table().iter().any(|e| !e.used)
+    has_mirror_slots(1)
 }
 
 fn has_modeset_mem_capacity(client: u32, h_mem: u32) -> bool {
@@ -10053,5 +10099,124 @@ mod tests {
             })
         });
         let _ = result;
+    }
+
+    #[test]
+    fn failed_record_rollback_preserves_chan_and_blocks_duplicate_retry() {
+        let gpu = 0x0007_0003u32;
+        let client = 0xc1e0_0003u32;
+        let parent = 0xa06c_0003u32;
+        let handle = 0xc56f_0003u32;
+
+        // Fill the mirror table so `record()` hits `add() == false` and must roll back.
+        let mut filled = Vec::new();
+        for i in 0..MAX_MIRRORS {
+            let obj = 0x7000_0000u32 + (i as u32);
+            if add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: obj,
+                class: 0x0080,
+                ..EMPTY
+            }) {
+                filled.push(i);
+            }
+        }
+        assert!(!filled.is_empty());
+        assert!(table().iter().all(|m| m.used));
+
+        let (rec_res, retry_st, chan_records) =
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.objs.test_seed_chan(0, client, parent, handle, 8);
+
+                    let rec_res = record(
+                        g,
+                        Mirror {
+                            gpu,
+                            owner: 1,
+                            client,
+                            parent,
+                            object: handle,
+                            class: 0xc56f,
+                            ..EMPTY
+                        },
+                    );
+                    let mut user = [0u8; 0x170];
+                    let retry_st = objs::channel_alloc(
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
+                        0, 0,
+                    );
+                    let chan_records = g.objs.test_count_chan(client, handle);
+                    (rec_res, retry_st, chan_records)
+                })
+            });
+
+        drop_client(gpu, client);
+        assert_eq!(rec_res, Err(ST_NO_MEMORY));
+        assert_eq!(retry_st, Ok(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0));
+        assert_eq!(chan_records, 1);
+    }
+
+    #[test]
+    fn post_alloc_reserves_mirror_slot_before_channel_or_share_alloc() {
+        let gpu = 0x0007_0006u32;
+        let client = 0xc1e0_0006u32;
+        let tsg = 0xa06c_0006u32;
+        let share = 0x9067_0006u32;
+        let chan = 0xc56f_0006u32;
+
+        // Seed parent TSG mirror and fill every remaining mirror slot.
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: tsg,
+            class: 0xa06c,
+            ..EMPTY
+        }));
+        for i in 0..MAX_MIRRORS {
+            let obj = 0x7100_0000u32 + (i as u32);
+            let _ = add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: obj,
+                class: 0x0080,
+                ..EMPTY
+            });
+        }
+        assert!(!has_mirror_slots(1));
+
+        let mut node = Node::new();
+        let mut share_params = [0u8; 12];
+        let mut chan_params = [0u8; 0x170];
+        let (share_res, chan_res, share_cnt, chan_cnt) =
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let share_res =
+                        post_alloc(&mut node, client, tsg, share, 0x9067, &mut share_params, 1);
+                    let chan_res =
+                        post_alloc(&mut node, client, tsg, chan, 0xc56f, &mut chan_params, 1);
+                    let g = ga10x::get(gpu).unwrap();
+                    (
+                        share_res,
+                        chan_res,
+                        g.objs.test_count_share(client, share),
+                        g.objs.test_count_chan(client, chan),
+                    )
+                })
+            });
+
+        drop_client(gpu, client);
+        assert_eq!(share_res, Some(ST_NO_MEMORY));
+        assert_eq!(chan_res, Some(ST_NO_MEMORY));
+        assert_eq!(share_cnt, 0);
+        assert_eq!(chan_cnt, 0);
     }
 }
