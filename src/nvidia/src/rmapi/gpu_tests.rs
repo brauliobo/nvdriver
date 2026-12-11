@@ -4966,7 +4966,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     //    RM_ALLOC_MEMORY (class 0x3f, 0x10000 B) inside eglCreateContext as a normal
     //    user, and stock RM permits it ([O] ioctl trace, round 38: root status 0x0;
     //    uid-1000 got 0x1b here and eglCreateContext failed with EGL_BAD_ALLOC).
-    //    CPU mapping requires admin.
+    //    CPU mapping requires admin (memMap_IMPL REGMEM branch: PROTECTION_FAULT).
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
         status::OK.0
@@ -4993,7 +4993,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         &map_priv,
         &mut empty_map,
     );
-    assert_eq!(word(&map_r, 40), status::INSUFFICIENT_PERMISSIONS.0);
+    assert_eq!(word(&map_r, 40), status::PROTECTION_FAULT.0);
 
     // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
     //    through the original and duplicate handles cannot overlap.
@@ -8392,23 +8392,36 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         0x100_0000
     );
 
+    // memMap_IMPL range checks run before the REGMEM privilege check, and no range, including
+    // the first page or the first 64 KiB of BAR0, is exempt from it.
     let mut reg_map = [0u8; 56];
     reg_map[0..4].copy_from_slice(&uclient.to_le_bytes());
     reg_map[4..8].copy_from_slice(&0x101u32.to_le_bytes());
     reg_map[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    for (offset, length, expected) in [
+        (0u64, 0x1000u64, status::PROTECTION_FAULT),
+        (0, 0x1_0000, status::PROTECTION_FAULT),
+        (0x1_0000, 0x1000, status::PROTECTION_FAULT),
+        (0x100_0000, 0x1000, status::INVALID_BASE),
+        (0, 0, status::INVALID_LIMIT),
+        (0xff_f000, 0x2000, status::INVALID_LIMIT),
+    ] {
+        reg_map[16..24].copy_from_slice(&offset.to_le_bytes());
+        reg_map[24..32].copy_from_slice(&length.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            non_admin,
+            escape::RM_MAP_MEMORY,
+            &mut reg_map,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(word(&reg_map, 40), expected.0, "{offset:#x}+{length:#x}");
+    }
     reg_map[16..24].copy_from_slice(&0u64.to_le_bytes());
     reg_map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
-    exec(
-        &mut node,
-        &mut os,
-        &mut engine,
-        non_admin,
-        escape::RM_MAP_MEMORY,
-        &mut reg_map,
-        &mut [],
-        &mut writes,
-    );
-    assert_eq!(word(&reg_map, 40), status::INSUFFICIENT_PERMISSIONS.0);
     exec(
         &mut node,
         &mut os,
