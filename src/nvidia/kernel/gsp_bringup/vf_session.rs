@@ -231,6 +231,19 @@ impl VfClient {
             && !self.pending_device.tracked()
     }
 
+    fn check_device_alloc(self, handle: u32) -> Result<(), NvStatus> {
+        if handle == 0 {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        }
+        if handle == self.device {
+            return Err(status::INSERT_DUPLICATE_NAME);
+        }
+        if self.device != 0 || self.pending_device.tracked() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
     fn record_device_alloc(&mut self, parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> NvStatus {
         let st = rm_status(reply.map_err(|(err, _)| err));
         if st == NvStatus::OK {
@@ -958,9 +971,10 @@ fn forward_vf_alloc(
     }
     match class {
         0 | 0x41 => NvStatus::OK,
-        0x80 if object == 0 => status::INVALID_OBJECT_HANDLE,
-        0x80 if object == gpu.vf.clients[i].device => status::INSERT_DUPLICATE_NAME,
         0x80 => {
+            if let Err(st) = gpu.vf.clients[i].check_device_alloc(object) {
+                return st;
+            }
             let reply = gpu.rm_alloc_staged(client, parent, object, class, p);
             gpu.vf.clients[i].record_device_alloc(parent, object, reply)
         }
@@ -2999,19 +3013,48 @@ mod tests {
     }
 
     #[test]
-    fn pending_device_allocation_keeps_the_active_device_until_reconciled() {
+    fn vf_client_reserves_one_device_until_confirmed_free() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         let owner = &mut vf.clients[0];
         owner.handle = 1;
-        owner.device = 2;
-        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, false))), status::TIMEOUT);
+        assert_eq!(owner.check_device_alloc(2), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Err((ETIMEDOUT, false))), status::TIMEOUT);
         assert!(owner.is_active());
-        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert_eq!(owner.check_device_alloc(3), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(!owner.is_active());
-        assert_eq!(owner.device, 2);
-        assert_eq!(owner.free_status(3, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert_eq!(owner.check_device_alloc(3), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!(owner.free_status(2, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
         assert!(owner.is_active());
+        assert_eq!(owner.check_device_alloc(2), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Ok(0)), NvStatus::OK);
+        assert_eq!(owner.check_device_alloc(2), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(owner.check_device_alloc(3), Err(status::INSUFFICIENT_RESOURCES));
         assert_eq!(owner.device, 2);
+    }
+
+    #[test]
+    fn second_device_allocation_never_reaches_firmware() {
+        let (gpu_id, gfid, client) = (7, 1, 9);
+        crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_ALLOC, &[], |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let vf = &mut ga10x::get(gpu_id).unwrap().vf;
+                vf.slots[gfid as usize] = ready_slot();
+                assert_eq!(vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                assert_eq!(vf.clients[0].record_device_alloc(client, 2, Ok(0)), NvStatus::OK);
+
+                let mut request = [0; 32];
+                wr32(&mut request, 0, client);
+                wr32(&mut request, 4, client);
+                wr32(&mut request, 8, 3);
+                wr32(&mut request, 12, 0x80);
+                assert_eq!(
+                    forward_escape_gfid(gpu_id, gfid, 0x2b, &mut request, &mut []),
+                    Some(status::INSUFFICIENT_RESOURCES)
+                );
+                assert_eq!(ga10x::get(gpu_id).unwrap().vf.clients[0].device, 2);
+            });
+        });
     }
 
     #[test]
