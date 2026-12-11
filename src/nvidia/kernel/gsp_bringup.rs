@@ -2461,6 +2461,14 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     rmapi_drained && drained
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    crate::ga10x::confirm_aer_vf_reset(pci, gpu_id);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
     #[cfg(not(test))]

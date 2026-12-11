@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_channel_online(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
@@ -2093,7 +2094,9 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
-        crate::gsp_bringup::retire_pf_vfs(self);
+        if !crate::gsp_bringup::retire_pf_vfs(self) {
+            return (true, 0);
+        }
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -2119,7 +2122,6 @@ impl Ga10xGpu {
             let gsp = unsafe { &mut *self.gsp };
             let fini = gsp.fini();
             if fini.dma_closed {
-                crate::gsp_bringup::confirm_pf_vfs_stopped(&mut self.vf);
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
@@ -2156,6 +2158,9 @@ impl Ga10xGpu {
     fn quarantine_skipped_teardown(&mut self) {
         crate::gsp_bringup::cancel_vf_scrubs(self);
         crate::ga10x_events::stop(self, false);
+        if self.vf.has_reservations() {
+            return;
+        }
         self.mem.fini();
         if !self.gsp.is_null() {
             unsafe { &mut *self.gsp }.release_os();
@@ -2164,12 +2169,17 @@ impl Ga10xGpu {
         self.scratch = ptr::null_mut();
     }
 
+    fn confirm_vf_hardware_reset(&mut self) {
+        crate::gsp_bringup::confirm_pf_vfs_reset(&mut self.vf);
+        self.quarantine_skipped_teardown();
+    }
+
     fn abandon_dma(&mut self) -> bool {
         if self.vf.has_reservations() {
             if !unsafe { nv_rs_pci_is_disconnected(self.pci) } {
                 return false;
             }
-            crate::gsp_bringup::confirm_pf_vfs_stopped(&mut self.vf);
+            self.confirm_vf_hardware_reset();
         }
         if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
             drop(unsafe { Heap::from_raw(self.gsp) });
@@ -2714,11 +2724,49 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             && s.gpu_id.load(Ordering::Relaxed) == gpu_id
             && s.dma_leaked.load(Ordering::Relaxed)
         {
-            s.retire_gpu(s.gpu.load(Ordering::Relaxed));
+            let ptr = s.gpu.load(Ordering::Relaxed);
+            if let Some(gpu) = unsafe { ptr.as_mut() }
+                && gpu.vf.has_reservations()
+                && unsafe {
+                    nv_rs_pci_channel_online(gpu.pci)
+                        && !nv_rs_pci_is_removed(gpu.pci)
+                        && !nv_rs_pci_is_suspend_dma_revoked(gpu.pci)
+                }
+            {
+                let (dma_leaked, pending_hbm) = gpu.teardown();
+                if !dma_leaked {
+                    let pci = gpu.pci as usize;
+                    let dsn = s.dsn.load(Ordering::Relaxed);
+                    if gpu.gmc() {
+                        gmc_rearm(gpu_id, dsn);
+                    }
+                    s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+                    drop(unsafe { Heap::from_raw(ptr) });
+                    unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                    s.finish_teardown(pci, dsn, false, pending_hbm);
+                    continue;
+                }
+            }
+            s.retire_gpu(ptr);
             drained &= s.gpu.load(Ordering::Relaxed).is_null();
         }
     }
     drained
+}
+
+pub(crate) fn confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
+    for s in &SLOTS {
+        if s.state.load(Ordering::Acquire) == QUARANTINED && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let ptr = s.gpu.load(Ordering::Relaxed);
+            if let Some(gpu) = unsafe { ptr.as_mut() }
+                && gpu.pci == pci
+                && gpu.vf.has_reservations()
+            {
+                gpu.confirm_vf_hardware_reset();
+                s.retire_gpu(ptr);
+            }
+        }
+    }
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.

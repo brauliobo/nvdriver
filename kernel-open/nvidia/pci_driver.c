@@ -40,6 +40,7 @@ extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
+extern void nv_rs_gpu_pm_confirm_aer_vf_reset(struct nv_rs_pci *pci, u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -1023,7 +1024,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
-        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        nv_rs_gpu_owner_set_aer_state(owner, state);
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
         } else {
@@ -1091,6 +1092,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             dev_err(&pdev->dev,
                     "nvidia_rs: could not confirm Bus Master disabled on AER slot_reset; disconnecting device\n");
             return PCI_ERS_RESULT_DISCONNECT;
+        }
+        if (nv_rs_gpu_owner_aer_was_frozen(owner)) {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+            if (lease) {
+                nv_rs_gpu_pm_confirm_aer_vf_reset(lease, gpu_id);
+                nv_rs_pci_put(lease);
+            }
         }
         nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         dev_err(&pdev->dev,
@@ -1186,7 +1195,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
-        nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        nv_rs_gpu_owner_set_aer_state(owner, 0);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
