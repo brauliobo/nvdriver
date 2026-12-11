@@ -4,6 +4,20 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-X. GA106 vGPU host mode and per-guest plugin boot (2026-12-10 UTC, branch `split/14f-vgpu-profiles`)
+
+- **Derived `[D]`/`[A]`:** GSP-RM 580.178.04 (`gsp_ga10x.bin`) sets `bSriovEnabled` (GPU +0x4eb0, the first gate of
+  the 0x20804001 handler) only from registry `RMSetSriovMode == 1` on an SR-IOV-capable chip, then forces plugin
+  offload (+0x4fce). Stock CPU-RM with offload sizes the WPR heap at 581 MiB unclamped (`_nv041332rm` ->
+  `_nv041440rm`) and writes 32 VF partitions at WPR +0xf0 (`_nv041392rm`). The host wrapper `_nv040185rm` builds the
+  6,616-byte bootload request.
+- **Change:** an SR-IOV PF sends `RMSetSriovMode=1`, `gspVFInfo` (system info +0x358) and the vGPU WPR layout;
+  VF provisioning sends the plugin bootload (one FB segment, heap, three logs, control buffer, ChID base on every
+  non-SW engine) and retires the VF on refusal.
+- **Hardware run plan (single-GPU workstation, user-approved remove + rescan):** stop GPU services, unload stock,
+  remove the GPU functions, load `nvidia_rs` with the SR-IOV reveal armed, rescan, enable VFs, open GFID 1 through
+  the VFIO variant, record the bootload status. Logs in the run directory named in the PR.
+
 ## 0-W. RUSD for 620 userspace on GSP-RM 580: power.draw, power.draw.instant, temperature.gpu (2026-12-08 UTC)
 
 - **Symptom `[O]`** (2x RTX 5080 GB203, 580 mode, 620.73.04 nvidia-smi, master `793ed464`): power.draw missing on
