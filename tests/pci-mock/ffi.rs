@@ -75,6 +75,9 @@ unsafe extern "C" {
     fn nv_rs_fixture_clean() -> bool;
     fn nv_rs_fixture_no_access() -> bool;
     fn nv_rs_fixture_disconnect_target();
+    fn nv_rs_fixture_set_owner_channel_state(state: u32);
+    fn nv_rs_pci_channel_online(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_fixture_config(offset: u32, value: u32, error: i32);
     fn nv_rs_fixture_config_reads() -> u32;
     fn nv_rs_fixture_set_pending(value: u32);
@@ -99,6 +102,14 @@ unsafe extern "C" {
 #[test]
 fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
     let mut owner = unsafe { pci::LinuxPci::from_probe(nv_rs_fixture_owner()).unwrap() };
+    unsafe {
+        for (state, online, disconnected) in [(0, true, false), (1, false, false), (2, false, true)] {
+            nv_rs_fixture_set_owner_channel_state(state);
+            assert_eq!(nv_rs_pci_channel_online(owner.token()), online);
+            assert_eq!(nv_rs_pci_is_disconnected(owner.token()), disconnected);
+        }
+        nv_rs_fixture_set_owner_channel_state(0);
+    }
     let mut boot_bus_master = pci::BootBusMaster::default();
     unsafe {
         let generation = pci::nv_rs_pci_suspend_dma_gen(owner.token());
