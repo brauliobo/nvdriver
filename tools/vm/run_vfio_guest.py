@@ -1147,7 +1147,11 @@ def run_qemu_streaming(
 
         try:
             if profile is not None and listener is not None:
-                resume_with_profile(listener, *profile, min(timeout, 30.0))
+                try:
+                    resume_with_profile(listener, *profile, min(timeout, 30.0))
+                except (OSError, RuntimeError, ValueError):
+                    _stop_and_drain(drain_output=True)
+                    raise
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1193,6 +1197,16 @@ def run_self_check() -> int:
             _check(False, "shared VF group accepted")
         except RuntimeError:
             pass
+    # 0b. A failed profile handshake keeps what QEMU printed before it stopped.
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "serial.log"
+        fake_qemu = ["sh", "-c", "echo 'qemu: profile refused' >&2; sleep 5", "qemu"]
+        try:
+            run_qemu_streaming(fake_qemu, log, 1.0, profile=(Path(tmp) / "active", "0 0 0 x"))
+            _check(False, "handshake without QMP accepted")
+        except OSError:
+            pass
+        _check("qemu: profile refused" in log.read_text(), "QEMU diagnostics lost on handshake failure")
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
