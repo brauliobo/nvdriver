@@ -14,6 +14,7 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import gzip
 import json
@@ -26,7 +27,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -1060,9 +1060,10 @@ def run_qemu_streaming(
     profile: tuple[Path, str] | None = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
-    survives a mid-VM host panic or power loss. A reader thread drains the pipe from the
-    moment QEMU starts until it exits, so QEMU never blocks on output during the QMP
-    handshake or the run."""
+    survives a mid-VM host panic or power loss. A reader drains the pipe from the moment
+    QEMU starts until it exits, so QEMU never blocks on output during the QMP handshake or
+    the run. The reader is always joined once QEMU is gone, and a failure persisting the
+    log stops QEMU and is raised to the caller."""
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
@@ -1091,12 +1092,16 @@ def run_qemu_streaming(
             os.fsync(log_f.fileno())
 
         def _pump() -> None:
-            while data := os.read(fd, 4096):
-                chunks.append(data)
-                _write_all(data)
+            try:
+                while data := os.read(fd, 4096):
+                    chunks.append(data)
+                    _write_all(data)
+            except BaseException:
+                proc.kill()
+                raise
 
-        reader = threading.Thread(target=_pump, name="qemu-output", daemon=True)
-        reader.start()
+        reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
+        output = reader.submit(_pump)
 
         def _stop() -> None:
             for signal_proc in (proc.terminate, proc.kill):
@@ -1121,7 +1126,7 @@ def run_qemu_streaming(
                 timed_out = True
         finally:
             _stop()
-            reader.join(timeout=5)
+            output.result()
             proc.stdout.close()
         rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
@@ -1186,6 +1191,15 @@ print("resumed")
         out, rc, timed_out = run_qemu_streaming(fake_qemu, log, 20.0, profile=(active, "0 0 0 x"))
         _check(rc == 0 and not timed_out and out.endswith("resumed\n"), "QMP handshake blocked on a full output pipe")
         _check(out.count("q") == flood and time.monotonic() - started < 10.0, "QEMU output lost or drained late")
+    # 0d. A log that cannot be written stops QEMU and fails the run instead of returning a partial result.
+    if Path("/dev/full").exists():
+        started = time.monotonic()
+        try:
+            run_qemu_streaming(["sh", "-c", "echo qemu; sleep 10"], Path("/dev/full"), 20.0)
+            _check(False, "unwritable serial log accepted")
+        except OSError:
+            pass
+        _check(time.monotonic() - started < 10.0, "QEMU kept running after its log failed")
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
