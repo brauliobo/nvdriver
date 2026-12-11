@@ -1274,10 +1274,23 @@ fn allocates_root(top: &[u8]) -> bool {
     matches!(rd32(top, 12), 0 | 0x41)
 }
 
+/// A published copy's temporary VA space whose free GSP-RM did not confirm is the host's to
+/// retry: each escape of that VF retries it, and a failure keeps it tracked without blocking
+/// work that does not use it. Only a device-default copy, which needs the slot, waits on it.
+fn retry_vf_temporary_vas_frees(gpu: &mut Ga10xGpu, gfid: Gfid) {
+    for i in 0..gpu.vf.clients.len() {
+        let owner = gpu.vf.clients[i];
+        if owner.handle != 0 && owner.gfid == gfid && owner.temporary_vas.tracked() {
+            free_vf_object(gpu, i, owner.temporary_vas.parent, owner.temporary_vas.handle);
+        }
+    }
+}
+
 /// A VF's unfinished reserved-PDE copy admits only its own retry, and its unpublished channel
 /// control holds every later escape of that VF until it is published. A free goes through:
 /// freeing the channel retires its publication, and the copy is settled by the free itself.
 fn settle_vf_publication(gpu: &mut Ga10xGpu, gfid: Gfid, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+    retry_vf_temporary_vas_frees(gpu, gfid);
     if escape == 0x29 {
         return Ok(());
     }
@@ -1759,7 +1772,7 @@ fn forward_vf_copy_server_reserved_pdes(
     if rewrite.is_err() {
         return status::BUSY_RETRY;
     }
-    if free != NvStatus::OK {
+    if free != NvStatus::OK && st != NvStatus::OK {
         return free;
     }
     if reconcile {
@@ -4101,7 +4114,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_pde_copy_retries_the_temporary_vas_free_without_replay() {
+    fn a_published_copy_succeeds_and_the_host_retries_its_temporary_vas_free() {
         use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
 
         let (gpu_id, gfid, client) = (7, G1, 9);
@@ -4119,11 +4132,10 @@ mod tests {
                 assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
                 gpu.vf.clients[0].device = 2;
                 let mut request = [0; COPY_PDES_BYTES];
-                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut request), status::TIMEOUT);
-                assert!(gpu.vf.pending_pde_copies[gfid].published);
-                assert!(gpu.vf.clients[0].temporary_vas.tracked());
                 assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut request), NvStatus::OK);
                 assert!(!gpu.vf.pending_pde_copies[gfid].active());
+                assert!(gpu.vf.clients[0].temporary_vas.tracked());
+                retry_vf_temporary_vas_frees(gpu, gfid);
                 assert!(!gpu.vf.clients[0].temporary_vas.tracked());
             });
         });
