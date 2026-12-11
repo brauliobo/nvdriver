@@ -480,8 +480,8 @@ pub extern "C" fn nv_rs_vgpu_ffi_provision_vf(pf_gpu_id: u32, gfid: u32, vram_by
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id: u32, gfid: u32) {
-    let _ = crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid);
+pub extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id: u32, gfid: u32) -> i32 {
+    if crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid) { 0 } else { EBUSY }
 }
 
 /// Allocates and attaches the mediator for a provisioned VF. Returns zero or `-errno`.

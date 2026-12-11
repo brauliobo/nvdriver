@@ -14,7 +14,7 @@
 #include "vgpu_bridge.h"
 
 extern int nv_rs_vgpu_ffi_provision_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes);
-extern void nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid);
+extern int nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid);
 extern int nv_rs_vgpu_ffi_attach_vf(int vf_handle, u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 				    u64 bar1_size_bytes, u32 boot42_override,
 				    void *cb_ctx);
@@ -44,6 +44,8 @@ struct nv_rs_vgpu_cb_ctx {
 	void *opaque;
 	u32 pf_gpu_id;
 	u32 gfid;
+	bool retiring;
+	bool retirement_inflight;
 };
 
 #define NV_RS_VGPU_MAX_SLOTS 16
@@ -183,28 +185,58 @@ release_slot:
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
-int nv_rs_vgpu_detach_vf(int vf_handle)
+static int nv_rs_vgpu_finish_detach(int vf_handle, bool release)
 {
-	struct nv_rs_vgpu_cb_ctx *ctx = NULL;
+	struct nv_rs_vgpu_cb_ctx *ctx;
 	int rc;
 
+	if (vf_handle < 0 || vf_handle >= NV_RS_VGPU_MAX_SLOTS)
+		return -ENODEV;
 	mutex_lock(&nv_rs_vgpu_lock);
-	rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
-	if (!rc)
-		ctx = nv_rs_vgpu_ctxs[vf_handle];
+	ctx = nv_rs_vgpu_ctxs[vf_handle];
+	if (!ctx) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+	if (ctx->retirement_inflight) {
+		rc = -EBUSY;
+		goto unlock;
+	}
+	if (!ctx->retiring) {
+		rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
+		if (rc)
+			goto unlock;
+		ctx->retiring = true;
+	}
+	ctx->retirement_inflight = true;
 	mutex_unlock(&nv_rs_vgpu_lock);
 
-	if (rc)
-		return rc;
-
-	nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid);
+	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid);
 	mutex_lock(&nv_rs_vgpu_lock);
+	ctx->retirement_inflight = false;
+	if (rc && !release)
+		goto unlock;
 	nv_rs_vgpu_ctxs[vf_handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	kfree(ctx);
-	return 0;
+	return rc;
+
+unlock:
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+
+int nv_rs_vgpu_detach_vf(int vf_handle)
+{
+	return nv_rs_vgpu_finish_detach(vf_handle, false);
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
+
+int nv_rs_vgpu_release_vf(int vf_handle)
+{
+	return nv_rs_vgpu_finish_detach(vf_handle, true);
+}
+EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
 
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
 {

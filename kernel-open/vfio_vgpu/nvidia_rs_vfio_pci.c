@@ -223,13 +223,21 @@ static void nv_rs_vfio_restore_hw_reset(struct nv_rs_vfio_vdev *nv_vdev)
 		pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_FLR_RESET;
 }
 
-static void nv_rs_vfio_detach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
+static int nv_rs_vfio_detach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev, bool release)
 {
+	int ret;
+
 	lockdep_assert_held(&nv_vdev->lock);
-	if (nv_vdev->vf_handle >= 0) {
-		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+	if (nv_vdev->vf_handle < 0)
+		return 0;
+	ret = release ? nv_rs_vgpu_release_vf(nv_vdev->vf_handle) :
+			nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+	if (ret)
+		dev_warn_ratelimited(&nv_vdev->core_vdev.pdev->dev,
+				     "VF mediator retirement is pending: %d\n", ret);
+	if (!ret || release)
 		nv_vdev->vf_handle = -1;
-	}
+	return ret;
 }
 
 static int nv_rs_vfio_attach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
@@ -271,8 +279,9 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 	int ret;
 
 	mutex_lock(&nv_vdev->lock);
-	nv_rs_vfio_detach_mediator_locked(nv_vdev);
-	ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);
+	ret = nv_rs_vfio_detach_mediator_locked(nv_vdev, false);
+	if (!ret)
+		ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);
 	return ret;
 }
@@ -335,7 +344,7 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
-	nv_rs_vfio_detach_mediator_locked(nv_vdev);
+	nv_rs_vfio_detach_mediator_locked(nv_vdev, true);
 	mutex_unlock(&nv_vdev->lock);
 
 	if (nv_vdev->bar3_io) {
@@ -402,7 +411,7 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 	ret = vfio_iommufd_physical_attach_ioas(core_vdev, pt_id);
 	if (ret) {
 		if (restore_mediator)
-			nv_rs_vfio_detach_mediator_locked(nv_vdev);
+			nv_rs_vfio_detach_mediator_locked(nv_vdev, true);
 		goto destroy_access;
 	}
 	nv_vdev->guest_access = access;
@@ -421,9 +430,11 @@ static void nv_rs_vfio_detach_ioas(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
-	nv_rs_vfio_detach_mediator_locked(nv_vdev);
+	if (nv_rs_vfio_detach_mediator_locked(nv_vdev, false))
+		goto unlock;
 	vfio_iommufd_physical_detach_ioas(core_vdev);
 	nv_rs_vfio_destroy_access(nv_vdev);
+unlock:
 	mutex_unlock(&nv_vdev->lock);
 }
 
@@ -433,7 +444,7 @@ static void nv_rs_vfio_unbind_iommufd(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
-	nv_rs_vfio_detach_mediator_locked(nv_vdev);
+	nv_rs_vfio_detach_mediator_locked(nv_vdev, true);
 	vfio_iommufd_physical_unbind(core_vdev);
 	nv_rs_vfio_destroy_access(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);

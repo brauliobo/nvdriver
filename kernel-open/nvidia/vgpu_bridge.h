@@ -19,6 +19,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 			 const struct nv_rs_vgpu_host_callbacks *cbs,
 			 void *opaque);
 int nv_rs_vgpu_detach_vf(int vf_handle);
+int nv_rs_vgpu_release_vf(int vf_handle);
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out);
 int nv_rs_vgpu_bar0_write(int vf_handle, u64 offset, u32 size, u64 val);
 int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token);
