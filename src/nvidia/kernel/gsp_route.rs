@@ -3741,6 +3741,13 @@ fn post_dup_object(
     let src_client = rd(top, 12);
     let src_handle = rd(top, 16);
     let flags = rd(top, 20);
+    if let Some(device) = retiring_device(dst_client, dst_handle) {
+        let st = retry_device_free(&mut node.gpu_nice, device);
+        if st != 0 {
+            node.drop_failed_alloc(os, owner, dst_client, dst_handle);
+            return Some(st);
+        }
+    }
     let src_m = find(src_client, src_handle)?;
     if let Some(par) = find(dst_client, dst_parent) {
         if src_m.gpu != par.gpu {
@@ -9593,7 +9600,43 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_into_a_handle_a_retiring_device_holds_waits_for_that_free() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::{memory::NoOs, status};
+
+        let (gpu, owner, client, device, subdevice, source) = (7, 1, 2, 3, 4, 9);
+        let replies = [
+            (func::FREE, 0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, 0, &[0; 16][..]),
+            (func::DUP_OBJECT, 0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: source, class: 0x3e, ..EMPTY }));
+                assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, device, true), Some(Err(crate::ga10x_gsp::EIO)));
+
+                let mut top = [0; 28];
+                for (off, value) in [(0, client), (4, client), (8, subdevice), (12, client), (16, source)] {
+                    wr(&mut top, off, value);
+                }
+                assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(status::TIMEOUT.0));
+                assert!(retiring_device(client, subdevice).is_some());
+                assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(0));
+                assert!(slot_of(client, device).is_none());
+                assert_eq!(find(client, subdevice).map(|m| m.class), Some(0x3e));
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
     fn a_retiring_subdevice_never_answers_a_lookup() {
+        let _mirrors = crate::gsp_bringup::test_quarantine_lock();
         let (gpu, owner, client) = (0xd01, 1, 0xc1d0_0031);
         drop_client(gpu, client);
         assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
