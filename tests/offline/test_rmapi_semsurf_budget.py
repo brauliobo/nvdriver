@@ -21,6 +21,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef unsigned refcount_t;
 typedef int wait_queue_head_t;
+typedef unsigned kuid_t;
+static kuid_t test_uid;
 struct list_head { struct list_head *next, *prev; };
 struct nv_rs_rmapi_file {
     struct list_head semsurf_events;
@@ -38,6 +40,13 @@ struct nv_rs_rmapi_file {
 #define refcount_inc(ref) (++*(ref))
 #define refcount_dec_and_test(ref) (--*(ref) == 0)
 #define wake_up_interruptible(wait) ((void)(wait))
+#define current_uid() test_uid
+#define uid_eq(a, b) ((a) == (b))
+#define LIST_HEAD(name) struct list_head name = { &name, &name }
+#define list_for_each_entry(pos, head, member) \
+    for (struct list_head *node = (head)->next; \
+         node != (head) && ((pos) = (void *)((char *)node - __builtin_offsetof(__typeof__(*(pos)), member))); \
+         node = node->next)
 #define list_empty(head) ((head)->next == (head))
 #define list_first_entry_or_null(head, type, member) \
     (list_empty(head) ? NULL : (type *)((char *)(head)->next - __builtin_offsetof(type, member)))
@@ -51,6 +60,10 @@ static void list_add_tail(struct list_head *node, struct list_head *head)
     node->next = head;
     node->prev = head->prev;
     node->prev->next = head->prev = node;
+}
+static void list_add(struct list_head *node, struct list_head *head)
+{
+    list_add_tail(node, head->next);
 }
 static void list_del(struct list_head *node)
 {
@@ -69,17 +82,18 @@ static bool test_and_clear_bit(unsigned bit, unsigned long *flags)
 CHECK = r"""
 int main(void)
 {
-    struct nv_rs_rmapi_file files[5] = {0};
+    struct nv_rs_rmapi_file files[6] = {0};
     const u32 error = 0x40;
     u64 unused;
     assert(mutex_lock_interruptible(&nv_rs_rmapi_lock) == 0);
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < 6; ++i) {
         files[i].semsurf_events.next = files[i].semsurf_events.prev = &files[i].semsurf_events;
         files[i].semsurf_event_refs = 1;
     }
     for (unsigned i = 0; i < 4; ++i) {
-        u64 owner = (uintptr_t)&files[i];
+        test_uid = i + 1;
         for (unsigned j = 0; j < 128; ++j) {
+            u64 owner = (uintptr_t)&files[i == 0 && j < 64 ? 5 : i];
             u64 reservation = nv_rs_rmapi_semsurf_event_reserve(owner);
             assert(reservation);
             if (i == 3 && j == 127)
@@ -87,26 +101,30 @@ int main(void)
             else
                 nv_rs_rmapi_semsurf_event_post(reservation, j + 1, error);
         }
-        assert(!nv_rs_rmapi_semsurf_event_reserve(owner));
+        assert(!nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[i]));
+        assert(!nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[4]));
     }
+    test_uid = 5;
     assert(!nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[4]));
     nv_rs_rmapi_semsurf_event_release(unused);
     unused = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[4]);
     assert(unused);
     nv_rs_rmapi_semsurf_event_post(unused, 1, error);
     nv_rs_rmapi_node_unlock();
-    for (unsigned i = 0; i < 5; ++i) {
-        unsigned expected = i < 3 ? 128 : i == 3 ? 127 : 1;
+    const unsigned expected_counts[] = {64, 128, 128, 127, 1, 64};
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned expected = expected_counts[i];
         for (unsigned j = 0; j < expected; ++j) {
             struct nv_rs_unix_event record = {0};
             struct { u64 ptr; u32 more, status; } request = { .ptr = (uintptr_t)&record };
             assert(nv_rs_rmapi_get_event_data(&files[i], (u8 *)&request, sizeof(request)) == 0);
             assert(request.status == 0 && request.more == (j + 1 < expected));
-            assert(record.handle == j + 1 && record.info32 == error);
+            assert(record.handle == j + 1 + (i == 0 ? 64 : 0) && record.info32 == error);
         }
         assert(files[i].semsurf_event_refs == 1);
     }
     assert(nv_rs_semsurf_events_outstanding == 0);
+    assert(list_empty(&nv_rs_semsurf_event_credits));
 }
 """
 
@@ -126,4 +144,4 @@ if __name__ == "__main__":
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", fixture, "-o", binary],
                        check=True)
         subprocess.run([binary], check=True, timeout=5)
-    print("Semaphore reservation limits, unused release and FIFO drain passed")
+    print("Semaphore limits across files and UIDs, unused release and FIFO drain passed")
