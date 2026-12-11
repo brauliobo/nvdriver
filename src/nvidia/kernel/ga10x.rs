@@ -2777,6 +2777,9 @@ pub(crate) fn confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
             {
                 gpu.confirm_vf_hardware_reset();
                 s.retire_gpu(ptr);
+                if s.gpu.load(Ordering::Relaxed).is_null() {
+                    s.finish_teardown(0, 0, false, 0);
+                }
             }
         }
     }
@@ -2787,6 +2790,8 @@ trait PfRecovery {
     fn removed_pf(&self, pci: *mut c_void) -> *mut c_void;
     fn reset(&mut self, pci: *mut c_void) -> Result<(), PfResetFailure>;
     fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu);
+    /// The released GSP-RM DMA is quiesced: memory-mapper pins and a deferred removed engine go.
+    fn quiesced(&mut self, gpu_id: u32) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2854,6 +2859,11 @@ impl PfRecovery for LinuxPf {
         unsafe { &mut *gpu }.confirm_vf_hardware_reset();
         slot.retire_gpu(gpu);
     }
+
+    fn quiesced(&mut self, gpu_id: u32) -> bool {
+        unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+        crate::rmapi_node::retire_removed_pci_engine(gpu_id)
+    }
 }
 
 /// The PF `pdev` is probed again while an earlier binding of it kept a VF reservation it could not confirm retired:
@@ -2892,6 +2902,9 @@ fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> 
             gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
         }
         s.finish_teardown(0, 0, false, 0);
+        if !pf.quiesced(gpu_id) {
+            return Err(EBUSY);
+        }
     }
     Ok(())
 }
@@ -3274,6 +3287,10 @@ mod tests {
         fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
             crate::gsp_bringup::confirm_pf_vfs_reset(&mut unsafe { &mut *gpu }.vf);
             slot.retire_with(gpu, |_| true);
+        }
+
+        fn quiesced(&mut self, _gpu_id: u32) -> bool {
+            true
         }
     }
 
