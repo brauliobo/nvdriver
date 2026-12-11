@@ -723,6 +723,9 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if find_root(g.gpu_id, client).is_some() {
         return true;
     }
+    if g.vf.owns_client_handle(client) {
+        return false;
+    }
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
     wr(p, 0, client);
@@ -754,6 +757,10 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     }
     let _ = g.rm_free(client, 0, client);
     false
+}
+
+pub(crate) fn mirrored_client_exists(gpu_id: u32, client: u32) -> bool {
+    find_root(gpu_id, client).is_some()
 }
 
 /// The 615+ RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of

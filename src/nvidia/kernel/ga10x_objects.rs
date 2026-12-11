@@ -101,6 +101,8 @@ pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
 struct Tsg {
     client: u32,
     handle: u32,
+    parent: u32,
+    free_unconfirmed: bool,
     /// True for kernel-synthesized implicit TSGs created for standalone channels;
     /// excluded from explicit handle lookups so client TSG handles can never collide.
     implicit: bool,
@@ -271,6 +273,18 @@ impl Objects {
     pub(crate) fn vf_tsg(&self, client: u32, handle: u32) -> Option<(u32, [u64; 2], u32)> {
         let t = &self.tsg[self.tsg(client, handle)?];
         Some((t.engine, t.mthd, t.mthd_size))
+    }
+
+    pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
+        self.tsg(client, handle).is_some_and(|index| self.tsg[index].free_unconfirmed)
+    }
+
+    pub(crate) fn observe_vf_tsg_free(&mut self, client: u32, handle: u32, ambiguous: bool) -> bool {
+        let Some(index) = self.tsg(client, handle) else { return false };
+        let pending = &mut self.tsg[index].free_unconfirmed;
+        let retry = *pending;
+        *pending |= ambiguous;
+        retry
     }
 }
 
@@ -1023,6 +1037,8 @@ pub(crate) fn tsg_alloc(
         let t = &mut g.objs.tsg[slot];
         t.client = client;
         t.handle = object;
+        t.parent = parent;
+        t.free_unconfirmed = false;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
@@ -2547,6 +2563,15 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     }
 }
 
+pub(crate) fn vf_device_tsgs_free(g: &mut Ga10xGpu, client: u32, device: u32) {
+    for i in 0..MAX_TSG {
+        let t = &g.objs.tsg[i];
+        if t.handle != 0 && !t.implicit && t.client == client && t.parent == device {
+            tsg_release(g, i);
+        }
+    }
+}
+
 /// A client went away in GSP-RM (with everything below it).
 #[inline(never)]
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
@@ -2608,4 +2633,23 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ga10x_gsp::Heap;
+
+    #[test]
+    fn vf_tsg_free_tracks_the_target_with_or_without_channels() {
+        let mut storage = unsafe { Heap::<Objects>::zeroed() }.unwrap();
+        let objects = storage.get();
+        objects.tsg[0].client = 1;
+        objects.tsg[0].handle = 3;
+        assert!(!objects.observe_vf_tsg_free(1, 3, true));
+        assert!(objects.vf_tsg_free_pending(1, 3));
+        assert!(!objects.observe_vf_tsg_free(1, 4, false));
+        assert!(!objects.observe_vf_tsg_free(2, 3, false));
+        assert!(objects.observe_vf_tsg_free(1, 3, false));
+    }
 }
