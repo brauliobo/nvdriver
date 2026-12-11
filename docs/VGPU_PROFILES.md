@@ -24,7 +24,7 @@ The VFIO variant exposes `vgpu_profile` on the bound VF under `/sys/bus/pci/devi
 sudo python3 tools/vgpu_profiles.py --pf 0000:01:00.0 profiles.json
 ```
 
-The PF must already be bound to `nvidia_rs`, and `nvidia_rs_vfio_pci` must be loaded. Each VF needs its own IOMMU group. The tool leaves the VFs configured for repeated testing.
+The PF must already be bound to `nvidia_rs`, and `nvidia_rs_vfio_pci` must be loaded. `nvidia_rs.ko` depends on `iommufd`, which `insmod` does not load, so run `modprobe iommufd` before inserting it from the build tree. After enabling VFs, rescan the PF's own bus through `/sys/class/pci_bus/<domain>:<bus>/rescan`, for example `/sys/class/pci_bus/0000:01/rescan` for the PF above. Rescanning the root port's device instead leaves the VF BARs unassigned. Each VF needs its own IOMMU group. Guests run the stock 580.178.04 driver, which takes the guest vGPU path. The VFIO guest harness defaults `--mediated-vf` runs to `--driver stock` and refuses `--driver rust`, because `nvidia_rs` would boot the VF as a bare PF. The tool leaves the VFs configured for repeated testing.
 
 | Profile field | Validation and enforcement |
 | --- | --- |
