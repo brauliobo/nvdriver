@@ -59,6 +59,9 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+/* FLR of a removed binding's PF; then only its BAR0 reads verify the reset. */
+int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *pci, u32 *boot0);
+int nv_rs_pci_reset_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 /* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
 void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
