@@ -208,6 +208,7 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
+static bool pci_channel_offline(struct pci_dev *p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
 static int pci_save_state(struct pci_dev *p)
