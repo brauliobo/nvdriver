@@ -1946,11 +1946,12 @@ fn invalidate_tlb(mem: &Ga10xMem, pdb: u64) -> Result<(), i32> {
     mem.tlb_invalidate(pdb)
 }
 
+/// A selector write that fails would scope this invalidate to the PF, or leave a later PF
+/// invalidate scoped to this GFID, so both are checked and the flush stays pending on failure.
 fn vf_tlb_invalidate(mem: &Ga10xMem, gfid: Gfid, pdb: u64) -> Result<(), i32> {
-    mem.regs.wr(VF_INVALIDATE_GFID, gfid.get() << 26);
+    mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26)?;
     let result = invalidate_tlb(mem, pdb);
-    mem.regs.wr(VF_INVALIDATE_GFID, 0);
-    result
+    mem.regs.wr_checked(VF_INVALIDATE_GFID, 0).and(result)
 }
 
 #[inline(never)]
@@ -2278,9 +2279,9 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     let state = &mut gpu.vf.runlists[runlist as usize];
     let r = state.pri;
     let regs = gpu.mem.regs;
-    let lo = regs.rd(r + 0x80);
-    let hi = regs.rd(r + 0x84);
-    let submit = regs.rd(r + 0x88);
+    let lo = regs.rd_checked(r + 0x80)?;
+    let hi = regs.rd_checked(r + 0x84)?;
+    let submit = regs.rd_checked(r + 0x88)?;
     let base = (u64::from(hi & 0xff) << 32) | u64::from(lo & !0xfff);
     let count = u64::from((submit & 0xffff).min(256));
     if base == 0 {
@@ -2299,26 +2300,31 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     let mut changed = false;
     for i in 0..count {
         let addr = base + i * 16;
-        let e0 = gpu.mem.rd32(addr);
-        let e1 = gpu.mem.rd32(addr + 4);
+        let head = gpu.mem.rd64_checked(addr)?;
+        let (e0, e1) = (head as u32, (head >> 32) as u32);
         if e0 & 1 != 0 {
             let n = u64::from(e1 & 0xff).min(count - i - 1);
-            if let Some(ch) = (1..=n).find_map(|j| {
-                let addr = addr + j * 16;
-                (gpu.mem.rd32(addr) & 1 == 0)
-                    .then(|| lookup(gpu.mem.rd32(addr + 8) & 0xfff))
-                    .flatten()
-            }) {
+            let mut member = None;
+            for j in 1..=n {
+                let entry = addr + j * 16;
+                if gpu.mem.rd64_checked(entry)? & 1 == 0 {
+                    member = lookup(gpu.mem.rd64_checked(entry + 8)? as u32 & 0xfff);
+                    if member.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(ch) = member {
                 let header = encode_tsg_gfid(e0, ch.gfid.get() as u8);
                 if header != e0 {
                     preempt_vf_runlist(regs, state, &mut changed)?;
-                    gpu.mem.wr32(addr, header);
+                    gpu.mem.wr64(addr, u64::from(e1) << 32 | u64::from(header))?;
                 }
             }
             continue;
         }
-        let e2 = gpu.mem.rd32(addr + 8);
-        let e3 = gpu.mem.rd32(addr + 12);
+        let tail = gpu.mem.rd64_checked(addr + 8)?;
+        let (e2, e3) = (tail as u32, (tail >> 32) as u32);
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
@@ -2336,7 +2342,8 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         ];
         if replacement != [e0, e1, e2, e3] {
             preempt_vf_runlist(regs, state, &mut changed)?;
-            gpu.mem.wr32_words(addr, &replacement);
+            gpu.mem.wr64(addr, u64::from(replacement[1]) << 32 | u64::from(replacement[0]))?;
+            gpu.mem.wr64(addr + 8, u64::from(replacement[3]) << 32 | u64::from(replacement[2]))?;
         }
     }
     state.complete_patch(|| {
