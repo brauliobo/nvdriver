@@ -1,7 +1,0 @@
-# VFIO-PCI variant mediator for hardware SR-IOV VFs.
-# Links against nvidia_rs.ko's nv_rs_vgpu_* exports via KBUILD_EXTRA_SYMBOLS.
-obj-m += nvidia_rs_vfio_pci.o
-
-ifeq ($(shell grep -qs 'get_region_info_caps' $(srctree)/include/linux/vfio.h && grep -qsw 'vfio_pci_ioctl_get_region_info' $(objtree)/Module.symvers && echo y),y)
-ccflags-y += -DNV_RS_VFIO_GET_REGION_INFO_CAPS
-endif

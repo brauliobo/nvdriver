@@ -2825,12 +2825,9 @@ pub(crate) fn populate_vgpu_static_blobs(
 
     // CE_GET_ALL_CAPS (0x20802a0a) and the v2E_0A blob have caps at +0x00 and present at +0x80.
     {
-        let Ok(mut p) = ga10x_mem::params(136) else {
-            return false;
-        };
-        let p = p.get();
-        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, p) == NvStatus::OK {
-            encode_vf_ce_caps(p, sd);
+        let mut p = [0u8; 136];
+        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, &mut p) == NvStatus::OK {
+            encode_vf_ce_caps(&p, sd);
         }
     }
 

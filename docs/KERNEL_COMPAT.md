@@ -2,12 +2,6 @@
 
 Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
 
-The optional `make vfio-vgpu` target requires configured Linux 6.17 or newer headers with `CONFIG_PCI_IOV=y` and `CONFIG_VFIO_PCI_CORE=y` or `m`. It uses the VFIO PCI core device-token API introduced in 6.17. For VFIO cdev use, also enable `CONFIG_IOMMUFD` and `CONFIG_VFIO_DEVICE_CDEV`. For legacy VFIO groups, enable `CONFIG_VFIO_GROUP` and `CONFIG_VFIO_IOMMU_TYPE1`.
-
-The variant’s cdev attach accepts an IOAS ID or an existing HWPT ID for the physical device. The mediator's CPU access to guest memory needs the IOAS, and the exported iommufd interface provides no lookup from an HWPT ID to its backing IOAS, so a VMM attaches an IOAS ID before it starts guest RPC setup. If setup already staged its addresses under an HWPT-only attachment, attaching an IOAS over it is refused with `-EBUSY`. To recover, detach, wait until any pending PF retirement of the VF completes (a new attach is refused until then), attach the IOAS ID, and restart guest setup.
-
-When the variant is removed while the PF has not confirmed VF retirement, nvidia_rs takes over the VF. It keeps reset methods suppressed, refuses the variant while the VF's driver_override still names only the variant, and retries retirement with backoff. Each retained VF pins nvidia_rs, so the module cannot unload before that VF is released; the variant module can unload meanwhile. The VF is released only once the PF confirms retirement and Bus Master is read back disabled. Its reset methods are restored under the VF's device lock before the variant is admitted again. The variant unbinds the VF's detached IOMMUFD binding only after Bus Master is read back disabled; otherwise the binding stays, so the VF stays in the IOMMU blocking domain.
-
 ## Stock-parity version-independent patterns
 
 Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogether, we mirror stock directly:
@@ -48,9 +42,6 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `dma_buf_attach_revocable()` (without it importers cannot attach: CPU mmap only) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
 | `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
 | `ftrace_regs_set_instruction_pointer` / `ftrace_regs_has_args` | declarations in `linux/ftrace.h` / `asm/ftrace.h` (**6.2** upstream for both, with `ftrace_regs_set_instruction_pointer` on x86-64); `NV_RS_HAVE_FTRACE_REGS_SET_IP` and `NV_RS_HAVE_FTRACE_REGS_HAS_ARGS` header probes together with kernel configuration (`CONFIG_PCI_IOV`, `CONFIG_DYNAMIC_FTRACE_WITH_REGS`, `CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS`, `CONFIG_X86_64`) determine support on upstream and backported kernels | `nvidia/sriov_reveal.c` (via `kernel-open/compat_probes.mk`) |
-| VFIO PCI region discovery | **7.0** moves `VFIO_DEVICE_GET_REGION_INFO` from `vfio_pci_core_ioctl` to `vfio_device_ops.get_region_info_caps`. The variant probes the callback and export in `Module.symvers`. | `vfio_vgpu/Kbuild`, `nvidia_rs_vfio_pci.c` |
-| VFIO PCI PM and AER callbacks | `VFIO_PCI_CORE_DEFINE_CALLBACKS` in the kernel header selects per-driver callbacks. Earlier VFIO PCI exports `vfio_pci_core_err_handlers` and sets up runtime PM in the core. | `nvidia_rs_vfio_pci.c` |
-| `MODULE_IMPORT_NS` for `IOMMUFD` | **6.13** switches the namespace argument from identifier to string. | `nvidia_rs_vfio_pci.c` |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 

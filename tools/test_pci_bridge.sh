@@ -12,8 +12,6 @@ if grep -nE 'pci_resource_(start|len|flags|end)\([^,()]+, *[13]\)|pci_iomap(_wc|
     exit 1
 fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
-cc -std=c11 -Wall -Wextra -Werror -I tests/vgpu-bridge-mock tests/vgpu-bridge-mock/bridge_fixture.c -o "$TASK_OUT/vgpu-bridge-fixture"
-"$TASK_OUT/vgpu-bridge-fixture"
 "$TASK_OUT/c-fixture"
 python3 tests/offline/test_rmapi_workqueues.py
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
