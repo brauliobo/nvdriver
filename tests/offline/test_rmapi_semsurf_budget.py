@@ -35,6 +35,7 @@ struct nv_rs_rmapi_file {
 #define ERESTARTSYS EINTR
 #define kmalloc(n, flags) malloc(n)
 #define kfree free
+#define kfree_rcu(ptr, member) free(ptr)
 #define lockdep_assert_held(lock) assert(lock)
 #define refcount_read(ref) (*(ref))
 #define refcount_inc(ref) (++*(ref))
