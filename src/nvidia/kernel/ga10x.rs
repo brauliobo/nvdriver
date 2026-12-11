@@ -2982,6 +2982,8 @@ enum PfResetFailure {
 /// The PF recovery step that refused a probe, as the probe reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PfRecoveryRefusal {
+    /// The PF still has SR-IOV VFs enabled, which the FLR must not reset under them.
+    VfsEnabled,
     /// The FLR was refused or failed.
     Reset,
     /// The FLR ran but the PF did not verify clean.
@@ -3003,6 +3005,9 @@ impl PfRecoveryRefusal {
     /// What the probe and the recovery log report, NUL-terminated for the C side.
     pub(crate) fn message(self) -> &'static [u8] {
         match self {
+            Self::VfsEnabled => {
+                b"VF reservation of an earlier binding is unconfirmed and the PF reset waits for its SR-IOV VFs to be disabled\0"
+            }
             Self::Reset => b"VF reservation of an earlier binding is unconfirmed and the PF reset was refused or failed\0",
             Self::Verification => b"VF reservation of an earlier binding is unconfirmed and the PF reset did not verify\0",
             Self::Cleanup(PfCleanup::GspDma) => {
@@ -3018,6 +3023,7 @@ impl PfRecoveryRefusal {
 impl PfResetFailure {
     fn refusal(self) -> PfRecoveryRefusal {
         match self {
+            Self::Flr(EBUSY) => PfRecoveryRefusal::VfsEnabled,
             Self::Flr(_) => PfRecoveryRefusal::Reset,
             Self::Unclean(_) => PfRecoveryRefusal::Verification,
         }
@@ -3680,6 +3686,7 @@ mod tests {
     fn failed_or_unverified_pf_reset_keeps_the_quarantine_and_refuses_probe() {
         for (failure, refusal) in [
             (PfResetFailure::Flr(-25), PfRecoveryRefusal::Reset),
+            (PfResetFailure::Flr(EBUSY), PfRecoveryRefusal::VfsEnabled),
             (PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)), PfRecoveryRefusal::Verification),
             (PfResetFailure::Unclean(PfFault::GfwBoot(0x55)), PfRecoveryRefusal::Verification),
         ] {
