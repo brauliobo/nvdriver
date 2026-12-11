@@ -1197,6 +1197,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        dup_entry.resource_locks = [0; 3];
         if self.classes.insert_entry(dup_entry).is_err() {
             rollback(self);
             return status::INSUFFICIENT_RESOURCES;
@@ -5116,6 +5117,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             instance: 0,
             cache_instance: None,
             watchdog: Default::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -5171,6 +5173,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -5691,6 +5694,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -5880,6 +5884,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        dup_entry.resource_locks = [0; 3];
         if self.classes.insert_entry(dup_entry).is_err() {
             let mut no_os = NoOs;
             let mut no_eng = NoEngine;
@@ -7709,6 +7714,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8102,6 +8108,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8159,6 +8166,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8182,6 +8190,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8353,6 +8362,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8431,6 +8441,7 @@ mod version_negotiation_tests {
                     instance: 0,
                     cache_instance: None,
                     watchdog: Default::default(),
+                    resource_locks: [0; 3],
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
@@ -8454,6 +8465,7 @@ mod version_negotiation_tests {
                     instance: 0,
                     cache_instance: None,
                     watchdog: Default::default(),
+                    resource_locks: [0; 3],
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,

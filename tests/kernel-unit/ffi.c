@@ -86,7 +86,6 @@ void nv_rs_os_sleep_us(u32) {}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
-u32 nv_rs_os_tgid(void) { return 1; }
 
 struct nv_rs_fast_nonstall_entry {
     u32 gpu_id;
