@@ -1558,12 +1558,14 @@ fn forward_vf_control(
         rm_status(gpu.rm_control(client, object, cmd, q))
     } else {
         let reply = gpu.rm_control_with_outcome(client, object, cmd, p.bytes());
+        let st = rm_status(reply.map_err(|(error, _)| error));
         if ga10x::is_ga10x_ambiguous_staged(reply)
             && let Some((client, handle)) = named
         {
-            return hold_unconfirmed_userd_update(gpu, gfid, client, handle);
+            hold_unconfirmed_userd_update(gpu, gfid, client, handle);
+            return st;
         }
-        rm_status(reply.map_err(|(error, _)| error))
+        st
     };
     let channel = match named {
         Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
@@ -1602,9 +1604,10 @@ fn live_vf_channel(gpu: &Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> Resu
 }
 
 /// A FIFO_UPDATE_CHANNEL_INFO whose outcome is unknown may have moved the USERD: the named channel is held, its
-/// publication pending, until completing that publication re-reads the RAMFC USERD. The guest retries the identical
-/// request, as with any fenced operation, and the retry first settles that publication.
-fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> NvStatus {
+/// publication pending, until completing that publication re-reads the RAMFC USERD. The guest gets the RPC's status,
+/// as stock `subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL` returns it without touching the USERD, and stock drops the
+/// late reply. A request the guest sends again is a new control, sent once the publication is settled.
+fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, handle: u32) {
     let update = gpu.watch_last_rpc().map_or(UserdUpdate::Unconfirmed, UserdUpdate::AwaitingReply);
     if let Some(ch) = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle) {
         ch.userd_update = update;
@@ -1612,7 +1615,6 @@ fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, ha
     let regs = gpu.mem.regs;
     gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
     gpu.vf.slots[gfid].control_publication = Some((client, handle));
-    status::BUSY_RETRY
 }
 
 /// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
@@ -4393,7 +4395,10 @@ mod tests {
         const CHANNEL: u32 = 0xcaf0_0030;
         let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
         let control_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 32];
-        for unknown in [(status::TIMEOUT.0, &control_reply[..]), (0, &[][..])] {
+        // The guest gets the RPC's status, as stock does: GSP-RM's TIMEOUT, or the transport's failure to read a reply.
+        for (unknown, returned) in
+            [((status::TIMEOUT.0, &control_reply[..]), status::TIMEOUT), ((0, &[][..]), status::INVALID_STATE)]
+        {
         let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::GSP_RM_CONTROL, unknown.0, unknown.1)];
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
@@ -4423,7 +4428,7 @@ mod tests {
                 wr32(&mut info, 4, CHANNEL);
                 assert_eq!(
                     forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
-                    Some(VfEscapeOutcome::Complete(status::BUSY_RETRY))
+                    Some(VfEscapeOutcome::Complete(returned))
                 );
                 let gpu = ga10x::get(GPU).unwrap();
                 let ch = gpu.vf.channels[0];
@@ -4474,7 +4479,7 @@ mod tests {
 
                 // The control goes out and the transport gives up on its reply: GSP-RM may still be applying it.
                 gpu.test_gsp().test_send(func::GSP_RM_CONTROL, &[0; RM_CONTROL_HEADER_BYTES + 32]).unwrap();
-                assert_eq!(hold_unconfirmed_userd_update(gpu, G1, firmware, CHANNEL), status::BUSY_RETRY);
+                hold_unconfirmed_userd_update(gpu, G1, firmware, CHANNEL);
                 assert!(matches!(gpu.vf.channels[0].userd_update, UserdUpdate::AwaitingReply(_)));
 
                 // Until its late reply comes, the identical retry is answered without sending the control again,
@@ -4486,19 +4491,29 @@ mod tests {
                 let mut info = [0; 32];
                 wr32(&mut info, 0, ROOT);
                 wr32(&mut info, 4, CHANNEL);
+                let sent = gpu.test_gsp().test_rpc_seq();
                 assert_eq!(
                     forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
                     Some(VfEscapeOutcome::Complete(status::BUSY_RETRY))
                 );
                 let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.test_gsp().test_rpc_seq(), sent);
                 assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EBUSY));
                 let ch = gpu.vf.channels[0];
                 assert!(matches!(ch.userd_update, UserdUpdate::AwaitingReply(_)) && !ch.userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
 
-                // The late reply comes: RAMFC is read again before the runlist is patched.
+                // The late reply comes and is dropped, as stock drops it. The guest's identical retry first settles
+                // the publication, reading RAMFC again; a USERD the record cannot follow refuses the retry before the
+                // control is sent a second time.
                 gpu.test_gsp().test_post_replies(2);
-                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.test_gsp().test_rpc_seq(), sent);
+                assert_eq!(gpu.test_gsp().test_watches(), 0);
                 let ch = gpu.vf.channels[0];
                 assert!(ch.userd_update == UserdUpdate::Followed && ch.userd_lost);
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
@@ -4522,7 +4537,7 @@ mod tests {
                 let i = VfChannels::partition(G1).start;
                 gpu.vf.channels[i] = VfChannel { gfid: G1, client: 9, handle: 3, ..gpu.vf.channels[i] };
                 gpu.test_gsp().test_send(func::GSP_RM_CONTROL, &[0; RM_CONTROL_HEADER_BYTES + 32]).unwrap();
-                assert_eq!(hold_unconfirmed_userd_update(gpu, G1, 9, 3), status::BUSY_RETRY);
+                hold_unconfirmed_userd_update(gpu, G1, 9, 3);
                 assert_eq!(gpu.test_gsp().test_watches(), 1);
                 release_vf_subtree_channels(gpu, 9, 3);
                 assert_eq!(gpu.test_gsp().test_watches(), 0);

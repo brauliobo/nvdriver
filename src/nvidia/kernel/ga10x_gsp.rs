@@ -2985,6 +2985,12 @@ impl Ga10xGsp {
         self.send(function, tx)
     }
 
+    /// The sequence number the next request takes: how many requests the transport has sent.
+    #[cfg(test)]
+    pub(crate) fn test_rpc_seq(&self) -> u32 {
+        self.rpc_seq
+    }
+
     #[cfg(test)]
     pub(crate) fn test_watches(&self) -> usize {
         self.watched.iter().filter(|w| w.0 != 0).count()
