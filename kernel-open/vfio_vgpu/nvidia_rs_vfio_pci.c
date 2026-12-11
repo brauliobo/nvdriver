@@ -159,7 +159,7 @@ static ssize_t vgpu_active_profile_show(struct device *dev, struct device_attrib
 	ssize_t ret = -ENODEV;
 
 	mutex_lock(&nv_vdev->lock);
-	if (nv_vdev->active.vram_bytes) {
+	if (nv_vdev->active.vram_bytes && nv_vdev->vf) {
 		const struct nv_rs_vfio_profile_mb *profile = &nv_vdev->active_profile;
 
 		ret = sysfs_emit(buf, "%u %u %u %pUb\n", profile->vram, profile->bar1,
