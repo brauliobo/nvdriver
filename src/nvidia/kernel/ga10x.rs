@@ -5933,4 +5933,40 @@ mod tests {
         assert_eq!(unsafe { fixture_live_dma() }, 0);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
+
+    #[test]
+    fn ga10x_repeated_failed_stop_replacements_and_logical_replug_bounded() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let first_gpu_id = 0x0004_0000;
+        let first_dsn = 0x1000_0000_0000_0001;
+        let pci = ptr::without_provenance_mut(1);
+        let replug = ptr::without_provenance_mut(2);
+        for i in 0..MAX_GPUS {
+            let gpu_id = first_gpu_id + i as u32;
+            let dsn = first_dsn + i as u64;
+            let (slot, _) = reserve_boot_slot(pci, gpu_id, dsn, 1).unwrap();
+            slot.finish_teardown(gpu_id, true, 0);
+            assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+            assert!(dma_quarantined(gpu_id));
+            assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+            assert_eq!(end(gpu_id, true), Err(EIO));
+        }
+
+        let next_gpu_id = first_gpu_id + MAX_GPUS as u32;
+        assert_eq!(quarantine_state(next_gpu_id), PM_QUARANTINE_NONE);
+        assert_eq!(reserve_boot_slot(pci, next_gpu_id, first_dsn + MAX_GPUS as u64, 1).err(), Some(-28));
+        assert_eq!(reserve_boot_slot(replug, first_gpu_id, first_dsn, 2).err(), Some(EBUSY));
+
+        finish_remove(first_gpu_id);
+        assert_eq!(quarantine_state_for_device(first_gpu_id, first_dsn, 2), PM_QUARANTINE_PERMANENT);
+        assert_eq!(reserve_boot_slot(replug, first_gpu_id, first_dsn, 2).err(), Some(EBUSY));
+        let (replacement, _) =
+            reserve_boot_slot(replug, first_gpu_id, first_dsn + MAX_GPUS as u64, 2).unwrap();
+        replacement.release();
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
 }

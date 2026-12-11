@@ -189,5 +189,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_post, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_release, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_semsurf_event_reserve, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
