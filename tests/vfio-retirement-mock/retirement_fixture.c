@@ -18,6 +18,7 @@ static bool cancel_delayed_work(struct delayed_work *dw)
 	return queued;
 }
 
+#include "../../kernel-open/vfio_vgpu/nv_rs_vfio_irqs.h"
 #include "../../kernel-open/vfio_vgpu/nv_rs_vfio_retirement.h"
 
 static unsigned int checks, detaches, settles;
@@ -79,6 +80,11 @@ int main(void)
 	owner.work.fn(&owner.work.work);
 	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE);
 
+	/* A failed core SET_IRQS keeps the mediated triggers only when it failed in its user copies, before any
+	 * interrupt changed; any other failure may have unset part of the range, which is cleared. */
+	CHECK(nv_rs_vfio_core_irqs_unchanged(-EFAULT));
+	CHECK(!nv_rs_vfio_core_irqs_unchanged(-ENOMEM) && !nv_rs_vfio_core_irqs_unchanged(-EINVAL));
+	CHECK(!nv_rs_vfio_core_irqs_unchanged(-EBADF) && !nv_rs_vfio_core_irqs_unchanged(0));
 	printf("{\"vfio_retirement_checks\":%u}\n", checks);
 	return 0;
 }
