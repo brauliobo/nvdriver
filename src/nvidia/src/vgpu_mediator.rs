@@ -1560,6 +1560,7 @@ impl VgpuSession {
         Ok(base_a < end_b && base_b < end_a)
     }
 
+    #[inline(never)]
     fn service_setup_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let ctrl_info = VgpuGspBufAddr {
             raw_addr: self.ctrl_scratch_raw(),
