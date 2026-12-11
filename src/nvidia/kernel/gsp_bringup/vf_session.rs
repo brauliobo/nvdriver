@@ -339,6 +339,9 @@ struct VfChannel {
     userd_lost: bool,
     /// Whether a FIFO_UPDATE_CHANNEL_INFO may have moved the USERD without the record following it.
     userd_update: UserdUpdate,
+    /// The channel was enabled and is disabled while its USERD is not followed, so the scheduler does not run it
+    /// with the USERD its runlist entry still names; it is enabled again once the record follows the USERD.
+    disabled_for_userd: bool,
     owned_method: u64,
     owned_method_bytes: u64,
     phase: VfChannelPhase,
@@ -1574,6 +1577,8 @@ fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, ha
     if let Some(ch) = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle) {
         ch.userd_update = update;
     }
+    let regs = gpu.mem.regs;
+    gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
     gpu.vf.slots[gfid].control_publication = Some((client, handle));
     status::BUSY_RETRY
 }
@@ -1598,7 +1603,69 @@ fn follow_vf_userd_update(
         None => ch.userd_lost = true,
     }
     ch.userd_update = UserdUpdate::Followed;
-    Some(*ch)
+    let (lost, regs) = (ch.userd_lost, gpu.mem.regs);
+    if lost {
+        gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
+    } else {
+        gpu.vf.enable_followed_channel(&regs, gfid, client, handle);
+    }
+    gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle).copied()
+}
+
+/// `NV_CHRAM_CHANNEL`: `ENABLE` (bit 1), and the `UPDATE` values that clear or set it (published ga100
+/// `dev_runlist.h`).
+const CHRAM_ENABLE: u32 = 1 << 1;
+const CHRAM_UPDATE_ENABLE_CHANNEL: u32 = 0x2;
+const CHRAM_UPDATE_DISABLE_CHANNEL: u32 = 0x3;
+
+/// The channel RAM of a runlist, where a channel is enabled for scheduling.
+trait ChannelRam {
+    fn read(&self, reg: u32) -> Result<u32, i32>;
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32>;
+}
+
+impl ChannelRam for Regs {
+    fn read(&self, reg: u32) -> Result<u32, i32> {
+        self.rd_checked(reg)
+    }
+
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32> {
+        self.wr_checked(reg, value)
+    }
+}
+
+impl VfSession {
+    fn channel_index(&self, gfid: Gfid, client: u32, handle: u32) -> Option<usize> {
+        VfChannels::partition(gfid).find(|&i| self.channels[i].client == client && self.channels[i].handle == handle)
+    }
+
+    /// A channel whose USERD the record does not follow must not be scheduled with the USERD its runlist entry still
+    /// names: an enabled one is disabled in its runlist's channel RAM until the record follows the USERD again. A
+    /// channel RAM that cannot be read or written leaves the channel as it is, still unfollowed, so its publication
+    /// stays pending.
+    fn disable_unfollowed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return };
+        let ch = self.channels[i];
+        let chram = self.runlists[ch.runlist as usize].chram;
+        if ch.disabled_for_userd || chram == 0 {
+            return;
+        }
+        let reg = chram + ch.chid * 4;
+        if ram.read(reg).is_ok_and(|state| state & CHRAM_ENABLE != 0)
+            && ram.write(reg, CHRAM_UPDATE_DISABLE_CHANNEL).is_ok()
+        {
+            self.channels[i].disabled_for_userd = true;
+        }
+    }
+
+    fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return };
+        let ch = self.channels[i];
+        let reg = self.runlists[ch.runlist as usize].chram + ch.chid * 4;
+        if ch.disabled_for_userd && ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL).is_ok() {
+            self.channels[i].disabled_for_userd = false;
+        }
+    }
 }
 
 /// The VF USERD block a RAMFC USERD names: video memory (target 0), its address in bits 39:9.
@@ -2023,6 +2090,7 @@ fn alloc_vf_channel(
         userd: VfChannelBacking::EMPTY,
         userd_lost: false,
         userd_update: UserdUpdate::Followed,
+        disabled_for_userd: false,
         owned_method: 0,
         owned_method_bytes: 0,
         phase: VfChannelPhase::Allocated,
@@ -4405,6 +4473,46 @@ mod tests {
                 gpu.vf.clients = unsafe { core::mem::zeroed() };
             });
         });
+    }
+
+    #[test]
+    fn a_channel_whose_userd_is_not_followed_is_disabled_until_it_is() {
+        use core::cell::Cell;
+        struct Ram {
+            state: Cell<u32>,
+            writes: Cell<u32>,
+        }
+        impl ChannelRam for Ram {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                Ok(self.state.get())
+            }
+            fn write(&self, reg: u32, value: u32) -> Result<(), i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                self.writes.set(self.writes.get() + 1);
+                let enabled = value == CHRAM_UPDATE_ENABLE_CHANNEL;
+                assert!(enabled || value == CHRAM_UPDATE_DISABLE_CHANNEL);
+                self.state.set(if enabled { CHRAM_ENABLE } else { 0 });
+                Ok(())
+            }
+        }
+        let mut vf = unsafe { crate::ga10x_gsp::Heap::<VfSession>::zeroed() }.unwrap();
+        let vf = vf.get();
+        vf.runlists[2].chram = 0x4000;
+        let i = VfChannels::partition(G1).start;
+        vf.channels[i] = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: 5, ..vf.channels[i] };
+        let ram = Ram { state: Cell::new(CHRAM_ENABLE), writes: Cell::new(0) };
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert!(vf.channels[i].disabled_for_userd && ram.state.get() == 0 && ram.writes.get() == 1);
+        vf.enable_followed_channel(&ram, G1, 1, 3);
+        assert!(!vf.channels[i].disabled_for_userd && ram.state.get() == CHRAM_ENABLE);
+
+        // A channel that was not enabled is left as it is.
+        ram.state.set(0);
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        vf.enable_followed_channel(&ram, G1, 1, 3);
+        assert_eq!((ram.state.get(), ram.writes.get()), (0, 2));
     }
 
     #[test]

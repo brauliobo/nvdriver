@@ -316,6 +316,12 @@ impl Regs {
         v
     }
 
+    pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
+        let mut v = 0;
+        let status = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
+        if status == 0 { Ok(v) } else { Err(status) }
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         let _ = self.wr_checked(a, v);
     }
