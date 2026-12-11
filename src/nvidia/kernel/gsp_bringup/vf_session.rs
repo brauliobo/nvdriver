@@ -5314,6 +5314,41 @@ mod tests {
     }
 
     #[test]
+    fn a_resubmitted_runlist_is_walked_through_every_submitted_entry() {
+        use crate::ga10x_mem::PraminFixture;
+        const GPU: u32 = 7;
+        const ENTRIES: u32 = 300;
+        const BASE: u32 = 0x1000;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let mut memory = [0u64; 0x3000 / 8];
+                for read_error_at in [u32::MAX, 2 * 260] {
+                    let mut pramin = PraminFixture {
+                        read_error_at,
+                        memory: memory.as_mut_ptr() as usize,
+                        memory_bytes: 0x3000,
+                        runlist_pri: 0x4000,
+                        runlist_submit: [BASE, 0, ENTRIES],
+                        ..PraminFixture::default()
+                    };
+                    gpu.mem.regs = Regs((&raw mut pramin).cast());
+                    gpu.vf.runlists[1].pri = 0x4000;
+                    let walked = patch_vf_runlist_gfids(gpu, 1);
+                    let reads = pramin.reads;
+                    if read_error_at == u32::MAX {
+                        assert_eq!((walked, reads), (Ok(()), 2 * ENTRIES));
+                    } else {
+                        assert_eq!((walked, reads), (Err(EIO), read_error_at + 1));
+                    }
+                }
+                gpu.vf.runlists[1].pri = 0;
+                gpu.mem.regs = Regs(core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
     fn a_ramfc_read_failure_keeps_the_channel_update_unconfirmed_and_its_publication_pending() {
         use crate::ga10x_mem::PraminFixture;
         const GPU: u32 = 7;

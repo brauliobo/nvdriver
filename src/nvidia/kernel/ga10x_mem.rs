@@ -1846,6 +1846,9 @@ pub(crate) struct PraminFixture {
     pub chram_writes: u32,
     /// Memory-mode writes that report success but do not land.
     pub drop_writes: bool,
+    /// One runlist's submitted base and length registers at `runlist_pri + 0x80..=0x88` (when nonzero).
+    pub runlist_pri: u32,
+    pub runlist_submit: [u32; 3],
 }
 
 #[cfg(test)]
@@ -1933,16 +1936,17 @@ fn a_confirmed_write_fails_unless_it_reads_back() {
         memory_bytes: 32,
         ..PraminFixture::default()
     };
+    let fixture = &raw mut pramin;
     let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
-    mem.regs = Regs((&raw mut pramin).cast());
+    mem.regs = Regs(fixture.cast());
     assert_eq!(mem.wr64_confirmed(8, 0x1111_2222_3333_4444), Ok(()));
-    pramin.drop_writes = true;
+    unsafe { (*fixture).drop_writes = true };
     assert_eq!(mem.wr64_confirmed(16, 5), Err(EIO));
-    pramin.drop_writes = false;
-    pramin.write_error = ETIMEDOUT;
+    unsafe { (*fixture).drop_writes = false };
+    unsafe { (*fixture).write_error = ETIMEDOUT };
     assert_eq!(mem.wr64_confirmed(16, 5), Err(ETIMEDOUT));
-    pramin.write_error = 0;
-    pramin.read_error_at = pramin.reads;
+    unsafe { (*fixture).write_error = 0 };
+    unsafe { (*fixture).read_error_at = (*fixture).reads };
     assert_eq!(mem.wr64_confirmed(16, 5), Err(EIO));
     assert_eq!(memory, [0, 0x1111_2222_3333_4444, 5, 0]);
 }

@@ -296,6 +296,9 @@ struct pramin_fixture {
     u32 chram_writes;
     /* Memory-mode writes that report success but do not land. */
     bool drop_writes;
+    /* One runlist's submitted base and length registers at runlist_pri + 0x80..0x88 when it is set. */
+    u32 runlist_pri;
+    u32 runlist_submit[3];
 };
 
 static u64 *pramin_word(struct pramin_fixture *fixture, u32 window, u32 offset, u32 words)
@@ -444,6 +447,11 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     if (fixture->chram_reg && offset == fixture->chram_reg) {
         *value = fixture->chram_state;
+        return 0;
+    }
+    if (fixture->runlist_pri && offset >= fixture->runlist_pri + 0x80u && offset <= fixture->runlist_pri + 0x88u &&
+        !(offset & 3)) {
+        *value = fixture->runlist_submit[(offset - fixture->runlist_pri - 0x80u) / 4];
         return 0;
     }
     switch (offset) {
