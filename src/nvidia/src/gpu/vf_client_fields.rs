@@ -15,9 +15,21 @@ use nv_rs_abi::NvStatus;
 /// The most client handles one parameter block carries.
 pub const MAX_FIELDS: usize = 2;
 
-/// The offsets of the client handles of one parameter block.
+/// The offsets of the client handles of one parameter block, never more than [`MAX_FIELDS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientFields(pub &'static [usize]);
+pub struct ClientFields(&'static [usize]);
+
+impl ClientFields {
+    pub const EMPTY: Self = Self(&[]);
+
+    pub const fn new(fields: &'static [usize]) -> Self {
+        assert!(
+            fields.len() <= MAX_FIELDS,
+            "more client handles than MAX_FIELDS"
+        );
+        Self(fields)
+    }
+}
 
 /// One class or control with client handles: its id, stock parameter size and handle offsets.
 pub struct FieldRow {
@@ -30,7 +42,7 @@ const fn row(id: u32, size: usize, fields: &'static [usize]) -> FieldRow {
     FieldRow {
         id,
         size,
-        fields: ClientFields(fields),
+        fields: ClientFields::new(fields),
     }
 }
 
@@ -74,7 +86,7 @@ pub static CONTROL_ROWS: [FieldRow; 9] = [
 fn fields(rows: &[FieldRow], id: u32) -> ClientFields {
     rows.iter()
         .find(|row| row.id == id)
-        .map_or(ClientFields(&[]), |row| row.fields)
+        .map_or(ClientFields::EMPTY, |row| row.fields)
 }
 
 /// The client-handle fields of the allocation parameters of `class`.
@@ -124,9 +136,7 @@ mod tests {
     }
 
     fn fits(row: &FieldRow) -> bool {
-        !row.fields.0.is_empty()
-            && row.fields.0.len() <= MAX_FIELDS
-            && row.fields.0.iter().all(|off| off + 4 <= row.size)
+        !row.fields.0.is_empty() && row.fields.0.iter().all(|off| off + 4 <= row.size)
     }
 
     #[test]
@@ -145,7 +155,10 @@ mod tests {
             }
             assert_eq!(control_fields(row.id), row.fields);
         }
-        assert_eq!(control_fields(0x2080_012d), ClientFields(&[0x04, 0x0c]));
+        assert_eq!(
+            control_fields(0x2080_012d),
+            ClientFields::new(&[0x04, 0x0c])
+        );
     }
 
     #[test]
@@ -201,10 +214,16 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "more client handles than MAX_FIELDS")]
+    fn more_fields_than_the_rewrite_stages_cannot_be_built() {
+        let _ = ClientFields::new(&[0, 4, 8]);
+    }
+
+    #[test]
     fn offsets_near_usize_max_are_absent() {
         let mut p = [1u8; 16];
         assert_eq!(
-            ClientFields(&[usize::MAX - 1, usize::MAX]).rewrite(&mut p, |_| Ok(9)),
+            ClientFields::new(&[usize::MAX - 1, usize::MAX]).rewrite(&mut p, |_| Ok(9)),
             Ok(())
         );
         assert_eq!(p, [1; 16]);

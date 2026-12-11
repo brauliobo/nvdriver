@@ -287,5 +287,26 @@ int main(void){
  p.error_state = pci_channel_io_perm_failure;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* Same-PF re-probe: FLR only a removed binding's PF, only with its VFs disabled, Bus Master kept off. */
+ {
+     u32 boot0=0,v=0;
+     p=initial();p.pcie=true;
+     CHECK(!nv_rs_pci_open(&p,&lease));
+     CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
+     CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENODEV&&p.flrs==0&&p.master);
+     nv_rs_pci_mark_removed(lease);
+     p.num_vf=1;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);p.num_vf=0;
+     p.save_corrupts_command=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0&&!p.master);
+     p.save_corrupts_command=false;
+     p.flr_error=-ENOTTY;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENOTTY&&p.flrs==1);
+     CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
+     p.flr_error=0;mmio[0]=0x1b7000a1;
+     CHECK(!nv_rs_pci_reset_removed_pf(lease,&boot0)&&boot0==0x1b7000a1&&p.flrs==2&&!p.master);
+     CHECK(!nv_rs_pci_reset_read32(lease,0,&v)&&v==0x1b7000a1);
+     CHECK(nv_rs_pci_reset_read32(lease,2,&v)==-EINVAL&&nv_rs_pci_reset_read32(lease,sizeof mmio,&v)==-ERANGE);
+     CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV&&nv_rs_pci_write32(lease,0,0)==-ENODEV);
+     p.error_state=pci_channel_io_perm_failure;CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
+     nv_rs_pci_put(lease);clean(&p);mmio[0]=0;
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

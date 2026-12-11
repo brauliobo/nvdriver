@@ -2469,6 +2469,14 @@ pub extern "C" fn nv_rs_gpu_pm_confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u3
     crate::ga10x::confirm_aer_vf_reset(pci, gpu_id);
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> i32 {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    crate::ga10x::recover_pf_reservation(pdev, gpu_id).err().unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
     #[cfg(not(test))]

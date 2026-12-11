@@ -41,6 +41,7 @@ extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_gpu_pm_confirm_aer_vf_reset(struct nv_rs_pci *pci, u32 gpu_id);
+extern int nv_rs_gpu_pm_recover_pf_reservation(struct pci_dev *pdev, u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -144,6 +145,15 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
+{
+    if (!pdev || !pdev->bus)
+        return 0;
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -168,6 +178,13 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->vendor, pdev->device,
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
+    }
+    error = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
+    if (error) {
+        dev_err(&pdev->dev,
+                "VF reservation of an earlier binding is unconfirmed and the PF reset did not verify (%d); probe refused\n",
+                error);
+        return error;
     }
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
@@ -272,15 +289,6 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
     kfree(dw);
 }
 #endif
-
-static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
-{
-    if (!pdev || !pdev->bus)
-        return 0;
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
-}
 
 static void nv_rs_remove(struct pci_dev *pdev)
 {

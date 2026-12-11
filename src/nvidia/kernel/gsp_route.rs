@@ -8420,7 +8420,7 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
                         assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
-                        let result = pre(&mut node, &mut NoEngine, owner, false, 0x2a, &mut top, &mut params, &mut []);
+                        let result = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
                         drop_client(gpu, client);
                         result
                     })

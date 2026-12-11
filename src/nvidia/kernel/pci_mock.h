@@ -87,6 +87,8 @@ int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
 u16 device_status;
+int num_vf, flr_error;
+unsigned int flrs;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
@@ -219,6 +221,19 @@ static int pci_save_state(struct pci_dev *p)
     p->state_saved = true;
     p->saves++;
     return 0;
+}
+#define PCI_RESET_DO_RESET 0
+static int pci_num_vf(struct pci_dev *p) { return p->num_vf; }
+static int pcie_reset_flr(struct pci_dev *p, bool probe)
+{
+    assert(!probe && p->state_saved);
+    p->flrs++;
+    p->master = false;
+    return p->flr_error;
+}
+static void pci_restore_state(struct pci_dev *p)
+{
+    p->master = (p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER) != 0;
 }
 static bool pci_is_pcie(struct pci_dev *p)
 {

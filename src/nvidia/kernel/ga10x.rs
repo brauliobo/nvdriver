@@ -21,6 +21,7 @@ use crate::pci::{
     nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
+use nv_rs_core::gpu::pf_reset::Fault as PfFault;
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -32,6 +33,9 @@ unsafe extern "C" {
     fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_channel_online(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_reset_removed_pf(pci: *mut c_void, boot0: *mut u32) -> i32;
+    fn nv_rs_pci_reset_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -2808,6 +2812,120 @@ pub(crate) fn confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
     }
 }
 
+/// The PCI side of releasing a removed binding's unconfirmed VF reservation when its PF is probed again.
+trait PfRecovery {
+    fn removed_pf(&self, pci: *mut c_void) -> *mut c_void;
+    fn reset(&mut self, pci: *mut c_void) -> Result<(), PfResetFailure>;
+    fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PfResetFailure {
+    Flr(i32),
+    Unclean(PfFault),
+}
+
+impl PfResetFailure {
+    fn log(self, pci: *mut c_void) {
+        let (what, a, b): (&'static [u8], u64, u64) = match self {
+            Self::Flr(e) => (b"PF reset on re-probe: FLR refused or failed; VF reservation kept (errno)\0", e as u64, 0),
+            Self::Unclean(PfFault::Read(e)) => (b"PF reset on re-probe: BAR0 unreadable; VF reservation kept (errno)\0", e as u64, 0),
+            Self::Unclean(PfFault::Boot0 { expected, observed }) => (
+                b"PF reset on re-probe: PMC_BOOT_0 changed; VF reservation kept (expected, observed)\0",
+                u64::from(expected),
+                u64::from(observed),
+            ),
+            Self::Unclean(PfFault::GfwBoot(progress)) => (
+                b"PF reset on re-probe: GFW boot did not complete; VF reservation kept (progress)\0",
+                u64::from(progress),
+                0,
+            ),
+            Self::Unclean(PfFault::Wpr2Up(hi)) => {
+                (b"PF reset on re-probe: WPR2 still up; VF reservation kept (WPR2 hi)\0", u64::from(hi), 0)
+            }
+        };
+        ga10x_gsp::error(pci, what, a, b, 0, 0);
+    }
+}
+
+struct LinuxPf;
+
+struct ResetBar0(*mut c_void);
+
+impl nv_rs_core::gpu::pf_reset::Io for ResetBar0 {
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let mut value = 0;
+        match unsafe { nv_rs_pci_reset_read32(self.0, u64::from(offset), &mut value) } {
+            0 => Ok(value),
+            e => Err(e),
+        }
+    }
+
+    fn delay_1ms(&mut self) {
+        ga10x_gsp::sleep_us(1000);
+    }
+}
+
+impl PfRecovery for LinuxPf {
+    fn removed_pf(&self, pci: *mut c_void) -> *mut c_void {
+        let removed = unsafe { nv_rs_pci_is_removed(pci) && !nv_rs_pci_is_disconnected(pci) };
+        if removed { unsafe { nv_rs_pci_pdev(pci) } } else { ptr::null_mut() }
+    }
+
+    fn reset(&mut self, pci: *mut c_void) -> Result<(), PfResetFailure> {
+        let mut boot0 = 0;
+        match unsafe { nv_rs_pci_reset_removed_pf(pci, &mut boot0) } {
+            0 => nv_rs_core::gpu::pf_reset::verify_clean(&mut ResetBar0(pci), boot0).map_err(PfResetFailure::Unclean),
+            e => Err(PfResetFailure::Flr(e)),
+        }
+    }
+
+    fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
+        unsafe { &mut *gpu }.confirm_vf_hardware_reset();
+        slot.retire_gpu(gpu);
+    }
+}
+
+/// The PF `pdev` is probed again while an earlier binding of it kept a VF reservation it could not confirm retired:
+/// reset the PF, and only once the reset is verified release that reservation and its slot. A failed reset or
+/// verification keeps the quarantine and refuses the probe; nothing is retried.
+/// Caller holds the RM API node lock.
+pub(crate) fn recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    recover_pf_with(pdev, gpu_id, &mut LinuxPf)
+}
+
+fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), i32> {
+    for s in &SLOTS {
+        if s.state.load(Ordering::Acquire) != QUARANTINED
+            || s.gpu_id.load(Ordering::Relaxed) != gpu_id
+            || !s.dma_leaked.load(Ordering::Relaxed)
+        {
+            continue;
+        }
+        let ptr = s.gpu.load(Ordering::Relaxed);
+        let Some(gpu) = (unsafe { ptr.as_mut() }) else {
+            continue;
+        };
+        if !gpu.vf.has_reservations() || pf.removed_pf(gpu.pci) != pdev {
+            continue;
+        }
+        if let Err(failure) = pf.reset(gpu.pci) {
+            failure.log(gpu.pci);
+            return Err(EBUSY);
+        }
+        let gmc = gpu.gmc();
+        pf.release(s, ptr);
+        if !s.gpu.load(Ordering::Relaxed).is_null() {
+            return Err(EBUSY);
+        }
+        if gmc {
+            gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
+        }
+        s.finish_teardown(0, 0, false, 0);
+    }
+    Ok(())
+}
+
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
 pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
     use crate::gsp_bringup::{
@@ -3166,6 +3284,70 @@ mod tests {
         });
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
         assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+    }
+
+    struct TestPf {
+        reset: Result<(), PfResetFailure>,
+        resets: u32,
+    }
+
+    impl PfRecovery for TestPf {
+        fn removed_pf(&self, pci: *mut c_void) -> *mut c_void {
+            pci
+        }
+
+        fn reset(&mut self, _pci: *mut c_void) -> Result<(), PfResetFailure> {
+            self.resets += 1;
+            self.reset
+        }
+
+        fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
+            crate::gsp_bringup::confirm_pf_vfs_reset(&mut unsafe { &mut *gpu }.vf);
+            slot.retire_with(gpu, |_| true);
+        }
+    }
+
+    fn recover_reserved_pf(pdev: usize, reset: Result<(), PfResetFailure>) -> (Result<(), i32>, u32, bool, u32) {
+        static RESERVATION: crate::gsp_bringup::VfReservation = crate::gsp_bringup::VfReservation::owned_for_test();
+        let _guard = test_quarantine_lock();
+        RESERVATION.own_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x0005_0010;
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = device.get();
+        gpu.pci = 0x1000 as *mut c_void;
+        gpu.vf.reserve_for_test(nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(), &RESERVATION);
+        let slot = &SLOTS[0];
+        slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+        slot.gpu.store(gpu, Ordering::Relaxed);
+        slot.finish_teardown(0, 0x5a5a, true, 0);
+        let mut pf = TestPf { reset, resets: 0 };
+        let result = recover_pf_with(pdev as *mut c_void, gpu_id, &mut pf);
+        let state = slot.state.load(Ordering::Acquire);
+        let released = RESERVATION.released_for_test();
+        reset_slots_for_test();
+        (result, pf.resets, released, state)
+    }
+
+    #[test]
+    fn verified_pf_reset_on_reprobe_releases_the_vf_reservation_and_slot() {
+        assert_eq!(recover_reserved_pf(0x1000, Ok(())), (Ok(()), 1, true, FREE));
+    }
+
+    #[test]
+    fn failed_or_unverified_pf_reset_keeps_the_quarantine_and_refuses_probe() {
+        for failure in [
+            PfResetFailure::Flr(-25),
+            PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)),
+            PfResetFailure::Unclean(PfFault::GfwBoot(0x55)),
+        ] {
+            assert_eq!(recover_reserved_pf(0x1000, Err(failure)), (Err(EBUSY), 1, false, QUARANTINED));
+        }
+    }
+
+    #[test]
+    fn another_pf_at_the_address_is_never_reset() {
+        assert_eq!(recover_reserved_pf(0x2000, Ok(())), (Ok(()), 0, false, QUARANTINED));
     }
 
     #[test]

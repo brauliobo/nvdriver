@@ -28,6 +28,9 @@ const PF_CHIDS: u32 = 128;
 const VF_CHIDS: u32 = 256;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+/// `NV_RAMFC_USERD` and `NV_RAMFC_USERD_HI` (RAMFC words 2 and 3 of the instance block, published `dev_ram.h`).
+const RAMFC_USERD: u64 = 0x08;
+const FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
 const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 const GA100_RUNLIST_CFG: u32 = 0x280;
 const GA10X_RUNLIST_CFG: u32 = 0x300;
@@ -306,6 +309,8 @@ struct VfChannel {
     runlist: u32,
     instance: VfChannelBacking,
     userd: VfChannelBacking,
+    /// A FIFO_UPDATE_CHANNEL_INFO moved the USERD where the VF record cannot follow it.
+    userd_lost: bool,
     owned_method: u64,
     owned_method_bytes: u64,
     phase: VfChannelPhase,
@@ -722,14 +727,14 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> bool {
     {
         return false;
     }
-    gpu.vf.slots[gfid].ready = true;
     let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
-    let _ = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
+    let published = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
         wr32(p, 0, gfid.get());
         wr32(p, 4, 1);
         Ok(())
     });
-    true
+    gpu.vf.slots[gfid].ready = matches!(published, Ok((0, _)));
+    gpu.vf.slots[gfid].ready
 }
 
 #[inline(never)]
@@ -776,6 +781,28 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
 impl VfSession {
     pub(crate) fn has_reservations(&self) -> bool {
         self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
+    }
+}
+
+#[cfg(test)]
+impl VfSession {
+    pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
+        self.slots[gfid].reservation = Some(reservation);
+    }
+}
+
+#[cfg(test)]
+impl VfReservation {
+    pub(crate) const fn owned_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) fn own_for_test(&self) {
+        self.0.store(VF_RESERVATION_OWNED, Ordering::Relaxed);
+    }
+
+    pub(crate) fn released_for_test(&self) -> bool {
+        self.released()
     }
 }
 
@@ -893,24 +920,22 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     gpu.vf.record_client_alloc(i, gfid, guest, client, reply)
 }
 
-/// Guest handles a request carries in its top-level block, rewritten to firmware handles for
-/// the call and put back for the reply. Whether a handle names the client is decided on the
-/// guest side, before anything is written.
+/// Guest handles a request carries in its top-level block, resolved to firmware handles before
+/// anything is written, rewritten for the call and put back for the reply.
 struct GuestTop {
-    fields: [(usize, u32); 4],
+    fields: [(usize, u32, u32); 4],
     count: usize,
 }
 
 impl GuestTop {
-    fn translate(vf: &VfSession, gfid: Gfid, escape: u32, top: &mut [u8]) -> Result<Self, NvStatus> {
+    fn resolve(vf: &VfSession, gfid: Gfid, escape: u32, top: &[u8]) -> Result<Self, NvStatus> {
+        let mut this = Self { fields: [(0, 0, 0); 4], count: 0 };
+        let mut stage = |off: usize, guest: u32, client: u32| {
+            this.fields[this.count] = (off, guest, client);
+            this.count += 1;
+        };
         let guest = rd32(top, 0);
         let client = vf.firmware_client(gfid, guest)?;
-        let mut staged = [(0, 0, 0); 4];
-        let mut count = 0;
-        let mut stage = |off: usize, guest: u32, client: u32| {
-            staged[count] = (off, guest, client);
-            count += 1;
-        };
         stage(0, guest, client);
         let handles: &[usize] = match escape {
             0x29 | 0x2b => &[4, 8],
@@ -930,16 +955,17 @@ impl GuestTop {
                 stage(16, source, source_client);
             }
         }
-        let mut this = Self { fields: [(0, 0); 4], count };
-        for (field, &(off, guest, client)) in this.fields.iter_mut().zip(&staged[..count]) {
-            *field = (off, guest);
-            wr32(top, off, client);
-        }
         Ok(this)
     }
 
+    fn apply(&self, top: &mut [u8]) {
+        for &(off, _, client) in &self.fields[..self.count] {
+            wr32(top, off, client);
+        }
+    }
+
     fn restore(&self, top: &mut [u8]) {
-        for &(off, guest) in &self.fields[..self.count] {
+        for &(off, guest, _) in &self.fields[..self.count] {
             wr32(top, off, guest);
         }
     }
@@ -958,11 +984,19 @@ fn names_client(handle: u32, guest: u32, client: u32) -> Result<bool, NvStatus> 
     }
 }
 
+/// A new object takes no name of its client: neither the guest root nor the firmware root it stands for.
+fn check_new_object_name(object: u32, guest: u32, client: u32) -> Result<(), NvStatus> {
+    if names_client(object, guest, client)? {
+        return Err(status::INSERT_DUPLICATE_NAME);
+    }
+    Ok(())
+}
+
 fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
     match escape {
         0x2a => vf_client_fields::control_fields(rd32(top, 8)),
         0x2b => vf_client_fields::alloc_fields(rd32(top, 12)),
-        _ => ClientFields(&[]),
+        _ => ClientFields::EMPTY,
     }
 }
 
@@ -1095,16 +1129,7 @@ pub(crate) fn forward_escape_gfid(
         0x58 if top.len() >= 0x30 => 0x28,
         _ => return None,
     };
-    if escape == 0x2a && let Err(error) = complete_vf_control_publication_locked(gpu, gfid) {
-        let st = rm_status(Err(error));
-        wr32(top, status_offset, st.0);
-        return Some(VfEscapeOutcome::Complete(st));
-    }
-    let st = if escape == 0x2b && is_gpfifo_class(rd32(top, 12)) {
-        NvStatus::NOT_SUPPORTED
-    } else {
-        forward_guest_escape(gpu, gfid, slot, escape, top, params)
-    };
+    let st = forward_guest_escape(gpu, gfid, slot, escape, top, params);
     if escape == 0x2a && st == NvStatus::OK && gpu.vf.slots[gfid].control_publication.is_some() {
         wr32(top, status_offset, status::BUSY_RETRY.0);
         return Some(VfEscapeOutcome::ControlAcceptedUnpublished);
@@ -1113,8 +1138,10 @@ pub(crate) fn forward_escape_gfid(
     Some(VfEscapeOutcome::Complete(st))
 }
 
-/// Runs a VF escape with its guest client handles replaced by firmware handles, and puts the
-/// guest handles back into the reply.
+/// Runs a VF escape in stock's order (`_rmapiRmControl`: the client, then what the command needs):
+/// the guest client is resolved, the VF's pending publication is settled, the escape is admitted,
+/// and only then are its client handles replaced by firmware handles and put back for the reply.
+/// Only an explicit root allocation creates the firmware client.
 fn forward_guest_escape(
     gpu: &mut Ga10xGpu,
     gfid: Gfid,
@@ -1123,17 +1150,17 @@ fn forward_guest_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> NvStatus {
-    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
-    if escape == 0x2a && !nv_rs_core::gpu::gsp_pointer_controls::forwards_flat(abi, rd32(top, 8)) {
-        return NvStatus::NOT_SUPPORTED;
-    }
-    if escape == 0x2b && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
+    if escape == 0x2b && allocates_root(top) && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
         return st;
     }
-    let guest = match GuestTop::translate(&gpu.vf, gfid, escape, top) {
+    let guest = match GuestTop::resolve(&gpu.vf, gfid, escape, top) {
         Ok(guest) => guest,
         Err(st) => return st,
     };
+    if let Err(st) = settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top)) {
+        return st;
+    }
+    guest.apply(top);
     let fields = embedded_client_fields(escape, top);
     let st = match fields.rewrite(params, |handle| gpu.vf.firmware_client(gfid, handle)) {
         Ok(()) => {
@@ -1144,6 +1171,31 @@ fn forward_guest_escape(
     };
     guest.restore(top);
     st
+}
+
+fn allocates_root(top: &[u8]) -> bool {
+    matches!(rd32(top, 12), 0 | 0x41)
+}
+
+/// A VF's unpublished channel control holds every later escape of that VF until it is published.
+/// A free goes through: freeing the channel retires its publication.
+fn settle_vf_publication(gpu: &mut Ga10xGpu, gfid: Gfid, escape: u32) -> Result<(), NvStatus> {
+    if escape == 0x29 {
+        return Ok(());
+    }
+    complete_vf_control_publication_locked(gpu, gfid).map_err(|error| rm_status(Err(error)))
+}
+
+/// The mediator converts no embedded pointer, so a VF control goes to GSP-RM only as a block
+/// without one, and no GPFIFO channel is allocated through the generic escape.
+fn admit_vf_escape(gpu: &Ga10xGpu, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
+    let refused = match escape {
+        0x2a => !nv_rs_core::gpu::gsp_pointer_controls::vf_forwards_flat(abi, rd32(top, 8)),
+        0x2b => is_gpfifo_class(rd32(top, 12)),
+        _ => false,
+    };
+    if refused { Err(NvStatus::NOT_SUPPORTED) } else { Ok(()) }
 }
 
 fn dispatch_vf_escape(
@@ -1314,6 +1366,7 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return NvStatus::NOT_SUPPORTED;
     }
+    let named = (rd32(p, 0), rd32(p, 4));
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.len()) else {
             return status::NO_MEMORY;
@@ -1327,6 +1380,15 @@ fn forward_vf_control(
     } else {
         rm_status(gpu.rm_control(client, object, cmd, p))
     };
+    let channel = if st == NvStatus::OK && cmd == FIFO_UPDATE_CHANNEL_INFO {
+        follow_vf_userd_update(gpu, slot, named.0, named.1)
+    } else {
+        channel
+    };
+    if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
+        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        return status::INVALID_ADDRESS;
+    }
     if st == NvStatus::OK
         && let Some(ch) = channel
         && !patch_vf_channel_hw_gfid(gpu, ch)
@@ -1334,6 +1396,29 @@ fn forward_vf_control(
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
     }
     st
+}
+
+/// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
+/// rebuilds that channel's USERD descriptor once GSP-RM accepts the control
+/// (`subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL`); the VF record follows the RAMFC USERD GSP-RM
+/// wrote, so the runlist is patched with it. A USERD the record cannot follow (outside the VF,
+/// not in video memory, or unreadable) marks it lost: the control fails and the channel's
+/// publication stays pending until the channel is freed.
+fn follow_vf_userd_update(gpu: &mut Ga10xGpu, slot: VfVmmuSlot, client: u32, handle: u32) -> Option<VfChannel> {
+    let ch = gpu.vf.channels.iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
+    let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
+    match ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)) {
+        Some(userd) => ch.userd = userd,
+        None => ch.userd_lost = true,
+    }
+    Some(*ch)
+}
+
+/// The VF USERD block a RAMFC USERD names: video memory (target 0), its address in bits 39:9.
+fn ramfc_userd(slot: VfVmmuSlot, ramfc: u64) -> Option<VfChannelBacking> {
+    let spa = ramfc & 0xff_ffff_fe00;
+    let gpa = spa.checked_sub(slot.base).filter(|_| ramfc & 3 == 0)?;
+    slot.channel_backing(gpa, VF_CHANNEL_USERD_BYTES, VF_CHANNEL_USERD_BYTES)
 }
 
 fn translate_context_control(slot: VfVmmuSlot, cmd: u32, p: &mut [u8]) -> Result<(), NvStatus> {
@@ -1497,7 +1582,7 @@ pub(crate) fn vf_alloc_memory_gsp(
         Err(st) => return Some(st),
     };
     let device = if device == guest { client } else { device };
-    if let Err(st) = gpu.vf.active_client(gfid, client) {
+    if let Err(st) = gpu.vf.active_client(gfid, client).and_then(|_| check_new_object_name(memory, guest, client)) {
         return Some(st);
     }
     if let Err(st) = check_vf_object_allocation(gpu, client, device, memory, false) {
@@ -1651,8 +1736,10 @@ pub(crate) fn vf_alloc_channel_dma_gsp(
 ) -> Option<(NvStatus, u32)> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id)?;
-    let result = gpu.vf.firmware_client(gfid, client)
-        .and_then(|client| alloc_vf_channel(gpu, gfid, client, device, channel, class, guest_chid, guest));
+    let result = gpu.vf.firmware_client(gfid, client).and_then(|firmware| {
+        check_new_object_name(channel, client, firmware)?;
+        alloc_vf_channel(gpu, gfid, firmware, device, channel, class, guest_chid, guest)
+    });
     Some(match result {
         Ok(chid) => (NvStatus::OK, chid),
         Err(st) => (st, 0),
@@ -1759,6 +1846,7 @@ fn alloc_vf_channel(
         runlist,
         instance: VfChannelBacking::EMPTY,
         userd: VfChannelBacking::EMPTY,
+        userd_lost: false,
         owned_method: 0,
         owned_method_bytes: 0,
         phase: VfChannelPhase::Allocated,
@@ -1949,6 +2037,9 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
+        if ch.userd_lost {
+            return Err(EIO);
+        }
         let (Some(userd), Some(inst)) = (ch.userd.guest_address(), ch.instance.guest_address()) else {
             continue;
         };
@@ -3335,7 +3426,9 @@ mod tests {
         const GFID: Gfid = G1;
         crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
-                let slot = &mut ga10x::get(GPU).unwrap().vf.slots[GFID];
+                let vf = &mut ga10x::get(GPU).unwrap().vf;
+                vf.clients[0] = VfClient { gfid: GFID, handle: 1, guest: 1, ..vf.clients[0] };
+                let slot = &mut vf.slots[GFID];
                 *slot = ready_slot();
                 slot.control_publication = Some((1, 4));
 
@@ -3519,5 +3612,158 @@ mod tests {
         let r615 = std::vec![0xa5; r615_size];
         encode_vf_sm_order(&r615, &mut guest);
         assert_eq!(guest, r615);
+    }
+
+    #[test]
+    fn vf_escape_checks_the_client_then_the_publication_then_the_vf_rule() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0020;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::FREE, 0, &[0; 16][..])];
+        let escape = |code, top: &mut [u8], params: &mut [u8]| {
+            forward_escape_gfid(GPU, Some(G1), code, top, params)
+        };
+        let complete = |st| Some(VfEscapeOutcome::Complete(st));
+        let words = |values: &[(usize, u32)]| {
+            let mut top = [0; 0x30];
+            for &(off, value) in values {
+                wr32(&mut top, off, value);
+            }
+            top
+        };
+        let control = |cmd| words(&[(0, ROOT), (4, SUBDEVICE), (8, cmd)]);
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut top = control(0x2080_0122);
+                assert_eq!(escape(0x2a, &mut top, &mut []), complete(status::INVALID_CLIENT));
+                let mut child = words(&[(0, ROOT), (4, ROOT), (8, 0xcaf0_0001), (12, 0x80)]);
+                assert_eq!(escape(0x2b, &mut child, &mut [0; 56]), complete(status::INVALID_CLIENT));
+                assert_eq!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
+
+                let mut root = words(&[(0, ROOT), (4, ROOT), (8, ROOT), (12, 0x41)]);
+                assert_eq!(escape(0x2b, &mut root, &mut []), complete(NvStatus::OK));
+
+                ga10x::get(GPU).unwrap().vf.slots[G1].control_publication = Some((1, 4));
+                let mut top = control(0x2080_0122);
+                assert_eq!(escape(0x2a, &mut top, &mut []), complete(rm_status(Err(ENODEV))));
+                ga10x::get(GPU).unwrap().vf.slots[G1].control_publication = None;
+
+                for cmd in [0x2080_0122, 0xb06f_010d] {
+                    let mut top = control(cmd);
+                    assert_eq!(escape(0x2a, &mut top, &mut []), complete(NvStatus::NOT_SUPPORTED));
+                    assert_eq!(rd32(&top, 0), ROOT);
+                }
+                let mut gpfifo = words(&[(0, ROOT), (4, ROOT), (8, 0xcaf0_0002), (12, 0xc76f)]);
+                assert_eq!(escape(0x2b, &mut gpfifo, &mut []), complete(NvStatus::NOT_SUPPORTED));
+
+                let mut free = words(&[(0, ROOT), (4, ROOT), (8, ROOT)]);
+                assert_eq!(escape(0x29, &mut free[..0x10], &mut []), complete(NvStatus::OK));
+            });
+        });
+    }
+
+    #[test]
+    fn typed_vf_allocations_refuse_a_new_name_that_is_the_root() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::FREE, 0, &[0; 16][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let firmware = ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).unwrap();
+                assert_ne!(firmware, ROOT);
+                for name in [ROOT, firmware] {
+                    let expected = if name == ROOT { status::INSERT_DUPLICATE_NAME } else { status::INVALID_OBJECT_HANDLE };
+                    assert_eq!(
+                        vf_alloc_memory_gsp(GPU, G1, ROOT, ROOT, name, 0x40, 0, 0, 0, 0x1000, 0, 0, 0, 0, &[]),
+                        Some(expected)
+                    );
+                    assert_eq!(vf_alloc_channel_dma_gsp(GPU, G1, ROOT, ROOT, name, 0xc76f, 0, &[0; 0xd8]), Some((expected, 0)));
+                }
+                let mut free = [0; 0x10];
+                for off in [0, 4, 8] {
+                    wr32(&mut free, off, ROOT);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn a_moved_userd_is_followed_only_inside_the_vf() {
+        let slot = ready_slot();
+        let gpa = 0x1000;
+        let userd = ramfc_userd(slot, slot.base + gpa).unwrap();
+        assert_eq!((userd.gpa, userd.spa, userd.bytes), (gpa, slot.base + gpa, VF_CHANNEL_USERD_BYTES));
+        assert!(ramfc_userd(slot, slot.base + gpa + 2).is_none());
+        assert!(ramfc_userd(slot, slot.base - 0x200).is_none());
+        assert!(ramfc_userd(slot, slot.base + slot.bytes).is_none());
+    }
+
+    #[test]
+    fn a_userd_move_the_record_cannot_follow_fails_and_holds_the_channel() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0020;
+        const CHANNEL: u32 = 0xcaf0_0030;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let control_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 32];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::GSP_RM_CONTROL, 0, &control_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
+                gpu.vf.channels[0] = VfChannel { gfid: G1, client: firmware, handle: CHANNEL, ..gpu.vf.channels[0] };
+                let mut top = [0; 0x20];
+                for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, FIFO_UPDATE_CHANNEL_INFO)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut info = [0; 32];
+                wr32(&mut info, 0, ROOT);
+                wr32(&mut info, 4, CHANNEL);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_ADDRESS))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(gpu.vf.channels[0].userd_lost);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
+            });
+        });
     }
 }
