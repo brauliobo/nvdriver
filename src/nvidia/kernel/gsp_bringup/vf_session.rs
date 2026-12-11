@@ -1720,6 +1720,10 @@ fn forward_vf_control(
         Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
         _ => channel,
     };
+    if let Some(ch) = channel.filter(|ch| ch.userd_update != UserdUpdate::Followed) {
+        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        return status::BUSY_RETRY;
+    }
     if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
         return status::INVALID_ADDRESS;
@@ -1771,7 +1775,16 @@ fn follow_vf_userd_update(
     handle: u32,
 ) -> Option<VfChannel> {
     let ch = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
-    let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
+    let ramfc = match ch.instance.address(RAMFC_USERD, 8) {
+        Some(addr) => match gpu.mem.rd64_checked(addr) {
+            Ok(ramfc) => Some(ramfc),
+            Err(_) => {
+                ch.userd_update = UserdUpdate::Unconfirmed;
+                return Some(*ch);
+            }
+        },
+        None => None,
+    };
     match ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)) {
         Some(userd) => ch.userd = userd,
         None => ch.userd_lost = true,
@@ -2677,7 +2690,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
         UserdUpdate::AwaitingReply(mark) if gpu.awaits_late_reply(mark) => return Err(EBUSY),
         _ => ch = follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?,
     }
-    if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
+    if ch.userd_lost || ch.userd_update != UserdUpdate::Followed || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
     gpu.vf.slots[gfid].control_publication = None;
@@ -5069,6 +5082,38 @@ mod tests {
                 assert!(ch.userd_update == UserdUpdate::Followed && ch.userd_lost);
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.slots[G1].control_publication = None;
+            });
+        });
+    }
+
+    #[test]
+    fn a_ramfc_read_failure_keeps_the_channel_update_unconfirmed_and_its_publication_pending() {
+        use crate::ga10x_mem::PraminFixture;
+        const GPU: u32 = 7;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let mut pramin = PraminFixture { read_error_at: 0, ..PraminFixture::default() };
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                gpu.vf.slots[G1] = ready_slot();
+                let instance = VfChannelBacking { gpa: 0x1000, spa: 0x10_0000, bytes: 0x1000 };
+                gpu.vf.channels[0] = VfChannel {
+                    gfid: G1,
+                    client: 1,
+                    handle: 2,
+                    instance,
+                    userd_update: UserdUpdate::Unconfirmed,
+                    ..gpu.vf.channels[0]
+                };
+                gpu.vf.slots[G1].control_publication = Some((1, 2));
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                let ch = gpu.vf.channels[0];
+                assert!(ch.userd_update == UserdUpdate::Unconfirmed && !ch.userd_lost);
+                assert_eq!(pramin.reads, 1);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((1, 2)));
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
+                gpu.mem.regs = Regs(core::ptr::null_mut());
             });
         });
     }
