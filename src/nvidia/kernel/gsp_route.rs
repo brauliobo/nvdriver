@@ -1361,6 +1361,14 @@ fn validate(
     Ok(())
 }
 
+/// An escape the native path accepts (its size, its node): only such a request may act before native execution.
+fn accepted_escape(escape: u32, top: &[u8], control_node: bool) -> bool {
+    matches!(
+        nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
+        nv_rs_core::rmapi::escape::Route::Accept { .. }
+    )
+}
+
 fn owns_client(node: &Node, owner: u64, client: u32) -> bool {
     node.server.client_owner(client) == Some(owner) || find_root_by_client(client).is_some_and(|r| r.owner == owner)
 }
@@ -1398,7 +1406,9 @@ pub(crate) fn pre(
         // (including backing memory and devices), defer modeset cleanup and display instmem
         // unbinding to `post` so a rejected free leaves live bindings intact.
         let caller_owns_client = owns_client(node, owner, client);
-        if caller_owns_client
+        let accepted = accepted_escape(escape, top, control_node);
+        if accepted
+            && caller_owns_client
             && node.classes.find(client, object).is_none()
             && let Some(device) = retiring_device(client, object).filter(|m| m.object == object)
         {
@@ -1430,10 +1440,7 @@ pub(crate) fn pre(
             }
         }
         // only an RM_FREE the native path accepts (size, node)
-        if matches!(
-            nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
-            nv_rs_core::rmapi::escape::Route::Accept { .. }
-        ) {
+        if accepted {
             if object != client
                 && caller_owns_client
                 && find(client, object).is_none()
@@ -1456,7 +1463,8 @@ pub(crate) fn pre(
     }
     if escape == 0x2b && top.len() >= 0x20 {
         let (client, object) = (rd(top, 0), rd(top, 8));
-        if owns_client(node, owner, client)
+        if accepted_escape(escape, top, control_node)
+            && owns_client(node, owner, client)
             && let Some(device) = retiring_device(client, object)
         {
             let st = retry_device_free(&mut node.gpu_nice, device);
@@ -9428,6 +9436,10 @@ mod tests {
                 assert!(retiring_device(client, device).is_some());
 
                 wr(&mut free, 12, 0);
+                let mut oversized = [0; 20];
+                oversized[..16].copy_from_slice(&free);
+                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut oversized, &mut [], &mut []), None);
+                assert!(retiring_device(client, device).is_some());
                 assert_eq!(pre(&mut node, &mut NoEngine, owner + 1, true, 0x29, &mut free, &mut [], &mut []), None);
                 assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut free, &mut [], &mut []), Some(0));
                 assert_eq!(rd(&free, 12), status::OK.0);
