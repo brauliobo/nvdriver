@@ -176,7 +176,7 @@ replacement_dir=$restore_dir/replacement
 replacement_core=$replacement_dir/${KO##*/}
 if [ -z "$resume_dir" ]; then
     activation_stage_reload_pair "$KO" "$replacement_dir" || exit 1
-    activation_loader --preflight-retention "$replacement_dir/nvidia_rs_dma_retention.ko" || exit 1
+    activation_loader --preflight-retention "$restore_dir" "$replacement_dir/nvidia_rs_dma_retention.ko" || exit 1
 
     previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
     previous_dir=$(dirname "$previous_ko")

@@ -241,8 +241,7 @@ prepare_stage1() {
         companions+=("${image}")
     done
     stage_nvdriver_companions "${REPLACEMENT}" "${companions[@]}"
-    activation_record_replacement "${RUNNING}" "${SIGNED}/nvidia_rs_dma_retention.ko"
-    activation_loader --preflight-retention "${RUNNING}/replacement/nvidia_rs_dma_retention.ko"
+    activation_loader --preflight-retention "${RUNNING}" "${SIGNED}/nvidia_rs_dma_retention.ko"
     stage_dir=$REPLACEMENT
 }
 

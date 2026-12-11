@@ -713,9 +713,20 @@ acquire_sudo_dma_retention_lock --recovery
 recover_pending_activation
 check_saved_module_policy
 require_kernel_module_build_ids
+sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
+stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
+trap clean_install_stage EXIT
+sudo chmod 0755 "$stage_dir"
+stage_dma_retention_pair kernel-open "$stage_dir" sudo
+verify_dma_retention_pair "$stage_dir"
+sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$stage_dir/"
+for ko in "${KO_FILES[@]:2}"; do
+  sudo install -m 0644 "$ko" "$stage_dir/"
+done
+
 preflight_status=0
-activation_loader --preflight-retention \
-  kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
+activation_loader --preflight-retention "$restore_dir" \
+  "$stage_dir/nvidia_rs_dma_retention.ko" || preflight_status=$?
 case "$preflight_status" in
   0) ;;
   2)
@@ -736,19 +747,8 @@ if [ "$preflight_status" = 2 ]; then
 fi
 if [ "$previous_core_instance" != - ] || [ "$preflight_status" = 0 ]; then
   activation_loader --snapshot "$restore_dir" "$INSTALL_DIR" \
-    kernel-open/nvidia_rs_dma_retention.ko "$INSTALL_DIR/nvidia_rs.ko"
+    "$stage_dir/nvidia_rs_dma_retention.ko" "$INSTALL_DIR/nvidia_rs.ko"
 fi
-
-sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
-stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
-trap clean_install_stage EXIT
-sudo chmod 0755 "$stage_dir"
-stage_dma_retention_pair kernel-open "$stage_dir" sudo
-verify_dma_retention_pair "$stage_dir"
-sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$stage_dir/"
-for ko in "${KO_FILES[@]:2}"; do
-  sudo install -m 0644 "$ko" "$stage_dir/"
-done
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
@@ -825,7 +825,6 @@ publish_staged_install() {
     else
       sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null || return
     fi
-    activation_record_replacement "$restore_dir" "$stage_dir/nvidia_rs_dma_retention.ko" || return
   fi
   activation_begin_journal || return
   if [[ $journal_kind = activation ]]; then
@@ -845,7 +844,8 @@ activate_staged_install() {
   if [[ $CONFIGURE_MODPROBE = 0 && $override_managed_compat = 0 &&
         ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
-    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${modprobe_args[@]}" "$activation_arg" ||
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${rollback_args[@]}" \
+      "${modprobe_args[@]}" "$activation_arg" ||
       rollback_activation "$?"
   else
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${rollback_args[@]}" "${boot_args[@]}" \

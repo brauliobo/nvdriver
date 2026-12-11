@@ -28,11 +28,13 @@ mode=$1
 shift
 case "$mode" in
     --modprobe)
-        export NVDRIVER_MODPROBE_LOCKED=1
+        [ "$1" = --rollback-snapshot ] || exit 2
+        export NVDRIVER_MODPROBE_LOCKED=1 NVDRIVER_ACTIVATION_SNAPSHOT="$2"
+        shift 2
         modprobe nvidia_rs "$@"
         ;;
     --preflight-retention)
-        prepare_dma_retention preflight "$1"
+        activation_preflight_retention "$@"
         ;;
     --snapshot)
         activation_snapshot_pair "$@"

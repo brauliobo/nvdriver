@@ -708,6 +708,20 @@ activation_record_replacement() {
     activation_root cp -- "$image" "$saved"
 }
 
+activation_preflight_retention() (
+    local snapshot=$1 image=$2 policy
+    activation_record_replacement "$snapshot" "$image" || return
+    policy=$(configured_retention_policy) || return
+    printf '%s\n' "$policy" > "$snapshot/replacement/retention-policy" || return
+    prepare_dma_retention_with_policy preflight "$snapshot/replacement/nvidia_rs_dma_retention.ko" ${policy:+"$policy"}
+)
+
+activation_load_recorded_retention() (
+    local snapshot=$1 policy
+    policy=$(cat "$snapshot/replacement/retention-policy") || return
+    prepare_dma_retention_with_policy load "$snapshot/replacement/nvidia_rs_dma_retention.ko" ${policy:+"$policy"}
+)
+
 activation_restore_snapshot() {
     local override=
     if activation_root test -f "$restore_dir/no-core"; then
@@ -840,23 +854,27 @@ activation_activate_snapshot() (
     snapshot=$1 module=$2
     shift 2
     verify_retention_rollback_snapshot "$snapshot" || return
+    activation_activate_recorded_core "$snapshot" "$module" "$@"
+)
+
+activation_activate_recorded_core() (
+    snapshot=$1 module=$2
+    shift 2
     load_core_dependencies "$module" || return
-    retention=$snapshot/replacement/nvidia_rs_dma_retention.ko
-    activate_dma_retention_pair "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+    activation_load_recorded_retention "$snapshot" || return
+    insmod_with_supported_nvdriver_args "$module" "$@"
 )
 
 activation_load_staged() (
     tool_dir=$1 mode=$2
     shift 2
-    retention_mode=dependency
-    activate=activate_dma_retention_pair_preserving
-    snapshot=
+    snapshot=${NVDRIVER_ACTIVATION_SNAPSHOT:-}
     if [ "${1:-}" = --rollback-snapshot ]; then
         snapshot=$2
-        verify_retention_rollback_snapshot "$2" || return
+        verify_retention_rollback_snapshot "$snapshot" || return
         shift 2
-        retention_mode=load
-        activate=activate_dma_retention_pair
+    elif [ -n "$snapshot" ]; then
+        running_module_matches_build nvidia_rs_dma_retention "$snapshot/replacement/nvidia_rs_dma_retention.ko" || return
     fi
     module=$(dma_retention_pair_member "$tool_dir" nvidia_rs) || return
     retention=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention) || return
@@ -870,13 +888,18 @@ activation_load_staged() (
             echo "ABORT: the staged DMA retention image differs from the activation record." >&2
             return 1
         fi
-        retention=$snapshot/replacement/nvidia_rs_dma_retention.ko
+        if [ "$mode" = --retention ]; then
+            activation_load_recorded_retention "$snapshot"
+            return
+        fi
+        activation_activate_recorded_core "$snapshot" "$module" "$@"
+        return
     fi
     if [ "$mode" = --retention ]; then
-        prepare_dma_retention "$retention_mode" "$retention" "$@"
+        prepare_dma_retention dependency "$retention" "$@"
     else
         load_core_dependencies "$module" || return
-        "$activate" "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+        activate_dma_retention_pair_preserving "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
     fi
 )
 

@@ -120,6 +120,33 @@ activation_commit
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
 
+    def test_activation_library_loads_the_policy_validated_with_the_recorded_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td)
+            (workspace / "source.ko").write_text("original retention image\n")
+            helper = REPO / "tools/dma_retention_module.sh"
+            command = r'''
+set -eu
+. "$1"
+configured_retention_policy() { printf '%s\n' "$live_policy"; }
+prepare_dma_retention_with_policy() {
+    printf '%s %s\n' "$1" "${3:-unset}"
+    cat "$2"
+}
+live_policy=retained_dma_flr=
+activation_preflight_retention "$PWD/record" "$PWD/source.ko"
+printf 'rebuilt retention image\n' > source.ko
+live_policy=retained_dma_flr=0000:01:00.0
+activation_load_recorded_retention "$PWD/record"
+'''
+            proc = subprocess.run(["sh", "-c", command, "sh", str(helper)], cwd=workspace,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.splitlines(), [
+                "preflight retained_dma_flr=", "original retention image",
+                "load retained_dma_flr=", "original retention image",
+            ])
+
     def test_activation_library_stops_rollback_at_the_first_failed_phase(self):
         stages = ("verify", "teardown", "files", "pair", "devices")
         for failure in ("foreign", *stages, "none"):
