@@ -1256,9 +1256,14 @@ fn allocates_root(top: &[u8]) -> bool {
     matches!(rd32(top, 12), 0 | 0x41)
 }
 
-/// A root allocation names its new client as the client and the new object alike.
+/// A root allocation names its new client as the client and the new object alike, and as its parent (stock
+/// `rmapiAlloc` takes a zero `hParent` as `hClient`); anything else is refused before a firmware client exists.
 fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
-    if rd32(top, 8) == rd32(top, 0) { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
+    let (client, parent, object) = (rd32(top, 0), rd32(top, 4), rd32(top, 8));
+    if object != client {
+        return Err(status::INVALID_OBJECT_HANDLE);
+    }
+    if parent != client && parent != 0 { Err(status::INVALID_OBJECT_PARENT) } else { Ok(()) }
 }
 
 /// A VF's unpublished channel control holds every later escape of that VF until it is published.
@@ -3962,6 +3967,36 @@ mod tests {
                     forward_escape_gfid(GPU, Some(G1), 0x29, &mut free, &mut []),
                     Some(VfEscapeOutcome::Complete(NvStatus::OK))
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn a_root_allocation_names_its_client_or_nothing_as_its_parent() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for (off, value) in [(0, ROOT), (4, ROOT + 1), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_OBJECT_PARENT))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).is_err());
+                wr32(&mut root, 4, 0);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).is_ok());
             });
         });
     }
