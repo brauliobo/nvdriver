@@ -647,6 +647,20 @@ static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
 }
 
+/* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
+ * its detached binding keeps the VF in the IOMMU blocking domain for good, since
+ * unbinding would return it to the DMA API domain. */
+static void nv_rs_vfio_keep_blocking_binding_locked(struct nv_rs_vfio_retirement *owner)
+{
+	lockdep_assert_held(&owner->vf->lock);
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	if (owner->binding)
+		pci_err(owner->vf->core_vdev.pdev,
+			"nvidia_rs_vfio_pci: VF DMA is not fenced; keeping its IOMMU binding blocked\n");
+	owner->binding = NULL;
+#endif
+}
+
 /* The worker runs only while the variant is bound: removal cancels it and hands a
  * pending retirement to nvidia_rs, so the worker pins neither the module nor the VF.
  */
@@ -1112,6 +1126,8 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 			pci_err(pdev, "nvidia_rs_vfio_pci: VF retirement handoff failed (%d); resets stay suppressed\n",
 				ret);
 		owner->vf_handle = -1;
+		if (nv_rs_vgpu_fence_vf_dma(pdev))
+			nv_rs_vfio_keep_blocking_binding_locked(owner);
 		nv_rs_vfio_finish_retirement_locked(owner);
 	} else {
 		nv_rs_vfio_restore_hw_reset(nv_vdev);
