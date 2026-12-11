@@ -697,6 +697,9 @@ pub(crate) struct Ga10xGsp {
     /// answered). Unlike the stale ring, an entry remembers that its reply came until the caller lets it go.
     watched: [(u32, u32, bool); LATE_REPLY_WATCHES],
     watched_next: usize,
+    /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
+    /// has been processed.
+    answered: Option<u32>,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
@@ -2179,14 +2182,16 @@ impl Ga10xGsp {
         Some(StaleMark { function, seq, index })
     }
 
-    /// Whether `mark`'s reply has yet to come. A watched request knows; otherwise its stale record is still held, or
-    /// a later record took its slot first, so its reply can no longer be recognized.
+    /// Whether `mark`'s reply has yet to come. A watched request knows. Otherwise its stale record still held means
+    /// it has not come; a record gone (taken, or overwritten by later ones) is settled once GSP-RM has answered it or
+    /// any later request.
     pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
         if let Some(watch) = self.watched.iter().find(|w| w.0 == mark.function && w.1 == mark.seq) {
             return !watch.2;
         }
-        self.stale_next.wrapping_sub(mark.index) > self.stale.len()
-            || self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq)
+        let held = self.stale_next.wrapping_sub(mark.index) <= self.stale.len()
+            && self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq);
+        held || !self.answered_since(mark.seq)
     }
 
     /// The caller no longer waits on `mark`.
@@ -2204,7 +2209,19 @@ impl Ga10xGsp {
         if let Some(watch) = self.watched.iter_mut().find(|w| w.0 == function && w.1 == seq) {
             watch.2 = true;
         }
+        self.note_answered(seq);
         true
+    }
+
+    fn note_answered(&mut self, seq: u32) {
+        if !self.answered_since(seq) {
+            self.answered = Some(seq);
+        }
+    }
+
+    /// Whether GSP-RM has answered `seq` or a later request.
+    fn answered_since(&self, seq: u32) -> bool {
+        self.answered.is_some_and(|answered| answered.wrapping_sub(seq) < 1 << 31)
     }
 
     /// Waits for the reply to `function` (sequence `seq`), handling the events GSP-RM sends meanwhile. Replies left
@@ -2265,6 +2282,9 @@ impl Ga10xGsp {
                         );
                     }
                     continue;
+                }
+                if !event {
+                    self.note_answered(seq);
                 }
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let c = n.min(rx.len());
@@ -2827,7 +2847,10 @@ impl Ga10xGsp {
         let spin_end = now_ns() + 20_000_000;
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
-                Ok(true) => break,
+                Ok(true) => {
+                    self.note_answered(seq);
+                    break;
+                }
                 Ok(false) => {}
                 Err(e) => {
                     self.mark_stale(function, seq);
@@ -5669,6 +5692,10 @@ fn a_watched_late_reply_stays_answered_after_the_stale_ring_wraps() {
     }
     assert!(!gsp.awaits_late_reply(answered));
     assert!(gsp.awaits_late_reply(unseen));
-    gsp.release_late_reply(answered);
-    assert!(gsp.awaits_late_reply(answered));
+
+    // Unwatched and overwritten, a request is settled only once GSP-RM has answered a later one.
+    gsp.release_late_reply(unseen);
+    assert!(gsp.awaits_late_reply(unseen));
+    gsp.note_answered(45);
+    assert!(!gsp.awaits_late_reply(unseen));
 }
