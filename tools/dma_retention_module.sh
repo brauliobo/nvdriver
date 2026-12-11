@@ -226,11 +226,11 @@ verify_retention_rollback_snapshot() (
 )
 
 restore_dma_retention_core() (
-    dir=$1 target=${2:-} restore_pair=${3:-0}
+    dir=$1 override=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
     [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
     restore_saved_retention "$dir" "$restore_pair" || return 1
-    restore_saved_module "$dir" nvidia_rs "$target"
+    restore_saved_module "$dir" nvidia_rs "$override"
 )
 
 restore_saved_desktop_modules() (
@@ -244,20 +244,19 @@ restore_saved_desktop_modules() (
 )
 
 restore_saved_module() (
-    dir=$1 target=$3
+    dir=$1 override=$3
     module=$dir/$2.ko
     set --
     for parameter in "$dir"/parameter.*; do
         [ -f "$parameter" ] || continue
         name=${parameter##*/parameter.}
         case "$name" in
-            sriov_reveal_armed) continue ;;
-            pci_target) [ -z "$target" ] || continue ;;
+            sriov_reveal_armed|"${override%%=*}") continue ;;
         esac
         value=$(cat "$parameter") || return 1
         [ "$value" = '(null)' ] || set -- "$@" "$name=$value"
     done
-    [ -z "$target" ] || set -- "$@" "pci_target=$target"
+    [ -z "$override" ] || set -- "$@" "$override"
     insmod_with_supported_nvdriver_args "$module" "$@"
 )
 

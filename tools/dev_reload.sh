@@ -34,14 +34,6 @@ KO_DIR=$(dirname "$KO")
 MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
 DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
-# The kernel keeps the last pci_target, so an explicit one may move ownership off the selected GPU.
-for arg do
-    case "$arg" in pci_target=*) PCI_TARGET=${arg#pci_target=} ;; esac
-done
-case ",$PCI_TARGET," in
-    ",*,"|*",$NV_RS_DEV_RELOAD_BDF,"*) TARGET_SELECTED=1 ;;
-    *) TARGET_SELECTED=0 ;;
-esac
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
@@ -195,14 +187,6 @@ restore_companions() {
     fi
 }
 
-unbind_selected() {
-    printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
-    child_rc=0
-    wait_for_child "$!" || child_rc=$?
-    [ "$child_rc" -ne 0 ] || [ ! -e "$binding" ] || child_rc=1
-    return "$child_rc"
-}
-
 restore_binding() {
     if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
         if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
@@ -211,6 +195,11 @@ restore_binding() {
             return 1
         fi
     fi
+}
+
+target_selects() {
+    case ",$PCI_TARGET," in ",*,"|*",$1,"*) return 0 ;; esac
+    return 1
 }
 
 target_bound() (
@@ -343,14 +332,15 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     if [ "$selected_bound" -ne 0 ]; then
+        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
         unbind_rc=0
-        unbind_selected || unbind_rc=$?
+        wait_for_child "$!" || unbind_rc=$?
         if [ "$unbind_rc" -eq 124 ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if [ "$unbind_rc" -ne 0 ]; then
+        if [ "$unbind_rc" -ne 0 ] || [ -e "$binding" ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             recover_loaded_core
@@ -371,11 +361,14 @@ rolled_back=0
 sudo sh tools/load_nvdriver_module.sh --locked --replace-retention "$restore_dir" "$KO" "$@" || activation_status=$?
 if [ "$activation_status" -eq 0 ]; then
     cp /sys/module/nvidia_rs/notes/.note.gnu.build-id "$restore_dir/activated-build-id" || activation_status=1
+    PCI_TARGET=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || activation_status=1
 else
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
     if [ -f "$restore_dir/core-build-id" ]; then
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir"; then
+        owned=
+        [ "$selected_bound" -eq 0 ] || owned=$NV_RS_DEV_RELOAD_BDF
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "pci_target=$owned"; then
             preserve_reload_snapshot "could not restore the saved core"
             exit 1
         fi
@@ -391,24 +384,15 @@ else
     fi
 fi
 
-if [ "$activation_status" -eq 0 ] && [ "$TARGET_SELECTED" -eq 0 ]; then
+if [ "$activation_status" -eq 0 ] && ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then
     selected_bound=0
     target_bound || { echo "nvidia_rs did not bind pci_target=$PCI_TARGET" >&2; activation_status=1; }
 fi
 restore_binding || PERSISTED=0
 if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
-if [ "$rolled_back" -ne 0 ] && [ "$selected_bound" -eq 0 ] && [ -e "$binding" ]; then
-    release_rc=0
-    unbind_selected || release_rc=$?
-    [ "$release_rc" -ne 124 ] || exit 1
-    if [ "$release_rc" -ne 0 ]; then
-        echo "failed to release $NV_RS_DEV_RELOAD_BDF, which the previous core did not own" >&2
-        PERSISTED=0
-    fi
-fi
 if [ "$rolled_back" -ne 0 ]; then
     for d in "$driver"/*:*:*.*; do
-        [ -e "$d" ] && [ "${d##*/}" != "$NV_RS_DEV_RELOAD_BDF" ] || continue
+        [ -e "$d" ] && [ "${d##*/}" != "$owned" ] || continue
         echo "rollback incomplete: the restored core also owns ${d##*/}" >&2
         PERSISTED=0
     done
