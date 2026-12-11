@@ -25,6 +25,7 @@
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -45,11 +46,10 @@ static unsigned int vgpu_vram_mb;
 module_param(vgpu_vram_mb, uint, 0644);
 MODULE_PARM_DESC(vgpu_vram_mb, "Guest VRAM size in MiB (0 = auto from VF BAR1)");
 
-enum nv_rs_vgpu_profile_field {
-	VGPU_VRAM_MB,
-	VGPU_BAR1_MB,
-	VGPU_PLUGIN_HEAP_MB,
-	VGPU_PROFILE_FIELDS,
+struct nv_rs_vfio_profile_mb {
+	unsigned int vram;
+	unsigned int bar1;
+	unsigned int plugin_heap;
 };
 
 #define NV_RS_VFIO_RETIRE_RETRY_MS 100
@@ -100,68 +100,58 @@ struct nv_rs_vfio_vdev {
 	struct nv_rs_vgpu *vf;
 	struct nv_rs_vgpu_profile active;
 	u64 bar1_limit;
-	unsigned int profile_mb[VGPU_PROFILE_FIELDS];
+	struct nv_rs_vfio_profile_mb profile_mb;
 	int irq_index;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];
 	bool no_flr_reset;
 };
 
-struct nv_rs_vgpu_profile_attr {
-	struct device_attribute dev_attr;
-	enum nv_rs_vgpu_profile_field field;
-};
-
-static ssize_t nv_rs_vgpu_profile_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t vgpu_profile_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct nv_rs_vgpu_profile_attr *setting = container_of(attr, struct nv_rs_vgpu_profile_attr, dev_attr);
 	struct nv_rs_vfio_vdev *nv_vdev = dev_get_drvdata(dev);
-	unsigned int mb;
+	struct nv_rs_vfio_profile_mb profile;
 
 	mutex_lock(&nv_vdev->lock);
-	mb = nv_vdev->profile_mb[setting->field];
+	profile = nv_vdev->profile_mb;
 	mutex_unlock(&nv_vdev->lock);
-	return sysfs_emit(buf, "%u\n", mb);
+	return sysfs_emit(buf, "%u %u %u\n", profile.vram, profile.bar1, profile.plugin_heap);
 }
 
-static ssize_t nv_rs_vgpu_profile_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
+static ssize_t vgpu_profile_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
 {
-	struct nv_rs_vgpu_profile_attr *setting = container_of(attr, struct nv_rs_vgpu_profile_attr, dev_attr);
 	struct nv_rs_vfio_vdev *nv_vdev = dev_get_drvdata(dev);
-	unsigned int mb;
-	int ret;
+	struct nv_rs_vfio_profile_mb profile;
+	char **fields;
+	int n, ret = -EINVAL;
 
-	ret = kstrtouint(buf, 10, &mb);
+	fields = argv_split(GFP_KERNEL, buf, &n);
+	if (!fields)
+		return -ENOMEM;
+	if (n == 3 && !kstrtouint(fields[0], 10, &profile.vram) &&
+	    !kstrtouint(fields[1], 10, &profile.bar1) &&
+	    !kstrtouint(fields[2], 10, &profile.plugin_heap))
+		ret = 0;
+	argv_free(fields);
 	if (ret)
 		return ret;
-	if (setting->field == VGPU_BAR1_MB && mb &&
-	    (!is_power_of_2(mb) || ((u64)mb << 20) > pci_resource_len(to_pci_dev(dev), 1)))
-		return -EINVAL;
-	if (setting->field == VGPU_PLUGIN_HEAP_MB && mb && mb < 64)
-		return -EINVAL;
 
 	mutex_lock(&nv_vdev->lock);
 	if (nv_vdev->active.vram_bytes)
 		ret = -EBUSY;
+	else if ((profile.bar1 && (!is_power_of_2(profile.bar1) ||
+		  ((u64)profile.bar1 << 20) > pci_resource_len(to_pci_dev(dev), 1))) ||
+		 (profile.plugin_heap && profile.plugin_heap < 64))
+		ret = -EINVAL;
 	else
-		nv_vdev->profile_mb[setting->field] = mb;
+		nv_vdev->profile_mb = profile;
 	mutex_unlock(&nv_vdev->lock);
 	return ret ? (ssize_t)ret : (ssize_t)count;
 }
-
-#define NV_RS_PROFILE_ATTR(name, value) \
-	static struct nv_rs_vgpu_profile_attr nv_rs_profile_##name = { \
-		.dev_attr = __ATTR(name, 0644, nv_rs_vgpu_profile_show, nv_rs_vgpu_profile_store), \
-		.field = value, \
-	}
-NV_RS_PROFILE_ATTR(vgpu_vram_mb, VGPU_VRAM_MB);
-NV_RS_PROFILE_ATTR(vgpu_bar1_mb, VGPU_BAR1_MB);
-NV_RS_PROFILE_ATTR(vgpu_plugin_heap_mb, VGPU_PLUGIN_HEAP_MB);
+static DEVICE_ATTR_RW(vgpu_profile);
 
 static struct attribute *nv_rs_vfio_attrs[] = {
-	&nv_rs_profile_vgpu_vram_mb.dev_attr.attr,
-	&nv_rs_profile_vgpu_bar1_mb.dev_attr.attr,
-	&nv_rs_profile_vgpu_plugin_heap_mb.dev_attr.attr,
+	&dev_attr_vgpu_profile.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_vfio);
@@ -480,12 +470,12 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 	}
 
 	mutex_lock(&nv_vdev->lock);
-	vram_mb = nv_vdev->profile_mb[VGPU_VRAM_MB] ?: READ_ONCE(vgpu_vram_mb);
-	nv_vdev->bar1_limit = (u64)nv_vdev->profile_mb[VGPU_BAR1_MB] << 20;
+	vram_mb = nv_vdev->profile_mb.vram ?: READ_ONCE(vgpu_vram_mb);
+	nv_vdev->bar1_limit = (u64)nv_vdev->profile_mb.bar1 << 20;
 	nv_vdev->active = (struct nv_rs_vgpu_profile) {
 		.vram_bytes = vram_mb ? (u64)vram_mb << 20 : nv_rs_vfio_bar1_size(pdev),
 		.bar1_bytes = nv_vdev->bar1_limit ?: nv_rs_vfio_bar1_size(pdev),
-		.plugin_heap_bytes = (u64)nv_vdev->profile_mb[VGPU_PLUGIN_HEAP_MB] << 20,
+		.plugin_heap_bytes = (u64)nv_vdev->profile_mb.plugin_heap << 20,
 		.boot42 = READ_ONCE(vgpu_boot42),
 	};
 	ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);

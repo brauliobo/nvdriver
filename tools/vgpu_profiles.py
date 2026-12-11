@@ -76,8 +76,7 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[st
         if driver(vf) is None:
             write_setting(vf / "driver_override", DRIVER)
             write_setting(variant / "bind", vf.name)
-        for name in SETTINGS:
-            write_setting(vf / f"vgpu_{name}", profile.get(name, 0))
+        write_setting(vf / "vgpu_profile", " ".join(str(profile.get(name, 0)) for name in SETTINGS))
     return [vf.name for vf in vfs]
 
 

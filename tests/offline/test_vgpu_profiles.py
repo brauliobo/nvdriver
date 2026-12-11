@@ -38,10 +38,10 @@ class ProfileTests(unittest.TestCase):
                 (vf / "driver").symlink_to(pci / "drivers/nvidia_rs_vfio_pci")
                 (pf / f"virtfn{index}").symlink_to(vf)
             self.assertEqual(configure(pci, pf_bdf, profiles), bdfs)
-            for bdf, vram, bar1 in zip(bdfs, [2048, 4096], [128, 0], strict=True):
+            for bdf, settings in zip(bdfs, ["2048 128 0\n", "4096 0 0\n"], strict=True):
                 vf = pci / "devices" / bdf
-                self.assertEqual(int((vf / "vgpu_vram_mb").read_text()), vram)
-                self.assertEqual(int((vf / "vgpu_bar1_mb").read_text()), bar1)
+                self.assertEqual((vf / "vgpu_profile").read_text(), settings)
+                self.assertEqual([p.name for p in vf.glob("vgpu_*")], ["vgpu_profile"])
             self.assertEqual(guest_command(bdfs[0], profiles[0], "stock", "true")[-2:],
                              ["--pci-device-id", "0x1234"])
             self.assertEqual(build_vfio_device_arg(bdfs[0], "rp0", pci_ids={"device-id": 0x1234}),
