@@ -172,6 +172,8 @@ const LOGS_GMC: [(&[u8], u64); 8] = [
     (b"LOGRMON", 0x1000),
     (b"LOGKRNL", 0x1_0000),
 ];
+/// The newest LOGRM words a halted GSP-RM's dump prints: enough for the last few print entries before the halt.
+const HALT_LOG_WORDS: u64 = 48;
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -2188,6 +2190,7 @@ impl Ga10xGsp {
                         0,
                         0,
                     );
+                    self.dump_halt_evidence();
                     self.running = false;
                 }
                 return Err(ETIMEDOUT);
@@ -4032,6 +4035,50 @@ impl Ga10xGsp {
             u64::from(self.rd(SEC2 + 0x040)),
             u64::from(self.rd(SEC2 + 0x044)),
         );
+    }
+
+    /// What a halted GSP-RM left behind: the CrashCat wayfinder (`NV_PFALCON_FALCON_DEBUGINFO`, signature 0xdead in
+    /// bits 15:0 when a report exists) and the four falcon scratch groups it points into
+    /// (`kcrashcatEngineGetScratchOffsets_TU102`), then the newest LOGRM words. LOGRM is a LibOS log ring: word 0
+    /// counts the words written, which fill words 1.. as `[metadata, args.., timestamp]` entries; a metadata word's
+    /// low 48 bits are the `.fwlogging` address that names the GSP-RM print site (`liblogdecode.c`).
+    #[inline(never)]
+    fn dump_halt_evidence(&self) {
+        self.error(
+            b"  crashcat: DEBUGINFO (WFL0), GSP mailbox0, mailbox1\0",
+            u64::from(self.frd(GSP, 0x094)),
+            u64::from(self.frd(GSP, 0x040)),
+            u64::from(self.frd(GSP, 0x044)),
+            0,
+        );
+        for g in 0..4u32 {
+            let r = |i: u32| u64::from(self.frd(GSP, 0x300 + g * 0x10 + i * 4));
+            self.error(
+                b"  crashcat: falcon scratch group (group, regs 0|1, 2|3)\0",
+                u64::from(g),
+                r(0) << 32 | r(1),
+                r(2) << 32 | r(3),
+                0,
+            );
+        }
+        let log = &self.logs[if self.tu_falcons() { 1 } else { 2 }];
+        if !log.live {
+            return;
+        }
+        let word = |n: u64| {
+            let off = fw::libos_log_word_offset(n);
+            u64::from(log.rd32(&self.dma, off)) | u64::from(log.rd32(&self.dma, off + 4)) << 32
+        };
+        let put = u64::from(log.rd32(&self.dma, 0)) | u64::from(log.rd32(&self.dma, 4)) << 32;
+        for n in (put.saturating_sub(HALT_LOG_WORDS)..put).rev().step_by(3) {
+            self.error(
+                b"  LOGRM words (index, word[index], word[index-1], word[index-2])\0",
+                n,
+                word(n),
+                if n > 0 { word(n - 1) } else { 0 },
+                if n > 1 { word(n - 2) } else { 0 },
+            );
+        }
     }
 
     /// The GA102+ GSP RISC-V core has stopped (a fatal trap or ICD entry), from a register read that succeeded.

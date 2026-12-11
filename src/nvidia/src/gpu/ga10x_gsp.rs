@@ -1228,6 +1228,12 @@ pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Byte offset of the `n`th word GSP-RM wrote to a [`LIBOS_LOG_BYTES`] log: word 0 holds the count of words
+/// written, and the entries fill the remaining words as a ring (`liblogdecode.c`: `physicLogBuffer[1 + n % entries]`).
+pub const fn libos_log_word_offset(n: u64) -> u64 {
+    8 * (1 + n % (LIBOS_LOG_BYTES / 8 - 1))
+}
+
 /// The shared memory of the two queues: the PTE array of all its pages, then the command queue, then the status
 /// queue; each queue starts with its `msgqTxHeader` (and `msgqRxHeader` of the other direction) in the first page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2650,6 +2656,18 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn libos_log_words_wrap_after_the_put_counter() {
+        let entries = LIBOS_LOG_BYTES / 8 - 1;
+        assert_eq!(super::libos_log_word_offset(0), 8);
+        assert_eq!(
+            super::libos_log_word_offset(entries - 1),
+            LIBOS_LOG_BYTES - 8
+        );
+        assert_eq!(super::libos_log_word_offset(entries), 8);
+        assert_eq!(super::libos_log_word_offset(entries + 5), 48);
+    }
+
     #[test]
     fn ga10x_events_take_msix_then_msi_then_intx() {
         // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
