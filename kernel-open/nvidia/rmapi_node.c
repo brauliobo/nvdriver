@@ -10241,6 +10241,31 @@ void nv_rs_rmapi_engine_events_later(void)
     schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
 
+static void nv_rs_rmapi_display_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_display_retry, nv_rs_rmapi_display_retry_fn);
+
+void nv_rs_rmapi_display_clears_later(u32 delay_ms);
+void nv_rs_rmapi_display_clears_later(u32 delay_ms)
+{
+    if (!smp_load_acquire(&nv_rs_rmapi_events_stopping))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_rmapi_display_retry, msecs_to_jiffies(delay_ms));
+}
+
+static void nv_rs_rmapi_display_retry_fn(struct work_struct *work)
+{
+    extern u32 nv_rs_gpu_retry_display_clears(void);
+    u32 delay;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
+        nv_rs_rmapi_display_clears_later(1);
+        return;
+    }
+    delay = nv_rs_rmapi_state ? nv_rs_gpu_retry_display_clears() : 0;
+    if (delay)
+        nv_rs_rmapi_display_clears_later(delay);
+    nv_rs_rmapi_node_unlock();
+}
+
 void nv_rs_rmapi_engine_events_now(void);
 void nv_rs_rmapi_engine_events_now(void)
 {
@@ -11351,6 +11376,7 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    cancel_delayed_work_sync(&nv_rs_rmapi_display_retry);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
 #endif

@@ -93,6 +93,14 @@ void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
+static u32 display_retry_delay;
+void nv_rs_rmapi_display_clears_later(u32 delay_ms) { display_retry_delay = delay_ms; }
+u32 fixture_take_display_retry_delay(void)
+{
+    u32 delay = display_retry_delay;
+    display_retry_delay = 0;
+    return delay;
+}
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 
 struct nv_rs_fast_nonstall_entry {

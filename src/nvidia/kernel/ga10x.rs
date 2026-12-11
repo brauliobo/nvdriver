@@ -638,7 +638,8 @@ pub(crate) struct Ga10xGpu {
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
     pub disp_binds: [DispInstBind; 1024],
     pub disp_binds_hi: u16,
-    pub disp_clears_pending: bool,
+    pub disp_clear_backoff_ms: u32,
+    pub disp_clear_retry_at_ns: u64,
     pub disp_next_inst_idx: u16,
     pub disp_inst_used: [u64; 32],
     pub disp_hash_used: [u64; 16],

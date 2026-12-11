@@ -7031,8 +7031,9 @@ fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) -> u32 {
     zero_disp_bind_slot(g, i);
     g.disp_binds[i].state = DispBindState::Clearing;
     if g.mem.fb_flush().is_err() {
-        if !g.disp_clears_pending {
-            g.disp_clears_pending = true;
+        if g.disp_clear_backoff_ms == 0 {
+            g.disp_clear_backoff_ms = 10;
+            g.disp_clear_retry_at_ns = 0;
             crate::gsp_bringup::rearm_ga10x_events(g.mem.regs.0);
         }
         return ST_TIMEOUT;
@@ -7060,14 +7061,18 @@ fn retire_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
     }
 }
 
-fn retry_disp_bind_clears(g: &mut Ga10xGpu) {
+fn retry_disp_bind_clears(g: &mut Ga10xGpu) -> u32 {
     let pci = g.mem.regs.0;
-    if !g.disp_clears_pending
+    if g.disp_clear_backoff_ms == 0
         || ga10x::pci_is_removed(pci)
         || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci)
         || unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) }
     {
-        return;
+        return 0;
+    }
+    let now = crate::ga10x_gsp::now_ns();
+    if now < g.disp_clear_retry_at_ns {
+        return (g.disp_clear_retry_at_ns - now).div_ceil(1_000_000) as u32;
     }
     let hi = usize::from(g.disp_binds_hi);
     let mut queued = false;
@@ -7079,7 +7084,10 @@ fn retry_disp_bind_clears(g: &mut Ga10xGpu) {
     }
     if queued {
         if g.mem.fb_flush().is_err() {
-            return;
+            let delay_ms = g.disp_clear_backoff_ms;
+            g.disp_clear_backoff_ms = (delay_ms * 2).min(1000);
+            g.disp_clear_retry_at_ns = crate::ga10x_gsp::now_ns() + u64::from(delay_ms) * 1_000_000;
+            return delay_ms;
         }
         for i in 0..hi {
             if g.disp_binds[i].state == DispBindState::Clearing {
@@ -7087,7 +7095,21 @@ fn retry_disp_bind_clears(g: &mut Ga10xGpu) {
             }
         }
     }
-    g.disp_clears_pending = false;
+    g.disp_clear_backoff_ms = 0;
+    0
+}
+
+/// The caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_display_clears() -> u32 {
+    let mut earliest = 0;
+    ga10x::each_active(|g| {
+        let delay = retry_disp_bind_clears(g);
+        if delay != 0 && (earliest == 0 || delay < earliest) {
+            earliest = delay;
+        }
+    });
+    earliest
 }
 
 /// Unbinds `h_ctxdma` from `h_channel` in `disp_instmem_pa` (`0x0002_0103`).
@@ -7689,7 +7711,13 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     } else {
         false
     };
-    ga10x::each_active(retry_disp_bind_clears);
+    let display_delay = unsafe { nv_rs_gpu_retry_display_clears() };
+    if display_delay != 0 {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_display_clears_later(delay_ms: u32);
+        }
+        unsafe { nv_rs_rmapi_display_clears_later(display_delay) };
+    }
     let count = crate::ga10x_events::retry(
         |gpu, mask| {
             unsafe { gpu_events(node, gpu, mask, &mut remaining) };
@@ -9229,11 +9257,59 @@ mod tests {
         let writes = test_with_pci_register_writes_effect(pci, reads, None, effect, || {
             retry_disp_bind_clears(g);
             assert_eq!(g.disp_binds_hi, 0);
-            assert!(!g.disp_clears_pending);
+            assert_eq!(g.disp_clear_backoff_ms, 0);
             assert!(g.disp_hash_used.iter().all(|&word| word == 0));
             assert!(g.disp_inst_used.iter().all(|&word| word == 0));
         });
         assert_eq!(writes.iter().filter(|&&(reg, _)| reg == flush).count(), 1);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn rm_worker_rearms_failed_display_clears_until_the_flush_succeeds() {
+        use crate::ga10x_gsp::{Regs, alloc_state};
+        use crate::gsp_bringup::test_with_pci_register_writes_effect;
+        use core::ptr::null_mut;
+
+        unsafe extern "C" {
+            fn fixture_set_clock_offset_ns(offset: u64);
+            fn fixture_take_display_retry_delay() -> u32;
+        }
+
+        let pci = unsafe { fixture_pci_create() };
+        let mut gsp = alloc_state().unwrap();
+        ga10x::with_test_control_gpu(1, gsp.get(), || {
+            let g = ga10x::get(1).unwrap();
+            g.mem.regs = Regs(pci);
+            g.disp_instmem_pa = 0x1000;
+            let flush = 0x7_0000;
+            let ready = [(0x1700, 0), (flush, 0)];
+            let busy = [(0x1700, 0), (flush, 1)];
+            let effect = Some((flush, 1, flush, 0));
+            test_with_pci_register_writes_effect(pci, ready, None, effect, || {
+                assert_eq!(disp_instmem_bind_raw(g, 1, 2, 3, 4, 0x2000, 0xfff, 0, false, false), 0);
+            });
+            test_with_pci_register_writes_effect(pci, busy, None, None, || {
+                disp_instmem_unbind_client(g, 1);
+            });
+            assert!(g.disp_binds[0].state == DispBindState::Clearing);
+
+            test_with_pci_register_writes_effect(pci, busy, None, None, || {
+                assert_eq!(unsafe { nv_rs_gpu_events_retry(null_mut(), null_mut(), 0) }, 0);
+            });
+            assert_eq!(unsafe { fixture_take_display_retry_delay() }, 10);
+            assert!(ga10x::get(1).unwrap().disp_binds[0].state == DispBindState::Clearing);
+
+            unsafe { fixture_set_clock_offset_ns(20_000_000) };
+            test_with_pci_register_writes_effect(pci, ready, None, effect, || {
+                assert_eq!(unsafe { nv_rs_gpu_retry_display_clears() }, 0);
+            });
+            unsafe { fixture_set_clock_offset_ns(0) };
+            let g = ga10x::get(1).unwrap();
+            assert_eq!(g.disp_binds_hi, 0);
+            assert!(g.disp_hash_used.iter().all(|&word| word == 0));
+            assert!(g.disp_inst_used.iter().all(|&word| word == 0));
+        });
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
