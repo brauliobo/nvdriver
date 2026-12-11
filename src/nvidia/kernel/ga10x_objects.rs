@@ -275,6 +275,15 @@ impl Objects {
         Some((t.engine, t.mthd, t.mthd_size))
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_test_tsg(&mut self, client: u32, parent: u32, handle: u32) {
+        let tsg = &mut self.tsg[0];
+        tsg.client = client;
+        tsg.parent = parent;
+        tsg.handle = handle;
+        tsg.lifetime = RmObjectLifetime::Live;
+    }
+
     pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
         self.tsg(client, handle).is_some_and(|index| self.tsg[index].lifetime != RmObjectLifetime::Live)
     }
@@ -945,24 +954,25 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
-pub(crate) fn free_tsg(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, (i32, bool)>> {
+pub(crate) fn free_tsg(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
     let i = g.objs.tsg(client, object)?;
-    Some(free_tsg_slot(g, i))
-}
-
-fn free_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, (i32, bool)> {
-    let t = g.objs.tsg[i];
-    let reply = g.rm_free_confirmed(t.client, t.parent, t.handle);
-    let retry = g.objs.tsg[i].lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(reply));
-    if retry && reply == Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0) { Ok(0) } else { reply }
+    Some(retire_tsg_slot(g, i))
 }
 
 fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
-    let reply = free_tsg_slot(g, i).map_err(|(error, _)| error);
-    if reply == Ok(0) {
+    let (client, parent, handle) = {
+        let tsg = &g.objs.tsg[i];
+        (tsg.client, tsg.parent, tsg.handle)
+    };
+    crate::gsp_bringup::prepare_vf_subtree_free(g, client, handle)?;
+    let reply = g.rm_free_confirmed(client, parent, handle);
+    let retry = g.objs.tsg[i].lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(reply));
+    if reply == Ok(0) || (retry && reply == Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0)) {
+        crate::gsp_bringup::release_vf_subtree_channels(g, client, handle);
         tsg_release(g, i);
+        return Ok(0);
     }
-    reply
+    reply.map_err(|(error, _)| error)
 }
 
 pub(crate) fn retry_tsg_free(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
@@ -1001,7 +1011,7 @@ pub(crate) fn tsg_alloc(
         return Ok(ST_INVALID_ARGUMENT);
     }
     if let Some(i) = g.objs.tsg(client, object) {
-        if g.objs.tsg[i].lifetime == RmObjectLifetime::Live {
+        if g.objs.tsg[i].lifetime == RmObjectLifetime::Live || g.objs.tsg[i].parent != parent {
             return Ok(ST_INSERT_DUPLICATE_NAME);
         }
         let st = retire_tsg_slot(g, i)?;
