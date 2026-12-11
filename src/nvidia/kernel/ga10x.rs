@@ -866,6 +866,12 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }
     }
 
+    pub fn engine_topology(&self) -> nv_rs_core::gpu::gsp_engine_topology::EngineTopology<'_> {
+        nv_rs_core::gpu::gsp_engine_topology::EngineTopology::new(
+            &self.runlist, &self.runlist_valid, &self.mem.info.engine_caps,
+        )
+    }
+
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
         if self.gsp.is_null() {
             return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
