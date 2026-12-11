@@ -4527,7 +4527,9 @@ mod tests {
         wr_u32(&mut frame[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
         wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
         backend.write_guest_mem(MSG_GPA, &frame).unwrap();
-        backend.write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes()).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes())
+            .unwrap();
         backend.control_publication_error = -5;
         assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
 
@@ -4536,7 +4538,9 @@ mod tests {
             .encode(&mut control[..RPC_HEADER_BYTES])
             .unwrap();
         backend.write_guest_mem(MSG_GPA, &control).unwrap();
-        backend.write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes()).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes())
+            .unwrap();
         assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
         assert!(session.has_pending_rpc_reply());
 
@@ -4545,7 +4549,9 @@ mod tests {
             .encode(&mut free[..RPC_HEADER_BYTES])
             .unwrap();
         backend.write_guest_mem(MSG_GPA, &free).unwrap();
-        backend.write_guest_mem(CTRL_GPA + 4, &29u32.to_le_bytes()).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &29u32.to_le_bytes())
+            .unwrap();
         assert_eq!(session.service_message_doorbell(&mut backend), Ok(()));
         assert_eq!(backend.free_count, 1);
         assert!(!session.has_pending_rpc_reply());
