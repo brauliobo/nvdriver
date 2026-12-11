@@ -97,6 +97,7 @@ static struct pci_driver nv_rs_driver;
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
+static LIST_HEAD(nv_rs_sriov_reserved_list);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_sriov_drain_wq);
 
 struct nv_rs_sriov_disable_work {
@@ -154,7 +155,7 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
-static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
@@ -290,37 +291,84 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 }
 #endif
 
+#ifdef CONFIG_PCI_IOV
+/* Probe reserves the work item removal needs to disable SR-IOV, so removal never
+ * fails to queue it. Any bound function gets one: SR-IOV reveal can make it a PF. */
+static int nv_rs_sriov_reserve_disable(struct pci_dev *pdev)
+{
+    struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
+
+    if (!dw)
+        return -ENOMEM;
+    INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
+    dw->pdev = pdev;
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    list_add(&dw->node, &nv_rs_sriov_reserved_list);
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+    return 0;
+}
+
+static struct nv_rs_sriov_disable_work *nv_rs_sriov_take_reserved(struct pci_dev *pdev)
+{
+    struct nv_rs_sriov_disable_work *dw, *found = NULL;
+
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    list_for_each_entry(dw, &nv_rs_sriov_reserved_list, node) {
+        if (dw->pdev == pdev) {
+            found = dw;
+            list_del_init(&dw->node);
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+    return found;
+}
+#endif
+
+static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    int error;
+#ifdef CONFIG_PCI_IOV
+    error = nv_rs_sriov_reserve_disable(pdev);
+    if (error)
+        return error;
+#endif
+    error = nv_rs_probe_owner(pdev, id);
+#ifdef CONFIG_PCI_IOV
+    if (error)
+        kfree(nv_rs_sriov_take_reserved(pdev));
+#endif
+    return error;
+}
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifdef CONFIG_PCI_IOV
+    struct nv_rs_sriov_disable_work *dw;
+#endif
     if (!owner) return;
 #ifdef CONFIG_PCI_IOV
+    dw = nv_rs_sriov_take_reserved(pdev);
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
             dev_warn(&pdev->dev,
                      "removing PF with %d assigned VFs enabled; leaving assigned VFs intact\n",
                      pci_num_vf(pdev));
-        } else if (nv_rs_sriov_wq) {
+        } else {
             /* Defer pci_disable_sriov() to nv_rs_sriov_wq while recording pdev on
              * nv_rs_sriov_disabling_list BEFORE returning so rebind cannot race
              * teardown and neither .remove() nor the worker holds device_lock
              * across pci_disable_sriov()/sriov_del_vfs(). */
-            struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
-            if (dw) {
-                INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
-                INIT_LIST_HEAD(&dw->node);
-                dw->pdev = pci_dev_get(pdev);
-                mutex_lock(&nv_rs_sriov_guard_lock);
-                list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
-                queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
-                mutex_unlock(&nv_rs_sriov_guard_lock);
-            } else {
-                dev_warn(&pdev->dev,
-                         "failed to queue deferred SR-IOV disable for %d unassigned VFs; disable via sriov_numvfs=0 after rebind\n",
-                         pci_num_vf(pdev));
-            }
+            dw->pdev = pci_dev_get(pdev);
+            mutex_lock(&nv_rs_sriov_guard_lock);
+            list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
+            queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
+            mutex_unlock(&nv_rs_sriov_guard_lock);
+            dw = NULL;
         }
     }
+    kfree(dw);
 #endif
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
