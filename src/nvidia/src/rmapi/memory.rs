@@ -34,6 +34,10 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
+/// The only BAR0 window a non-admin `NV01_MEMORY_LOCAL_PRIVILEGED` client may map:
+/// the 64 KiB register-compatibility area the stock GL driver reads during
+/// `eglCreateContext`. The object itself still reports the full BAR0 limit.
+pub const LOCAL_PRIVILEGED_COMPAT_BYTES: u64 = 0x1_0000;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
@@ -2394,9 +2398,9 @@ pub enum Backing {
         write_only: bool,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
-        /// `ADDR_REGMEM` without `MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`: `memMap_IMPL` refuses a
-        /// non-admin CPU map with `PROTECTION_FAULT` after the range checks, whatever the range.
-        admin_only: bool,
+        /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
+        /// the 64 KiB register-compatibility window.
+        compat_window: bool,
     },
     /// Pages of the operating system.
     System {
