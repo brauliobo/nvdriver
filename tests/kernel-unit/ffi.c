@@ -9,6 +9,15 @@
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
+struct nv_rs_pci;
+
+void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)
+{
+    (void)pci;
+    (void)stage;
+    (void)a;
+    (void)b;
+}
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
