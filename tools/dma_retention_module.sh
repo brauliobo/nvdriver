@@ -558,6 +558,7 @@ activation_configure_journal() {
     alias_snapshot=$restore_dir/device-aliases
     installation_snapshot=$restore_dir/module-installation
     dependency_restore_pending=$restore_dir/depmod-pending
+    disk_rollback_done=$restore_dir/disk-rollback-done
     restored_core_snapshot=$restore_dir/restored-core-instance
     legacy_restore_pending=$restore_dir/legacy-restore-pending
     configuration_snapshot=$restore_dir/configuration
@@ -700,7 +701,8 @@ activation_restore_alias_snapshot() (
 )
 
 activation_write_journal() {
-    activation_root rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending" || return
+    activation_root rm -f "$dependency_restore_pending" "$disk_rollback_done" \
+        "$restored_core_snapshot" "$legacy_restore_pending" || return
     printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
         activation_root tee "$installation_snapshot" >/dev/null || return
     if [ "$activation_owner" = install ]; then
@@ -807,7 +809,7 @@ activation_remove_replacement() {
     if ! activation_core_has_id "$activation_id"; then
         echo "ABORT: the loaded nvidia_rs core was not activated by this ${activation_label:-install}; unload it, then retry." >&2
         if activation_root test -f "$legacy_restore_pending"; then
-            echo "A legacy core restore was in progress. See interrupted legacy rollback in docs/INSTALL.md." >&2
+            echo "A legacy core restore was in progress. See interrupted rollback in docs/INSTALL.md." >&2
         fi
         return 1
     fi
@@ -879,27 +881,28 @@ activation_restore_snapshot() {
     fi
 }
 
-activation_recover() {
-    local verify_bindings=$1 teardown=$2 restore_files=$3 restore_devices=$4 teardown_status=0
-    if [ "$journal_kind" = disk ]; then
-        "$restore_files" && activation_restore_configuration
-        return
+activation_recover_disk() {
+    if activation_root test -f "$disk_rollback_done"; then
+        return 0
     fi
+    activation_restore_files && activation_restore_configuration &&
+        activation_root touch "$disk_rollback_done"
+}
+
+activation_recover_devices() {
+    local verify_bindings=$1 teardown=$2 restore_devices=$3
     "$verify_bindings" || return
     if [ -d /sys/module/nvidia_rs ] && ! activation_previous_core_is_loaded; then
-        activation_remove_replacement "$teardown" || teardown_status=$?
-        if [ "$teardown_status" != 0 ]; then
-            if [ "${activation_owner:-}" = stage1 ]; then
-                "$restore_files" && activation_restore_configuration || return
-            fi
-            return "$teardown_status"
-        fi
+        activation_remove_replacement "$teardown" || return
     fi
-    "$restore_files" || return
-    activation_restore_configuration || return
     "$verify_bindings" || return
     activation_restore_snapshot || return
     "$restore_devices"
+}
+
+activation_recover() {
+    activation_recover_disk || return
+    [ "$journal_kind" = disk ] || activation_recover_devices "$@"
 }
 
 activation_reload_udev_rules() (

@@ -94,6 +94,7 @@ static void recover_translated_claim(enum translated_claim_trigger trigger)
     struct nv_rs_pci *replacement;
     struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
     unsigned int master_clears;
+    int warnings;
 
     p.pcie = true;
     p.dev.iommu = true;
@@ -114,7 +115,9 @@ static void recover_translated_claim(enum translated_claim_trigger trigger)
 
     p.driver = &own;
     p.dev.iommu = false;
+    warnings = dev_warns;
     CHECK(nv_rs_pci_open(&p, &replacement) == -EBUSY && !replacement);
+    CHECK(dev_warns == warnings + 1);
     p.dev.iommu = true;
     CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
     CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);

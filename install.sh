@@ -9,6 +9,11 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 . ./tools/dma_retention_module.sh
 activation_via_sudo=1
+case "$#:${1:-}" in
+  0:) disk_recovery_only=0 ;;
+  1:--recover-disk-only) disk_recovery_only=1 ;;
+  *) echo "Usage: $0 [--recover-disk-only]" >&2; exit 2 ;;
+esac
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -563,7 +568,7 @@ clean_install_stage() {
 complete_installation_rollback() {
   activation_commit || return
   sudo rm -rf -- "$stage_dir" || return
-  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" \
+  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$disk_rollback_done" "$alias_snapshot" \
     "$restored_core_snapshot" "$legacy_restore_pending" "$stock_modules_snapshot" || return
   sudo rm -rf -- "$configuration_snapshot"
 }
@@ -594,16 +599,23 @@ restore_activation_devices() {
   restart_persistenced "${saved_bindings[@]}"
 }
 
-restore_activation_installation() {
-  activation_restore_files || return
-  if [[ $journal_kind = activation ]] && ! sudo test -f "$restore_dir/replacement/nvidia_rs_dma_retention.ko"; then
+ensure_rollback_retention_image() {
+  if ! sudo test -f "$restore_dir/replacement/nvidia_rs_dma_retention.ko"; then
     activation_record_replacement "$restore_dir" "$stage_dir/nvidia_rs_dma_retention.ko"
   fi
 }
 
 rollback_pending_activation() {
-  activation_recover verify_activation_bindings teardown_replacement restore_activation_installation \
-    restore_activation_devices || return
+  activation_recover_disk || return
+  if [[ $journal_kind = activation ]]; then
+    read_saved_aliases || return
+    read_saved_bindings || return
+    ensure_rollback_retention_image || return
+    if ! activation_recover_devices verify_activation_bindings teardown_replacement restore_activation_devices; then
+      echo "Previous driver installation restored. Device recovery is still pending." >&2
+      return 1
+    fi
+  fi
   complete_installation_rollback
 }
 
@@ -625,9 +637,12 @@ recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
   activation_pending_workspace install >/dev/null
   activation_read_journal
-  if [[ $journal_kind = activation ]]; then
-    read_saved_aliases
-    read_saved_bindings
+  if [[ $disk_recovery_only = 1 ]]; then
+    activation_recover_disk
+    sudo rm -f -- "$persistenced_pending"
+    complete_installation_rollback
+    echo "Previous driver installation restored. Saved device replay skipped."
+    exit 0
   fi
   rollback_pending_activation
   if [[ $journal_kind = disk ]]; then
@@ -642,6 +657,10 @@ if [ -e "$activation_pending" ]; then
   acquire_sudo_dma_retention_lock --recovery
   recover_pending_activation
   release_sudo_dma_retention_lock
+fi
+if [[ $disk_recovery_only = 1 ]]; then
+  echo "No interrupted installer activation is pending." >&2
+  exit 1
 fi
 check_saved_module_policy
 build_modules

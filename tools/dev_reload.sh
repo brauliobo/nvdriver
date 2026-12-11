@@ -317,7 +317,7 @@ rollback_reload() {
     persistence_job_finished || return
     selected_bound=0
     [ -z "$previous_binding_identity" ] || selected_bound=1
-    if ! activation_recover verify_reload_binding remove_reload_core activation_restore_files restore_reload_devices; then
+    if ! activation_recover verify_reload_binding remove_reload_core restore_reload_devices; then
         preserve_reload_snapshot "could not restore the saved module pair and device state"
         return 1
     fi

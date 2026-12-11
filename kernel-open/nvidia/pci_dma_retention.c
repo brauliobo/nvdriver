@@ -192,8 +192,11 @@ static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim, enum nv_r
     int error;
 
     if (claim->dma_ops != get_dma_ops(dev) || claim->dma_domain != iommu_get_domain_for_dev(dev) ||
-        claim->dma_ranges != dev->dma_range_map)
+        claim->dma_ranges != dev->dma_range_map) {
+        dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
+                 "If it cannot be restored, reboot is required to release the claim.\n");
         return -EBUSY;
+    }
     if (pci_dev_is_disconnected(pdev))
         return 0;
     if (event != NV_RS_CLAIM_REOPEN && !(event == NV_RS_CLAIM_UNBOUND && claim->direct_dma))

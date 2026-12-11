@@ -323,6 +323,7 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf)
             if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then "$@"; else cat > /work/modprobe.conf; fi ;;
         tee:/etc/modules-load.d/nvdriver.conf)
+            if [ "${CHECK_DISK_CONFIG:-0}" = interrupted ]; then "$@"; return; fi
             if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then
                 printf 'partial update\n' > "$2"
                 return 89
@@ -745,7 +746,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((work / "udev-events").read_text().splitlines(), [*events, "udevadm settle"])
                 if settings.get("CHECK_DRM_UDEV"):
                     return proc
-            if settings.get("CHECK_DISK_CONFIG"):
+            if settings.get("CHECK_DISK_CONFIG") and settings["CHECK_DISK_CONFIG"] != "interrupted":
                 pending = work / "run/nvdriver-activation.pending"
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertFalse(pending.exists())
@@ -872,13 +873,33 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings.get("REPLACED_PCI_FUNCTION"):
                     device = pci_devices / binding.name
                     device.rename(work / "removed-pci-device")
-                    device.mkdir()
+                    if settings["REPLACED_PCI_FUNCTION"] == "replacement":
+                        device.mkdir()
                     events = [work / name for name in ("module-commands", "alias-events", "service-events")]
                     before = [path.read_bytes() for path in events]
+                    self.assertIn("Managed by nvdriver", (modprobe_config / "nvdriver.conf").read_text())
+                    self.assertEqual((modules_load / "nvdriver.conf").read_text(), "nvidia_rs\n")
                     result = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
                                             capture_output=True, text=True, timeout=15)
                     self.assertIn("differs from the rollback snapshot", result.stderr)
+                    self.assertTrue((installed / "previous-install").exists())
+                    self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                    depmod = (work / "depmod-events").read_text().splitlines()
+                    self.assertEqual(len(depmod), 2)
+                    self.assertNotEqual(*depmod)
+                    self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), "# previous modprobe configuration\n")
+                    self.assertEqual((modules_load / "nvdriver.conf").read_text(), "# previous autoload configuration\n")
                     self.assertTrue(pending.exists())
+                    self.assertEqual([path.read_bytes() for path in events], before)
+                    done = subprocess.run([*recovery, "/bin/bash", "/work/install.sh", "--recover-disk-only"],
+                                          capture_output=True, text=True, timeout=15)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn("Saved device replay skipped", done.stdout)
+                    self.assertFalse(pending.exists())
+                    self.assertFalse((work / "run/nvdriver-persistenced.was-active").exists())
+                    self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
+                    self.assertEqual((work / "depmod-events").read_text().splitlines(), depmod)
                     self.assertEqual([path.read_bytes() for path in events], before)
                     return result
                 if settings.get("LEGACY_JOURNAL"):
@@ -1938,11 +1959,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                       previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="1",
                       LEGACY_JOURNAL="1", MODPROBE_ARGS="runtime_engines=1")
 
-    def test_recovery_refuses_a_replacement_pci_function_at_the_saved_address(self):
-        self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
-                      previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="1",
-                      persistenced=True, mounted_alias=True, BIND_DEV_NODES="1", REPLACED_PCI_FUNCTION="1",
-                      MODPROBE_ARGS="runtime_engines=1")
+    def test_recovery_restores_disk_when_pci_function_is_missing_or_replaced(self):
+        for pci_state in ("missing", "replacement"):
+            with self.subTest(pci_state=pci_state):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              INTERRUPT_AFTER_ACTIVATION="1", persistenced=True, mounted_alias=True,
+                              BIND_DEV_NODES="1", REPLACED_PCI_FUNCTION=pci_state, CONFIGURE_MODPROBE="1",
+                              CHECK_DISK_CONFIG="interrupted", MODPROBE_ARGS="runtime_engines=1")
 
     def test_rollback_does_not_manually_bind_an_unprobed_pci_address(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",

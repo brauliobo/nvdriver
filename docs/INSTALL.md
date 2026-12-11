@@ -172,6 +172,12 @@ options nvidia_rs_dma_retention retained_dma_flr=0000:01:00.0
 Use the address of the function you intend to allow to reset. Rollback restores the captured
 policy while it restores the module pair.
 
+If Linux cannot restore the original DMA operations, IOMMU domain, or DMA range map, the
+retention module refuses cleanup and keeps the DMA backing, PCI reference, BAR0 reservation,
+and module pinned. Reboot the host to release the claim in that case. A confirmed disconnect
+or reset establishes DMA quiescence. Freeing the allocations also requires their original
+DMA configuration.
+
 #### Interrupted rollback
 
 A core built before `activation_id` may already be loaded if the installer stopped while restoring
@@ -211,6 +217,11 @@ identifies the original registered PCI function before replay. The restored driv
 saved function through its normal PCI probe before aliases and persistence are restored. A journal
 created by an earlier installer can replay only the addresses it recorded. Confirm those addresses
 still hold the original GPUs before resuming an earlier journal.
+
+Disk rollback restores the previous modules, dependency metadata, and configuration before
+checking PCI identities for device replay. If the original PCI function is permanently gone,
+run `./install.sh --recover-disk-only` to finish recovery and discard the saved device replay.
+This leaves the currently loaded modules, bindings, and services in their current state.
 
 If a development reload was interrupted after `pci_target` moved the binding to another GPU,
 rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the

@@ -85,7 +85,7 @@ activation_commit
 [ -e "$activation_pending" ] || exit 0
 activation_read_journal
 unexpected_live_operation() { echo 'unexpected live operation' >&2; return 1; }
-activation_recover unexpected_live_operation unexpected_live_operation activation_restore_files unexpected_live_operation
+activation_recover unexpected_live_operation unexpected_live_operation unexpected_live_operation
 activation_commit
 """
                 recovered = subprocess.run(["sh", "-c", recover], cwd=root, capture_output=True, text=True, timeout=15)
@@ -148,7 +148,7 @@ activation_load_recorded_retention "$PWD/record"
             ])
 
     def test_activation_library_stops_rollback_at_the_first_failed_phase(self):
-        stages = ("verify", "teardown", "files", "configuration", "revalidate", "pair", "devices")
+        stages = ("files", "configuration", "verify", "teardown", "revalidate", "pair", "devices")
         for failure in ("foreign", *stages, "none"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -162,6 +162,8 @@ activation_load_recorded_retention "$PWD/record"
                 command = """
 set -eu
 . ./activation.sh
+mkdir rollback
+activation_configure_journal "$PWD/rollback"
 journal_kind=activation
 activation_id=recorded
 legacy_restore_pending="$PWD/no-legacy-restore"
@@ -177,17 +179,17 @@ verify() {
     fi
 }
 teardown() { phase teardown; }
-files() { phase files; }
+activation_restore_files() { phase files; }
 activation_restore_configuration() { phase configuration; }
 activation_restore_snapshot() { phase pair; }
 devices() { phase devices; }
 failure=$1
-activation_recover verify teardown files devices
+activation_recover verify teardown devices
 """
                 proc = subprocess.run(["sh", "-c", command, "sh", failure], cwd=root, capture_output=True,
                                       text=True, timeout=15)
                 self.assertEqual(proc.returncode, int(failure != "none"), proc.stderr)
-                count = len(stages) if failure == "none" else 1 if failure == "foreign" else stages.index(failure) + 1
+                count = len(stages) if failure == "none" else 3 if failure == "foreign" else stages.index(failure) + 1
                 self.assertEqual(proc.stdout.splitlines(), list(stages[:count]))
 
     def test_activation_reloads_systemd_before_recovery_can_finish(self):
@@ -205,6 +207,7 @@ set -eu
 . ./activation.sh
 activation_configure_journal "$PWD/rollback"
 journal_kind=disk
+stage_dir=-
 activation_pending="$PWD/pending"
 touch "$activation_pending"
 unit=$1
@@ -213,10 +216,10 @@ systemctl() {
     [ -f manager-ready ]
 }
 printf 'replacement\n' | activation_write_configuration "$unit"
-! activation_recover true true true true
+! activation_recover true true true
 test -f "$activation_pending"
 touch manager-ready
-activation_recover true true true true
+activation_recover true true true
 activation_commit
 test ! -e "$activation_pending"
 '''
@@ -237,19 +240,20 @@ test ! -e "$activation_pending"
             command = """
 set -eu
 . ./activation.sh
-activation_owner=stage1
+mkdir rollback
+activation_configure_journal "$PWD/rollback" stage1
 journal_kind=activation
 activation_id=recorded
 activation_previous_core_is_loaded() { return 1; }
 teardown() { echo teardown; return 73; }
-files() { echo files; }
+activation_restore_files() { echo files; }
 activation_restore_configuration() { echo configuration; }
 activation_restore_snapshot() { echo pair; }
-activation_recover true teardown files true
+activation_recover true teardown true
 """
             proc = subprocess.run(["sh", "-c", command], cwd=root, capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 73, proc.stderr)
-            self.assertEqual(proc.stdout.splitlines(), ["teardown", "files", "configuration"])
+            self.assertEqual(proc.stdout.splitlines(), ["files", "configuration", "teardown"])
 
     def test_activation_library_refuses_a_kmod_plan_that_inserts_a_different_image(self):
         with tempfile.TemporaryDirectory() as td:

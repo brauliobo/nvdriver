@@ -365,7 +365,7 @@ restore_stage1_devices() {
 }
 
 recover_stage1_activation() {
-    activation_recover verify_stage1_binding teardown_stage1_activation activation_restore_files restore_stage1_devices ||
+    activation_recover verify_stage1_binding teardown_stage1_activation restore_stage1_devices ||
         { report_incomplete_stage1_rollback; return 1; }
     activation_commit || return
     clean_stage1
