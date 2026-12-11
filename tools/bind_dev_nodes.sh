@@ -126,7 +126,7 @@ bind_one() {
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         inspect_owned_mount "$dst" "$src" || mount_status=$?
         case "$mount_status" in
-            0) return 0 ;;
+            0) verify_gpu_binding "$gpu"; return $? ;;
             32) ;;
             *) return 1 ;;
         esac
@@ -275,16 +275,18 @@ case "$MODE" in
                     record_alias_failure
                     continue
                 fi
+                created_node=0
                 if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
                     if mountpoint -q "$dst" 2>/dev/null; then
                         umount "$dst"
                     fi
                     rm -f "$dst"
                     mknod -m 666 "$dst" c 195 "$idx"
-                    if ! verify_gpu_binding "$idx"; then
-                        rm -f "$dst"
-                        record_alias_failure
-                    fi
+                    created_node=1
+                fi
+                if ! verify_gpu_binding "$idx"; then
+                    [ "$created_node" -eq 0 ] || rm -f "$dst"
+                    record_alias_failure
                 fi
             done
         else

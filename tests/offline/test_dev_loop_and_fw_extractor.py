@@ -1519,8 +1519,14 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_verified_gpu_alias_mounts_the_pinned_node_and_rejects_a_replacement(self):
-        for race in ("none", "before bind", "during mount"):
-            with self.subTest(race=race), tempfile.TemporaryDirectory() as td:
+        cases = [
+            ("new mount", "none"), ("new mount", "before bind"), ("new mount", "during mount"),
+            ("new mount", "source replaced"),
+            ("owned mount", "none"), ("owned mount", "reuse"),
+            ("native node", "none"), ("native node", "reuse"),
+        ]
+        for kind, race in cases:
+            with self.subTest(kind=kind, race=race), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 bdf = "0000:01:00.0"
                 device = root / "sys/bus/pci/devices" / bdf
@@ -1537,7 +1543,11 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 source.write_text("original")
                 alias = root / "dev/nvidia12"
                 (root / "proc").mkdir()
-                (root / "proc/devices").touch()
+                devices = root / "proc/devices"
+                devices.write_text("195 nvidia-ctl\n195 nvidia-gpu\n" if kind == "native node" else "")
+                existing = kind != "new mount"
+                if existing:
+                    alias.hardlink_to(source)
                 pci, misc = device.stat(), node.stat()
                 record = f"{bdf} {pci.st_dev}:{pci.st_ino} 12 {misc.st_dev}:{misc.st_ino} pci"
                 if race == "before bind":
@@ -1553,14 +1563,32 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 tools = root / "bin"
                 tools.mkdir()
                 wrappers = {
+                    "replace-device": 'mv "$TEST_DEVICE" "$TEST_DEVICE.old" && mkdir "$TEST_DEVICE"\n',
+                    "mountpoint": r'''
+[ "$TEST_KIND" = "owned mount" ] || exit 32
+[ "$TEST_RACE" != reuse ] || replace-device || exit
+''',
+                    "stat": r'''
+if [ "$TEST_KIND" = "native node" ] && [ "$2" = "%t:%T" ]; then
+    [ "$TEST_RACE" != reuse ] || replace-device || exit
+    printf 'c3:c\n'
+else
+    exec /usr/bin/stat "$@"
+fi
+''',
+                    "mknod": "exit 2\n",
                     "mount": r'''
 [ "$1 $2" = "--no-canonicalize --bind" ] || exit 2
-ln -Lf -- "$3" "$4" || exit
 if [ "$TEST_RACE" = "during mount" ]; then
-    mv "$TEST_DEVICE" "$TEST_DEVICE.old"
-    mkdir "$TEST_DEVICE"
-    mv "$TEST_SOURCE" "$TEST_SOURCE.old"
-    printf replacement > "$TEST_SOURCE"
+    replace-device || exit
+fi
+if [ "$TEST_RACE" = "during mount" ] || [ "$TEST_RACE" = "source replaced" ]; then
+    mv "$TEST_SOURCE" "$TEST_SOURCE.old" || exit
+    printf replacement > "$TEST_SOURCE" || exit
+fi
+ln -Lf -- "$3" "$4" || exit
+if [ "$TEST_RACE" = "source replaced" ]; then
+    ln -- "$4" "$TEST_MOUNTED"
 fi
 ''',
                     "umount": 'printf "%s\\n" "$1" > "$TEST_LOG"; rm -f "$1"; touch "$1"\n',
@@ -1570,8 +1598,10 @@ fi
                     wrapper.write_text("#!/bin/sh\n" + body)
                     wrapper.chmod(0o755)
                 log = root / "unmounted"
-                env = dict(os.environ, PATH=f"{tools}:{os.defpath}", TEST_RACE=race,
-                           TEST_DEVICE=str(device), TEST_SOURCE=str(source), TEST_LOG=str(log))
+                mounted_source = root / "mounted-source"
+                env = dict(os.environ, PATH=f"{tools}:{os.defpath}", TEST_KIND=kind, TEST_RACE=race,
+                           TEST_DEVICE=str(device), TEST_SOURCE=str(source), TEST_LOG=str(log),
+                           TEST_MOUNTED=str(mounted_source))
                 proc = subprocess.run(["bash", str(script), "--bind", "--only", "--gpu-binding", record],
                                       env=env, capture_output=True, text=True, timeout=10)
                 if race == "none":
@@ -1579,9 +1609,14 @@ fi
                     self.assertTrue(alias.samefile(source))
                 else:
                     self.assertEqual(proc.returncode, 1, proc.stderr)
-                    self.assertIn("verified GPU binding", proc.stderr)
-                    self.assertFalse(alias.exists())
-                    self.assertEqual(log.exists(), race == "during mount")
+                    if race == "source replaced":
+                        self.assertTrue(mounted_source.samefile(source.with_suffix(".old")))
+                    else:
+                        self.assertIn("verified GPU binding", proc.stderr)
+                    self.assertEqual(alias.exists(), existing)
+                    if existing:
+                        self.assertTrue(alias.samefile(source))
+                    self.assertEqual(log.exists(), race in ("during mount", "source replaced"))
 
     def test_selection_limits_bind_and_unbind(self):
         for mode in ("--bind", "--unbind"):
