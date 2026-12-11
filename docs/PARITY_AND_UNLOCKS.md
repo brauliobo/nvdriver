@@ -48,10 +48,6 @@ upstreaming it) has not run on hardware: every trial above used a build of the `
 
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
 
-Stock 580.178.04 permits non-admin allocation of `NV01_MEMORY_LOCAL_PRIVILEGED` (class `0x3f`).
-A non-admin CPU map returns `NV_ERR_PROTECTION_FAULT` (`0x5f`) after the range checks.
-[Stock binary evidence](https://github.com/nvdriver/nvdriver/pull/862#issuecomment-7608353666)
-
 All live hardware workloads below were verified side-by-side against stock NVIDIA **580.178.04** on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** inside disposable VFIO QEMU/KVM VMs and bare-metal Linux:
 
 | Subsystem / Workload | Verification Scope | Result vs. Stock 580.178.04 |
