@@ -2188,6 +2188,16 @@ impl Ga10xGpu {
         self.quarantine_skipped_teardown();
     }
 
+    /// After a verified hardware reset the GSP-RM and object system memory is freed, not abandoned,
+    /// so it neither stays allocated nor holds a DMA retention token.
+    fn reclaim_dma_after_reset(&mut self) -> bool {
+        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.reclaim_after_reset() {
+            drop(unsafe { Heap::from_raw(self.gsp) });
+            self.gsp = ptr::null_mut();
+        }
+        self.sys.close() && self.gsp.is_null()
+    }
+
     fn abandon_dma(&mut self) -> bool {
         if self.vf.has_reservations() {
             if !unsafe { nv_rs_pci_is_disconnected(self.pci) } {
@@ -2857,7 +2867,14 @@ impl PfRecovery for LinuxPf {
 
     fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
         unsafe { &mut *gpu }.confirm_vf_hardware_reset();
-        slot.retire_gpu(gpu);
+        slot.retire_with(gpu, |gpu| {
+            let reclaimed = unsafe { &mut *gpu }.reclaim_dma_after_reset();
+            if reclaimed {
+                drop(unsafe { Heap::from_raw(gpu) });
+            }
+            reclaimed
+        });
+        slot.retire_gpu(slot.gpu.load(Ordering::Relaxed));
     }
 
     fn quiesced(&mut self, gpu_id: u32) -> bool {
