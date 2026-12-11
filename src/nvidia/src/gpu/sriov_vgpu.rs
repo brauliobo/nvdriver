@@ -94,21 +94,15 @@ impl BitmapWords {
     }
 }
 
-/// Bitmap state for one PF-owned GFID, serialized through programming and retirement.
 #[derive(Default)]
-pub struct VmmuOwnership {
+struct VmmuSlotWords {
     key: u32,
     active: bool,
     table: BitmapWords,
     valid: BitmapWords,
 }
 
-impl VmmuOwnership {
-    pub fn release(&mut self) {
-        self.active = false;
-        self.table.known = 0;
-    }
-
+impl VmmuSlotWords {
     fn bind(&mut self, gfid: u32, words: u32, turing_registers: bool) -> Result<(), NvStatus> {
         let key = ((turing_registers as u32) << 31) | (gfid << 16) | words;
         if self.key != key {
@@ -120,6 +114,20 @@ impl VmmuOwnership {
         }
         self.active = true;
         Ok(())
+    }
+}
+
+/// PF-owned bitmap state indexed by GFID. Valid-word state survives retirement of each VF lease.
+#[derive(Default)]
+pub struct VmmuOwnership {
+    slots: [VmmuSlotWords; MAX_VF_VMMU_GFIDS],
+}
+
+impl VmmuOwnership {
+    pub fn complete_retirement(&mut self, gfid: u32) {
+        let slot = &mut self.slots[gfid as usize];
+        slot.active = false;
+        slot.table.known = 0;
     }
 }
 
@@ -164,14 +172,15 @@ impl VmmuGeometry {
         bytes: u64,
     ) -> Result<(), NvStatus> {
         let span = self.segment_span(gfid, base, bytes)?;
-        ownership.bind(gfid, span.2, self.turing_registers)?;
+        let slot = &mut ownership.slots[gfid as usize];
+        slot.bind(gfid, span.2, self.turing_registers)?;
         let (ctl, enable) = self.hypervisor_ctl();
         let value = read_vmmu_word(io, ctl)?;
         if value & enable != enable {
             io.write32(ctl, value | enable)?;
         }
 
-        self.update_table(io, ownership, gfid, span, true)
+        self.update_table(io, slot, gfid, span, true)
     }
 
     pub fn clear(
@@ -183,9 +192,10 @@ impl VmmuGeometry {
         bytes: u64,
     ) -> Result<(), NvStatus> {
         let span = self.segment_span(gfid, base, bytes)?;
-        ownership.bind(gfid, span.2, self.turing_registers)?;
+        let slot = &mut ownership.slots[gfid as usize];
+        slot.bind(gfid, span.2, self.turing_registers)?;
         read_vmmu_word(io, self.hypervisor_ctl().0)?;
-        self.update_table(io, ownership, gfid, span, false)
+        self.update_table(io, slot, gfid, span, false)
     }
 
     fn hypervisor_ctl(self) -> (u32, u32) {
@@ -222,7 +232,7 @@ impl VmmuGeometry {
     fn update_table(
         self,
         io: &mut impl RegisterIo,
-        ownership: &mut VmmuOwnership,
+        ownership: &mut VmmuSlotWords,
         gfid: u32,
         (start, end, words): (u32, u32, u32),
         enable: bool,
@@ -605,7 +615,7 @@ mod tests {
             config.clear(&mut io, &mut ownership, 1, 0, 32 * config.segment_bytes()),
             Ok(())
         );
-        ownership.release();
+        ownership.complete_retirement(1);
         io.writes.clear();
         assert_eq!(
             config.program(&mut io, &mut ownership, 1, 0, config.segment_bytes()),

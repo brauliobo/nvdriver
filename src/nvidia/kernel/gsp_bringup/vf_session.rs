@@ -418,7 +418,7 @@ impl VfRunlist {
 
 pub(crate) struct VfSession {
     slots: [VfVmmuSlot; MAX_VF_VMMU_GFIDS],
-    vmmu_ownership: [VmmuOwnership; MAX_VF_VMMU_GFIDS],
+    vmmu_ownership: VmmuOwnership,
     clients: [VfClient; 64],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
@@ -735,7 +735,7 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
         return false;
     }
     gpu.vf.slots[gfid as usize].vmmu_started = true;
-    if geometry.program(&mut io, &mut gpu.vf.vmmu_ownership[gfid as usize], gfid, base, bytes).is_err()
+    if geometry.program(&mut io, &mut gpu.vf.vmmu_ownership, gfid, base, bytes).is_err()
         || invalidate_pf(gpu).is_err()
         || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
             .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
@@ -777,18 +777,20 @@ pub(crate) fn cancel_vf_scrubs(gpu: &Ga10xGpu) {
 }
 
 #[inline(never)]
-pub(crate) fn retire_pf_vfs(gpu: &mut Ga10xGpu) {
+pub(crate) fn retire_pf_vfs(gpu: &mut Ga10xGpu) -> bool {
     cancel_vf_scrubs(gpu);
     for gfid in 1..MAX_VF_VMMU_GFIDS as u32 {
         if gpu.vf.slots[gfid as usize].bytes != 0 {
             retire_vf_vmmu(gpu, gfid);
         }
     }
+    !gpu.vf.has_reservations()
 }
 
-pub(crate) fn confirm_pf_vfs_stopped(vf: &mut VfSession) {
-    for slot in &mut vf.slots {
+pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    for (gfid, slot) in vf.slots.iter_mut().enumerate() {
         if slot.reservation.is_some() {
+            vf.pending_pde_copies[gfid].clear();
             slot.finish_retirement();
         }
     }
@@ -813,7 +815,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
     }
     let mut io = bar0(gpu.pci);
     if slot.vmmu_started
-        && (slot.geometry.clear(&mut io, &mut gpu.vf.vmmu_ownership[gfid as usize], gfid, slot.base, slot.bytes).is_err()
+        && (slot.geometry.clear(&mut io, &mut gpu.vf.vmmu_ownership, gfid, slot.base, slot.bytes).is_err()
             || invalidate_pf(gpu).is_err())
     {
         return false;
@@ -829,14 +831,14 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
     if gpu.vf.runlists.iter_mut().any(|r| r.restore_gfid(&mut io, gfid, vf_limit.is_none()).is_err()) {
         return false;
     }
-    gpu.vf.vmmu_ownership[gfid as usize].release();
+    gpu.vf.vmmu_ownership.complete_retirement(gfid);
     gpu.vf.pending_pde_copies[gfid as usize].clear();
-    gpu.vf.slots[gfid as usize].finish_retirement();
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
         gpu.vf.pf_video_last = 0;
     }
     publish_video_last(gpu, last);
+    gpu.vf.slots[gfid as usize].finish_retirement();
     true
 }
 
@@ -2877,7 +2879,7 @@ mod tests {
         assert_eq!(writes, 1);
         assert!(vf.start_retiring(1).unwrap().scrub_flush_pending);
         assert!(!OLD.released());
-        confirm_pf_vfs_stopped(&mut vf);
+        confirm_pf_vfs_reset(&mut vf);
         assert!(unprovision_vf_vmmu(7, 1, &OLD));
         vf.slots[1] = VfVmmuSlot { reservation: Some(&NEW), ready: false, ..ready_slot() };
         assert!(!matches_reservation(&vf, 1, &OLD));
