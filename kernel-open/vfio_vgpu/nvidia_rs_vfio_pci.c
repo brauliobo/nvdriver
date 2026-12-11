@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/eventfd.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iommufd.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
@@ -1034,6 +1035,29 @@ static const struct vfio_device_ops nv_rs_vfio_ops = {
 #endif
 };
 
+static int nv_rs_vfio_count_group_device(struct device *dev, void *count)
+{
+	(*(unsigned int *)count)++;
+	return 0;
+}
+
+/* IOMMUFD and Type1 attach and detach a whole IOMMU group, so detaching a VF that
+ * shares its group neither blocks its DMA nor keeps it blocked. */
+static int nv_rs_vfio_require_own_group(struct pci_dev *pdev)
+{
+	struct iommu_group *group = iommu_group_get(&pdev->dev);
+	unsigned int devices = 0;
+
+	if (!group)
+		return -ENODEV;
+	iommu_group_for_each_dev(group, &devices, nv_rs_vfio_count_group_device);
+	if (devices != 1)
+		pci_err(pdev, "nvidia_rs_vfio_pci: VF shares IOMMU group %d with %u other device(s); a mediated VF needs a group of its own (ACS isolation)\n",
+			iommu_group_id(group), devices - 1);
+	iommu_group_put(group);
+	return devices == 1 ? 0 : -EBUSY;
+}
+
 static int nv_rs_vfio_pci_probe(struct pci_dev *pdev,
 				const struct pci_device_id *id)
 {
@@ -1051,6 +1075,9 @@ static int nv_rs_vfio_pci_probe(struct pci_dev *pdev,
 	vf_id = pci_iov_vf_id(pdev);
 	if (vf_id < 0)
 		return vf_id;
+	ret = nv_rs_vfio_require_own_group(pdev);
+	if (ret)
+		return ret;
 	pf = pci_physfn(pdev);
 	pf_gpu_id = (((u32)pci_domain_nr(pf->bus) & 0xffffU) << 16) |
 		    ((u32)pf->bus->number << 8) | (u32)PCI_SLOT(pf->devfn);
