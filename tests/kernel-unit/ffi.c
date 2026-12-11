@@ -190,3 +190,44 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+/* The VF mediator's host callbacks over a test guest memory: ctx is a struct nv_rs_test_vgpu_guest. */
+#include <string.h>
+struct nv_rs_test_vgpu_guest { unsigned char *mem; size_t len; };
+static unsigned char *nv_rs_test_guest_at(void *ctx, u64 gpa, size_t len)
+{
+    struct nv_rs_test_vgpu_guest *guest = ctx;
+    return gpa > guest->len || len > guest->len - gpa ? NULL : guest->mem + gpa;
+}
+void *nv_rs_vgpu_kvzalloc(size_t size) { return calloc(1, size); }
+void nv_rs_vgpu_kvfree(void *ptr) { free(ptr); }
+int nv_rs_vgpu_cb_dma_read(void *ctx, u64 gpa, unsigned char *dst, size_t len)
+{
+    unsigned char *src = nv_rs_test_guest_at(ctx, gpa, len);
+    if (!src) return -EFAULT;
+    memcpy(dst, src, len);
+    return 0;
+}
+int nv_rs_vgpu_cb_dma_write(void *ctx, u64 gpa, const unsigned char *src, size_t len)
+{
+    unsigned char *dst = nv_rs_test_guest_at(ctx, gpa, len);
+    if (!dst) return -EFAULT;
+    memcpy(dst, src, len);
+    return 0;
+}
+int nv_rs_vgpu_cb_prepare_setup_response(void *ctx, u64 gpa, size_t len, void **page)
+{
+    *page = nv_rs_test_guest_at(ctx, gpa, len);
+    return *page ? 0 : -EFAULT;
+}
+void nv_rs_vgpu_cb_finish_setup_response(void *ctx, u64 gpa, void *page, const void *src, size_t len)
+{
+    (void)ctx, (void)gpa;
+    memcpy(page, src, len);
+}
+int nv_rs_vgpu_cb_fbmem_read(void *ctx, u64 off, unsigned char *dst, size_t len) { (void)ctx, (void)off, (void)dst, (void)len; return -ENODEV; }
+int nv_rs_vgpu_cb_fbmem_write(void *ctx, u64 off, const unsigned char *src, size_t len) { (void)ctx, (void)off, (void)src, (void)len; return -ENODEV; }
+int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx, u64 off, u32 *val) { (void)ctx, (void)off; *val = 0; return 0; }
+int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx, u64 off, u32 val) { (void)ctx, (void)off, (void)val; return 0; }
+void nv_rs_vgpu_cb_inject_irq(void *ctx, u32 vector) { (void)ctx, (void)vector; }
+void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c) { (void)tag, (void)a, (void)b, (void)c; }

@@ -829,3 +829,95 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar1_info(
     0
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_rs_core::gpu::gsp_rpc::RpcHeader;
+    use nv_rs_core::vgpu_mediator::{
+        bar0_reg, doorbell_handle, vgpu_func, VgpuBufSize, VgpuGspBufAddr, VgpuGspCtrlBuf,
+        VGPU_GSP_CTRL_BUF_V2_VERSION,
+    };
+
+    const GPU: u32 = 7;
+    const HANDLE: i32 = 3;
+    const CTRL: u64 = 0;
+    const RESP: u64 = 0x1000;
+    const SHM: u64 = 0x2000;
+    const EVT: u64 = 0x3000;
+    const MSG: u64 = 0x4000;
+    const GUEST_BYTES: usize = 0x4000 + 0x20000;
+
+    #[repr(C)]
+    struct Guest {
+        mem: *mut u8,
+        len: usize,
+    }
+
+    /// Writes `bytes` into guest memory, rings `reg` through the production BAR0 entry (which builds a new backend
+    /// for every access) and returns the guest's responseId.
+    fn ring(guest: &mut [u8], at: u64, bytes: &[u8], request_id: Option<u32>, value: u32) -> u32 {
+        guest[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        if let Some(id) = request_id {
+            guest[CTRL as usize + 4..CTRL as usize + 8].copy_from_slice(&id.to_le_bytes());
+        }
+        let _ = unsafe { nv_rs_vgpu_ffi_bar0_write(HANDLE, bar0_reg::VF_DOORBELL, 4, u64::from(value)) };
+        u32::from_le_bytes(guest[RESP as usize..RESP as usize + 4].try_into().unwrap())
+    }
+
+    fn request(function: u32, payload: usize, sequence: u32) -> [u8; RPC_HEADER + 16] {
+        let mut frame = [0u8; RPC_HEADER + 16];
+        RpcHeader::request(function, payload as u32, sequence, 1).encode(&mut frame[..RPC_HEADER]).unwrap();
+        frame
+    }
+
+    const RPC_HEADER: usize = 32;
+
+    #[test]
+    fn a_nop_after_a_short_free_waits_for_the_pf_publication_across_fresh_backends() {
+        let mut memory = std::vec![0u8; GUEST_BYTES];
+        let mut guest = Guest { mem: memory.as_mut_ptr(), len: memory.len() };
+        let ctx = (&raw mut guest).cast::<c_void>();
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gfid = Gfid::new(1).unwrap();
+                assert_eq!(unsafe { nv_rs_vgpu_ffi_attach_vf(HANDLE, GPU, 1, 256 << 20, 256 << 20, 0, ctx) }, 0);
+                let memory = unsafe { core::slice::from_raw_parts_mut(guest.mem, guest.len) };
+
+                let mut ctrl = [0u8; 0x80];
+                let buf = |gpa, size| VgpuGspBufAddr { raw_addr: VgpuGspBufAddr::encode_sysmem(gpa, size), bar2_offset: 0 };
+                VgpuGspCtrlBuf {
+                    version: VGPU_GSP_CTRL_BUF_V2_VERSION,
+                    request_id: 1,
+                    response_buf: buf(RESP, VgpuBufSize::Size4K),
+                    msg_buf: buf(MSG, VgpuBufSize::Size128K),
+                    shared_mem: buf(SHM, VgpuBufSize::Size4K),
+                    event_buf: buf(EVT, VgpuBufSize::Size4K),
+                    ..VgpuGspCtrlBuf::default()
+                }
+                .encode(&mut ctrl)
+                .unwrap();
+                memory[..ctrl.len()].copy_from_slice(&ctrl);
+                let encoded = VgpuGspBufAddr::encode_sysmem(CTRL, VgpuBufSize::Size4K);
+                unsafe {
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, bar0_reg::VF_SCRATCH_GUEST_RPC_HI, 4, encoded >> 32), 0);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 4, encoded & 0xffff_ffff), 0);
+                }
+                ring(memory, CTRL, &[], None, doorbell_handle::VF_RPC_SETUP);
+
+                // The CONTROL GSP-RM accepted but could not publish leaves the PF slot's latch set.
+                crate::gsp_bringup::hold_vf_control_publication_for_test(GPU, gfid, Some((0xc1d0_0001, 0xcaf0_0030)));
+                let short_free = request(vgpu_func::FREE, 13, 2);
+                let replied = ring(memory, MSG, &short_free[..RPC_HEADER + 13], Some(2), doorbell_handle::VF_RPC_MESSAGE);
+                assert_ne!(replied, 2);
+                let nop = request(vgpu_func::NOP, 0, 3);
+                let replied = ring(memory, MSG, &nop[..RPC_HEADER], Some(3), doorbell_handle::VF_RPC_MESSAGE);
+                assert_ne!(replied, 3, "a NOP dispatched while the PF still holds the publication");
+
+                // Once the PF clears its latch, the same NOP goes through on yet another fresh backend.
+                crate::gsp_bringup::hold_vf_control_publication_for_test(GPU, gfid, None);
+                assert_eq!(ring(memory, MSG, &nop[..RPC_HEADER], Some(3), doorbell_handle::VF_RPC_MESSAGE), 3);
+                assert_eq!(unsafe { nv_rs_vgpu_ffi_detach_vf(HANDLE) }, 0);
+            });
+        });
+    }
+}

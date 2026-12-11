@@ -2219,6 +2219,15 @@ pub(crate) fn vf_control_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
     pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| slot.control_publication.is_some())
 }
 
+/// Readies `gfid`'s VMMU slot on a test PF and sets its publication latch, as an accepted control whose publication
+/// GSP-RM cannot yet finish leaves it.
+#[cfg(test)]
+pub(crate) fn hold_vf_control_publication_for_test(gpu_id: u32, gfid: Gfid, publication: Option<(u32, u32)>) {
+    let gpu = pf(gpu_id).unwrap();
+    gpu.vf.slots[gfid] = tests::ready_slot();
+    gpu.vf.slots[gfid].control_publication = publication;
+}
+
 pub(crate) fn complete_vf_control_publication(gpu_id: u32, gfid: Gfid) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     complete_vf_control_publication_locked(pf(gpu_id).ok_or(ENODEV)?, gfid)
@@ -2851,7 +2860,7 @@ mod tests {
     const G2: Gfid = Gfid::new(2).unwrap();
     use nv_rs_core::{profile::v615_71_09, rmapi::control_table};
 
-    fn ready_slot() -> VfVmmuSlot {
+    pub(super) fn ready_slot() -> VfVmmuSlot {
         struct GeometryRegisters;
 
         impl RegisterIo for GeometryRegisters {
