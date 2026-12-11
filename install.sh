@@ -414,13 +414,7 @@ unload_nvdriver() {
 
 restart_persistenced() {
   [ -f "$persistenced_pending" ] || return 0
-  local bdf
-  for bdf; do
-    if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/$bdf" ]; then
-      echo "ABORT: recovery incomplete; the binding for $bdf is required by nvidia-persistenced." >&2
-      return 1
-    fi
-  done
+  require_bindings "$@" || return
   if sudo systemctl start nvidia-persistenced 2>/dev/null; then
     sudo rm "$persistenced_pending"
   else
@@ -540,16 +534,9 @@ verify_saved_bindings() {
 }
 
 require_bindings() {
-  local driver=/sys/bus/pci/drivers/nvidia_rs bdf
-  verify_saved_bindings "$@" || return
+  local bdf
   for bdf; do
-    if [ ! -e "$driver/$bdf" ] &&
-       ! { printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null && [ -e "$driver/$bdf" ]; }; then
-      echo "ABORT: recovery incomplete; could not restore the nvidia_rs binding for $bdf." >&2
-      return 1
-    fi
-    [ -z "${binding_devices[$bdf]}" ] ||
-      activation_verify_binding "$bdf" "${binding_devices[$bdf]}" "$driver/$bdf" || return
+    activation_require_bound_binding "$bdf" "${binding_devices[$bdf]}" || return
   done
   verify_saved_bindings "$@"
 }

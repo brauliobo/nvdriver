@@ -172,12 +172,13 @@ options nvidia_rs_dma_retention retained_dma_flr=0000:01:00.0
 Use the address of the function you intend to allow to reset. Rollback restores the captured
 policy while it restores the module pair.
 
-#### Interrupted legacy rollback
+#### Interrupted rollback
 
 A core built before `activation_id` may already be loaded if the installer stopped while restoring
-it. If the installer reports that ownership could not be verified during legacy restore, stop GPU
-clients and run the following from the checkout. These steps unload the core while keeping the
-module files, staging directory, and rollback journal available for the same boot.
+it. A failed teardown can also leave the old core loaded without its saved bindings. If the
+installer reports either condition, stop GPU clients and run the following from the checkout.
+These steps unload the core while keeping the module files, staging directory, and rollback journal
+available for the same boot.
 
 ```sh
 (
@@ -206,9 +207,10 @@ If the ownership check fails, identify the unrelated mount before continuing.
 
 Rerun the installer with the same options in the current boot to restore the saved module pair,
 bindings, device aliases, and persistence service. New journals verify that each saved address still
-identifies the original registered PCI function before replay. A journal created by an earlier
-installer can replay only the addresses it recorded. Confirm those addresses still hold the original
-GPUs before resuming an earlier journal.
+identifies the original registered PCI function before replay. The restored driver must bind the
+saved function through its normal PCI probe before aliases and persistence are restored. A journal
+created by an earlier installer can replay only the addresses it recorded. Confirm those addresses
+still hold the original GPUs before resuming an earlier journal.
 
 If a development reload was interrupted after `pci_target` moved the binding to another GPU,
 rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the

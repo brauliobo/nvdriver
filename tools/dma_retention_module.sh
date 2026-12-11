@@ -615,6 +615,15 @@ activation_verify_binding() {
     fi
 }
 
+activation_require_bound_binding() {
+    local bdf=$1 identity=$2 path=/sys/bus/pci/drivers/nvidia_rs/$1
+    if [ ! -e "$path" ]; then
+        echo "ABORT: could not restore the nvidia_rs binding for $bdf; the driver did not bind the saved PCI function." >&2
+        return 1
+    fi
+    [ -z "$identity" ] || activation_verify_binding "$bdf" "$identity" "$path"
+}
+
 activation_snapshot_bindings() (
     local device
     for device in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do

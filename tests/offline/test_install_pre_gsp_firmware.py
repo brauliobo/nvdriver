@@ -149,6 +149,17 @@ tee() {
         command tee "$@"
     fi
 }
+probe_nvdriver() {
+    local target device bdf driver=/sys/bus/pci/drivers/nvidia_rs
+    read -r target < /sys/module/nvidia_rs/parameters/pci_target
+    for device in /sys/bus/pci/devices/????:*:*.*; do
+        [ -e "$device" ] || continue
+        bdf=${device##*/}
+        case ",$target," in
+            ",*,"|*",$bdf,"*) mkdir -p "$driver" && ln -sfn "../../devices/$bdf" "$driver/$bdf" || return ;;
+        esac
+    done
+}
 insmod() {
     local filename=$1 module=${1##*/}
     shift
@@ -167,6 +178,9 @@ insmod() {
             [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
         fi
         if [ "${FAIL_NEW_CORE:-0}" = 1 ] && cmp -s "$filename" /work/built.ko; then
+            if [ "${CHECK_BOOT_POLICY_FAILURE:-}" = 1 ]; then
+                cat /sys/module/nvidia_rs_dma_retention/parameters/retained_dma_flr > /work/failed-core-policy
+            fi
             printf '%s\n' "${REPLACEMENT_CLAIMS:-0}" > /sys/module/nvidia_rs_dma_retention/refcnt
             return 1
         fi
@@ -198,9 +212,13 @@ insmod() {
         mkdir -p "/sys/module/$module/parameters"
         printf '%s\n' "$value" > "/sys/module/$module/parameters/${name//-/_}"
     done
+    if [ "$module" = nvidia_rs ] && [ "${CHECK_MISSING_ROLLBACK_BINDING:-}" != 1 ]; then
+        probe_nvdriver || return
+    fi
     if [[ $module = nvidia_rs && -n ${CHECK_GPU_ALIAS:-} ]]; then
         local gpu_b
         read -r gpu_b < /sys/module/nvidia_rs/parameters/pci_target
+        gpu_b=${gpu_b%%,*}
         mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
         ln -sfn "/sys/bus/pci/drivers/nvidia_rs/$gpu_b" /sys/class/misc/nvidia-rs-rmapi-gpu0/device
     fi
@@ -218,6 +236,7 @@ rmmod() {
     [ "${FAIL_TEARDOWN:-}" != "$1" ] || return 88
     if [ "$1" = nvidia_rs ]; then
         local retention=/sys/module/nvidia_rs_dma_retention
+        rm -f /sys/bus/pci/drivers/nvidia_rs/????:*:*.*
         rm -rf /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]*
         if [ -d "$retention/holders/nvidia_rs" ]; then
             rmdir "$retention/holders/nvidia_rs"
@@ -255,6 +274,11 @@ sudo() {
         tee:/sys/bus/pci/drivers/nvidia_rs/bind)
             read -r bdf
             [ "${FAIL_REBIND:-0}" = 0 ] || return 1
+            if [ "${CHECK_MISSING_ROLLBACK_BINDING:-}" = 1 ]; then
+                local device=/sys/bus/pci/devices/$bdf
+                mv "$device" "$device.old"
+                mkdir "$device"
+            fi
             ln -s "../../devices/$bdf" "/sys/bus/pci/drivers/nvidia_rs/$bdf" ;;
         rm:/run/nvdriver-activation.pending)
             if [ -n "${INTERRUPT_AFTER_ACTIVATION:-}" ]; then kill -KILL "$$"; fi
@@ -566,7 +590,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 if working_core:
                     params = core_note.parent.parent / "parameters"
                     params.mkdir()
-                    (params / "pci_target").write_text("0000:01:00.0\n")
+                    targets = sorted(device.name for device in binding.parent.glob("????:*:*.*"))
+                    (params / "pci_target").write_text(",".join(targets) + "\n")
                     if previous_core == "same as replacement":
                         (params / "runtime_engines").write_text("N\n")
                     if settings.get("INTERRUPT_RESTORING_CORE") == "modern" or settings.get("LEGACY_JOURNAL"):
@@ -675,6 +700,16 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("CHECK_MISSING_ROLLBACK_BINDING"):
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue((work / "run/nvdriver-activation.pending").exists())
+                self.assertEqual(core_note.read_bytes(), previous)
+                self.assertFalse(binding.exists(), "a manual BDF bind probed the replacement")
+                self.assertFalse((pci_devices / (binding.name + ".old")).exists())
+                self.assertIn("could not restore the nvidia_rs binding", proc.stderr)
+                self.assertFalse((work / "nvidiactl-mounted").exists())
+                self.assertEqual((work / "service-events").read_text(), "stop\n")
+                return proc
             if settings.get("CHECK_STOCK_ROLLBACK"):
                 self.assertNotEqual(proc.returncode, 0, proc.stderr)
                 commands = (work / "module-commands").read_text().splitlines()
@@ -765,8 +800,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual((work / "module-commands").read_text(), commands)
                     self.assertEqual(core_note.read_bytes(), previous)
                     self.assertTrue(pending.exists())
-                    self.assertFalse(binding.exists())
+                    self.assertTrue(binding.exists())
                     shutil.rmtree(core_note.parent.parent)
+                    binding.unlink()
                 proc = subprocess.run(recovery, capture_output=True, text=True, timeout=15)
                 self.assertIn("Previous driver activation restored", proc.stderr)
                 self.assertTrue(binding.exists())
@@ -941,10 +977,25 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(parameter.read_text(), settings["RETENTION_OPTION"] + "\n")
                 rule = next(line.split(maxsplit=2)[2] for line in (work / "modprobe.conf").read_text().splitlines()
                             if line.startswith(f"install {RETENTION} "))
+                boot_failure = settings.get("CHECK_BOOT_POLICY_FAILURE")
+                if boot_failure:
+                    shutil.rmtree(core_note.parent.parent)
+                    parameter.write_text("\n")
+                    retention_instance = retention.stat().st_ino
                 command = rule.replace("$CMDLINE_OPTS", "retained_dma_flr=0000:04:00.0").replace("/bin/sh", "/bin/bash")
                 proc = subprocess.run([*sandbox, "/bin/bash", "-c", command], capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertEqual(parameter.read_text(), settings["RETENTION_OPTION"] + "\n")
+                self.assertEqual(parameter.read_text(), "\n" if boot_failure else settings["RETENTION_OPTION"] + "\n")
+                if boot_failure:
+                    core_rule = next(line.split(maxsplit=2)[2] for line in (work / "modprobe.conf").read_text().splitlines()
+                                     if line.startswith("install nvidia_rs "))
+                    command = core_rule.replace("$CMDLINE_OPTS", "").replace("/bin/sh", "/bin/bash")
+                    proc = subprocess.run([*sandbox, "--setenv", "FAIL_NEW_CORE", "1", "/bin/bash", "-c", command],
+                                          capture_output=True, text=True, timeout=15)
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertEqual((work / "failed-core-policy").read_text(), settings["RETENTION_OPTION"] + "\n")
+                    self.assertEqual(parameter.read_text(), "\n")
+                    self.assertEqual(retention.stat().st_ino, retention_instance)
                 return proc
             if settings.get("CHECK_PCI_TARGET") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -965,6 +1016,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse((work / "service-active").exists())
                 result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                         capture_output=True, text=True, timeout=15)
+                self.assertIn("could not restore the nvidia_rs binding", result.stderr)
+                self.assertFalse(binding.exists())
+                self.assertFalse((work / "service-active").exists())
+                self.assertTrue((work / "run/nvdriver-activation.pending").exists())
+                subprocess.run([*sandbox, "/bin/bash", "-c", "rmmod nvidia_rs"], check=True,
+                               capture_output=True, text=True, timeout=15)
+                result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                        capture_output=True, text=True, timeout=15)
                 self.assertIn("Previous driver activation restored", result.stderr)
                 self.assertTrue(binding.exists())
                 self.assertTrue((work / "service-active").exists())
@@ -974,19 +1033,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             if settings.get("FAIL_TEARDOWN"):
                 self.assertEqual(proc.returncode, 88, proc.stdout + proc.stderr)
                 self.assertEqual(core_note.read_bytes(), previous)
-                self.assertTrue(binding.exists())
-                self.assertTrue((work / "service-active").exists())
-                self.assertTrue((work / "nvidiactl-mounted").exists())
-                self.assertFalse((work / "run/nvdriver-activation.pending").exists())
-                self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
+                blocked = settings["FAIL_TEARDOWN"] == "nvidia_rs"
+                self.assertEqual(binding.exists(), not blocked)
+                self.assertEqual((work / "service-active").exists(), not blocked)
+                self.assertEqual((work / "nvidiactl-mounted").exists(), not blocked)
+                self.assertEqual((work / "run/nvdriver-activation.pending").exists(), blocked)
                 self.assertTrue((installed / "previous-install").exists())
                 operations = work / "module-commands"
-                if settings["FAIL_TEARDOWN"] == "nvidia_rs":
+                if blocked:
+                    self.assertIn("could not restore the nvidia_rs binding", proc.stderr)
                     self.assertEqual(operations.read_text().splitlines(), [
                         "rmmod nvidia_rs_drm", "rmmod nvidia_rs_modeset", "rmmod nvidia_rs",
-                        "insmod nvidia_rs_modeset", "insmod nvidia_rs_drm",
                     ])
                 else:
+                    self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
                     self.assertFalse(operations.exists())
                 return proc
             if settings.get("FAIL_PAIR_STAGE") or settings.get("FAIL_PAIR_SWITCH"):
@@ -1731,6 +1791,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                               CHECK_RETENTION_PARAMETER="1", FLR_DISABLED="1", QUICK_LOADER="1",
                               RETENTION_OPTION="0000:04:00.0", FAIL_NEW_CORE=fails)
 
+    def test_boot_dependency_preserves_the_policy_restored_on_core_failure(self):
+        self.exercise(PACKS, retention_refs=0, matching_retention=True, CHECK_RETENTION_PARAMETER="1",
+                      CONFIGURE_MODPROBE="1", RETENTION_OPTION="0000:01:00.0", CHECK_BOOT_POLICY_FAILURE="1")
+
     def test_failed_deferred_publication_keeps_running_modules(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
                       FAIL_PAIR_SWITCH="1", CHECK_DEFERRED_SWITCH="1")
@@ -1879,6 +1943,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                       previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="1",
                       persistenced=True, mounted_alias=True, BIND_DEV_NODES="1", REPLACED_PCI_FUNCTION="1",
                       MODPROBE_ARGS="runtime_engines=1")
+
+    def test_rollback_does_not_manually_bind_an_unprobed_pci_address(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      persistenced=True, mounted_alias=True, BIND_DEV_NODES="1", FAIL_NEW_CORE="1",
+                      CHECK_MISSING_ROLLBACK_BINDING="1")
 
     def test_matching_retention_rollback_restores_policy_in_place(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, matching_retention=True,
