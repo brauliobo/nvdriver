@@ -1129,7 +1129,8 @@ pub(crate) fn forward_escape_gfid(
 /// Runs a VF escape in stock's order (`_rmapiRmControl`: the client, then what the command needs):
 /// the guest client is resolved, the VF's pending publication is settled, the escape is admitted,
 /// and only then are its client handles replaced by firmware handles and put back for the reply.
-/// Only an explicit root allocation creates the firmware client.
+/// Only an explicit root allocation creates the firmware client, and only after every gate, so a
+/// refused root has no side effect.
 fn forward_guest_escape(
     gpu: &mut Ga10xGpu,
     gfid: Gfid,
@@ -1138,14 +1139,20 @@ fn forward_guest_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> NvStatus {
-    if escape == 0x2b && allocates_root(top) && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
+    let creates_root = escape == 0x2b && allocates_root(top);
+    let gates = |gpu: &mut Ga10xGpu, top: &[u8]| {
+        settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top))
+    };
+    if creates_root
+        && let Err(st) = gates(gpu, top).and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
+    {
         return st;
     }
     let guest = match GuestTop::resolve(&gpu.vf, gfid, escape, top) {
         Ok(guest) => guest,
         Err(st) => return st,
     };
-    if let Err(st) = settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top)) {
+    if !creates_root && let Err(st) = gates(gpu, top) {
         return st;
     }
     guest.apply(top);
@@ -2026,7 +2033,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             continue;
         };
         if ch.userd_lost {
-            return Err(EIO);
+            continue;
         }
         let (Some(userd), Some(inst)) = (ch.userd.guest_address(), ch.instance.guest_address()) else {
             continue;
@@ -2117,7 +2124,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
         ch.gfid == gfid && ch.client == client && ch.handle == handle
     }).ok_or(ENODEV)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
-    if !patch_vf_channel_hw_gfid(gpu, ch) {
+    if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
     gpu.vf.slots[gfid].control_publication = None;
@@ -2141,6 +2148,9 @@ pub(crate) fn submit_vf_doorbell(
     complete_vf_control_publication_locked(gpu, gfid)?;
     let ch = gpu.vf.channel_for_token(gfid, guest_token).ok_or(EIO)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    if ch.userd_lost {
+        return Err(EIO);
+    }
     recover_failed_vf_channels(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
     if !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
@@ -3738,6 +3748,8 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 assert!(gpu.vf.channels[0].userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.slots[G1].control_publication = None;
             });
@@ -3785,6 +3797,34 @@ mod tests {
                 assert!(VfSession::client_partition(G2).contains(&peer));
                 assert!(VfSession::client_partition(G1).all(|i| gpu.vf.clients[i].gfid == G1));
                 gpu.vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
+    }
+
+    #[test]
+    fn a_root_allocation_refused_by_a_gate_creates_no_firmware_root() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.slots[G1].control_publication = Some((1, 4));
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(rm_status(Err(ENODEV))))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
+                assert!(gpu.vf.clients.iter().all(|c| c.handle == 0));
+                gpu.vf.slots[G1].control_publication = None;
             });
         });
     }
