@@ -2053,19 +2053,20 @@ impl VgpuSession {
         }
     }
 
-    /// A well-formed FREE (judged from its header, before anything is read) arriving behind a saved reply whose
-    /// control publication the PF still holds.
+    /// A FREE arriving behind a saved reply whose control publication the PF still holds. Its whole frame is the
+    /// header and `NVOS00_PARAMETERS_v03_00` (`rpc_free_v03_00`), so a header declaring exactly that length describes
+    /// a complete FREE; any other length is not admitted here and waits for the publication like any request.
     fn free_behind_pending_publication<B: VgpuHostBackend>(
         &self,
         hdr: &[u8],
-        msg_buf_bytes: usize,
         backend: &B,
     ) -> Option<RpcHeader> {
-        let frame =
-            RPC_HEADER_BYTES + FREE_PARAMS_BYTES..=msg_buf_bytes.min(VGPU_MAX_RPC_FRAME_BYTES);
         RpcHeader::decode(hdr)
             .ok()
-            .filter(|h| h.function == vgpu_func::FREE && frame.contains(&(h.length as usize)))
+            .filter(|h| {
+                h.function == vgpu_func::FREE
+                    && h.length as usize == RPC_HEADER_BYTES + FREE_PARAMS_BYTES
+            })
             .filter(|_| self.pending_rpc_reply.is_some() && backend.control_publication_pending())
     }
 
@@ -2159,8 +2160,7 @@ impl VgpuSession {
             0,
             &mut hdr_bytes,
         )?;
-        if let Some(free) = self.free_behind_pending_publication(&hdr_bytes, msg_buf_bytes, backend)
-        {
+        if let Some(free) = self.free_behind_pending_publication(&hdr_bytes, backend) {
             return self.free_behind_saved_reply(
                 free,
                 request_id,
@@ -4932,6 +4932,12 @@ mod tests {
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
             .encode(&mut free[..RPC_HEADER_BYTES])
             .unwrap();
+        let mut padded = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES + 4];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32 + 4, 2, 1)
+            .encode(&mut padded[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(ring(&mut session, &mut backend, Some(&padded), 28), Err(-5));
+        assert!(backend.free_count == 0 && session.has_pending_rpc_reply());
         backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
         assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Err(-14));
         assert!(backend.free_count == 0 && session.has_pending_rpc_reply());
