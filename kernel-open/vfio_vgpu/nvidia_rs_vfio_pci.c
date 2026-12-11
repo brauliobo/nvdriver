@@ -35,6 +35,7 @@
 #include <linux/workqueue.h>
 
 #include "nv_rs_vgpu_bridge.h"
+#include "nv_rs_vfio_retirement.h"
 
 #define NV_RS_VFIO_DEFAULT_BOOT42 0x196000a1U /* AD106 A1 */
 
@@ -54,30 +55,9 @@ struct nv_rs_vfio_profile_mb {
 	uuid_t generation;
 };
 
-#define NV_RS_VFIO_RETIRE_RETRY_MS 100
-
-enum nv_rs_vfio_retire_action {
-	NV_RS_VFIO_RETIRE_NONE,
-	NV_RS_VFIO_RETIRE_MEDIATOR,
-	NV_RS_VFIO_DETACH_IOAS,
-	NV_RS_VFIO_UNBIND_IOMMUFD,
-};
-
-struct nv_rs_vfio_retirement {
-	struct list_head entry;
-	struct delayed_work work;
-	struct iommufd_device *binding;
-	struct nv_rs_vfio_vdev *vf;
-	u32 pf_gpu_id;
-	u32 gfid;
-	struct nv_rs_vgpu *mediator;
-	enum nv_rs_vfio_retire_action action;
-};
-
 static DEFINE_MUTEX(nv_rs_vfio_retirement_lock);
 static LIST_HEAD(nv_rs_vfio_retirements);
 
-static void nv_rs_vfio_retire_work(struct work_struct *work);
 static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 						enum nv_rs_vfio_retire_action action);
 
@@ -720,6 +700,8 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 	if (!owner)
 		return -ENOMEM;
 	owner->vf = nv_vdev;
+	owner->lock = &nv_vdev->lock;
+	owner->pdev = nv_vdev->core_vdev.pdev;
 	owner->pf_gpu_id = pf_gpu_id;
 	owner->gfid = gfid;
 	INIT_DELAYED_WORK(&owner->work, nv_rs_vfio_retire_work);
@@ -745,54 +727,6 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 	return 0;
 }
 
-static struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retirement *owner)
-{
-#if IS_ENABLED(CONFIG_IOMMUFD)
-	return owner->binding;
-#else
-	return NULL;
-#endif
-}
-
-static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
-{
-	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
-	int ret;
-
-	lockdep_assert_held(&nv_vdev->lock);
-	if (!owner->mediator)
-		return 0;
-	ret = nv_rs_vgpu_detach_vf(owner->mediator);
-	if (ret)
-		dev_warn_ratelimited(&nv_vdev->core_vdev.pdev->dev,
-				     "VF mediator retirement is pending: %d\n", ret);
-	return ret;
-}
-
-/* After PF retirement. Unbinding returns the VF to the DMA API domain, so Bus Master
- * must read back off first; otherwise the binding and the retirement stay for a retry.
- * The nvidia_rs VF is released last: until then a removal hands it over, whatever
- * step is left. */
-static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
-{
-	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
-
-	lockdep_assert_held(&nv_vdev->lock);
-#if IS_ENABLED(CONFIG_IOMMUFD)
-	if (owner->binding) {
-		if (nv_rs_vgpu_fence_vf_dma(nv_vdev->core_vdev.pdev))
-			return false;
-		iommufd_device_unbind(owner->binding);
-		owner->binding = NULL;
-	}
-#endif
-	if (nv_rs_vgpu_settle_vf(owner->mediator))
-		return false;
-	owner->action = NV_RS_VFIO_RETIRE_NONE;
-	cancel_delayed_work(&owner->work);
-	return true;
-}
-
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
  * its detached binding keeps the VF in the IOMMU blocking domain for good, since
  * unbinding would return it to the DMA API domain. */
@@ -814,15 +748,6 @@ static void nv_rs_vfio_keep_blocking_binding_locked(struct nv_rs_vfio_retirement
 			"nvidia_rs_vfio_pci: VF DMA is not fenced; keeping its IOMMU binding blocked\n");
 	owner->binding = NULL;
 #endif
-}
-
-/* The worker runs only while the variant is bound: removal cancels it and hands a
- * pending retirement to nvidia_rs, so the worker pins neither the module nor the VF.
- */
-static void nv_rs_vfio_queue_retirement_locked(struct nv_rs_vfio_retirement *owner)
-{
-	lockdep_assert_held(&owner->vf->lock);
-	schedule_delayed_work(&owner->work, msecs_to_jiffies(NV_RS_VFIO_RETIRE_RETRY_MS));
 }
 
 /* Physical detach and CPU-access destruction run under the VFIO callback locks.
@@ -854,7 +779,6 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 						enum nv_rs_vfio_retire_action action)
 {
 	struct nv_rs_vfio_retirement *owner = nv_vdev->retirement;
-	int ret;
 
 	lockdep_assert_held(&nv_vdev->lock);
 	if (owner->action == NV_RS_VFIO_RETIRE_NONE)
@@ -864,25 +788,7 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 		if (action >= NV_RS_VFIO_DETACH_IOAS)
 			nv_rs_vfio_take_backing_locked(owner);
 	}
-	ret = nv_rs_vfio_retire_pf_locked(owner);
-	if (ret || !nv_rs_vfio_finish_retirement_locked(owner))
-		nv_rs_vfio_queue_retirement_locked(owner);
-	return ret;
-}
-
-static void nv_rs_vfio_retire_work(struct work_struct *work)
-{
-	struct nv_rs_vfio_retirement *owner =
-		container_of(to_delayed_work(work), struct nv_rs_vfio_retirement, work);
-	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
-
-	/* Only a retirement still pending is retried: one that a close or unbind already
-	 * finished leaves nothing to do, even after a reopen attached a new mediator. */
-	mutex_lock(&nv_vdev->lock);
-	if (owner->action != NV_RS_VFIO_RETIRE_NONE &&
-	    (nv_rs_vfio_retire_pf_locked(owner) || !nv_rs_vfio_finish_retirement_locked(owner)))
-		nv_rs_vfio_queue_retirement_locked(owner);
-	mutex_unlock(&nv_vdev->lock);
+	return nv_rs_vfio_retire_steps_locked(owner);
 }
 
 static bool nv_rs_vfio_virtual_irq(struct nv_rs_vfio_vdev *nv_vdev, u32 index)

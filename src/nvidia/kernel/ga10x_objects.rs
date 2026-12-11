@@ -1120,7 +1120,9 @@ pub(crate) fn tsg_alloc(
             Ok(0)
         }
         other => {
-            retire_tsg_slot(g, slot)?;
+            if let Err(error) = retire_tsg_slot(g, slot) {
+                crate::gsp_route::trace(b"tsg: rollback free pending (object, errno)\0", object, error as u32, 0, 0);
+            }
             other
         }
     }
@@ -2698,6 +2700,27 @@ mod tests {
                 assert!(g.objs.vf_tsg_free_pending(1, 3));
                 assert_eq!(tsg_alloc(g, 1, 2, 3, &mut []), Ok(status::NOT_SUPPORTED.0));
                 assert_eq!(g.objs.tsg(1, 3), None);
+            });
+        });
+    }
+
+    #[test]
+    fn a_tsg_without_method_buffers_answers_no_memory_while_its_rollback_free_stays_pending() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES, func};
+        use nv_rs_core::rmapi::status;
+        let mut size_reply = [0; RM_CONTROL_HEADER_BYTES + 4];
+        size_reply[RM_CONTROL_HEADER_BYTES + 1] = 0x10;
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 16];
+        let replies = [
+            (func::GSP_RM_CONTROL, 0, &size_reply[..]),
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::FREE, 0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(7, gsp, || {
+                let g = crate::ga10x::get(7).unwrap();
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(status::NO_MEMORY.0));
+                assert!(g.objs.vf_tsg_free_pending(1, 3));
             });
         });
     }

@@ -851,6 +851,19 @@ impl Ga10xGpu {
             .map(|(st, _)| st)
     }
 
+    /// `rm_control` that keeps whether a failed exchange may have reached GSP-RM: `Err((errno, published))`.
+    #[inline(never)]
+    pub fn rm_control_with_outcome(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Optional)
+            .map(|(st, _)| st)
+    }
+
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
     /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
     /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at
