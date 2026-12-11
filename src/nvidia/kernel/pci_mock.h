@@ -18,6 +18,10 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_UNSET 0x20000000UL
 #define IORESOURCE_BUSY 0x80000000UL
 #define PCI_COMMAND 0x04
+#define PCI_EXT_CAP_ID_SRIOV 0x10
+#define PCI_SRIOV_CTRL 0x08
+#define PCI_SRIOV_CTRL_VFE 0x01
+#define NV_RS_MOCK_SRIOV_CAP 0x100
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
 #define PCI_EXP_DEVSTA 0x0a
@@ -88,7 +92,8 @@ int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
 u16 device_status;
-int num_vf, flr_error;
+int num_vf, flr_error, sriov_ctrl_read_error;
+bool vf_enable;
 bool is_physfn, is_virtfn;
 struct pci_dev *physfn;
 int vfs_assigned;
@@ -160,7 +165,7 @@ static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
+static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){if(where==NV_RS_MOCK_SRIOV_CAP+PCI_SRIOV_CTRL){*val=p->vf_enable;return p->sriov_ctrl_read_error;}assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
 static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
 static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
@@ -228,7 +233,11 @@ static int pci_save_state(struct pci_dev *p)
     return 0;
 }
 #define PCI_RESET_DO_RESET 0
-static int pci_num_vf(struct pci_dev *p) { return p->num_vf; }
+static int pci_find_ext_capability(struct pci_dev *p, int cap)
+{
+    assert(cap == PCI_EXT_CAP_ID_SRIOV);
+    return p->is_physfn ? NV_RS_MOCK_SRIOV_CAP : 0;
+}
 #define PCI_ANY_ID (~0u)
 /* The devices pci_get_device() walks, NULL-terminated. */
 static struct pci_dev *pci_devices[8];
@@ -274,6 +283,10 @@ static bool pci_is_pcie(struct pci_dev *p)
 #ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
+    if (where == NV_RS_MOCK_SRIOV_CAP + PCI_SRIOV_CTRL) {
+        *value = p->vf_enable;
+        return p->sriov_ctrl_read_error;
+    }
     assert(where == PCI_COMMAND);
     *value = p->master ? PCI_COMMAND_MASTER : 0;
     return p->command_read_error;

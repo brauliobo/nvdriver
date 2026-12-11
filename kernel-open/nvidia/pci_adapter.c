@@ -1325,6 +1325,19 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     return error;
 }
 
+/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. */
+static int nv_rs_pci_vf_enable_clear(struct pci_dev *pdev)
+{
+    int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
+    u16 ctrl;
+
+    if (!pos)
+        return 0;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_CTRL, &ctrl) || ctrl == U16_MAX)
+        return -EIO;
+    return ctrl & PCI_SRIOV_CTRL_VFE ? -EBUSY : 0;
+}
+
 /* The PF is probed again while this removed binding's VF retirement is
  * unconfirmed. Stock's own FLR (os_pci_trigger_flr: save, pcie_reset_flr,
  * restore) with every VF disabled and Bus Master saved off. Probe holds the
@@ -1336,11 +1349,8 @@ int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *p, u32 *boot0)
     int error;
 
     mutex_lock(&p->access);
-    if (!p->removed || pci_dev_is_disconnected(pdev)) {
-        error = -ENODEV;
-    } else if (pci_num_vf(pdev) > 0) {
-        error = -EBUSY;
-    } else {
+    error = !p->removed || pci_dev_is_disconnected(pdev) ? -ENODEV : nv_rs_pci_vf_enable_clear(pdev);
+    if (!error) {
         *boot0 = readl(p->bar0);
         pci_clear_master(pdev);
         error = nv_rs_pci_save_state_master_disabled(pdev);

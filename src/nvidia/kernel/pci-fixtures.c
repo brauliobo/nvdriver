@@ -287,7 +287,7 @@ int main(void){
  p.error_state = pci_channel_io_perm_failure;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
- /* Same-PF re-probe: FLR only a removed binding's PF, only with its VFs disabled, Bus Master kept off. */
+ /* Same-PF re-probe: FLR only a removed binding's PF, only once its SR-IOV control reads VF Enable clear, Bus Master kept off. */
  {
      u32 boot0=0,v=0;
      p=initial();p.pcie=true;
@@ -295,7 +295,9 @@ int main(void){
      CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
      CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENODEV&&p.flrs==0&&p.master);
      nv_rs_pci_mark_removed(lease);
-     p.num_vf=1;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);p.num_vf=0;
+     p.is_physfn=true;p.vf_enable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);
+     p.vf_enable=false;p.sriov_ctrl_read_error=-EIO;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
+     p.sriov_ctrl_read_error=0;
      p.save_corrupts_command=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0&&!p.master);
      p.save_corrupts_command=false;
      p.flr_error=-ENOTTY;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENOTTY&&p.flrs==1);
