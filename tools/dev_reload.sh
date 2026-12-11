@@ -320,7 +320,7 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 activation_status=0
-sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || activation_status=$?
+sudo sh tools/load_nvdriver_module.sh --locked --replace-retention "$restore_dir" "$KO" "$@" || activation_status=$?
 if [ "$activation_status" -ne 0 ]; then
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30

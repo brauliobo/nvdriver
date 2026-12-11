@@ -65,7 +65,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         restore_state="live", unbind_status=0, pci_unbind_status=0, replacement_claims=0,
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
-                        corrupt_installed_companion=False, pci_rebind_status=0):
+                        corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -294,10 +294,21 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
                        TEST_RESTORE_STATE=restore_state,
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
+            if quick_load:
+                script = tools / "load_nvdriver_module.sh"
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
-                env=env, capture_output=True, text=True, timeout=30,
+                cwd=root if quick_load else None, env=env, capture_output=True, text=True, timeout=30,
             )
+            if quick_load:
+                loaded_retention = root / "sys/module/nvidia_rs_dma_retention"
+                if retention_build:
+                    self.assertEqual((loaded_retention / "notes/.note.gnu.build-id").read_bytes(),
+                                     original_retention_id)
+                else:
+                    self.assertFalse(loaded_retention.exists())
+                self.assertFalse(params.parent.exists())
+                return proc, ""
             if insmod_status and replacement_claims:
                 snapshot, = tmp_dir.iterdir()
                 self.assertIn(f"Snapshot kept at {snapshot}", proc.stderr)
@@ -333,6 +344,22 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual((loaded / "notes/.note.gnu.build-id").read_bytes(), expected)
             services = root / "services.log"
             return proc, services.read_text() if services.exists() else ""
+
+    def test_quick_load_failure_preserves_prior_retention(self):
+        for retention_build in ("unpinned", "matching", None):
+            with self.subTest(retention_build=retention_build):
+                proc, _ = self.exercise_reload(fresh=True, retention_build=retention_build,
+                                               insmod_status=1, quick_load=True)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                operations = [line for line in proc.stdout.splitlines() if line.startswith(("rmmod ", "insmod "))]
+                if retention_build == "unpinned":
+                    self.assertEqual(operations, [])
+                elif retention_build == "matching":
+                    self.assertEqual(operations, ["insmod driver.ko uvm_sysfs_compat=0"])
+                else:
+                    self.assertEqual(operations, ["insmod ./nvidia_rs_dma_retention.ko",
+                                                  "insmod driver.ko uvm_sysfs_compat=0",
+                                                  "rmmod nvidia_rs_dma_retention"])
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         for retention_build in (None, "matching"):

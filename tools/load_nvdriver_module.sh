@@ -83,6 +83,13 @@ case "$mode" in
     --restore-desktop)
         restore_saved_desktop_modules "$1"
         ;;
+    --replace-retention)
+        snapshot=$1 module=$2
+        shift 2
+        restore_saved_retention "$snapshot" 0
+        retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
+        activate_dma_retention_pair "$retention_ko" insmod "$module" "$@"
+        ;;
     --staged|--retention)
         module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
         retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
@@ -101,6 +108,6 @@ case "$mode" in
     *)
         module=$mode
         retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
-        activate_dma_retention_pair "$retention_ko" insmod "$module" "$@"
+        activate_dma_retention_pair_preserving "$retention_ko" insmod "$module" "$@"
         ;;
 esac

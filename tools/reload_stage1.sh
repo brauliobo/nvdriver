@@ -455,7 +455,7 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" --locked "${MOD_DIR}/nvidia_rs.ko" \
+sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" --locked --replace-retention "${RUNNING}" "${MOD_DIR}/nvidia_rs.ko" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \

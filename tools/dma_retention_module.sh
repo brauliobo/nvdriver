@@ -312,6 +312,10 @@ prepare_dma_retention() (
             echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
             return 1
         fi
+        if [ "$mode" = preserve ]; then
+            echo "ABORT: use tools/dev_reload.sh to replace the loaded DMA retention module with rollback." >&2
+            return 1
+        fi
         replaceable_refs=0
         if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then
             replaceable_refs=1
@@ -331,7 +335,7 @@ prepare_dma_retention() (
         [ "$mode" = preflight ] && return 0
         rmmod nvidia_rs_dma_retention || return 1
     fi
-    if [ "$mode" = load ]; then
+    if [ "$mode" = load ] || [ "$mode" = preserve ]; then
         insmod "$staged"
     fi
 )
@@ -399,4 +403,21 @@ activate_dma_retention_pair() (
     shift
     prepare_dma_retention load "$retention" || return "$?"
     "$@"
+)
+
+activate_dma_retention_pair_preserving() (
+    retention=$1
+    shift
+    existed=0
+    [ ! -d /sys/module/nvidia_rs_dma_retention ] || existed=1
+    prepare_dma_retention preserve "$retention" || return "$?"
+    activation_status=0
+    "$@" || activation_status=$?
+    if [ "$activation_status" -ne 0 ] && [ "$existed" -eq 0 ]; then
+        if ! running_module_matches_build nvidia_rs_dma_retention "$retention" ||
+            ! retention_has_refcount 0 || ! rmmod nvidia_rs_dma_retention; then
+            echo "ABORT: activation failed and the newly loaded DMA retention module could not be removed." >&2
+        fi
+    fi
+    return "$activation_status"
 )
