@@ -273,11 +273,18 @@ pub fn binary_api(abi: Abi, class: u32) -> Option<bool> {
 pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
     match abi {
         Abi::R580 => true,
-        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body
+        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
+        // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
+        // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
-                && crate::rmapi::server::control_info_in(Abi::R580, cmd)
-                    .is_some_and(|m| m.param_size == size)
+                && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
+                    size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else {
+                    crate::rmapi::server::control_info_in(Abi::R580, cmd)
+                        .is_some_and(|m| m.param_size == size)
+                }
         }
     }
 }

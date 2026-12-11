@@ -90,9 +90,35 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     if (!attempt)
         return 0;
     dev_info(nv_rs_pci_device(pci),
-             "provenance v1 begin attempt=%llu generation=%llu\n",
+             "provenance v2 begin attempt=%llu generation=%llu\n",
              (unsigned long long)attempt, (unsigned long long)generation);
     return attempt;
+}
+
+static int provenance_hash(const u8 *data, size_t size, u8 *digest)
+{
+    int error = -EOPNOTSUPP;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    if (size <= UINT_MAX) {
+        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(tfm)) {
+            error = PTR_ERR(tfm);
+        } else {
+            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+            if (!desc) {
+                error = -ENOMEM;
+            } else {
+                desc->tfm = tfm;
+                error = crypto_shash_digest(desc, data, (unsigned int)size, digest);
+                kfree(desc);
+            }
+            crypto_free_shash(tfm);
+        }
+    } else {
+        error = -EOVERFLOW;
+    }
+#endif
+    return error;
 }
 
 /* The caller holds the original loader handle and invokes this only after
@@ -109,35 +135,37 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
     if (!attempt || !pci || !fw || !version || !version_len || version_len > 32 ||
         role > 1 || !fw->data || !fw->size)
         return;
-#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
-    if (fw->size <= UINT_MAX) {
-        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
-        if (IS_ERR(tfm)) {
-            error = PTR_ERR(tfm);
-        } else {
-            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-            if (!desc) {
-                error = -ENOMEM;
-            } else {
-                desc->tfm = tfm;
-                error = crypto_shash_digest(desc, fw->data, (unsigned int)fw->size, digest);
-                kfree(desc);
-            }
-            crypto_free_shash(tfm);
-        }
-    } else {
-        error = -EOVERFLOW;
-    }
-#endif
+    error = provenance_hash(fw->data, fw->size, digest);
     if (error) {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
     } else {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
     }
+}
+
+/* Hash an already-owned auxiliary input after its successful preparation.
+ * Source: 0 bundled bytes, 1 external firmware, 2 copied VBIOS.
+ * Neither this nor a container hash establishes the final DMA image. */
+void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                         u32 source, const u8 *data, size_t size)
+{
+    u8 digest[32];
+    int error;
+    if (!attempt || !pci || !data || !size || role > 3 || source > 2)
+        return;
+    error = provenance_hash(data, size, digest);
+    if (error)
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
+                 (unsigned long long)attempt, role, source, size, error);
+    else
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
+                 (unsigned long long)attempt, role, source, size, 32, digest);
 }
 
 static bool open_trace;

@@ -124,6 +124,15 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 
 
+def host_kernel_image(kver: str, root: Path = Path("/")) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` is injectable for tests."""
+    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    image = next((image for image in images if image.exists()), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """BDF of `bdf`'s upstream bridge/root port, resolved from the sysfs device-tree
     symlink (`/sys/bus/pci/devices/<bdf>` -> `.../devices/pci.../<parent>/<bdf>`), or None
@@ -626,6 +635,21 @@ def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set
     return "missing", None
 
 
+def host_module_load_order(names: Sequence[str], modules_dep: str) -> List[str]:
+    """The `modules.dep` paths that load the host modules `names`, each module's dependencies first."""
+    entries = {}
+    for line in modules_dep.splitlines():
+        path, _, needs = line.partition(":")
+        entries[Path(path).name.split(".ko")[0].replace("-", "_")] = (path, needs.split())
+    order: List[str] = []
+    for name in names:
+        if name.replace("-", "_") not in entries:
+            raise FileNotFoundError(f"Host kernel module {name} is not in modules.dep")
+        path, needs = entries[name.replace("-", "_")]
+        order += [rel for rel in (*reversed(needs), path) if rel not in order]
+    return order
+
+
 def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
     """Stages a raw or compressed kernel module as an uncompressed `.ko` inside the initramfs."""
     if kind == "raw":
@@ -722,6 +746,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+    else:
+        depends = subprocess.run(["modinfo", "-F", "depends", str(ROOT / "kernel-open/nvidia_rs.ko")],
+                                 capture_output=True, text=True, check=True).stdout.strip().split(",")
+        for rel in host_module_load_order([name for name in depends if name], (kbase / "modules.dep").read_text()):
+            ko_name = Path(rel).name.split(".ko")[0] + ".ko"
+            stage_host_kmod(*resolve_host_kmod_kind(kbase, rel.split(".ko")[0] + ".ko"), fs / "kmods" / ko_name)
+            staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -735,7 +766,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         with tempfile.TemporaryDirectory(dir=VMLINUZ.parent) as workdir:
             image = Path(workdir) / "vmlinuz"
             with image.open("wb") as output:
-                subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=output, check=True)
+                subprocess.run(["sudo", "-n", "cat", str(host_kernel_image(kver))], stdout=output, check=True)
             image.replace(VMLINUZ)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
@@ -1184,7 +1215,6 @@ def _check(cond: bool, msg: str) -> None:
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
     # 0. A mediated VF must be alone in its IOMMU group.
-    import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         group = root / "bus/pci/devices/0000:01:00.4/iommu_group/devices"
@@ -1244,6 +1274,37 @@ print("resumed")
         except OSError:
             pass
         _check(time.monotonic() - started < 10.0, "QEMU kept running after its log failed")
+    # 0e. The rust arm stages nvidia_rs.ko's host module dependencies, each one's own dependencies first.
+    modules_dep = "\n".join([
+        "kernel/drivers/iommu/iommufd/iommufd.ko.zst: kernel/drivers/vfio/iova_bitmap.ko.zst",
+        "kernel/drivers/vfio/iova_bitmap.ko.zst:",
+        "kernel/fs/netfs/netfs.ko.zst:",
+    ])
+    _check(host_module_load_order(["iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "module dependencies load first")
+    _check(host_module_load_order(["iova-bitmap", "iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "a module shared by two dependencies loads once")
+    try:
+        host_module_load_order(["absent"], modules_dep)
+        _check(False, "a dependency missing from modules.dep must be reported")
+    except FileNotFoundError:
+        pass
+    # 0f. The guest boots the host's kernel image, wherever the distribution installs it.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(host_kernel_image("6.1.0-1", root) == root / "boot/vmlinuz-6.1.0-1", "kernel image in /boot")
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(host_kernel_image("6.1.0-1", root) == root / "lib/modules/6.1.0-1/vmlinuz", "kernel image by module dir")
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(

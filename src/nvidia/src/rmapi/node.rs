@@ -519,6 +519,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
+            0x2a => {
+                !(top.len() >= 12
+                    && server::gsp_host_side_control(word(top, 8))
+                    && !super::abi::gss_legacy(super::abi::current(), word(top, 8)))
+            }
             0x34 => {
                 top.len() >= 20
                     && self
@@ -4874,13 +4879,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None
         };
         if request.object != request.client
-            && crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+            && (server::gsp_host_side_control(request.cmd)
+                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd))
             && matches!(
                 self.server.control_plan(caller, request),
                 ControlPlan::Copy(size) if params.len() == size
             )
         {
-            let st = self.ensure_server_subdevice(caller, request.client, request.object);
+            let st = self.ensure_server_host_target(caller, request.client, request.object);
             if st != status::OK {
                 return st;
             }
@@ -5468,45 +5474,54 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// Mirrors a forwarded GSP-RM `0x2080` subdevice (recorded only in `self.classes` by
-    /// `on_gsp_legacy_object_alloc`) and its parent `0x0080` device into `self.server` so
-    /// local host-only subdevice controls (`KernelWatchdog` `0x2080_22xx`) resolve through
-    /// `Server::control_with_version` without reconstructing hardware objects.
-    fn ensure_server_subdevice(
-        &mut self,
-        caller: &Caller,
-        client: u32,
-        subdevice: u32,
-    ) -> NvStatus {
-        if self.server.resource_meta(client, subdevice).is_none()
-            && let Some(entry) = self
-                .classes
-                .find(client, subdevice)
-                .filter(|e| e.kind == Kind::Subdevice)
-        {
-            let parent_dev = entry.parent;
-            let had_parent = self.server.resource_meta(client, parent_dev).is_some();
-            let st = self.ensure_server_device(caller, client, parent_dev);
-            if st != status::OK {
-                return st;
-            }
-            let mut sub_h = subdevice;
-            if let Err(st) = self.server.import_resource(
-                caller,
-                client,
-                parent_dev,
-                &mut sub_h,
-                crate::rmapi::gpu::CLASS_SUBDEVICE,
-                0x4b01b3,
-                false,
-            ) {
-                if !had_parent {
-                    self.server.remove_resource(client, parent_dev);
-                }
-                return st;
-            }
+    /// Mirrors a forwarded GSP-RM `0x0080` device or `0x2080` subdevice (recorded only in
+    /// `self.classes` by `on_gsp_legacy_object_alloc`) into `self.server` so host-side controls
+    /// (`server::gsp_host_side_control` and `KernelWatchdog` `0x2080_22xx`) resolve through
+    /// `Server::control_plan` and `Server::control_with_version` without reconstructing hardware
+    /// objects.
+    fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
+        if self.server.resource_meta(client, object).is_some() {
+            return status::OK;
         }
-        status::OK
+        let Some(entry) = self.classes.find(client, object) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        match entry.kind {
+            Kind::Device => self.ensure_server_device(caller, client, object),
+            Kind::Subdevice => {
+                let parent_dev = entry.parent;
+                let had_parent = self.server.resource_meta(client, parent_dev).is_some();
+                if !had_parent
+                    && !self
+                        .classes
+                        .find(client, parent_dev)
+                        .is_some_and(|p| p.kind == Kind::Device)
+                {
+                    return status::INVALID_OBJECT_PARENT;
+                }
+                let st = self.ensure_server_device(caller, client, parent_dev);
+                if st != status::OK {
+                    return st;
+                }
+                let mut sub_h = object;
+                if let Err(st) = self.server.import_resource(
+                    caller,
+                    client,
+                    parent_dev,
+                    &mut sub_h,
+                    crate::rmapi::gpu::CLASS_SUBDEVICE,
+                    0x4b01b3,
+                    false,
+                ) {
+                    if !had_parent {
+                        self.server.remove_resource(client, parent_dev);
+                    }
+                    return st;
+                }
+                status::OK
+            }
+            _ => status::OK,
+        }
     }
 
     /// Recursively frees `(client, object)` and any locally registered child handles (such as

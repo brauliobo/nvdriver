@@ -2536,6 +2536,60 @@ fn pci_info_v2_class_words_follow_probe_class() {
     );
 }
 
+/// Sends `0x20801357` (`_nv058241rm`, 4 bytes) to a fresh subdevice of a GPU with
+/// the given PCI device id and returns `(status, reply)`. Modelled on
+/// `ecc_status_reply`; the boot0 value is harness scaffolding only — the patched
+/// arm gates on the PCI device id alone.
+fn fb_1357_reply(boot0: u32, device_id: u16) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa1);
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut params = std::vec![0u8; 4];
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&crate::rmapi::ctrl_ext3::CMD_FB_1357.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x20801357` on the captured GA104/TU104GL boards answers OK + four zero bytes
+/// (stock 595.104.02, captured 2026-12-11); every other board keeps the extended
+/// batch's NOT_SUPPORTED (GV100 REA; stock-580 recorded 0x56 on GP102, #371).
+#[test]
+fn fb_1357_captured_boards_answer_ok_zeros() {
+    for (boot0, device_id) in [
+        (0x1320_00a1u32, 0x2484u16), // GA104 (RTX 3070) — captured
+        (0x1320_00a1, 0x1eb1),       // TU104GL (Quadro RTX 4000) — captured
+    ] {
+        let (st, reply) = fb_1357_reply(boot0, device_id);
+        assert_eq!(st, 0x0, "device {device_id:#x}");
+        assert!(reply.iter().all(|&b| b == 0), "device {device_id:#x}");
+    }
+    // Control board (GP102, the #371 board): NOT_SUPPORTED unchanged.
+    let (st, _) = fb_1357_reply(0x1320_00a1, 0x1b06);
+    assert_eq!(st, 0x56);
+}
+
 /// Sends `0x2080012f` (`GPU_QUERY_ECC_STATUS`, 1464 bytes, zero-filled as libcuda does) to
 /// a fresh subdevice of the GPU described by `facts` and returns `(status, reply)`.
 fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts)) -> (u32, Vec<u8>) {
@@ -3197,14 +3251,51 @@ fn nvml_complete_parity_controls() {
     let mut part = [0u8; 16];
     assert_eq!(nvml_ctrl::gpu_part_number(0x1db5, &mut part), status::OK);
     assert_eq!(u32::from_le_bytes(part[0..4].try_into().unwrap()), 0x1db5);
+    let dev_id = (0x1db5u32 << 16) | 0x10de;
     let mut objv = [b'E', b'C', b'C', 0, 0];
-    assert_eq!(nvml_ctrl::gpu_inforom_object_version(&mut objv), status::OK);
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_object_version(&mut objv, dev_id),
+        status::OK
+    );
     assert_eq!((objv[3], objv[4]), (5, 0));
     let mut pwrv = [b'P', b'W', b'R', 0, 0];
     assert_eq!(
-        nvml_ctrl::gpu_inforom_object_version(&mut pwrv),
+        nvml_ctrl::gpu_inforom_object_version(&mut pwrv, dev_id),
         status::OBJECT_NOT_FOUND
     );
+    // Captured stock 595.104.02 answers on GA104 (0x2484) / TU104GL (0x1eb1):
+    // OBD per board, PWR/CFG/EEN/PBL OK+0.0; the ECC tag was not queried in the
+    // captures and keeps its prior answer; unknown tags still OBJECT_NOT_FOUND.
+    for (dev, obd) in [
+        ((0x2484u32 << 16) | 0x10de, (2u8, 0u8)),
+        ((0x1eb1u32 << 16) | 0x10de, (1u8, 1u8)),
+    ] {
+        for tag in [*b"PWR", *b"CFG", *b"EEN", *b"PBL"] {
+            let mut v = [tag[0], tag[1], tag[2], 0xff, 0xff];
+            assert_eq!(
+                nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+                status::OK
+            );
+            assert_eq!((v[3], v[4]), (0, 0));
+        }
+        let mut v = [b'O', b'B', b'D', 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OK
+        );
+        assert_eq!((v[3], v[4]), obd);
+        let mut v = [b'E', b'C', b'C', 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OK
+        );
+        assert_eq!((v[3], v[4]), (5, 0));
+        let mut v = [b'Z', b'Z', b'Z', 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OBJECT_NOT_FOUND
+        );
+    }
 
     // 9. Accounting state (0x00000b02)
     struct OneGpu;
@@ -5528,8 +5619,11 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_0102, 588),
         (0x2080_0110, 68),
         (0x2080_019f, 688),
+        (0x2080_01a3, 320),
         (0x2080_121b, 10_264),
+        (0x2080_1361, 8_208),
         (0x2080_3002, 27_704),
+        (0x2080_3083, 40),
         (0x2080_852e, 1_432),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
@@ -6622,6 +6716,179 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     let mut p_852e = std::vec![0u8; 1_432];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+
+    // 0x2080_01a3 (GET_GPU_FABRIC_PROBE_INFO): 320 B (R620) returns NV_OK with state=0 (UNSUPPORTED)
+    // under both R580 and Gmc ABIs; 0x2080_3083 (40 B) returns NV_OK; 0x2080_1361 (8,208 B)
+    // returns NV_ERR_NOT_SUPPORTED (0x56 -> N/A) instead of INVALID_ARGUMENT (0x1f).
+    let mut p_01a3 = std::vec![0xffu8; 320];
+    assert_eq!(
+        run_ctrl(
+            &mut node,
+            subdev,
+            CMD_GPU_GET_FABRIC_PROBE_STATE,
+            &mut p_01a3
+        ),
+        0
+    );
+    assert!(p_01a3.iter().all(|&b| b == 0));
+
+    let mut p_3083 = std::vec![0xa5u8; 40];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_NVLINK_GET_PLATFORM_INFO, &mut p_3083),
+        0
+    );
+    assert!(p_3083.iter().all(|&b| b == 0));
+
+    let mut p_1361 = std::vec![0u8; 8_208];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_1361, &mut p_1361),
+        status::NOT_SUPPORTED.0
+    );
+
+    // Under Abi::Gmc (615/620/621), 0x2080_01a3 (320 B, CPU-RM local, no ROUTE_TO_PHYSICAL)
+    // runs the native zero-and-OK body rather than returning NOT_SUPPORTED.
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let mut p_01a3_gmc = std::vec![0xffu8; 320];
+    let st_gmc = run_ctrl(
+        &mut node,
+        subdev,
+        CMD_GPU_GET_FABRIC_PROBE_STATE,
+        &mut p_01a3_gmc,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st_gmc, 0);
+    assert!(p_01a3_gmc.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let user = caller(41, false, 1);
+    let cl = root(&mut node, &user);
+
+    // Simulate a legacy GSP-forwarded 0x0080 device + 0x2080 subdevice recorded only in
+    // `node.classes` (`on_gsp_legacy_object_alloc`), with no pre-existing `Server` resources.
+    let dev = 0x80_0041u32;
+    let sub = 0x2080_0041u32;
+    node.classes
+        .insert_entry(Entry {
+            client: cl,
+            handle: dev,
+            parent: cl,
+            kind: Kind::Device,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    node.classes
+        .insert_entry(Entry {
+            client: cl,
+            handle: sub,
+            parent: dev,
+            kind: Kind::Subdevice,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    assert!(node.server.resource_meta(cl, dev).is_none());
+    assert!(node.server.resource_meta(cl, sub).is_none());
+
+    let mut params = std::vec![0xffu8; 320];
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&cl.to_le_bytes());
+    req[4..8].copy_from_slice(&sub.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GPU_GET_FABRIC_PROBE_STATE.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    assert!(!node.gsp_forward_allowed(&user, escape::RM_CONTROL, &req));
+    let call = Call {
+        caller: user,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    crate::rmapi::abi::set_thread_override(None);
+
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), 0);
+    assert!(params.iter().all(|&b| b == 0));
+    assert!(node.server.resource_meta(cl, dev).is_some());
+    assert!(node.server.resource_meta(cl, sub).is_some());
+
+    let mut no_os = crate::rmapi::memory::NoOs;
+    let mut no_eng = crate::rmapi::channel::NoEngine;
+    assert!(node.close_client_full(&mut no_os, &mut no_eng, cl));
+    assert!(node.classes.find(cl, dev).is_none());
+    assert!(node.classes.find(cl, sub).is_none());
+
+    // Preserve non-OK status from `ensure_server_host_target` (e.g. a forwarded subdevice whose
+    // parent device is absent returns INVALID_OBJECT_PARENT rather than OBJECT_NOT_FOUND).
+    let cl2 = root(&mut node, &user);
+    let orphan_sub = 0x2080_0042u32;
+    node.classes
+        .insert_entry(Entry {
+            client: cl2,
+            handle: orphan_sub,
+            parent: 0x80_0042,
+            kind: Kind::Subdevice,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    let mut req2 = [0u8; 0x20];
+    req2[0..4].copy_from_slice(&cl2.to_le_bytes());
+    req2[4..8].copy_from_slice(&orphan_sub.to_le_bytes());
+    req2[8..12].copy_from_slice(&CMD_GPU_GET_FABRIC_PROBE_STATE.to_le_bytes());
+    req2[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req2[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let (rc2, top2) = escape_call(&mut node, &call, &req2, &mut params);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(rc2, 0);
+    assert_eq!(word(&top2, 28), status::INVALID_OBJECT_PARENT.0);
 }
 
 #[test]
@@ -11243,6 +11510,73 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
         f.live_mclk_observed = true;
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
+}
+
+/// Maxwell's VBIOS gives only the virtual P-state 0x400 clock, so the other three fields
+/// come from the GM10x architecture defaults instead of reporting a zero clock.
+#[test]
+fn maxwell_boost_only_vbios_clock_fills_the_missing_fields() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1391;
+    let mut facts = GpuFacts::new(0x1170_00a1, 0x1391_10de, 0, 0xa2);
+    facts.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 901_500,
+        cuda_max_gpc_khz: 0,
+        p0_mclk_khz: 0,
+    });
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpus.facts(gpu_id).unwrap().live_mclk_observed);
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+
+    // BOOST (0x400) is the VBIOS clock; CUDA_MAX falls back to the GM10x 1215 MHz boost.
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (901_500, 1_752_000));
+    // BASE (0x800) keeps the GM10x 1126.5 MHz default: only 0x400 was observed on stock.
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_126_500, 1_752_000));
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_215_000, 1_752_000));
 }
 
 #[test]

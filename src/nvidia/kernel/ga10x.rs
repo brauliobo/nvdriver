@@ -39,7 +39,13 @@ unsafe extern "C" {
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
-    fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
+    fn nv_rs_ga10x_link_caps(
+        pci: *mut c_void,
+        gpu: *mut u32,
+        root: *mut u32,
+        gpu_ctrl_status: *mut u32,
+        root_ctrl_status: *mut u32,
+    );
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
@@ -363,6 +369,10 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Parsed `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (`0x2080_1112`) entries (engine type,
+    /// runlist, PBDMA list) for GRCE partner & async copy-engine selection (`ga10x_kchan`).
+    pub engines: [nv_rs_core::gpu::kchan::DeviceInfoEngine; 64],
+    pub num_engines: usize,
     /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
@@ -692,6 +702,33 @@ impl Ga10xGpu {
         }
     }
 
+    /// Returns `(channel_class, copy_engine_class)` for kernel CE channels across all GSP-RM
+    /// generations (Turing through Blackwell/Rubin).
+    #[allow(dead_code)]
+    pub(crate) fn ce_classes(&self) -> Option<nv_rs_core::gpu::kchan::Classes> {
+        let profile = self.boot_id().profile()?;
+        Some(nv_rs_core::gpu::kchan::Classes {
+            channel: u32::from(profile.channel_class),
+            copy: u32::from(profile.copy_engine_class),
+        })
+    }
+
+    /// True on GB20x (Blackwell 2), where `kfifoGenerateWorkSubmitTokenHal_GB202` sets bit 30.
+    #[allow(dead_code)]
+    pub(crate) fn is_gb20x(&self) -> bool {
+        self.boot_id().arch_family()
+            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    }
+
+    /// Ensures GSP-RM's device-info table (`0x2080_1112`) has been queried into `self.engines`.
+    #[allow(dead_code)]
+    pub(crate) fn ensure_device_info(&mut self) -> Result<(), i32> {
+        if self.num_engines == 0 {
+            self.device_info()?;
+        }
+        Ok(())
+    }
+
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
@@ -701,11 +738,25 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).vgpu_host }
     }
 
-    /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
+    /// The GPU's and its root port's PCIe Link Capabilities and Link Control/Status registers,
+    /// read now (`cpu_rm_info`).
     pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
-        let (mut gpu, mut root) = (0u32, 0u32);
-        unsafe { nv_rs_ga10x_link_caps(pci, &mut gpu, &mut root) };
-        nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+        let (mut gpu, mut root, mut gpu_ctrl_status, mut root_ctrl_status) = (0u32, 0u32, 0u32, 0u32);
+        unsafe {
+            nv_rs_ga10x_link_caps(
+                pci,
+                &mut gpu,
+                &mut root,
+                &mut gpu_ctrl_status,
+                &mut root_ctrl_status,
+            )
+        };
+        nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+            gpu,
+            root,
+            gpu_ctrl_status,
+            root_ctrl_status,
+        }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -748,6 +799,8 @@ impl Ga10xGpu {
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying `(client, object)`
+    /// before creating a new firmware object of any class under that key.
     #[inline(never)]
     pub fn rm_alloc(
         &mut self,
@@ -782,6 +835,9 @@ impl Ga10xGpu {
         params: &mut [u8],
         require_full_reply: bool,
     ) -> Result<u32, (i32, bool)> {
+        if object != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object).map_err(|e| (e, false))?;
+        }
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -817,13 +873,15 @@ impl Ga10xGpu {
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], params, header)
+        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
     /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
-    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
-    /// the unchanged request buffer).
+    /// carried at least `h + params.len()` bytes. Note that `copied_back` indicates a full
+    /// successful reply and does not track every mutation of `params`: complete AUX replies
+    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
+    /// also copy their retry parameters into `params` while returning `(rm_status, false)`.
     #[inline(never)]
     pub fn rm_control_with_copyback(
         &mut self,
@@ -872,8 +930,11 @@ impl Ga10xGpu {
             .map(|(status, _)| status)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
-    /// an error the caller keeps its own answer).
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns the RM status. Parameters are copied
+    /// back on success (`rm_status == 0` with a full payload), and complete AUX retry replies
+    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
+    /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
+    /// unchanged.
     #[inline(never)]
     pub fn rm_control(
         &mut self,
@@ -957,12 +1018,17 @@ impl Ga10xGpu {
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
     /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
+    /// `(hdr.client, hdr.memory)` before registering a new firmware object under that key.
     #[inline(never)]
     pub fn rm_alloc_memory_contiguous(
         &mut self,
         hdr: &nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader,
         phys_addr: u64,
     ) -> Result<u32, i32> {
+        if hdr.memory != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
+        }
         let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
@@ -973,28 +1039,25 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        self.rm_free_staged(client, parent, object, false).map_err(|(err, _)| err)
-    }
-
-    pub(crate) fn rm_free_confirmed(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, (i32, bool)> {
-        self.rm_free_staged(client, parent, object, true)
+        self.rm_free_confirmed(client, parent, object).map_err(|(err, _)| err)
     }
 
     #[inline(never)]
-    fn rm_free_staged(&mut self, client: u32, parent: u32, object: u32, confirm: bool) -> Result<u32, (i32, bool)> {
+    pub(crate) fn rm_free_confirmed(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, (i32, bool)> {
         let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|err| (err, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
             fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
         let (res, len) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
-        let reply = self.rpc_reply(if confirm { len } else { FREE_PAYLOAD_BYTES });
         if res != 0 {
             return Ok(res);
         }
-        fw::rd32(reply, 12).map_err(|_| (EIO, true))
+        fw::rd32(self.rpc_reply(len), 12).map_err(|_| (EIO, true))
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
+    /// `(dst_client, dst_object)` before duplicating any firmware object under that key.
     #[inline(never)]
     pub fn rm_dup_object(
         &mut self,
@@ -1005,6 +1068,9 @@ impl Ga10xGpu {
         src_object: u32,
         flags: u32,
     ) -> Result<u32, i32> {
+        if dst_object != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+        }
         let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
         for (o, v) in [
             (0usize, dst_client),
@@ -1747,20 +1813,25 @@ impl Ga10xGpu {
     }
 
     /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (0x20801112): baseIndex, numEntries, bMore, then 32 entries of
-    /// { engineData[16] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
+    /// { engineData[16|17|18] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
     #[inline(never)]
     fn device_info(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_gmc::rm_layout;
-        // NV2080_CTRL_FIFO_DEVICE_ENTRY: 100 bytes on 580, 104 on 615 (engineData 16 -> 17)
-        let (len, stride) = if self.gmc() {
+        // NV2080_CTRL_FIFO_DEVICE_ENTRY: 100 bytes on 580, 104 on 615, 108 on 620.85/621.73.
+        let (len, stride, entries_off, eng_off, rl_off) = if self.gmc() {
             (
                 rm_layout::device_info_table_bytes(),
                 rm_layout::device_info_entry_bytes(),
+                rm_layout::device_info_entries(),
+                rm_layout::engine_info_type_rm_engine_type() * 4,
+                rm_layout::engine_info_type_runlist() * 4,
             )
         } else {
-            (0xc + 32 * 100, 100)
+            (0xc + 32 * 100, 100, 0xc, 8, 12)
         };
         let mut p = crate::ga10x_mem::params(len)?;
+        self.num_engines = 0;
+        let mut count = 0usize;
         let mut base = 0u32;
         for _ in 0..4 {
             let b = p.get();
@@ -1769,16 +1840,31 @@ impl Ga10xGpu {
             self.internal_control(0x2080_1112, &mut b[..len])?;
             let n = fw::rd32(b, 4).unwrap_or(0).min(32);
             for i in 0..n as usize {
-                let e = 0xc + stride * i;
-                let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
-                let rl = fw::rd32(b, e + 12).unwrap_or(0);
+                let e = entries_off + stride * i;
+                let t = fw::rd32(b, e + eng_off).unwrap_or(u32::MAX);
+                let rl = fw::rd32(b, e + rl_off).unwrap_or(0);
                 #[cfg(not(test))]
                 if fw::rd32(b, e + 48).unwrap_or(0) != 0 {
                     self.vf.record_runlist(rl, fw::rd32(b, e + 44).unwrap_or(0), fw::rd32(b, e + 56).unwrap_or(0));
                 }
-                if t < self.runlist.len() {
-                    self.runlist[t] = rl as u8;
-                    self.runlist_valid[t] = true;
+                if (t as usize) < self.runlist.len() {
+                    self.runlist[t as usize] = rl as u8;
+                    self.runlist_valid[t as usize] = true;
+                }
+                if count < self.engines.len() && stride >= 36 {
+                    // Tail layout invariant across 580 (100 B), 615 (104 B), 620/621 (108 B):
+                    // pbdmaIds[2] at stride-36, pbdmaFaultIds[2] at stride-28,
+                    // numPbdmas at stride-20, engineName[16] at stride-16.
+                    let pbdma0 = fw::rd32(b, e + stride - 36).unwrap_or(0);
+                    let pbdma1 = fw::rd32(b, e + stride - 32).unwrap_or(0);
+                    let num_pbdmas = fw::rd32(b, e + stride - 20).unwrap_or(0);
+                    self.engines[count] = nv_rs_core::gpu::kchan::DeviceInfoEngine {
+                        rm_engine_type: t,
+                        runlist: rl,
+                        pbdma: [pbdma0, pbdma1],
+                        num_pbdmas,
+                    };
+                    count += 1;
                 }
             }
             if fw::rd8(b, 8).unwrap_or(0) == 0 {
@@ -1786,6 +1872,7 @@ impl Ga10xGpu {
             }
             base += n;
         }
+        self.num_engines = count;
         ga10x_gsp::note(
             self.pci,
             b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
@@ -3349,6 +3436,7 @@ fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
 fn rm_control_reply(
     res: u32,
     reply: &[u8],
+    cmd: u32,
     params: &mut [u8],
     header: ControlHeader,
 ) -> Result<(u32, bool), (i32, bool)> {
@@ -3363,8 +3451,9 @@ fn rm_control_reply(
         return Err((ga10x_gsp::ETIMEDOUT, true));
     }
     let len = params.len();
-    let copied_back = status == 0 && len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
-    if copied_back {
+    let has_full_payload = len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
+    let copied_back = status == 0 && has_full_payload;
+    if copied_back || (has_full_payload && fw::control_copies_params_on_error(cmd, status)) {
         fw::copy(params, &reply[RM_CONTROL_HEADER_BYTES..][..len]);
     }
     Ok((status, copied_back))
@@ -3440,7 +3529,7 @@ mod tests {
         let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];
         fw::wr32(&mut reply, 8, 0x2080_0a48).unwrap();
         let mut params = [0; 8];
-        assert_eq!(rm_control_reply(0, &reply, &mut params, ControlHeader::Optional), Ok((0x40, false)));
+        assert_eq!(rm_control_reply(0, &reply, 0x2080_0a48, &mut params, ControlHeader::Optional), Ok((0x40, false)));
         assert_eq!(params, [0; 8]);
     }
 
@@ -3455,7 +3544,7 @@ mod tests {
             fw::wr32(&mut reply, 16, len as u32).unwrap();
             let mut params = [0xa5; 0x20];
             let mut control = |status, bytes| {
-                rm_control_reply(status, &reply[..bytes], &mut params[..len], ControlHeader::PageDirectory)
+                rm_control_reply(status, &reply[..bytes], cmd, &mut params[..len], ControlHeader::PageDirectory)
                     .map(|(st, _)| st)
             };
             for bytes in 0..RM_CONTROL_HEADER_BYTES {
@@ -3478,14 +3567,47 @@ mod tests {
         let timeout = nv_rs_core::rmapi::status::TIMEOUT.0;
         fw::wr32(&mut reply, 12, timeout).unwrap();
         for (transport_status, reply) in [(timeout, &[][..]), (0, &reply[..])] {
-            let staged = rm_control_reply(transport_status, reply, &mut params, ControlHeader::PageDirectory)
+            let staged = rm_control_reply(transport_status, reply, 0x0080_1813, &mut params, ControlHeader::PageDirectory)
                 .map(|(st, _)| st);
             assert_eq!(PageDirectoryUpdate::from_gsp(staged), PageDirectoryUpdate::Unconfirmed);
             assert_eq!(
-                rm_control_reply(transport_status, reply, &mut params, ControlHeader::Optional),
+                rm_control_reply(transport_status, reply, 0x0080_1813, &mut params, ControlHeader::Optional),
                 Ok((timeout, false))
             );
         }
+    }
+
+    #[test]
+    fn copy_server_reserved_pdes_timeout_is_ambiguous_via_page_directory_control() {
+        let gpu_id = 0x0007_0004u32;
+        let timeout = nv_rs_core::rmapi::status::TIMEOUT.0;
+        let mut reply = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut reply, 8, 0x90f1_0106).unwrap();
+        fw::wr32(&mut reply, 12, timeout).unwrap();
+
+        let staged_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    let mut p = [0u8; 0xb8];
+                    g.rm_control_staged(0xc1e0_0004, 0x90f1_0004, 0x90f1_0106, &mut p)
+                })
+            },
+        );
+        assert_eq!(staged_res, Ok(timeout));
+
+        let pd_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    let mut p = [0u8; 0xb8];
+                    g.rm_page_directory_control(0xc1e0_0004, 0x90f1_0004, 0x90f1_0106, &mut p)
+                })
+            },
+        );
+        assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
     }
 
     #[test]
