@@ -1239,7 +1239,7 @@ fn forward_guest_escape(
     if creates_root
         && let Err(st) = check_root_shape(top)
             .and_then(|()| gates(gpu, top))
-            .and_then(|()| check_new_root_parent(gpu, gfid, top))
+            .and_then(|()| check_new_root(gpu, gfid, top))
             .and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
     {
         return st;
@@ -1273,11 +1273,16 @@ fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
     if rd32(top, 8) == rd32(top, 0) { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
 }
 
-/// A new client takes no parent: as 580's `serverAllocClient`, any `hObjectParent` is OBJECT_NOT_FOUND, after a
-/// client handle already in use is recognized and before the client exists.
-fn check_new_root_parent(gpu: &Ga10xGpu, gfid: Gfid, top: &[u8]) -> Result<(), NvStatus> {
-    let exists = gpu.vf.firmware_client(gfid, rd32(top, 0)).is_ok();
-    if exists || rd32(top, 4) == 0 { Ok(()) } else { Err(status::OBJECT_NOT_FOUND) }
+/// A guest root, as 580's `serverAllocClient` takes a caller-chosen client handle: one already in use is
+/// INSERT_DUPLICATE_NAME, and then any `hObjectParent` is OBJECT_NOT_FOUND, before the client exists.
+fn check_new_root(gpu: &Ga10xGpu, gfid: Gfid, top: &[u8]) -> Result<(), NvStatus> {
+    if gpu.vf.firmware_client(gfid, rd32(top, 0)).is_ok() {
+        Err(status::INSERT_DUPLICATE_NAME)
+    } else if rd32(top, 4) != 0 {
+        Err(status::OBJECT_NOT_FOUND)
+    } else {
+        Ok(())
+    }
 }
 
 /// A VF's unpublished channel control holds every later escape of that VF until it is published.
@@ -4081,6 +4086,15 @@ mod tests {
                     Some(VfEscapeOutcome::Complete(NvStatus::OK))
                 );
                 assert!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).is_ok());
+
+                // The same root again is a duplicate, before its parent is looked at.
+                for parent in [0, ROOT] {
+                    wr32(&mut root, 4, parent);
+                    assert_eq!(
+                        forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                        Some(VfEscapeOutcome::Complete(status::INSERT_DUPLICATE_NAME))
+                    );
+                }
             });
         });
     }
