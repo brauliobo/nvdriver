@@ -4355,6 +4355,7 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn worker_gsp_root_recovery_resumes_and_wraps_after_two_attempts() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         let _guard = unsafe { LockGuard::acquire() };
         let base = u64::MAX - 5;

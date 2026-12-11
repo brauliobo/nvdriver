@@ -432,6 +432,13 @@ static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
            nv_rs_gpu_pm_is_suspended(gpu);
 }
 
+static u32 nv_rs_pm_settle_quarantine(u32 gpu_id)
+{
+    if (nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+    return nv_rs_gpu_pm_quarantine_state(gpu_id);
+}
+
 static void nv_rs_pm_return_to_d3hot(struct pci_dev *pdev, bool disable_device)
 {
     int pm_err;
@@ -715,9 +722,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision == 0)
         return 0;
 
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_pm_settle_quarantine(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         nv_rs_gpu_pm_resume_fail(gpu);
         dev_err(dev,
@@ -743,9 +749,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
                 nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_pm_settle_quarantine(gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 nv_rs_gpu_pm_resume_fail(gpu);
                 dev_err(dev,
@@ -904,9 +909,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_pm_settle_quarantine(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         dev_err(dev,
                 "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
@@ -927,9 +931,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_pm_settle_quarantine(gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 dev_err(dev,
                         "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
