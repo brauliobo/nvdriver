@@ -754,18 +754,23 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 	return 0;
 }
 
-static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
+/* Unbinding returns the VF to the DMA API domain, so Bus Master must read back off
+ * first; otherwise the binding and the retirement stay for a retry. */
+static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 
 	lockdep_assert_held(&nv_vdev->lock);
 #if IS_ENABLED(CONFIG_IOMMUFD)
 	if (owner->binding) {
+		if (nv_rs_vgpu_fence_vf_dma(nv_vdev->core_vdev.pdev))
+			return false;
 		iommufd_device_unbind(owner->binding);
 		owner->binding = NULL;
 	}
 #endif
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
+	return true;
 }
 
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
@@ -851,9 +856,7 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 			nv_rs_vfio_take_backing_locked(owner);
 	}
 	ret = nv_rs_vfio_retire_pf_locked(owner);
-	if (!ret)
-		nv_rs_vfio_finish_retirement_locked(owner);
-	else
+	if (ret || !nv_rs_vfio_finish_retirement_locked(owner))
 		nv_rs_vfio_queue_retirement_locked(owner);
 	return ret;
 }
@@ -865,10 +868,8 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 
 	mutex_lock(&nv_vdev->lock);
-	if (nv_rs_vfio_retire_pf_locked(owner))
+	if (nv_rs_vfio_retire_pf_locked(owner) || !nv_rs_vfio_finish_retirement_locked(owner))
 		nv_rs_vfio_queue_retirement_locked(owner);
-	else
-		nv_rs_vfio_finish_retirement_locked(owner);
 	mutex_unlock(&nv_vdev->lock);
 }
 
@@ -959,7 +960,7 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	} else {
 		ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
 		if (ret)
-			goto err_put_new;
+			goto err_core;
 	}
 
 	if (clear_all) {
@@ -977,6 +978,19 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 
 err_put_new:
 	nv_rs_vfio_put_irq_contexts(updates, count);
+	return ret;
+
+err_core:
+	nv_rs_vfio_put_irq_contexts(updates, count);
+	if (update_range) {
+		/* The core may have dropped the old hardware triggers before it failed, so the
+		 * mediated ones for this range no longer match it: drop them too. */
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < count; i++)
+			swap(updates[i], nv_vdev->irq_triggers[hdr.start + i]);
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+		nv_rs_vfio_put_irq_contexts(updates, count);
+	}
 	return ret;
 }
 
@@ -1375,9 +1389,8 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 		owner->mediator = NULL;
 		if (!ret)
 			nv_rs_vfio_hand_over_binding_locked(owner);
-		else if (nv_rs_vgpu_fence_vf_dma(pdev))
+		if (!nv_rs_vfio_finish_retirement_locked(owner))
 			nv_rs_vfio_keep_blocking_binding_locked(owner);
-		nv_rs_vfio_finish_retirement_locked(owner);
 	} else {
 		nv_rs_vfio_restore_hw_reset(nv_vdev);
 	}
