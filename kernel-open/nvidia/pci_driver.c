@@ -256,6 +256,21 @@ fail_lease:
     return error;
 }
 #ifdef CONFIG_PCI_IOV
+/* Whether any VF of pdev is bound to a driver. pci_vfs_assigned() sees only the legacy assigned flag, which VFIO
+ * does not set; disabling SR-IOV under a bound VF waits in its driver's removal until userspace lets the VF go. */
+static bool nv_rs_sriov_vf_bound(struct pci_dev *pdev)
+{
+    struct pci_dev *vf = NULL;
+
+    while ((vf = pci_get_device(pdev->vendor, PCI_ANY_ID, vf))) {
+        if (vf->is_virtfn && vf->physfn == pdev && READ_ONCE(vf->dev.driver)) {
+            pci_dev_put(vf);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 {
     struct nv_rs_sriov_disable_work *dw =
@@ -282,6 +297,10 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
         if (pci_vfs_assigned(pdev)) {
             dev_warn(&pdev->dev,
                      "leaving %d assigned SR-IOV VF(s) enabled after PF unbind\n",
+                     pci_num_vf(pdev));
+        } else if (nv_rs_sriov_vf_bound(pdev)) {
+            dev_warn(&pdev->dev,
+                     "leaving %d SR-IOV VF(s) enabled: a VF is bound to a driver; unbind it and retry the bind\n",
                      pci_num_vf(pdev));
         } else {
             pci_disable_sriov(pdev);
