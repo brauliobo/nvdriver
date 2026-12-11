@@ -11074,7 +11074,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_GET_INFOROM_OBJECT_VERSION => {
-                crate::rmapi::nvml_ctrl::gpu_inforom_object_version(params)
+                crate::rmapi::nvml_ctrl::gpu_inforom_object_version(params, gpu.pci_device_id)
+            }
+            // 0x2080_1357 `_nv058241rm` (4 B): stock 595.104.02 on GA104 (10de:2484)
+            // and TU104GL (10de:1eb1) answers OK with four zero bytes (captured
+            // 2026-12-11, tools/ioctl_capture, both dies). The extended batch answers
+            // NOT_SUPPORTED everywhere from the GV100 REA, and stock-580 recorded 0x56
+            // for this control on GP102 (#371) — the answer is board-dependent. Only
+            // the captured boards diverge, so they are intercepted here; every other
+            // device keeps falling through to the extended batch.
+            ctrl_ext3::CMD_FB_1357 if matches!(gpu.pci_device_id >> 16, 0x2484 | 0x1eb1) => {
+                clear(params);
+                status::OK
             }
             CMD_GPU_GET_INFOROM_IMAGE_VERSION => {
                 if gpu.props.inforom_valid
@@ -11573,8 +11584,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, 0x1); // P0
 
                 // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
-                // field (a Maxwell P-state 4.0 table gives only the memory clock), so each one
-                // falls back to its architecture default independently.
+                // field (Maxwell's P-state 4.0 and Virtual P-state 1.0 tables give only the memory
+                // and boost clocks), so each one falls back to its architecture default.
                 let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
                 let or = |v: u32, default: u32| if v != 0 { v } else { default };
                 let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =

@@ -846,13 +846,60 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         0x2080_8165,
         0x2080_183c,
         0x2080_0195,
+        0x2080_01a3,
     ] {
         assert!(gsp_host_side_control(cmd), "{cmd:#x}");
     }
     let flags = control_info(0x2080_0195).unwrap().flags;
     assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    let fabric_flags = control_info(0x2080_01a3).unwrap().flags;
+    assert_eq!(
+        fabric_flags & 0x40,
+        0,
+        "0x208001a3 has no ROUTE_TO_PHYSICAL"
+    );
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
+
+    // The GSP-RM escape fallback must never forward host-side 0x2a controls (including 0x2080_01a3)
+    // when an active GSP session exists; short (< 12 B) buffers stay governed by ownership alone.
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    for host_cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x2080_8165,
+        0x2080_183c,
+        0x2080_0195,
+        0x2080_01a3,
+    ] {
+        let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
+        assert!(
+            !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            "host-side cmd {host_cmd:#x} must not forward to GSP-RM"
+        );
+    }
+    let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let short_top = escape_top(&[mine, 0xcaf0_0001]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
+
+    // Under Gmc, GSS-legacy 0x2080_8165 (bit 15 set) remains GSP-RM-owned and must still forward,
+    // while non-GSS-legacy host-side controls (e.g. 0x2080_01a3) stay host-only.
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let gss_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    let fabric_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_01a3, 0, 0, 0, 0, 0]);
+    let gss_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &gss_top);
+    let fabric_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &fabric_top);
+    crate::rmapi::abi::set_thread_override(None);
+    assert!(
+        gss_allowed,
+        "0x2080_8165 is GSS-legacy under Gmc and must still forward to GSP-RM"
+    );
+    assert!(!fabric_allowed, "0x2080_01a3 must stay host-side under Gmc");
 }
 
 #[test]

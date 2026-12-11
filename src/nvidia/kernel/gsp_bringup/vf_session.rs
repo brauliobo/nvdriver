@@ -3654,7 +3654,7 @@ mod tests {
     fn guest_retirement_completes_when_unconfirmed_root_free_already_executed() {
         let (gpu_id, gfid, client) = (7, G1, 9);
         let replies = [(0, &[][..]), (status::INVALID_CLIENT.0, &[][..])];
-        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &replies, |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::FREE, &replies, |gsp| {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
@@ -3676,7 +3676,7 @@ mod tests {
 
     #[test]
     fn a_vf_reservation_already_cleared_can_finish_retirement() {
-        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::FREE, &[], |gsp| {
             ga10x::with_test_control_gpu(7, gsp, || {
                 let retired = VfReservation(AtomicU32::new(VF_RESERVATION_RETIRED));
                 assert!(unprovision_vf_vmmu(7, G1, &retired));
@@ -3722,7 +3722,7 @@ mod tests {
     #[test]
     fn second_device_allocation_never_reaches_firmware() {
         let (gpu_id, gfid, client) = (7, G1, 9);
-        crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_ALLOC, &[], |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::GSP_RM_ALLOC, &[], |gsp| {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
