@@ -565,13 +565,19 @@ select_activation_bindings() {
 }
 
 restore_previous_core() {
-  sudo rm -f "$replacement_build_id" "$activation_id_file" || return
   if [ ! -d /sys/module/nvidia_rs ]; then
-    sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" || return
-  elif ! sudo sh tools/load_nvdriver_module.sh --locked --check-saved-retention "$restore_dir"; then
-    echo "ABORT: recovery incomplete; the loaded DMA retention module differs from the snapshot." >&2
+    local override=
+    if sudo test -f "$restore_dir/parameter.activation_id"; then
+      override="activation_id=restore-$activation_id"
+    fi
+    sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$override" || return
+    installation_identity /sys/module/nvidia_rs | sudo tee "$restored_core_snapshot" >/dev/null || return
+  fi
+  if ! previous_core_is_loaded; then
+    echo "ABORT: recovery incomplete; the loaded nvidia_rs core differs from the saved activation." >&2
     return 1
   fi
+  sudo sh tools/load_nvdriver_module.sh --locked --check-saved-retention "$restore_dir" || return
   require_bindings "${saved_bindings[@]}" || return
   sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir" || return
   restore_saved_aliases || return
@@ -623,7 +629,7 @@ clean_install_stage() {
 read_installation_snapshot() {
   local journal
   journal=$(sudo cat "$installation_snapshot") || return
-  read -r stage_dir staged_identity previous_identity <<< "$journal"
+  read -r stage_dir staged_identity previous_identity previous_core_instance activation_id <<< "$journal"
 }
 
 finish_rollback() {
@@ -641,10 +647,34 @@ finish_rollback() {
   install_committed=1
   sudo rm -f "$activation_pending" || return
   sudo rm -rf -- "$stage_dir" || return
-  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot"
+  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" "$restored_core_snapshot"
+}
+
+core_has_activation_id() {
+  local loaded_id
+  [ -n "$1" ] || return 1
+  loaded_id=$(sudo cat /sys/module/nvidia_rs/parameters/activation_id 2>/dev/null) || return
+  [ "$loaded_id" = "$1" ]
+}
+
+previous_core_is_loaded() {
+  local instance override=
+  sudo cmp -s "$restore_dir/core-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id || return
+  instance=$(installation_identity /sys/module/nvidia_rs) || return
+  if [[ -n $activation_id ]] && core_has_activation_id "restore-$activation_id"; then
+    override=activation_id
+  elif [[ $instance != "$previous_core_instance" ]] &&
+       ! sudo grep -Fxq -- "$instance" "$restored_core_snapshot" 2>/dev/null; then
+    return 1
+  fi
+  sudo sh tools/load_nvdriver_module.sh --locked --check-saved-core-options "$restore_dir" "$override"
 }
 
 remove_replacement() {
+  if ! core_has_activation_id "$activation_id"; then
+    echo "ABORT: the loaded nvidia_rs core was not activated by this install; unload it, then rerun the installer." >&2
+    return 1
+  fi
   local mounted
   local -a aliases=()
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -660,14 +690,17 @@ remove_replacement() {
   unload_nvdriver
 }
 
+rollback_pending_activation() {
+  if [ -d /sys/module/nvidia_rs ] && ! previous_core_is_loaded; then
+    remove_replacement || return
+  fi
+  finish_rollback
+}
+
 rollback_activation() {
   local status=$1
-  if [[ $activation_attempted = 1 && -d /sys/module/nvidia_rs ]] && ! remove_replacement; then
-    echo "ABORT: rollback incomplete; could not remove the replacement activation." >&2
-    exit "$status"
-  fi
-  if [ -e "$activation_pending" ]; then
-    finish_rollback || exit "$status"
+  if [ -e "$activation_pending" ] && ! rollback_pending_activation; then
+    echo "ABORT: rollback incomplete; an interrupted activation still needs recovery." >&2
   fi
   exit "$status"
 }
@@ -679,8 +712,7 @@ binding_snapshot=$restore_dir/pci-bindings
 alias_snapshot=$restore_dir/device-aliases
 installation_snapshot=$restore_dir/module-installation
 dependency_restore_pending=$restore_dir/depmod-pending
-replacement_build_id=$restore_dir/replacement-build-id
-activation_id_file=$restore_dir/activation-id
+restored_core_snapshot=$restore_dir/restored-core-instance
 saved_bindings=()
 saved_aliases=()
 declare -A alias_devices=()
@@ -691,22 +723,7 @@ recover_pending_activation() {
   read_saved_aliases
   bindings=$(sudo cat "$binding_snapshot")
   if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
-  if [ -d /sys/module/nvidia_rs ]; then
-    loaded_build_id=/sys/module/nvidia_rs/notes/.note.gnu.build-id
-    if sudo cmp -s "$replacement_build_id" "$loaded_build_id"; then
-      if ! sudo cmp -s "$activation_id_file" /sys/module/nvidia_rs/parameters/activation_id; then
-        echo "ABORT: the loaded nvidia_rs core was not activated by the interrupted install; unload it, then rerun the installer." >&2
-        exit 1
-      fi
-      remove_replacement
-    elif ! sudo cmp -s "$restore_dir/core-build-id" "$loaded_build_id"; then
-      echo "ABORT: an interrupted activation still needs recovery; a different nvidia_rs core is loaded." >&2
-      exit 1
-    elif ! sudo sh tools/load_nvdriver_module.sh --locked --check-saved-core-options "$restore_dir"; then
-      remove_replacement
-    fi
-  fi
-  finish_rollback
+  rollback_pending_activation
   echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
   exit 1
 }
@@ -736,28 +753,17 @@ case "$preflight_status" in
     ;;
   *) exit "$preflight_status" ;;
 esac
-had_running_core=0
-saved_running_state=0
-if [ -d /sys/module/nvidia_rs ]; then
-  had_running_core=1
-  saved_running_state=1
+previous_core_instance=$(installation_identity /sys/module/nvidia_rs)
+if [ "$previous_core_instance" != - ]; then
   sudo sh tools/load_nvdriver_module.sh --locked --save-pair "$restore_dir" "$INSTALL_DIR" "$INSTALL_DIR/nvidia_rs.ko"
 elif [ "$preflight_status" = 0 ]; then
-  retention_refs=0
-  if [ -d /sys/module/nvidia_rs_dma_retention ]; then
-    read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
-  fi
-  if [ "$retention_refs" = 0 ]; then
-    sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$INSTALL_DIR" \
-      kernel-open/nvidia_rs_dma_retention.ko
-    saved_running_state=1
-  fi
+  sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$INSTALL_DIR" \
+    kernel-open/nvidia_rs_dma_retention.ko
 fi
 
 sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
 stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
 install_committed=0
-activation_attempted=0
 staged_identity=
 trap clean_install_stage EXIT
 sudo chmod 0755 "$stage_dir"
@@ -836,50 +842,42 @@ fi
 previous_identity=$(installation_identity "$INSTALL_DIR")
 staged_identity=$(installation_identity "$stage_dir")
 if [ "$preflight_status" = 0 ]; then
-  if [ "$had_running_core" = 1 ]; then
+  if [ "$previous_core_instance" != - ]; then
     for dev in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
       if [ -e "$dev" ]; then saved_bindings+=("${dev##*/}"); fi
     done
     printf '%s\n' "${saved_bindings[@]}" | sudo tee "$binding_snapshot" >/dev/null
     snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null
     read_saved_aliases
+  else
+    sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null
   fi
-  if [ "$saved_running_state" = 1 ]; then
-    if [ "$had_running_core" = 0 ]; then
-      sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null
-    fi
-    sudo rm -f "$replacement_build_id" "$activation_id_file" "$dependency_restore_pending"
-    printf '%s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" |
-      sudo tee "$installation_snapshot" >/dev/null
-    sudo touch "$activation_pending"
-  fi
+  activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot"
+  printf '%s %s %s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" "$previous_core_instance" "$activation_id" |
+    sudo tee "$installation_snapshot" >/dev/null
+  sudo touch "$activation_pending"
   unload_driver || rollback_activation "$?"
 fi
 exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || rollback_activation "$?"
 sudo depmod -a "$KREL" || rollback_activation "$?"
 
 activate_staged_install() {
-  local -a rollback_args=() activation_args=()
+  local -a rollback_args=(--rollback-snapshot "$restore_dir")
+  local activation_arg="activation_id=$activation_id"
   echo "== reload =="
-  if [ "$saved_running_state" = 1 ]; then
-    activation_args=("activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")
-    printf '%s\n' "${activation_args[0]#*=}" | sudo tee "$activation_id_file" >/dev/null || rollback_activation "$?"
-    sudo objcopy --only-section=.note.gnu.build-id -O binary "$INSTALL_DIR/nvidia_rs.ko" "$replacement_build_id" ||
-      rollback_activation "$?"
-    sudo test -s "$replacement_build_id" || rollback_activation "$?"
-    rollback_args=(--rollback-snapshot "$restore_dir")
-  fi
-  activation_attempted=1
   if [[ $CONFIGURE_MODPROBE = 0 && $override_managed_compat = 0 &&
         ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
-    if [ "$saved_install_rule" = 0 ] || [ "$saved_running_state" = 1 ]; then
-      sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
-    fi
-    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${modprobe_args[@]}" "${activation_args[@]}" ||
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${modprobe_args[@]}" "$activation_arg" ||
       rollback_activation "$?"
   else
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${rollback_args[@]}" "${boot_args[@]}" \
-      "${activation_args[@]}" || rollback_activation "$?"
+      "$activation_arg" || rollback_activation "$?"
+  fi
+  if ! core_has_activation_id "$activation_id"; then
+    echo "ABORT: could not verify ownership of the loaded nvidia_rs core." >&2
+    rollback_activation 1
   fi
   echo "== verify =="
   loaded=$(modinfo -n nvidia_rs) || rollback_activation "$?"

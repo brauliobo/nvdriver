@@ -76,7 +76,7 @@ case "$mode" in
         for parameter in "$1"/parameter.*; do
             [ -f "$parameter" ] || continue
             name=${parameter##*/parameter.}
-            [ "$name" != sriov_reveal_armed ] || continue
+            case "$name" in sriov_reveal_armed|"${2:-}") continue ;; esac
             cmp -s "$parameter" "/sys/module/nvidia_rs/parameters/$name" || exit 1
         done
         ;;
