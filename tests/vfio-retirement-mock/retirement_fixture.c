@@ -18,6 +18,13 @@ static bool cancel_delayed_work(struct delayed_work *dw)
 	return queued;
 }
 
+#define VFIO_IRQ_SET_DATA_NONE (1 << 0)
+#define VFIO_IRQ_SET_DATA_BOOL (1 << 1)
+#define VFIO_IRQ_SET_DATA_EVENTFD (1 << 2)
+#define VFIO_IRQ_SET_ACTION_MASK (1 << 3)
+#define VFIO_IRQ_SET_ACTION_UNMASK (1 << 4)
+#define VFIO_IRQ_SET_ACTION_TRIGGER (1 << 5)
+#define VFIO_IRQ_SET_ACTION_TYPE_MASK (VFIO_IRQ_SET_ACTION_MASK | VFIO_IRQ_SET_ACTION_UNMASK | VFIO_IRQ_SET_ACTION_TRIGGER)
 #include "../../kernel-open/vfio_vgpu/nv_rs_vfio_irqs.h"
 #include "../../kernel-open/vfio_vgpu/nv_rs_vfio_retirement.h"
 
@@ -80,11 +87,15 @@ int main(void)
 	owner.work.fn(&owner.work.work);
 	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE);
 
-	/* A failed core SET_IRQS keeps the mediated triggers only when it failed in its user copies, before any
-	 * interrupt changed; any other failure may have unset part of the range, which is cleared. */
-	CHECK(nv_rs_vfio_core_irqs_unchanged(-EFAULT));
-	CHECK(!nv_rs_vfio_core_irqs_unchanged(-ENOMEM) && !nv_rs_vfio_core_irqs_unchanged(-EINVAL));
-	CHECK(!nv_rs_vfio_core_irqs_unchanged(-EBADF) && !nv_rs_vfio_core_irqs_unchanged(0));
+	/* SET_IRQS decodes as vfio_pci_set_irqs_ioctl() dispatches MSI and MSI-X: only a lone TRIGGER action acts. */
+	const u32 trigger = VFIO_IRQ_SET_ACTION_TRIGGER;
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | trigger | VFIO_IRQ_SET_ACTION_MASK, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_UNMASK, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | trigger, 1) == NV_RS_VFIO_IRQ_EVENTFDS);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_NONE | trigger, 0) == NV_RS_VFIO_IRQ_DISABLE);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_NONE | trigger, 1) == NV_RS_VFIO_IRQ_LOOPBACK);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_BOOL | trigger, 1) == NV_RS_VFIO_IRQ_LOOPBACK);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_BOOL | trigger, 0) == NV_RS_VFIO_IRQ_LOOPBACK);
 	printf("{\"vfio_retirement_checks\":%u}\n", checks);
 	return 0;
 }
