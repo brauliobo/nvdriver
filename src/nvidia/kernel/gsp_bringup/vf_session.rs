@@ -637,6 +637,20 @@ fn vf_framebuffer_namespaces_disjoint(base: u64, bytes: u64) -> bool {
     base >= bytes
 }
 
+/// The top of user video memory a VF takes, `(base, bytes, plugin heap)`, segment-aligned. The plugin heap below it
+/// must stay inside user video memory (`client_base` and up: below lie the internal pool and the RM heap), so the
+/// VF's framebuffer does too.
+fn vf_carve(seg: u64, vram_bytes: u64, client_base: u64, client_last: u64, heap_base: u64) -> Option<(u64, u64, u64)> {
+    let bytes = vram_bytes.div_ceil(seg).checked_mul(seg)?;
+    let base = (client_last + 1).checked_sub(bytes)? & !(seg - 1);
+    let heap = base.checked_sub(PLUGIN_HEAP_BYTES)? & !(seg - 1);
+    let inside = vf_framebuffer_namespaces_disjoint(base, bytes)
+        && heap >= 0x1000_0000
+        && heap >= client_base
+        && heap > heap_base + 0x20_0000;
+    inside.then_some((base, bytes, heap))
+}
+
 #[inline(never)]
 fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation: &'static VfReservation) -> bool {
     if vram_bytes == 0 {
@@ -657,23 +671,13 @@ fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation:
         return false;
     }
     let Ok(geometry) = VmmuGeometry::read(&mut io, ArchFamily::Ampere) else { return false };
-    let seg = geometry.segment_bytes();
-    let Some(bytes) = vram_bytes.div_ceil(seg).checked_mul(seg) else {
-        return false;
-    };
-    let Some(base) = (gpu.mem.client_last + 1)
-        .checked_sub(bytes)
-        .map(|b| b & !(seg - 1))
+    let mem = &gpu.mem;
+    let Some((base, bytes, heap)) =
+        vf_carve(geometry.segment_bytes(), vram_bytes, mem.client_base, mem.client_last, mem.info.heap_base)
     else {
         return false;
     };
-    let Some(heap) = base.checked_sub(PLUGIN_HEAP_BYTES).map(|b| b & !(seg - 1)) else {
-        return false;
-    };
-    if !vf_framebuffer_namespaces_disjoint(base, bytes)
-        || heap < 0x1000_0000
-        || heap <= gpu.mem.info.heap_base + 0x20_0000
-        || geometry.validate_span(base, bytes).is_err()
+    if geometry.validate_span(base, bytes).is_err()
         || !unsafe { rmapi_node::vf_video_region_free(gpu.gpu_id, heap, gpu.mem.client_last) }
     {
         return false;
@@ -3992,6 +3996,17 @@ mod tests {
             if calls == 1 { page(p, 2, 1) } else { status::TIMEOUT }
         });
         assert_eq!(promised, Err(status::TIMEOUT));
+    }
+
+    #[test]
+    fn a_vf_carve_keeps_its_plugin_heap_above_the_internal_pool() {
+        const SEG: u64 = 0x20_0000;
+        let last = 0x4_0000_0000 - 1;
+        let carve = vf_carve(SEG, 0x1_0000_0000, 0x1000_0000, last, 0x10_0000).unwrap();
+        assert_eq!(carve, (0x3_0000_0000, 0x1_0000_0000, 0x3_0000_0000 - PLUGIN_HEAP_BYTES));
+        let heap = carve.2;
+        assert_eq!(vf_carve(SEG, 0x1_0000_0000, heap, last, 0x10_0000), Some(carve));
+        assert_eq!(vf_carve(SEG, 0x1_0000_0000, heap + SEG, last, 0x10_0000), None);
     }
 
     #[test]
