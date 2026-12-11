@@ -1,8 +1,11 @@
+import json
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -73,13 +76,49 @@ class ProfileTests(unittest.TestCase):
                     ])
                     try:
                         if snapshot == expected:
-                            resume_with_profile(listener, active, expected, timeout=10)
+                            resume_with_profile(listener, active, expected, deadline=time.monotonic() + 10)
                         else:
                             with self.assertRaisesRegex(RuntimeError, "different profile generation"):
-                                resume_with_profile(listener, active, expected, timeout=10)
+                                resume_with_profile(listener, active, expected, deadline=time.monotonic() + 10)
                     finally:
                         qemu.terminate()
                         qemu.wait(timeout=10)
+
+    def test_a_handshake_past_its_deadline_never_resumes_the_guest(self):
+        expected = "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"
+        with tempfile.TemporaryDirectory() as directory:
+            endpoint = Path(directory) / "qmp"
+            active = Path(directory) / "active"
+            active.write_text(expected + "\n")
+            commands, hang_ups = [], []
+
+            def slow_qemu():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer, peer.makefile("rb") as qmp:
+                    peer.connect(str(endpoint))
+                    peer.sendall(b'{"QMP": {}}\n')
+                    while line := qmp.readline():
+                        commands.append(json.loads(line)["execute"])
+                        time.sleep(0.3)
+                        answer = {"status": "prelaunch"} if commands[-1] == "query-status" else {}
+                        try:
+                            peer.sendall(json.dumps({"return": answer}).encode() + b"\n")
+                        except BrokenPipeError as error:
+                            hang_ups.append(error)
+                            return
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(endpoint))
+                listener.listen(1)
+                peer = threading.Thread(target=slow_qemu)
+                peer.start()
+                try:
+                    with self.assertRaises(TimeoutError):
+                        resume_with_profile(listener, active, expected, deadline=time.monotonic() + 0.5)
+                finally:
+                    peer.join(timeout=5)
+            self.assertNotIn("cont", commands)
+            self.assertEqual(commands, ["qmp_capabilities", "query-status"])
+            self.assertEqual(len(hang_ups), 1)
 
 
 if __name__ == "__main__":

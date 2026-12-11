@@ -1059,24 +1059,34 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
-def resume_with_profile(listener: socket.socket, active_profile: Path, expected: str, timeout: float) -> None:
-    listener.settimeout(timeout)
+def resume_with_profile(listener: socket.socket, active_profile: Path, expected: str, deadline: float) -> None:
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("QEMU profile handshake deadline expired")
+        return budget
+
+    listener.settimeout(remaining())
     connection, _ = listener.accept()
     with connection, connection.makefile("rwb") as qmp:
-        connection.settimeout(timeout)
-        if "QMP" not in json.loads(qmp.readline()):
+        def receive() -> dict:
+            connection.settimeout(remaining())
+            line = qmp.readline()
+            if not line:
+                raise RuntimeError("QEMU disconnected from its QMP monitor")
+            return json.loads(line)
+
+        if "QMP" not in receive():
             raise RuntimeError("QEMU did not start its QMP monitor")
 
         def execute(command: str) -> dict:
+            connection.settimeout(remaining())
             qmp.write(json.dumps({"execute": command}).encode() + b"\n")
             qmp.flush()
-            while line := qmp.readline():
-                response = json.loads(line)
+            while "return" not in (response := receive()):
                 if "error" in response:
                     raise RuntimeError(f"QEMU rejected {command}: {response['error']['desc']}")
-                if "return" in response:
-                    return response["return"]
-            raise RuntimeError(f"QEMU disconnected during {command}")
+            return response["return"]
 
         execute("qmp_capabilities")
         if execute("query-status").get("status") != "prelaunch":
@@ -1150,7 +1160,7 @@ def run_qemu_streaming(
         try:
             if profile is not None and listener is not None:
                 try:
-                    resume_with_profile(listener, *profile, min(timeout, 30.0))
+                    resume_with_profile(listener, *profile, min(deadline, time.monotonic() + 30.0))
                 except (OSError, RuntimeError, ValueError):
                     _stop()
                     raise
