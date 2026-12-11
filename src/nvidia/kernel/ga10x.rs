@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
@@ -2092,6 +2093,7 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        crate::gsp_bringup::retire_pf_vfs(self);
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -2117,6 +2119,7 @@ impl Ga10xGpu {
             let gsp = unsafe { &mut *self.gsp };
             let fini = gsp.fini();
             if fini.dma_closed {
+                crate::gsp_bringup::confirm_pf_vfs_stopped(&mut self.vf);
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
@@ -2151,6 +2154,7 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
+        crate::gsp_bringup::cancel_vf_scrubs(self);
         crate::ga10x_events::stop(self, false);
         self.mem.fini();
         if !self.gsp.is_null() {
@@ -2161,6 +2165,12 @@ impl Ga10xGpu {
     }
 
     fn abandon_dma(&mut self) -> bool {
+        if self.vf.has_reservations() {
+            if !unsafe { nv_rs_pci_is_disconnected(self.pci) } {
+                return false;
+            }
+            crate::gsp_bringup::confirm_pf_vfs_stopped(&mut self.vf);
+        }
         if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
             drop(unsafe { Heap::from_raw(self.gsp) });
             self.gsp = ptr::null_mut();
