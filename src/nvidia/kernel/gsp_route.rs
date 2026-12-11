@@ -494,6 +494,15 @@ fn direct_sched_status(reply: Result<u32, (i32, bool)>) -> Option<u32> {
     }
 }
 
+fn interleave_staged_error_status(table_nice: bool, reply: Result<u32, (i32, bool)>) -> u32 {
+    let raw = match reply {
+        Ok(st) => st,
+        Err((e, _)) if e == crate::ga10x_gsp::ETIMEDOUT => ST_TIMEOUT,
+        Err(_) => ST_INVALID_STATE,
+    };
+    nv_rs_core::gpu_nice::interleave_rpc_error_status(table_nice, nv_rs_abi::NvStatus(raw)).0
+}
+
 #[inline]
 fn classify_ga10x_interleave_result(
     r: Result<u32, (i32, bool)>,
@@ -1944,16 +1953,25 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
-        // SET_INTERLEAVE_LEVEL of a group or channel. As a GSP client, stock CPU-RM sends the control to GSP-RM first
-        // and answers NOT_SUPPORTED for any failure of that RPC (`NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK,
-        // NV_ERR_NOT_SUPPORTED)` in `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL` / `kchannelCtrlCmdSetInterleaveLevel_IMPL`,
-        // the same in the 580.178.04, 615.71.09 and 620.85.02 OGKM source); the level is checked only after it, by
-        // GSP-RM's own `kchangrpSetInterleaveLevel`, whose INVALID_ARGUMENT therefore also reaches the caller as
-        // NOT_SUPPORTED.
+        // SET_INTERLEAVE_LEVEL of a group or channel:
+        // - Under 580.178.04 / 615.71.09 (`interleave_table_requires_nice == true`), stock CPU-RM sends the control
+        //   to GSP-RM first and returns `NV_ERR_NOT_SUPPORTED` for any non-OK RPC status
+        //   (`NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)` in
+        //   `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL` / `kchannelCtrlCmdSetInterleaveLevel_IMPL`), so GSP-RM's
+        //   `INVALID_ARGUMENT` for `level > 2` reaches the caller as `NOT_SUPPORTED`.
+        // - Under 620.73.04+ (`interleave_table_requires_nice == false`), CPU-RM calls
+        //   `kfifoValidateInterleaveLevelAccess_IMPL` (`kernel_fifo.c:4408-4449`) before the RPC — returning
+        //   `NV_ERR_INVALID_ARGUMENT` for `level > 2` and `NV_ERR_INSUFFICIENT_PERMISSIONS` for `HIGH` without
+        //   `RS_ACCESS_NICE` — and propagates the RPC status directly via `NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status)`.
         0xa06c_0107 | 0xa06f_0109 if params.len() >= 4 => {
             let req_level = rd(params, 0);
+            let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
             if req_level > 2 {
-                wr(top, 28, ST_NOT_SUPPORTED);
+                wr(
+                    top,
+                    28,
+                    nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice).0,
+                );
                 return Some(0);
             }
             let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
@@ -1965,7 +1983,13 @@ pub(crate) fn pre(
                 has_nice_cap,
             )
             .unwrap_or(req_level);
-            if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+            if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                table_nice,
+                req_level,
+                eff_level,
+                has_nice_cap,
+                can_unpriv_high,
+            ) {
                 wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
                 return Some(0);
             }
@@ -1984,7 +2008,7 @@ pub(crate) fn pre(
                 if is_ga10x_ambiguous_staged(r) {
                     node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
                 }
-                wr(top, 28, ST_NOT_SUPPORTED);
+                wr(top, 28, interleave_staged_error_status(table_nice, r));
             }
             return Some(0);
         }
@@ -8423,6 +8447,26 @@ mod tests {
         assert_eq!(
             classify_ga10x_interleave_result(Err((ETIMEDOUT, true))),
             (SchedSyncOutcome::PartialUnknown, true)
+        );
+    }
+
+    #[test]
+    fn interleave_staged_error_status_preserves_620_timeouts() {
+        for reply in [Ok(ST_TIMEOUT), Err((ETIMEDOUT, true)), Err((ETIMEDOUT, false))] {
+            assert_eq!(interleave_staged_error_status(true, reply), ST_NOT_SUPPORTED);
+            assert_eq!(interleave_staged_error_status(false, reply), ST_TIMEOUT);
+        }
+        assert_eq!(
+            interleave_staged_error_status(true, Err((ENODEV, true))),
+            ST_NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_staged_error_status(false, Err((ENODEV, true))),
+            ST_INVALID_STATE
+        );
+        assert_eq!(
+            interleave_staged_error_status(false, Ok(ST_INVALID_ARGUMENT)),
+            ST_INVALID_ARGUMENT
         );
     }
 }

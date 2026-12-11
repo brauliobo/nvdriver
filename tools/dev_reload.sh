@@ -76,8 +76,10 @@ v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
-    v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
-    [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
+    for p in virtual_display modeset_sysfs_compat; do
+        v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
+        [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
+    done
     for p in virtual_heads max_alloc_mb; do
         parameter="/sys/module/nvidia_rs_modeset/parameters/$p"
         [ -r "$parameter" ] || continue

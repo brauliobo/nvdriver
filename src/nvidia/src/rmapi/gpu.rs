@@ -3685,6 +3685,9 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
             0x22 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
+            // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
+            // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
+            0x48 if max_count >= 73 => 0,
             _ => return status::INVALID_ARGUMENT,
         };
         put(params, 8 + 8 * i, val);

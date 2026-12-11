@@ -946,11 +946,20 @@ class TestBindDevNodesArguments(unittest.TestCase):
 
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
-                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False):
+                 symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
+                 modeset_entry=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
+            if modeset_entry is not None:
+                modules = root / "sys/module"
+                (modules / "nvidia_rs_modeset").mkdir(parents=True)
+                if modeset_entry == "stock":
+                    (modules / "nvidia_modeset").mkdir()
+                else:
+                    (modules / modeset_entry).mkdir(exist_ok=True)
+                    (modules / "nvidia_modeset").symlink_to(modeset_entry)
             (root / "proc/devices").write_text("Character devices:\n246 nvidia-caps\n" if caps else "")
             sources = {"nvidiactl": "nvidia-rs-rmapi-ctl", "nvidia12": "nvidia-rs-rmapi-gpu12",
                        "nvidia-uvm": "nvidia-rs-uvm", "nvidia-modeset": "nvidia-rs-modeset"}
@@ -1076,6 +1085,22 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             proc, calls = self.exercise([mode, "--only"])
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(calls, [])
+
+    def test_modeset_sysfs_compat_allows_bind_while_stock_blocks(self):
+        for args in (["--bind", "--only", "nvidia-modeset"], ["--bind"]):
+            with self.subTest(args=args, modeset_entry="nvidia_rs_modeset"):
+                proc, calls = self.exercise(args, modeset_entry="nvidia_rs_modeset")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(any(line.startswith("mount --bind ") and
+                                    line.endswith("/dev/nvidia-modeset") for line in calls), calls)
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-modeset"], modeset_entry="stock")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cannot restore selected alias nvidia-modeset", proc.stderr)
+        self.assertFalse(any(line.endswith("/dev/nvidia-modeset") for line in calls), calls)
+
+        proc, calls = self.exercise(["--bind"], modeset_entry="stock")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(any(line.endswith("/dev/nvidia-modeset") for line in calls), calls)
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
