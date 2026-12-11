@@ -968,6 +968,16 @@ fn validate(
     Ok(())
 }
 
+fn reconcile_retained_tsg(owner: u64, client: u32, object: u32) -> Option<u32> {
+    let mut result = None;
+    ga10x::each_active(|g| {
+        if result.is_none() && find_root(g.gpu_id, client).is_some_and(|root| root.owner == owner) {
+            result = objs::retry_tsg_free(g, client, object).map(status);
+        }
+    });
+    result
+}
+
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
@@ -1021,6 +1031,15 @@ pub(crate) fn pre(
             nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
             nv_rs_core::rmapi::escape::Route::Accept { .. }
         ) {
+            if object != client
+                && caller_owns_client
+                && find(client, object).is_none()
+                && node.classes.find(client, object).is_none()
+                && let Some(st) = reconcile_retained_tsg(owner, client, object)
+            {
+                wr(top, 12, st);
+                return Some(0);
+            }
             free_channel_groups_first(
                 node,
                 engine,
@@ -4805,6 +4824,12 @@ fn post_alloc(
                     .filter(|e| ga10x::is_ga10x(e.gpu_id))
                     .map(|_| ST_INVALID_STATE);
             };
+            if class == 0xa06c
+                && let Some(st) = reconcile_retained_tsg(owner, client, object)
+                && st != 0
+            {
+                return Some(st);
+            }
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(0x400);
             let p = scratch(len);
@@ -5198,7 +5223,11 @@ fn rm_free_object(
         drop_subtree(gpu_nice, None, false, m.gpu, root, object);
         return None;
     };
-    let r = g.rm_free(root, parent, object);
+    let r = if m.is_device() {
+        g.rm_free_confirmed(root, parent, object).map_err(|(error, _)| error)
+    } else {
+        g.rm_free(root, parent, object)
+    };
     trace(
         b"free (client, object, class, status)\0",
         root,
@@ -5214,6 +5243,9 @@ fn rm_free_object(
     // so that stays (a leak, not a reuse)
     if r == Ok(0) || drop_on_failure {
         drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object);
+    }
+    if r == Ok(0) && m.is_device() {
+        objs::device_tsgs_free(g, root, object);
     }
     Some(r)
 }
@@ -8310,6 +8342,40 @@ mod tests {
             Ok(ST_NOT_SUPPORTED)
         );
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
+
+    #[test]
+    fn free_reconciles_a_pf_tsg_before_a_mirror_exists() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_CONTROL_HEADER_BYTES, func};
+        use nv_rs_core::rmapi::{channel::NoEngine, status};
+
+        let (gpu, owner, client, parent, object) = (7, 1, 2, 3, 4);
+        let mut method = [0; RM_CONTROL_HEADER_BYTES + 4];
+        wr(&mut method, RM_CONTROL_HEADER_BYTES, 4096);
+        let replies = [
+            (func::GSP_RM_CONTROL, 0, &method[..]),
+            (func::GSP_RM_ALLOC, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: parent, class: 0x80, ..EMPTY }));
+                assert_eq!(post_alloc(&mut node, client, parent, object, 0xa06c, &mut [0; 16], owner), Some(status::TIMEOUT.0));
+                assert!(find(client, object).is_none());
+                assert!(ga10x::get(gpu).unwrap().objs.vf_tsg_free_pending(client, object));
+
+                let mut top = [0; 16];
+                wr(&mut top, 0, client);
+                wr(&mut top, 8, object);
+                assert_eq!(pre(&mut node, &mut NoEngine, owner + 1, true, 0x29, &mut top, &mut [], &mut []), None);
+                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut []), Some(0));
+                assert_eq!(rd(&top, 12), status::OK.0);
+                assert!(!ga10x::get(gpu).unwrap().objs.vf_tsg_free_pending(client, object));
+                drop_client(gpu, client);
+            });
+        });
     }
 
     #[test]
