@@ -3233,8 +3233,8 @@ pub struct MockVgpuHostBackend {
     pub control_count: u32,
     pub control_publication_error: i32,
     publication_pending: bool,
-    /// The object whose FREE retires the pending publication.
-    publication_owner: u32,
+    /// The (client, object) whose FREE retires the pending publication.
+    publication_owner: (u32, u32),
     /// Status a FREE returns; a refused FREE retires nothing, so it leaves a pending publication pending.
     free_status: u32,
     /// A guest read at this address fails, as an unmapped page would.
@@ -3276,7 +3276,7 @@ impl MockVgpuHostBackend {
             control_count: 0,
             control_publication_error: 0,
             publication_pending: false,
-            publication_owner: 0,
+            publication_owner: (0, 0),
             free_status: rpc_result::SUCCESS,
             fail_read_gpa: None,
             fail_write_gpa: None,
@@ -3405,9 +3405,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         rpc_result::SUCCESS
     }
 
-    fn rm_free(&mut self, _client: u32, _parent: u32, object: u32) -> u32 {
+    fn rm_free(&mut self, client: u32, _parent: u32, object: u32) -> u32 {
         self.free_count += 1;
-        if self.free_status == rpc_result::SUCCESS && object == self.publication_owner {
+        if self.free_status == rpc_result::SUCCESS && (client, object) == self.publication_owner {
             self.publication_pending = false;
         }
         self.free_status
@@ -3425,10 +3425,10 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
-    fn rm_control(&mut self, _client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
+    fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
         self.publication_pending = self.control_publication_error != 0;
-        self.publication_owner = object;
+        self.publication_owner = (client, object);
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
@@ -5177,7 +5177,8 @@ mod tests {
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
             .encode(&mut free[..RPC_HEADER_BYTES])
             .unwrap();
-        wr_u32(&mut free[RPC_HEADER_BYTES..], 8, 5);
+        // Another client frees an object with the same handle as the control's owner.
+        wr_u32(&mut free[RPC_HEADER_BYTES..], 0, 7);
         assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Ok(()));
         assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
         assert!(backend.control_publication_pending() && session.has_pending_rpc_reply());
