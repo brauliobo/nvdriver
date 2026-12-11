@@ -19096,6 +19096,7 @@ mod tests {
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_duplicated_rm_space_pins_system_root_until_rm_revoke() {
+        let _mirrors = crate::gsp_bringup::test_quarantine_lock();
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_bind_channel_resources,
             nv_rs_uvm_iface_release_channel, nv_rs_uvm_iface_set_page_directory,

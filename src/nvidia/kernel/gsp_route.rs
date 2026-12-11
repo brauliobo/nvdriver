@@ -521,12 +521,21 @@ static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
+    assert_mirror_table_serialized();
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
 }
 
 /// The mirror table for reading, without a mutable borrow (all callers hold the RM API node's lock).
 fn mirrors() -> &'static [Mirror; MAX_MIRRORS] {
+    assert_mirror_table_serialized();
     unsafe { &*core::ptr::addr_of!(MIRRORS) }
+}
+
+/// Tests reach the global mirror table only while they hold the lock every such test shares.
+#[inline(always)]
+fn assert_mirror_table_serialized() {
+    #[cfg(test)]
+    assert!(crate::gsp_bringup::test_quarantine_held(), "a test reached the GSP-RM mirror table without test_quarantine_lock()");
 }
 
 fn mirror_buckets() -> &'static mut [u16; MIRROR_BUCKETS_LEN] {
