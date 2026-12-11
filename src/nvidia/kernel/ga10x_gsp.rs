@@ -5334,6 +5334,38 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_rm_replies<T>(
+    function: u32,
+    replies: &[(u32, &[u8])],
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let q = fw::Queues::new(4 * GSP_PAGE);
+    assert!(replies.len() < q.count as usize);
+    let mut shm = std::vec![0u32; q.total_bytes() as usize / 4];
+    let mut elem = std::vec![0; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1720_00a1, 0x1720_00a1);
+    gsp.queues = q;
+    gsp.shm_cpu = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = q.total_bytes() as usize;
+    gsp.elem = elem.as_mut_ptr();
+    gsp.running = true;
+    for (i, &(result, payload)) in replies.iter().enumerate() {
+        let seq = i as u32;
+        let len = fw::frame_element_abi(&mut elem, function, payload, seq, seq, RPC_ABI).unwrap();
+        fw::wr32(&mut elem, fw::ELEMENT_HEADER_BYTES + 16, result).unwrap();
+        gsp.shm_write(q.msgq_entry(seq), &elem[..len]).unwrap();
+    }
+    gsp.shm_wr32(q.msgq_write_ptr(), replies.len() as u32).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(q.cmdq_write_ptr()), replies.len() as u32);
+    assert_eq!(gsp.shm_rd32(q.msgq_read_ptr()), replies.len() as u32);
+    result
+}
+
+#[cfg(test)]
 pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     let queues    = fw::Queues::new(3 * GSP_PAGE);
     let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
