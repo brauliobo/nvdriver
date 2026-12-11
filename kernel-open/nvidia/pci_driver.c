@@ -55,6 +55,9 @@ static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+static char *activation_id = "";
+module_param(activation_id, charp, 0400);
+MODULE_PARM_DESC(activation_id, "Installer activation that loaded this module, so recovery acts only on its own load; unused by the driver");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {

@@ -68,7 +68,9 @@ modprobe() {
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
         nvidia_rs)
             shift
-            printf '%s\n' "$*" >> /work/modprobe-events
+            local -a policy=()
+            for arg; do [[ $arg = activation_id=* ]] || policy+=("$arg"); done
+            printf '%s\n' "${policy[*]}" >> /work/modprobe-events
             local directive module arguments cmdline arg name
             local -a options=() explicit=("$@")
             local -A overridden=()
@@ -134,7 +136,14 @@ insmod() {
             return 1
         fi
         shift
-        printf '%s\n' "$@" > /work/modprobe-args
+        local -a policy=()
+        for option in "$@"; do
+            case "$option" in
+                activation_id=*) printf '%s\n' "${option#*=}" > /work/activation-id ;;
+                *) policy+=("$option") ;;
+            esac
+        done
+        printf '%s\n' "${policy[@]}" > /work/modprobe-args
         mkdir -p /sys/module/nvidia_rs/parameters
         printf '*\n' > /sys/module/nvidia_rs/parameters/pci_target
         for option in "$@"; do
@@ -529,6 +538,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings["INTERRUPT_AFTER_ACTIVATION"] == "legacy marker":
                     (work / "run/nvdriver-core-rollback/replacement-build-id").unlink()
                 recovery = [*sandbox, "--unsetenv", "INTERRUPT_AFTER_ACTIVATION", "--setenv", "FAIL_BUILD", "1"]
+                if settings.get("FOREIGN_ACTIVATION"):
+                    self.assertTrue((work / "activation-id").read_text().strip())
+                    (work / "sys/module/nvidia_rs/parameters/activation_id").write_text("\n")
+                    result = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("was not activated by the interrupted install", result.stderr)
+                    self.assertTrue(pending.exists())
+                    self.assertEqual(core_note.read_bytes(), note)
+                    self.assertTrue((work / "sys/module/nvidia_rs").is_dir())
+                    return result
                 if settings.get("FAIL_RESTORE_DEPMOD"):
                     result = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
                                             capture_output=True, text=True, timeout=15)
@@ -1329,6 +1349,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
                               previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION=phase,
                               MODPROBE_ARGS="runtime_engines=1")
+
+    def test_retry_leaves_a_replacement_core_loaded_by_another_activation(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
+                      previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION="recorded replacement",
+                      MODPROBE_ARGS="runtime_engines=1", FOREIGN_ACTIVATION="1")
 
     def test_activation_restarts_persistence_without_excluded_pci_binding(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
