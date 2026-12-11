@@ -256,19 +256,120 @@ fail_lease:
     return error;
 }
 #ifdef CONFIG_PCI_IOV
-/* Whether any VF of pdev is bound to a driver. pci_vfs_assigned() sees only the legacy assigned flag, which VFIO
- * does not set; disabling SR-IOV under a bound VF waits in its driver's removal until userspace lets the VF go. */
-static bool nv_rs_sriov_vf_bound(struct pci_dev *pdev)
-{
-    struct pci_dev *vf = NULL;
+/* A VF's driver override: no driver bears this name, so while it is set no bind of the VF can match. */
+#define NV_RS_SRIOV_NO_DRIVER "nvidia_rs_sriov_teardown"
 
-    while ((vf = pci_get_device(pdev->vendor, PCI_ANY_ID, vf))) {
-        if (vf->is_virtfn && vf->physfn == pdev && READ_ONCE(vf->dev.driver)) {
-            pci_dev_put(vf);
-            return true;
-        }
+static char *nv_rs_vf_override(struct pci_dev *vf)
+{
+    char *name = NULL;
+
+#ifdef NV_RS_HAVE_DEVICE_DRIVER_OVERRIDE
+    spin_lock(&vf->dev.driver_override.lock);
+    if (vf->dev.driver_override.name)
+        name = kstrdup(vf->dev.driver_override.name, GFP_ATOMIC);
+    spin_unlock(&vf->dev.driver_override.lock);
+#else
+    device_lock(&vf->dev);
+    if (vf->driver_override)
+        name = kstrdup(vf->driver_override, GFP_KERNEL);
+    device_unlock(&vf->dev);
+#endif
+    return name;
+}
+
+/* Sets (or, with NULL, clears) a VF's driver override under the VF's device lock, so a bind already under way
+ * finishes first and none starts after. */
+static int nv_rs_vf_set_override(struct pci_dev *vf, const char *name)
+{
+#ifdef NV_RS_HAVE_DEVICE_DRIVER_OVERRIDE
+    return device_set_driver_override(&vf->dev, name ? name : "");
+#elif defined(NV_RS_HAVE_DRIVER_SET_OVERRIDE)
+    return driver_set_override(&vf->dev, &vf->driver_override, name ? name : "", name ? strlen(name) : 0);
+#else
+    char *new = name ? kstrdup(name, GFP_KERNEL) : NULL;
+    char *old;
+
+    if (name && !new)
+        return -ENOMEM;
+    device_lock(&vf->dev);
+    old = vf->driver_override;
+    vf->driver_override = new;
+    device_unlock(&vf->dev);
+    kfree(old);
+    return 0;
+#endif
+}
+
+struct nv_rs_vf_fence {
+    struct pci_dev *vf;
+    char *override;
+};
+
+static void nv_rs_sriov_unfence_vfs(struct nv_rs_vf_fence *fence, int count)
+{
+    int i;
+
+    for (i = 0; i < count; i++) {
+        nv_rs_vf_set_override(fence[i].vf, fence[i].override);
+        kfree(fence[i].override);
+        pci_dev_put(fence[i].vf);
     }
-    return false;
+    kfree(fence);
+}
+
+/* Takes every VF of pdev out of driver matching, then reports through *bound whether any VF still has a driver.
+ * pci_vfs_assigned() reads only the legacy assigned flag, which VFIO does not set, and disabling SR-IOV under a
+ * bound VF waits in its driver's removal until userspace lets the VF go. Returns the fence to undo, or NULL. */
+static struct nv_rs_vf_fence *nv_rs_sriov_fence_vfs(struct pci_dev *pdev, int *count, bool *bound)
+{
+    int total = pci_num_vf(pdev);
+    struct nv_rs_vf_fence *fence = kcalloc(total, sizeof(*fence), GFP_KERNEL);
+    struct pci_dev *vf = NULL;
+    int n = 0;
+
+    *count = 0;
+    *bound = false;
+    if (!fence)
+        return NULL;
+    while (n < total && (vf = pci_get_device(pdev->vendor, PCI_ANY_ID, vf))) {
+        if (!vf->is_virtfn || vf->physfn != pdev)
+            continue;
+        fence[n].override = nv_rs_vf_override(vf);
+        if (nv_rs_vf_set_override(vf, NV_RS_SRIOV_NO_DRIVER)) {
+            kfree(fence[n].override);
+            pci_dev_put(vf);
+            nv_rs_sriov_unfence_vfs(fence, n);
+            return NULL;
+        }
+        fence[n++].vf = pci_dev_get(vf);
+        *bound = *bound || READ_ONCE(vf->dev.driver);
+    }
+    pci_dev_put(vf);
+    *count = n;
+    return fence;
+}
+
+/* Disables SR-IOV only while no VF can be bound: every VF is out of driver matching and none has a driver. */
+static void nv_rs_sriov_disable_unbound(struct pci_dev *pdev)
+{
+    struct nv_rs_vf_fence *fence;
+    bool bound;
+    int count;
+
+    fence = nv_rs_sriov_fence_vfs(pdev, &count, &bound);
+    if (!fence) {
+        dev_warn(&pdev->dev, "cannot hold the %d SR-IOV VF(s) unbound; retry the bind\n", pci_num_vf(pdev));
+        return;
+    }
+    if (bound) {
+        dev_warn(&pdev->dev,
+                 "leaving %d SR-IOV VF(s) enabled: a VF is bound to a driver; unbind it and retry the bind\n",
+                 pci_num_vf(pdev));
+        nv_rs_sriov_unfence_vfs(fence, count);
+        return;
+    }
+    pci_disable_sriov(pdev);
+    nv_rs_sriov_unfence_vfs(fence, count);
 }
 
 static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
@@ -298,12 +399,8 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
             dev_warn(&pdev->dev,
                      "leaving %d assigned SR-IOV VF(s) enabled after PF unbind\n",
                      pci_num_vf(pdev));
-        } else if (nv_rs_sriov_vf_bound(pdev)) {
-            dev_warn(&pdev->dev,
-                     "leaving %d SR-IOV VF(s) enabled: a VF is bound to a driver; unbind it and retry the bind\n",
-                     pci_num_vf(pdev));
         } else {
-            pci_disable_sriov(pdev);
+            nv_rs_sriov_disable_unbound(pdev);
         }
     }
 
