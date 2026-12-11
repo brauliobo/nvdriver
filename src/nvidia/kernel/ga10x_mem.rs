@@ -1833,6 +1833,11 @@ pub(crate) struct PraminFixture {
     /// Plain framebuffer memory (a `*mut u64`, 0 for none): when set, PRAMIN reads and writes land there.
     pub memory: usize,
     pub memory_bytes: u64,
+    pub window: u32,
+    /// One channel RAM entry at `chram_reg` (when nonzero): ENABLE is bit 1.
+    pub chram_reg: u32,
+    pub chram_state: u32,
+    pub chram_writes: u32,
 }
 
 #[cfg(test)]

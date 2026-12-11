@@ -290,6 +290,10 @@ struct pramin_fixture {
     u64 *memory;
     u64 memory_bytes;
     u32 window;
+    /* One channel RAM entry (NV_CHRAM_CHANNEL) at chram_reg when it is set: ENABLE is bit 1. */
+    u32 chram_reg;
+    u32 chram_state;
+    u32 chram_writes;
 };
 
 static u64 *pramin_word(struct pramin_fixture *fixture, u32 window, u32 offset, u32 words)
@@ -435,6 +439,10 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         *value = fixture->window;
         return 0;
     }
+    if (fixture->chram_reg && offset == fixture->chram_reg) {
+        *value = fixture->chram_state;
+        return 0;
+    }
     switch (offset) {
     case 0x70000: *value = fixture->flush_stuck ? 1 : 0; break;
     case 0xb830b0: *value = 0; break;
@@ -457,6 +465,13 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     }
     if (fixture->memory && offset == 0x1700) {
         fixture->window = value;
+        return 0;
+    }
+    if (fixture->chram_reg && offset == fixture->chram_reg) {
+        if (value != 2 && value != 3)
+            abort();
+        fixture->chram_state = value == 2 ? 2 : 0;
+        fixture->chram_writes++;
         return 0;
     }
     switch (offset) {

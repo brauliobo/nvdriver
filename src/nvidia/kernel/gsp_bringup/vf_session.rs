@@ -1807,7 +1807,9 @@ fn follow_vf_userd_update(
             Ok(ramfc) => Some(ramfc),
             Err(_) => {
                 ch.userd_update = UserdUpdate::Unconfirmed;
-                return Some(*ch);
+                let regs = gpu.mem.regs;
+                gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
+                return gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle).copied();
             }
         },
         None => None,
@@ -5302,14 +5304,22 @@ mod tests {
         crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let gpu = ga10x::get(GPU).unwrap();
-                let mut pramin = PraminFixture { read_error_at: 0, ..PraminFixture::default() };
+                let mut pramin = PraminFixture {
+                    read_error_at: 0,
+                    chram_reg: 0x4000 + 5 * 4,
+                    chram_state: 2,
+                    ..PraminFixture::default()
+                };
                 gpu.mem.regs = Regs((&raw mut pramin).cast());
                 gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.runlists[1].chram = 0x4000;
                 let instance = VfChannelBacking { gpa: 0x1000, spa: 0x10_0000, bytes: 0x1000 };
                 gpu.vf.channels[0] = VfChannel {
                     gfid: G1,
                     client: 1,
                     handle: 2,
+                    runlist: 1,
+                    chid: 5,
                     instance,
                     userd_update: UserdUpdate::Unconfirmed,
                     ..gpu.vf.channels[0]
@@ -5317,8 +5327,9 @@ mod tests {
                 gpu.vf.slots[G1].control_publication = Some((1, 2));
                 assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
                 let ch = gpu.vf.channels[0];
-                assert!(ch.userd_update == UserdUpdate::Unconfirmed && !ch.userd_lost);
-                assert_eq!(pramin.reads, 1);
+                assert!(ch.userd_update == UserdUpdate::Unconfirmed && !ch.userd_lost && ch.disabled_for_userd);
+                assert_eq!((pramin.reads, pramin.chram_state, pramin.chram_writes), (1, 0, 1));
+                gpu.vf.runlists[1].chram = 0;
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((1, 2)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.slots[G1].control_publication = None;
