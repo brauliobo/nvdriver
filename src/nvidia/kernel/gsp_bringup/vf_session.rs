@@ -27,6 +27,8 @@ use nv_rs_core::{
 const PF_CHIDS: u32 = 128;
 const VF_CHIDS: u32 = 256;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
+const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 const GA100_RUNLIST_CFG: u32 = 0x280;
 const GA10X_RUNLIST_CFG: u32 = 0x300;
 const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
@@ -144,14 +146,19 @@ impl VfVmmuSlot {
     }
 
     fn spa(self, gpa: u64, bytes: u64) -> Option<u64> {
-        (self.ready && bytes != 0 && gpa.checked_add(bytes)? <= self.bytes).then(|| self.base + gpa)
-    }
-
-    fn channel_instance_spa(self, gpa: u64, bytes: u64) -> Option<u64> {
-        if bytes < VF_CHANNEL_INSTANCE_BYTES || !gpa.is_multiple_of(VF_CHANNEL_INSTANCE_BYTES) {
+        if !self.ready || bytes == 0 || gpa.checked_add(bytes)? > self.bytes {
             return None;
         }
-        self.spa(gpa, bytes)
+        let spa = self.base.checked_add(gpa)?;
+        spa.checked_add(bytes)?;
+        Some(spa)
+    }
+
+    fn channel_backing(self, gpa: u64, bytes: u64, block_bytes: u64) -> Option<VfChannelBacking> {
+        if bytes < block_bytes || !gpa.is_multiple_of(block_bytes) {
+            return None;
+        }
+        Some(VfChannelBacking { gpa, spa: self.spa(gpa, bytes)?, bytes })
     }
 
     fn retirement_pending(self) -> bool {
@@ -280,6 +287,25 @@ enum VfChannelPhase {
 }
 
 #[derive(Clone, Copy)]
+struct VfChannelBacking {
+    gpa: u64,
+    spa: u64,
+    bytes: u64,
+}
+
+impl VfChannelBacking {
+    const EMPTY: Self = Self { gpa: 0, spa: 0, bytes: 0 };
+
+    fn address(self, offset: u64, bytes: u64) -> Option<u64> {
+        (offset.checked_add(bytes)? <= self.bytes).then(|| self.spa + offset)
+    }
+
+    fn guest_address(self) -> Option<u64> {
+        (self.bytes != 0).then_some(self.gpa)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct VfChannel {
     client: u32,
     handle: u32,
@@ -288,9 +314,8 @@ struct VfChannel {
     chid: u32,
     guest_chid: u32,
     runlist: u32,
-    inst_spa: u64,
-    userd_spa: u64,
-    userd_bytes: u64,
+    instance: VfChannelBacking,
+    userd: VfChannelBacking,
     owned_method: u64,
     owned_method_bytes: u64,
     pdb_scan_on_submit: bool,
@@ -308,8 +333,8 @@ impl VfChannel {
 }
 
 impl VfChannel {
-    fn runlist_addresses(self, vf_base: u64) -> Option<(u64, u64)> {
-        Some((self.userd_spa.checked_sub(vf_base)?, self.inst_spa.checked_sub(vf_base)?))
+    fn runlist_addresses(self) -> Option<(u64, u64)> {
+        Some((self.userd.guest_address()?, self.instance.guest_address()?))
     }
 }
 
@@ -490,13 +515,17 @@ impl VfSession {
 
     fn channel_for_token(&self, gfid: u32, token: u32) -> Option<usize> {
         self.slot(gfid)?;
-        let chid = token & 0xfff;
+        let chid = token & VF_DOORBELL_CHID_MASK;
         let runlist = (token >> 16) & 0x7f;
-        let (i, ch) = self.channels.iter().enumerate().find(|(_, ch)| {
-            ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid && ch.runlist == runlist
-        })?;
+        let (i, ch) = self.channel_for_doorbell(gfid, runlist, chid)?;
         self.active_client(gfid, ch.client).ok()?;
         (ch.phase == VfChannelPhase::Allocated && ch.lifetime == RmObjectLifetime::Live).then_some(i)
+    }
+
+    fn channel_for_doorbell(&self, gfid: u32, runlist: u32, chid: u32) -> Option<(usize, &VfChannel)> {
+        self.channels.iter().enumerate().find(|(_, ch)| {
+            ch.client != 0 && ch.gfid == gfid && ch.runlist == runlist && ch.guest_chid == chid
+        })
     }
 }
 
@@ -1533,12 +1562,21 @@ fn alloc_vf_channel(
         .ok_or(status::NO_FREE_FIFOS)?;
     let start = gfid_chid_start(gfid);
     let end = (start + VF_CHIDS).min(runlist_capacity(config));
+    if guest_chid != u32::MAX {
+        if guest_chid > VF_DOORBELL_CHID_MASK {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if gpu.vf.channel_for_doorbell(gfid, runlist, guest_chid).is_some() {
+            return Err(status::INSERT_DUPLICATE_NAME);
+        }
+    }
     let chid = (start..end)
         .find(|chid| {
-            !gpu.vf.channels.iter().any(|ch| {
-                ch.client != 0
-                    && (ch.chid == *chid || (ch.chid / 8 == *chid / 8 && ch.client != client))
-            })
+            (guest_chid != u32::MAX || gpu.vf.channel_for_doorbell(gfid, runlist, *chid - start).is_none())
+                && !gpu.vf.channels.iter().any(|ch| {
+                    ch.client != 0
+                        && (ch.chid == *chid || (ch.chid / 8 == *chid / 8 && ch.client != client))
+                })
         })
         .ok_or(status::NO_FREE_FIFOS)?;
     let guest_chid = if guest_chid == u32::MAX {
@@ -1554,9 +1592,8 @@ fn alloc_vf_channel(
         chid,
         guest_chid,
         runlist,
-        inst_spa: 0,
-        userd_spa: 0,
-        userd_bytes: 0,
+        instance: VfChannelBacking::EMPTY,
+        userd: VfChannelBacking::EMPTY,
         owned_method: 0,
         owned_method_bytes: 0,
         pdb_scan_on_submit: true,
@@ -1588,18 +1625,18 @@ fn alloc_vf_channel(
         if aperture != 2 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        let spa = if i == 0 {
-            slot.channel_instance_spa(gpa, bytes)
-        } else {
-            slot.spa(gpa, bytes)
-        }
-        .ok_or(status::INVALID_ADDRESS)?;
-        if i == 0 {
-            ch.inst_spa = spa;
-        }
-        if i == 1 {
-            (ch.userd_spa, ch.userd_bytes) = (spa, bytes);
-        }
+        let spa = match i {
+            0 | 1 => {
+                let (backing, block_bytes) = if i == 0 {
+                    (&mut ch.instance, VF_CHANNEL_INSTANCE_BYTES)
+                } else {
+                    (&mut ch.userd, VF_CHANNEL_USERD_BYTES)
+                };
+                *backing = slot.channel_backing(gpa, bytes, block_bytes).ok_or(status::INVALID_ADDRESS)?;
+                backing.spa
+            }
+            _ => slot.spa(gpa, bytes).ok_or(status::INVALID_ADDRESS)?,
+        };
         if i >= 4 {
             notifier[i - 4] = 3;
         }
@@ -1687,14 +1724,8 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) {
     let Some(slot) = gpu.vf.slot(ch.gfid) else {
         return;
     };
-    if ch.inst_spa == 0 {
-        return;
-    }
-    for off in [0x200, 0x210]
-        .into_iter()
-        .chain((0..64).map(|sc| 0x2a0 + sc * 16))
-    {
-        let addr = ch.inst_spa + off;
+    for off in [0x200, 0x210].into_iter().chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
+        let Some(addr) = ch.instance.address(off, 8) else { return };
         let entry = gpu.mem.rd64(addr);
         if off == 0x210 && entry & 4 != 0 {
             continue;
@@ -1706,7 +1737,8 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) {
                 .wr64(addr, (entry & !0xff_ffff_f000) | (spa - slot.base));
         }
     }
-    let root = gpu.mem.rd64(ch.inst_spa + 0x200);
+    let Some(root_addr) = ch.instance.address(0x200, 8) else { return };
+    let root = gpu.mem.rd64(root_addr);
     let vf = &mut gpu.vf;
     if root & 3 == 0
         && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
@@ -1775,8 +1807,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
-        let vf_base = gpu.vf.slots[ch.gfid as usize].base;
-        let Some((userd, inst)) = ch.runlist_addresses(vf_base) else {
+        let Some((userd, inst)) = ch.runlist_addresses() else {
             continue;
         };
         let replacement = [
@@ -1901,6 +1932,7 @@ pub(crate) fn post_vf_doorbell_diag(
         return;
     }
     let chram = gpu.vf.runlists[ch.runlist as usize].chram;
+    let userd = ch.userd.address(0x88, 8);
     let (mut state, mut get, mut put) = (0, 0xdead_beef, 0xdead_beef);
     for _ in 0..20 {
         if chram != 0 {
@@ -1909,9 +1941,9 @@ pub(crate) fn post_vf_doorbell_diag(
         if state & 0x10 != 0 || !write_ok {
             break;
         }
-        if ch.userd_bytes >= 0x90 {
-            get = gpu.mem.rd32(ch.userd_spa + 0x88);
-            put = gpu.mem.rd32(ch.userd_spa + 0x8c);
+        if let Some(addr) = userd {
+            get = gpu.mem.rd32(addr);
+            put = gpu.mem.rd32(addr + 4);
             if get == put {
                 return;
             }
@@ -2567,12 +2599,39 @@ mod tests {
     }
 
     #[test]
-    fn channel_instance_descriptor_covers_an_aligned_page() {
+    fn channel_descriptors_and_accesses_fit_at_the_vf_boundary() {
         let slot = ready_slot();
-        assert_eq!(slot.channel_instance_spa(0x1000, 0x1000), Some(slot.base + 0x1000));
-        assert_eq!(slot.channel_instance_spa(0, 0x800), None);
-        assert_eq!(slot.channel_instance_spa(8, 0x1000), None);
-        assert_eq!(slot.channel_instance_spa(0x1000, 0x2000), None);
+        for (block_bytes, last_offset) in [(VF_CHANNEL_INSTANCE_BYTES, 0x690), (VF_CHANNEL_USERD_BYTES, 0x88)] {
+            let at_end = slot.bytes - block_bytes;
+            let backing = slot.channel_backing(at_end, block_bytes, block_bytes).unwrap();
+            assert_eq!(backing.address(last_offset, 8), Some(slot.base + at_end + last_offset));
+            assert_eq!(backing.address(block_bytes - 8, 8), Some(slot.base + slot.bytes - 8));
+            assert_eq!(backing.address(block_bytes - 7, 8), None);
+            assert_eq!(backing.address(u64::MAX, 8), None);
+            assert!(slot.channel_backing(at_end, block_bytes - 1, block_bytes).is_none());
+            assert!(slot.channel_backing(at_end + 8, block_bytes, block_bytes).is_none());
+            assert!(slot.channel_backing(at_end, block_bytes + 8, block_bytes).is_none());
+        }
+        assert!(slot.channel_backing(slot.bytes - 0x100, 0x100, VF_CHANNEL_INSTANCE_BYTES).is_none());
+        assert!(slot.channel_backing(slot.bytes - 0x80, 0x80, VF_CHANNEL_USERD_BYTES).is_none());
+        assert_eq!(VfChannelBacking::EMPTY.address(0, 8), None);
+    }
+
+    #[test]
+    fn doorbell_channel_keys_include_the_vf_and_runlist() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        vf.slots[1] = ready_slot();
+        assert_eq!(vf.record_client_alloc(0, 1, 1, Ok(0)), Ok(0));
+        vf.channels[0] = VfChannel { gfid: 1, client: 1, runlist: 2, guest_chid: 4, ..vf.channels[0] };
+
+        assert!(vf.channel_for_doorbell(1, 2, 4).is_some());
+        assert!(vf.channel_for_doorbell(1, 3, 4).is_none());
+        assert!(vf.channel_for_doorbell(2, 2, 4).is_none());
+        assert!(vf.channel_for_token(1, (2 << 16) | 4).is_some());
+        assert!(vf.channel_for_token(1, (3 << 16) | 4).is_none());
+        vf.channels[0].lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert!(vf.channel_for_doorbell(1, 2, 4).is_some());
+        assert!(vf.channel_for_token(1, (2 << 16) | 4).is_none());
     }
 
     #[test]
@@ -2809,14 +2868,14 @@ mod tests {
     fn runlist_keeps_present_descriptors_at_gpa_zero() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         let ch = &mut vf.channels[0];
-        let base = 0x1000_0000;
-        ch.inst_spa = base;
-        assert_eq!(ch.runlist_addresses(base), None);
-        ch.userd_spa = base + 0x1000;
-        assert_eq!(ch.runlist_addresses(base), Some((0x1000, 0)));
-        ch.inst_spa = base + 0x1000;
-        ch.userd_spa = base;
-        assert_eq!(ch.runlist_addresses(base), Some((0, 0x1000)));
+        let slot = ready_slot();
+        ch.instance = slot.channel_backing(0, 0x1000, VF_CHANNEL_INSTANCE_BYTES).unwrap();
+        assert_eq!(ch.runlist_addresses(), None);
+        ch.userd = slot.channel_backing(0x1000, 0x200, VF_CHANNEL_USERD_BYTES).unwrap();
+        assert_eq!(ch.runlist_addresses(), Some((0x1000, 0)));
+        ch.instance = slot.channel_backing(0x1000, 0x1000, VF_CHANNEL_INSTANCE_BYTES).unwrap();
+        ch.userd = slot.channel_backing(0, 0x200, VF_CHANNEL_USERD_BYTES).unwrap();
+        assert_eq!(ch.runlist_addresses(), Some((0, 0x1000)));
     }
 
     #[test]
@@ -2899,6 +2958,30 @@ mod tests {
             assert_eq!(owner.free_status(ancestor, Ok(0), false), NvStatus::OK);
             assert!(!owner.temporary_vas.tracked());
         }
+    }
+
+    #[test]
+    fn guest_retirement_completes_when_unconfirmed_root_free_already_executed() {
+        let (gpu_id, gfid, client) = (7, 1, 9);
+        let replies = [(0, &[][..]), (status::INVALID_CLIENT.0, &[][..])];
+        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let vf = &mut ga10x::get(gpu_id).unwrap().vf;
+                vf.slots[gfid as usize] = ready_slot();
+                assert_eq!(vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+
+                let mut request = [0; 16];
+                wr32(&mut request, 0, client);
+                wr32(&mut request, 8, client);
+                assert_eq!(
+                    forward_escape_gfid(gpu_id, gfid, 0x29, &mut request, &mut []),
+                    Some(status::INVALID_STATE)
+                );
+                assert!(ga10x::get(gpu_id).unwrap().vf.owns_client_handle(client));
+                assert!(retire_vf_guest_session(gpu_id, gfid));
+                assert!(!ga10x::get(gpu_id).unwrap().vf.owns_client_handle(client));
+            });
+        });
     }
 
     #[test]
