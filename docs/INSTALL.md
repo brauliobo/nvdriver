@@ -155,6 +155,9 @@ What `./install.sh` does automatically:
 | `ALLOW_MODPROBE_INSTALL_BYPASS=1` | `CONFIGURE_MODPROBE=0 ALLOW_MODPROBE_INSTALL_BYPASS=1 ./install.sh` | Bypass a saved `modprobe install` rule for the immediate `nvidia_rs` load. A matching site rule stops the installer unless you set this option. With `CONFIGURE_MODPROBE=0`, immediate activation follows the installer's saved rule in `nvdriver.conf` unless you opt into the bypass. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
+The installer refuses site `softdep` rules that match `nvidia_rs` or `nvidia_rs_dma_retention`
+before teardown, including with `CONFIGURE_MODPROBE=0`.
+
 The DMA retention module releases a translated-DMA claim after confirmed PCI disconnect,
 verified DMA drain on reprobe, or verified PCIe function-level reset, while its original DMA
 configuration is available. The root-only `retained_dma_flr` parameter accepts the PCI address

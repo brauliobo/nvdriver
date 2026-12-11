@@ -473,7 +473,7 @@ activation_verify_kmod_softdeps() {
         for module in nvidia_rs nvidia_rs_dma_retention; do
             case "$module" in
                 $pattern)
-                    echo "ABORT: modprobe soft dependencies override the managed install hook for $module ($pattern)." >&2
+                    echo "ABORT: the managed loader cannot honor modprobe soft dependencies for $module ($pattern)." >&2
                     return 1 ;;
             esac
         done

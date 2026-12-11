@@ -1674,12 +1674,16 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual([line.rstrip() for line in restored.splitlines()],
                              [f"insmod {modules / name}" for name in ("stock_dep.ko", "nvidia.ko")])
 
-    def test_managed_retention_rejects_a_soft_dependency_before_teardown(self):
-        result = self.exercise(
-            PACKS, saved_options=f"softdep {RETENTION} pre: hwmon\n", refuse_policy=True,
-            working_core=True, retention_refs=1, persistenced=True, CONFIGURE_MODPROBE="1",
-        )
-        self.assertIn(f"modprobe soft dependencies override the managed install hook for {RETENTION}", result.stderr)
+    def test_install_rejects_a_managed_module_soft_dependency_before_teardown(self):
+        for configure in ("0", "1"):
+            for module in ("nvidia_rs", RETENTION):
+                with self.subTest(configure=configure, module=module):
+                    result = self.exercise(
+                        PACKS, saved_options=f"softdep {module} pre: hwmon\n", refuse_policy=True,
+                        working_core=True, previous_core="matching", retention_refs=1, persistenced=True,
+                        mounted_alias=True, BIND_DEV_NODES="1", CONFIGURE_MODPROBE=configure,
+                    )
+                    self.assertIn(f"modprobe soft dependencies for {module}", result.stderr)
 
     def test_real_kmod_prefers_a_resolvable_soft_dependency_to_the_retention_hook(self):
         depmod = shutil.which("depmod")
@@ -1735,6 +1739,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         cases = (
             ("0", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
             ("1", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
+            ("0", "softdep nvidia_rs pre: hwmon", "modprobe soft dependencies for nvidia_rs"),
             ("0", 'options nvidia_rs dyndbg="unterminated', "cannot reproduce saved nvidia_rs options"),
             ("1", 'options nvidia_rs dyndbg="unterminated', "cannot reproduce saved nvidia_rs options"),
         )

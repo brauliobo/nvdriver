@@ -162,9 +162,7 @@ check_saved_module_policy() {
   effective_compat=$compat_arg
   saved_install_rule=0
   override_managed_compat=0
-  if [[ $CONFIGURE_MODPROBE = 1 || -n $managed_install || -n $managed_retention_rule ]]; then
-    activation_verify_kmod_softdeps <<< "$saved_policy" || return
-  fi
+  activation_verify_kmod_softdeps <<< "$saved_policy" || return
   while read -r directive module options; do
     if [[ $directive = install && ( nvidia_rs == $module || nvidia_rs_dma_retention == $module ) ]]; then
       if [[ $module = nvidia_rs && -n $managed_install && $options = "$managed_install" ]]; then
