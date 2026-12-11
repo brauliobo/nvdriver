@@ -2908,7 +2908,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         alloc->coherent_dev = NULL;
         alloc->kernel = NULL;
     } else if (alloc->kms_pages) {
-        for (index = 0; index < alloc->count; index++) {
+        for (u64 index = 0; index < alloc->count; index++) {
             if (alloc->pages[index])
                 put_page(alloc->pages[index]);
         }
