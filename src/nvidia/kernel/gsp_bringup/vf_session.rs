@@ -2813,8 +2813,9 @@ fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
 
 /// The FIFO device-info pages (`0x2080_1112`, up to 32 firmware entries of `stride` bytes each) re-laid out into the
 /// static blob's `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01` pages (`0x1de0 + page * 3468`), with the engine mask and
-/// the notifier table they imply. Every page an earlier page promised (`bMore`) must be read: a failed query fails
-/// the blob. Returns the notifier count.
+/// the notifier table they imply. The table must end on a page with `bMore` clear: a failed query, a page that
+/// promises more without any entries, or a promise past the blob's eighth page fails the blob. Returns the notifier
+/// count.
 fn copy_vf_fifo_device_info(
     sd: &mut [u8],
     p: &mut [u8],
@@ -2852,11 +2853,14 @@ fn copy_vf_fifo_device_info(
         }
         wr32(sd, dst + 0xd84, num_entries as u32);
         sd[dst + 0xd88] = more;
-        if more == 0 || num_entries == 0 {
-            break;
+        if more == 0 {
+            return Ok(notif_count);
+        }
+        if num_entries == 0 {
+            return Err(status::INVALID_STATE);
         }
     }
-    Ok(notif_count)
+    Err(status::INVALID_STATE)
 }
 
 #[inline(never)]
@@ -4078,6 +4082,13 @@ mod tests {
             if calls == 1 { page(p, 2, 1) } else { status::TIMEOUT }
         });
         assert_eq!(promised, Err(status::TIMEOUT));
+        let empty = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| {
+            p[8] = 1;
+            NvStatus::OK
+        });
+        assert_eq!(empty, Err(status::INVALID_STATE));
+        let endless = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| page(p, 3, 1));
+        assert_eq!(endless, Err(status::INVALID_STATE));
     }
 
     #[test]
