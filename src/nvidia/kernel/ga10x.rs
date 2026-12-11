@@ -8,7 +8,7 @@
 //! memory, the object tables) runs under the RM API node's lock, or in the boot before the slot is published.
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{
@@ -85,6 +85,7 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    reset: AtomicU8,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -96,9 +97,31 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    reset: AtomicU8::new(RESET_NONE),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// What a quarantined slot's hardware reset confirmed: nothing yet, its VFs' reset (AER), or a verified reset of its
+/// PF. Once anything is confirmed the slot ends as soon as its GPU is retired, on whichever path retires it.
+const RESET_NONE: u8 = 0;
+const RESET_VFS: u8 = 1;
+const RESET_PF: u8 = 2;
+
 impl Slot {
+    /// After a confirmed reset, ends the quarantine once the GPU is retired and, after a PF reset, once its released
+    /// DMA is quiesced.
+    fn end_after_reset(&self, gpu_id: u32, pf_dma_quiesced: impl FnOnce(u32) -> bool) -> bool {
+        let reset = self.reset.load(Ordering::Relaxed);
+        if reset == RESET_NONE
+            || !self.gpu.load(Ordering::Relaxed).is_null()
+            || (reset == RESET_PF && !pf_dma_quiesced(gpu_id))
+        {
+            return false;
+        }
+        self.finish_teardown(0, 0, false, 0);
+        true
+    }
+
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
@@ -111,6 +134,7 @@ impl Slot {
         self.dsn
             .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
+        self.reset.store(RESET_NONE, Ordering::Relaxed);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
@@ -2188,6 +2212,16 @@ impl Ga10xGpu {
         self.quarantine_skipped_teardown();
     }
 
+    /// After a verified hardware reset the GSP-RM and object system memory is freed, not abandoned,
+    /// so it neither stays allocated nor holds a DMA retention token.
+    fn reclaim_dma_after_reset(&mut self) -> bool {
+        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.reclaim_after_reset() {
+            drop(unsafe { Heap::from_raw(self.gsp) });
+            self.gsp = ptr::null_mut();
+        }
+        self.sys.close() && self.gsp.is_null()
+    }
+
     fn abandon_dma(&mut self) -> bool {
         if self.vf.has_reservations() {
             if !unsafe { nv_rs_pci_is_disconnected(self.pci) } {
@@ -2762,6 +2796,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             }
             s.retire_gpu(ptr);
             drained &= s.gpu.load(Ordering::Relaxed).is_null();
+            s.end_after_reset(gpu_id, pf_dma_quiesced);
         }
     }
     drained
@@ -2776,10 +2811,9 @@ pub(crate) fn confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
                 && gpu.vf.has_reservations()
             {
                 gpu.confirm_vf_hardware_reset();
+                s.reset.store(RESET_VFS, Ordering::Relaxed);
                 s.retire_gpu(ptr);
-                if s.gpu.load(Ordering::Relaxed).is_null() {
-                    s.finish_teardown(0, 0, false, 0);
-                }
+                s.end_after_reset(gpu_id, pf_dma_quiesced);
             }
         }
     }
@@ -2857,18 +2891,32 @@ impl PfRecovery for LinuxPf {
 
     fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
         unsafe { &mut *gpu }.confirm_vf_hardware_reset();
-        slot.retire_gpu(gpu);
+        slot.retire_with(gpu, |gpu| {
+            let reclaimed = unsafe { &mut *gpu }.reclaim_dma_after_reset();
+            if reclaimed {
+                drop(unsafe { Heap::from_raw(gpu) });
+            }
+            reclaimed
+        });
+        slot.retire_gpu(slot.gpu.load(Ordering::Relaxed));
     }
 
     fn quiesced(&mut self, gpu_id: u32) -> bool {
-        unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
-        crate::rmapi_node::retire_removed_pci_engine(gpu_id)
+        pf_dma_quiesced(gpu_id)
     }
 }
 
+/// The GSP-RM DMA released after a verified PF reset is quiesced: memory-mapper pins and a deferred removed engine go.
+fn pf_dma_quiesced(gpu_id: u32) -> bool {
+    unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+    crate::rmapi_node::retire_removed_pci_engine(gpu_id)
+}
+
 /// The PF `pdev` is probed again while an earlier binding of it kept a VF reservation it could not confirm retired:
-/// reset the PF, and only once the reset is verified release that reservation and its slot. A failed reset or
-/// verification keeps the quarantine and refuses the probe; nothing is retried.
+/// reset the PF, and only once the reset is verified release that reservation, the retained GSP-RM DMA and the removed
+/// PCI engine, then the slot. A failed reset or verification keeps the reservation and refuses the probe. Cleanup that
+/// fails after a verified reset keeps the slot quarantined and refuses the probe; the next probe resumes it without
+/// another reset.
 /// Caller holds the RM API node lock.
 pub(crate) fn recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     recover_pf_with(pdev, gpu_id, &mut LinuxPf)
@@ -2882,31 +2930,38 @@ fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> 
         {
             continue;
         }
-        let ptr = s.gpu.load(Ordering::Relaxed);
-        let Some(gpu) = (unsafe { ptr.as_mut() }) else {
-            continue;
-        };
-        if !gpu.vf.has_reservations() || pf.removed_pf(gpu.pci) != pdev {
+        if s.reset.load(Ordering::Relaxed) != RESET_PF && !reset_reserved_pf(s, pdev, gpu_id, pf)? {
             continue;
         }
-        if let Err(failure) = pf.reset(gpu.pci) {
-            failure.log(gpu.pci);
-            return Err(EBUSY);
-        }
-        let gmc = gpu.gmc();
-        pf.release(s, ptr);
-        if !s.gpu.load(Ordering::Relaxed).is_null() {
-            return Err(EBUSY);
-        }
-        if gmc {
-            gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
-        }
-        s.finish_teardown(0, 0, false, 0);
-        if !pf.quiesced(gpu_id) {
-            return Err(EBUSY);
-        }
+        release_after_pf_reset(s, gpu_id, pf)?;
     }
     Ok(())
+}
+
+fn reset_reserved_pf(s: &Slot, pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<bool, i32> {
+    let Some(gpu) = (unsafe { s.gpu.load(Ordering::Relaxed).as_mut() }) else {
+        return Ok(false);
+    };
+    if !gpu.vf.has_reservations() || pf.removed_pf(gpu.pci) != pdev {
+        return Ok(false);
+    }
+    if let Err(failure) = pf.reset(gpu.pci) {
+        failure.log(gpu.pci);
+        return Err(EBUSY);
+    }
+    s.reset.store(RESET_PF, Ordering::Relaxed);
+    if gpu.gmc() {
+        gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
+    }
+    Ok(true)
+}
+
+fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), i32> {
+    let gpu = s.gpu.load(Ordering::Relaxed);
+    if !gpu.is_null() {
+        pf.release(s, gpu);
+    }
+    if s.end_after_reset(gpu_id, |id| pf.quiesced(id)) { Ok(()) } else { Err(EBUSY) }
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -3078,6 +3133,7 @@ pub(crate) fn reset_slots_for_test() {
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
+        s.reset.store(RESET_NONE, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
     }
 }
@@ -3272,6 +3328,14 @@ mod tests {
     struct TestPf {
         reset: Result<(), PfResetFailure>,
         resets: u32,
+        reclaimed: bool,
+        drained: bool,
+    }
+
+    impl TestPf {
+        fn new(reset: Result<(), PfResetFailure>) -> Self {
+            Self { reset, resets: 0, reclaimed: true, drained: true }
+        }
     }
 
     impl PfRecovery for TestPf {
@@ -3286,34 +3350,101 @@ mod tests {
 
         fn release(&mut self, slot: &Slot, gpu: *mut Ga10xGpu) {
             crate::gsp_bringup::confirm_pf_vfs_reset(&mut unsafe { &mut *gpu }.vf);
-            slot.retire_with(gpu, |_| true);
+            slot.retire_with(gpu, |_| self.reclaimed);
         }
 
         fn quiesced(&mut self, _gpu_id: u32) -> bool {
-            true
+            self.drained
         }
     }
 
-    fn recover_reserved_pf(pdev: usize, reset: Result<(), PfResetFailure>) -> (Result<(), i32>, u32, bool, u32) {
-        static RESERVATION: crate::gsp_bringup::VfReservation = crate::gsp_bringup::VfReservation::owned_for_test();
-        let _guard = test_quarantine_lock();
+    static RESERVATION: crate::gsp_bringup::VfReservation = crate::gsp_bringup::VfReservation::owned_for_test();
+    const RESERVED_GPU_ID: u32 = 0x0005_0010;
+
+    fn quarantine_reserved_pf() -> Heap<Ga10xGpu> {
         RESERVATION.own_for_test();
         reset_slots_for_test();
-        let gpu_id = 0x0005_0010;
         let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
         let gpu = device.get();
         gpu.pci = 0x1000 as *mut c_void;
         gpu.vf.reserve_for_test(nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(), &RESERVATION);
         let slot = &SLOTS[0];
-        slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+        slot.gpu_id.store(RESERVED_GPU_ID, Ordering::Relaxed);
         slot.gpu.store(gpu, Ordering::Relaxed);
         slot.finish_teardown(0, 0x5a5a, true, 0);
-        let mut pf = TestPf { reset, resets: 0 };
-        let result = recover_pf_with(pdev as *mut c_void, gpu_id, &mut pf);
-        let state = slot.state.load(Ordering::Acquire);
+        device
+    }
+
+    fn recover_reserved_pf(pdev: usize, reset: Result<(), PfResetFailure>) -> (Result<(), i32>, u32, bool, u32) {
+        let _guard = test_quarantine_lock();
+        let _device = quarantine_reserved_pf();
+        let mut pf = TestPf::new(reset);
+        let result = recover_pf_with(pdev as *mut c_void, RESERVED_GPU_ID, &mut pf);
+        let state = SLOTS[0].state.load(Ordering::Acquire);
         let released = RESERVATION.released_for_test();
         reset_slots_for_test();
         (result, pf.resets, released, state)
+    }
+
+    fn cleanup_failure_after_verified_reset_resumes_on_next_probe(fail: impl FnOnce(&mut TestPf)) {
+        let _guard = test_quarantine_lock();
+        let _device = quarantine_reserved_pf();
+        let mut pf = TestPf::new(Ok(()));
+        fail(&mut pf);
+        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Err(EBUSY));
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(quarantine_state(RESERVED_GPU_ID), crate::gsp_bringup::PM_QUARANTINE_PERMANENT);
+
+        let mut retry = TestPf::new(Err(PfResetFailure::Flr(-25)));
+        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut retry), Ok(()));
+        assert_eq!((pf.resets, retry.resets), (1, 0));
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(RESERVATION.released_for_test());
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn a_confirmed_vf_reset_whose_retirement_failed_ends_when_a_later_retry_retires_the_gpu() {
+        let _guard = test_quarantine_lock();
+        let device = quarantine_reserved_pf();
+        let slot = &SLOTS[0];
+        let gpu = device.into_raw();
+        crate::gsp_bringup::confirm_pf_vfs_reset(&mut unsafe { &mut *gpu }.vf);
+        slot.reset.store(RESET_VFS, Ordering::Relaxed);
+        slot.retire_with(gpu, |_| false);
+        assert!(!slot.end_after_reset(RESERVED_GPU_ID, |_| unreachable!()));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+
+        assert!(retry_retained_dma(RESERVED_GPU_ID));
+        assert!(slot.gpu.load(Ordering::Relaxed).is_null());
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+        assert_eq!(slot.reset.load(Ordering::Relaxed), RESET_NONE);
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn a_retired_gpu_ends_its_slot_only_after_a_confirmed_reset() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let slot = &SLOTS[0];
+        slot.finish_teardown(0, 0, true, 0);
+        assert!(!slot.end_after_reset(RESERVED_GPU_ID, |_| unreachable!()));
+        slot.reset.store(RESET_PF, Ordering::Relaxed);
+        assert!(!slot.end_after_reset(RESERVED_GPU_ID, |_| false));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(slot.end_after_reset(RESERVED_GPU_ID, |_| true));
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn failed_dma_reclaim_after_verified_pf_reset_stays_quarantined_until_a_later_probe_reclaims_it() {
+        cleanup_failure_after_verified_reset_resumes_on_next_probe(|pf| pf.reclaimed = false);
+    }
+
+    #[test]
+    fn failed_removed_dma_drain_after_verified_pf_reset_stays_quarantined_until_a_later_probe_drains_it() {
+        cleanup_failure_after_verified_reset_resumes_on_next_probe(|pf| pf.drained = false);
     }
 
     #[test]
