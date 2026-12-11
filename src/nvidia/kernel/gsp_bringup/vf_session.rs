@@ -93,6 +93,7 @@ struct VfVmmuSlot {
     vmmu_started: bool,
     ready: bool,
     pdb_flush_pending: bool,
+    control_publication: Option<(u32, u32)>,
 }
 
 impl VfVmmuSlot {
@@ -107,6 +108,7 @@ impl VfVmmuSlot {
             vmmu_started: false,
             ready: false,
             pdb_flush_pending: false,
+            control_publication: None,
         }
     }
 
@@ -896,6 +898,10 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
         if ch.owned_method != 0 {
             gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
         }
+        let pending = &mut gpu.vf.slots[ch.gfid as usize].control_publication;
+        if *pending == Some((ch.client, ch.handle)) {
+            *pending = None;
+        }
         ch.client = 0;
     }
 }
@@ -962,20 +968,26 @@ pub(crate) fn retire_vf_guest_session(gpu_id: u32, gfid: u32) -> bool {
     pf(gpu_id).is_some_and(|gpu| gpu.vf.slot(gfid).is_some() && free_vf_clients(gpu, gfid))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VfEscapeOutcome {
+    Complete(NvStatus),
+    ControlAcceptedUnpublished,
+}
+
 pub(crate) fn forward_escape_gfid(
     gpu_id: u32,
     gfid: u32,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
-) -> Option<NvStatus> {
+) -> Option<VfEscapeOutcome> {
     let _lock = NodeLockGuard::acquire();
     if gfid == 0 {
-        return super::forward_escape(gpu_id, escape, top, params);
+        return super::forward_escape(gpu_id, escape, top, params).map(VfEscapeOutcome::Complete);
     }
     let gpu = pf(gpu_id)?;
     let Some(slot) = gpu.vf.slot(gfid) else {
-        return Some(status::INVALID_STATE);
+        return Some(VfEscapeOutcome::Complete(status::INVALID_STATE));
     };
     let status_offset = match escape {
         0x29 if top.len() >= 0x10 => 0x0c,
@@ -992,6 +1004,11 @@ pub(crate) fn forward_escape_gfid(
         0x58 if top.len() >= 0x30 => 0x28,
         _ => return None,
     };
+    if escape == 0x2a && let Err(error) = complete_vf_control_publication_locked(gpu, gfid) {
+        let st = rm_status(Err(error));
+        wr32(top, status_offset, st.0);
+        return Some(VfEscapeOutcome::Complete(st));
+    }
     let client = rd32(top, 0);
     let st = match escape {
         0x2b if is_gpfifo_class(rd32(top, 12)) => NvStatus::NOT_SUPPORTED,
@@ -1008,8 +1025,12 @@ pub(crate) fn forward_escape_gfid(
             Err(st) => st,
         }
     };
+    if escape == 0x2a && st == NvStatus::OK && gpu.vf.slots[gfid as usize].control_publication.is_some() {
+        wr32(top, status_offset, status::BUSY_RETRY.0);
+        return Some(VfEscapeOutcome::ControlAcceptedUnpublished);
+    }
     wr32(top, status_offset, st.0);
-    Some(st)
+    Some(VfEscapeOutcome::Complete(st))
 }
 
 fn forward_vf_alloc(
@@ -1177,9 +1198,10 @@ fn forward_vf_control(
         rm_status(gpu.rm_control(client, object, cmd, p))
     };
     if st == NvStatus::OK
-        && let Some(ch) = channel.filter(|ch| ch.phase == VfChannelPhase::Allocated)
+        && let Some(ch) = channel
+        && !patch_vf_channel_hw_gfid(gpu, ch)
     {
-        patch_vf_channel_hw_gfid(gpu, ch);
+        gpu.vf.slots[ch.gfid as usize].control_publication = Some((ch.client, ch.handle));
     }
     st
 }
@@ -1866,6 +1888,27 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
     })
 }
 
+fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
+    let slot = gpu.vf.slot(gfid).ok_or(ENODEV)?;
+    let Some((client, handle)) = slot.control_publication else {
+        return Ok(());
+    };
+    let ch = gpu.vf.channels.iter().copied().find(|ch| {
+        ch.gfid == gfid && ch.client == client && ch.handle == handle
+    }).ok_or(ENODEV)?;
+    ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    if !patch_vf_channel_hw_gfid(gpu, ch) {
+        return Err(EIO);
+    }
+    gpu.vf.slots[gfid as usize].control_publication = None;
+    Ok(())
+}
+
+pub(crate) fn complete_vf_control_publication(gpu_id: u32, gfid: u32) -> Result<(), i32> {
+    let _lock = NodeLockGuard::acquire();
+    complete_vf_control_publication_locked(pf(gpu_id).ok_or(ENODEV)?, gfid)
+}
+
 #[inline(never)]
 pub(crate) fn submit_vf_doorbell(
     gpu_id: u32,
@@ -1875,6 +1918,7 @@ pub(crate) fn submit_vf_doorbell(
 ) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id).ok_or(EIO)?;
+    complete_vf_control_publication_locked(gpu, gfid)?;
     let ch = gpu.vf.channel_for_token(gfid, guest_token).ok_or(EIO)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
     recover_failed_vf_channels(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
@@ -2883,7 +2927,7 @@ mod tests {
                 wr32(&mut request, 8, client);
                 assert_eq!(
                     forward_escape_gfid(gpu_id, gfid, 0x29, &mut request, &mut []),
-                    Some(status::INVALID_STATE)
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
                 );
                 assert!(ga10x::get(gpu_id).unwrap().vf.owns_client_handle(client));
                 assert!(retire_vf_guest_session(gpu_id, gfid));
@@ -2955,7 +2999,7 @@ mod tests {
                 wr32(&mut request, 12, 0x80);
                 assert_eq!(
                     forward_escape_gfid(gpu_id, gfid, 0x2b, &mut request, &mut []),
-                    Some(status::INSUFFICIENT_RESOURCES)
+                    Some(VfEscapeOutcome::Complete(status::INSUFFICIENT_RESOURCES))
                 );
                 assert_eq!(ga10x::get(gpu_id).unwrap().vf.clients[0].device, 2);
             });
@@ -2988,6 +3032,30 @@ mod tests {
         assert!(is_gpfifo_class(0xc76f));
         assert!(is_gpfifo_class(0xcb6f));
         assert!(!is_gpfifo_class(0xa06c));
+    }
+
+    #[test]
+    fn control_pending_publication_fences_new_channel_control() {
+        const GPU: u32 = 7;
+        const GFID: u32 = 1;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let slot = &mut ga10x::get(GPU).unwrap().vf.slots[GFID as usize];
+                *slot = ready_slot();
+                slot.control_publication = Some((1, 4));
+
+                let mut top = [0; 0x20];
+                wr32(&mut top, 0, 1);
+                wr32(&mut top, 4, 4);
+                assert_eq!(
+                    forward_escape_gfid(GPU, GFID, 0x2a, &mut top, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                assert_eq!(complete_vf_control_publication(GPU, GFID), Err(ENODEV));
+                let slot = ga10x::get(GPU).unwrap().vf.slots[GFID as usize];
+                assert_eq!(slot.control_publication, Some((1, 4)));
+            });
+        });
     }
 
     #[test]

@@ -808,6 +808,14 @@ pub trait VgpuHostBackend {
 
     fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32;
 
+    fn control_publication_pending(&self) -> bool {
+        false
+    }
+
+    fn complete_control_publication(&mut self) -> Result<(), i32> {
+        Ok(())
+    }
+
     fn rm_dup_object(
         &mut self,
         client: u32,
@@ -940,6 +948,7 @@ struct PendingRpcReply {
     stat_func: u32,
     stat_seq: u32,
     status: u32,
+    control_publication_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1955,6 +1964,14 @@ impl VgpuSession {
         let Some(pending) = self.pending_rpc_reply else {
             return Ok(());
         };
+        if pending.control_publication_pending {
+            backend.complete_control_publication()?;
+            let published = PendingRpcReply {
+                control_publication_pending: false,
+                ..pending
+            };
+            self.pending_rpc_reply = Some(published);
+        }
         // Rewrite the authoritative saved reply frame to `msgBuf` before publishing
         // `responseId` so any intermediate mutation during a retry window is repaired.
         // If `msgBuf` is no longer writable, allow publishing `responseId` ONLY when a
@@ -2021,6 +2038,7 @@ impl VgpuSession {
             stat_func,
             stat_seq,
             status,
+            control_publication_pending: false,
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -2065,6 +2083,9 @@ impl VgpuSession {
                     msg_buf_bytes,
                     resp_gpa,
                 );
+            }
+            if pending.control_publication_pending {
+                backend.complete_control_publication()?;
             }
             // A different requestId indicates a genuinely new request; record that a
             // completed reply was abandoned for this session, clear stale pending state,
@@ -2210,6 +2231,7 @@ impl VgpuSession {
                 stat_func: primary_hdr.function,
                 stat_seq: primary_hdr.sequence,
                 status,
+                control_publication_pending: backend.control_publication_pending(),
             });
             return self.publish_pending_rpc_reply(
                 backend,
@@ -2386,6 +2408,7 @@ impl VgpuSession {
             stat_func: rpc.function,
             stat_seq: rpc.sequence,
             status,
+            control_publication_pending: backend.control_publication_pending(),
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -3043,6 +3066,7 @@ pub struct MockVgpuHostBackend {
     pub last_chan_chid: u32,
     pub idle_chan_count: u32,
     pub control_count: u32,
+    pub control_publication_error: i32,
     pub last_control_cmd: u32,
     pub last_control_params_len: usize,
     pub last_sched_params: [u8; 3],
@@ -3078,6 +3102,7 @@ impl MockVgpuHostBackend {
             last_chan_chid: 0,
             idle_chan_count: 0,
             control_count: 0,
+            control_publication_error: 0,
             last_control_cmd: 0,
             last_control_params_len: 0,
             last_sched_params: [0u8; 3],
@@ -3225,6 +3250,18 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn rm_free(&mut self, _client: u32, _parent: u32, _object: u32) -> u32 {
         self.free_count += 1;
         rpc_result::SUCCESS
+    }
+
+    fn control_publication_pending(&self) -> bool {
+        self.control_publication_error != 0
+    }
+
+    fn complete_control_publication(&mut self) -> Result<(), i32> {
+        if self.control_publication_error == 0 {
+            Ok(())
+        } else {
+            Err(self.control_publication_error)
+        }
     }
 
     fn rm_control(&mut self, _client: u32, _object: u32, cmd: u32, params: &mut [u8]) -> u32 {
@@ -4693,6 +4730,39 @@ mod tests {
         assert_eq!(reply_hdr.length as usize, total_len);
         assert_eq!(rd_u32(&reply, RPC_HEADER_BYTES + 0x28 + 60), 0xcafe_babe);
         assert_eq!(rd_u32(&reply, RPC_HEADER_BYTES + 0x28 + 4500), 0xfeed_face);
+    }
+
+    #[test]
+    fn accepted_control_reply_waits_for_hardware_publication_without_replay() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let mut frame = [0; RPC_HEADER_BYTES + 0x28 + 16];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
+            .encode(&mut frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
+        backend.write_guest_mem(MSG_GPA, &frame).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes())
+            .unwrap();
+
+        backend.control_publication_error = -5;
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+        assert!(session.has_pending_rpc_reply());
+        assert_eq!(backend.control_count, 1);
+        assert_ne!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
+        assert_eq!(backend.guest_slice(MSG_GPA, frame.len()).unwrap(), frame);
+
+        backend.control_publication_error = 0;
+        assert_eq!(session.service_message_doorbell(&mut backend), Ok(()));
+        assert!(!session.has_pending_rpc_reply());
+        assert_eq!(backend.control_count, 1);
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
+        let reply =
+            RpcHeader::decode(backend.guest_slice(MSG_GPA, RPC_HEADER_BYTES).unwrap()).unwrap();
+        assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
     }
 
     #[test]
