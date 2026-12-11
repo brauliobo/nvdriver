@@ -220,10 +220,12 @@ int nv_rs_vgpu_cb_prepare_setup_response(void *ctx, u64 gpa, size_t len, void **
     *page = nv_rs_test_guest_at(ctx, gpa, len);
     return *page ? 0 : -EFAULT;
 }
+/* As production: a cancelled response (src NULL) releases the page without writing the guest. */
 void nv_rs_vgpu_cb_finish_setup_response(void *ctx, u64 gpa, void *page, const void *src, size_t len)
 {
     (void)ctx, (void)gpa;
-    memcpy(page, src, len);
+    if (src)
+        memcpy(page, src, len);
 }
 int nv_rs_vgpu_cb_fbmem_read(void *ctx, u64 off, unsigned char *dst, size_t len) { (void)ctx, (void)off, (void)dst, (void)len; return -ENODEV; }
 int nv_rs_vgpu_cb_fbmem_write(void *ctx, u64 off, const unsigned char *src, size_t len) { (void)ctx, (void)off, (void)src, (void)len; return -ENODEV; }
