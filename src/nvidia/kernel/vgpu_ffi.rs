@@ -475,8 +475,14 @@ unsafe fn slot_mut(vf_handle: i32) -> Option<&'static mut VgpuSlot> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_vgpu_ffi_provision_vf(pf_gpu_id: u32, gfid: u32, vram_bytes: u64) -> i32 {
+    use crate::gsp_bringup::VfProvision;
+
     let bytes = VgpuStaticProfile::ga106_vgpu(vram_bytes, None).vram_bytes;
-    if crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes) { 0 } else { ENODEV }
+    match crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes) {
+        VfProvision::Ready => 0,
+        VfProvision::Rejected => ENODEV,
+        VfProvision::Retiring => EBUSY,
+    }
 }
 
 #[unsafe(no_mangle)]

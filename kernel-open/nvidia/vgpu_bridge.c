@@ -134,11 +134,16 @@ void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
 int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 			 u64 bar1_size_bytes, u32 boot42_override,
 			 const struct nv_rs_vgpu_host_callbacks *cbs,
-			 void *opaque)
+			 void *opaque, int *pending_retirement)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
-	int handle, rc;
+	struct nv_rs_vgpu_cb_ctx *existing;
+	int handle = -1;
+	int i, rc;
 
+	if (!pending_retirement)
+		return -EINVAL;
+	*pending_retirement = -1;
 	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma)
 		return -EINVAL;
 
@@ -152,19 +157,27 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	ctx->gfid = gfid;
 
 	mutex_lock(&nv_rs_vgpu_lock);
-	for (handle = 0; handle < NV_RS_VGPU_MAX_SLOTS; handle++) {
-		if (!nv_rs_vgpu_ctxs[handle]) {
-			nv_rs_vgpu_ctxs[handle] = ctx;
-			break;
+	for (i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++) {
+		existing = nv_rs_vgpu_ctxs[i];
+		if (existing && existing->pf_gpu_id == pf_gpu_id && existing->gfid == gfid) {
+			mutex_unlock(&nv_rs_vgpu_lock);
+			kfree(ctx);
+			return -EBUSY;
 		}
+		if (!existing && handle < 0)
+			handle = i;
 	}
-	mutex_unlock(&nv_rs_vgpu_lock);
-	if (handle == NV_RS_VGPU_MAX_SLOTS) {
+	if (handle < 0) {
+		mutex_unlock(&nv_rs_vgpu_lock);
 		kfree(ctx);
 		return -EBUSY;
 	}
+	nv_rs_vgpu_ctxs[handle] = ctx;
+	mutex_unlock(&nv_rs_vgpu_lock);
 
 	rc = nv_rs_vgpu_ffi_provision_vf(pf_gpu_id, gfid, vram_bytes);
+	if (rc == -EBUSY)
+		goto retain_slot;
 	if (rc)
 		goto release_slot;
 
@@ -175,17 +188,25 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	if (!rc)
 		return handle;
 
-	nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid);
+	if (nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid))
+		goto retain_slot;
 release_slot:
 	mutex_lock(&nv_rs_vgpu_lock);
 	nv_rs_vgpu_ctxs[handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	kfree(ctx);
 	return rc;
+
+retain_slot:
+	mutex_lock(&nv_rs_vgpu_lock);
+	ctx->retiring = true;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	*pending_retirement = handle;
+	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
-static int nv_rs_vgpu_finish_detach(int vf_handle, bool release)
+int nv_rs_vgpu_detach_vf(int vf_handle)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
 	int rc;
@@ -214,7 +235,7 @@ static int nv_rs_vgpu_finish_detach(int vf_handle, bool release)
 	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid);
 	mutex_lock(&nv_rs_vgpu_lock);
 	ctx->retirement_inflight = false;
-	if (rc && !release)
+	if (rc)
 		goto unlock;
 	nv_rs_vgpu_ctxs[vf_handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
@@ -225,18 +246,7 @@ unlock:
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
-
-int nv_rs_vgpu_detach_vf(int vf_handle)
-{
-	return nv_rs_vgpu_finish_detach(vf_handle, false);
-}
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
-
-int nv_rs_vgpu_release_vf(int vf_handle)
-{
-	return nv_rs_vgpu_finish_detach(vf_handle, true);
-}
-EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
 
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
 {
