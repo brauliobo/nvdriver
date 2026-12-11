@@ -564,25 +564,34 @@ fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, vram_bytes: u64) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
+pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> VfProvision {
     let slot = {
         let _lock = NodeLockGuard::acquire();
-        let Some(gpu) = pf(gpu_id) else { return false };
+        let Some(gpu) = pf(gpu_id) else { return VfProvision::Rejected };
         if !reserve_vf_vmmu(gpu, gfid, vram_bytes) {
-            return false;
+            return if gpu.vf.slots.get(gfid as usize).is_some_and(|slot| slot.retirement_pending()) {
+                VfProvision::Retiring
+            } else {
+                VfProvision::Rejected
+            };
         }
         gpu.vf.slots[gfid as usize]
     };
     let scrubbed = scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.base, slot.bytes)
         && scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.heap, 0x2_0000);
     let _lock = NodeLockGuard::acquire();
-    let Some(gpu) = scrubbing_pf(gpu_id, gfid, slot.scrub_id) else { return false };
+    let Some(gpu) = scrubbing_pf(gpu_id, gfid, slot.scrub_id) else { return VfProvision::Retiring };
     gpu.vf.slots[gfid as usize].scrub_id = 0;
     if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) {
-        retire_vf_vmmu(gpu, gfid);
-        return false;
+        return if retire_vf_vmmu(gpu, gfid) { VfProvision::Rejected } else { VfProvision::Retiring };
     }
-    true
+    VfProvision::Ready
+}
+
+pub(crate) enum VfProvision {
+    Ready,
+    Rejected,
+    Retiring,
 }
 
 fn scrubbing_pf(gpu_id: u32, gfid: u32, scrub_id: u64) -> Option<&'static mut Ga10xGpu> {
@@ -631,7 +640,10 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
 pub(crate) fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32) -> bool {
     let _lock = NodeLockGuard::acquire();
     let Some(gpu) = pf(gpu_id) else { return false };
-    retire_vf_vmmu(gpu, gfid)
+    if gfid == 0 || gfid as usize >= gpu.vf.slots.len() {
+        return false;
+    }
+    gpu.vf.slots[gfid as usize].bytes == 0 || retire_vf_vmmu(gpu, gfid)
 }
 
 #[inline(never)]
@@ -2668,6 +2680,16 @@ mod tests {
                 assert!(ga10x::get(gpu_id).unwrap().vf.owns_client_handle(client));
                 assert!(retire_vf_guest_session(gpu_id, gfid));
                 assert!(!ga10x::get(gpu_id).unwrap().vf.owns_client_handle(client));
+            });
+        });
+    }
+
+    #[test]
+    fn a_vf_reservation_already_cleared_can_finish_retirement() {
+        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
+            ga10x::with_test_control_gpu(7, gsp, || {
+                assert!(unprovision_vf_vmmu(7, 1));
+                assert!(!unprovision_vf_vmmu(7, 0));
             });
         });
     }
