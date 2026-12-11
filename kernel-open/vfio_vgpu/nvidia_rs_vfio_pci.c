@@ -223,7 +223,16 @@ static void nv_rs_vfio_restore_hw_reset(struct nv_rs_vfio_vdev *nv_vdev)
 		pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_FLR_RESET;
 }
 
-static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
+static void nv_rs_vfio_detach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
+{
+	lockdep_assert_held(&nv_vdev->lock);
+	if (nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+	}
+}
+
+static int nv_rs_vfio_attach_mediator_locked(struct nv_rs_vfio_vdev *nv_vdev)
 {
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
 	struct pci_dev *pf = pci_physfn(pdev);
@@ -234,6 +243,7 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 	int vf_id;
 	int ret;
 
+	lockdep_assert_held(&nv_vdev->lock);
 	bar1_size_bytes = (u64)pci_resource_len(pdev, 1);
 	if (!bar1_size_bytes)
 		bar1_size_bytes = 256ULL << 20;
@@ -246,11 +256,6 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 	pf_gpu_id = (((u32)pci_domain_nr(pf->bus) & 0xffffU) << 16) |
 		    ((u32)pf->bus->number << 8) | (u32)PCI_SLOT(pf->devfn);
 
-	mutex_lock(&nv_vdev->lock);
-	if (nv_vdev->vf_handle >= 0) {
-		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
-		nv_vdev->vf_handle = -1;
-	}
 	ret = nv_rs_vgpu_attach_vf(pf_gpu_id, gfid, vram_bytes,
 				   bar1_size_bytes, vgpu_boot42,
 				   &nv_rs_vfio_host_cbs, nv_vdev);
@@ -258,6 +263,16 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 		nv_vdev->vf_handle = ret;
 		ret = 0;
 	}
+	return ret;
+}
+
+static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
+{
+	int ret;
+
+	mutex_lock(&nv_vdev->lock);
+	nv_rs_vfio_detach_mediator_locked(nv_vdev);
+	ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);
 	return ret;
 }
@@ -320,10 +335,7 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
-	if (nv_vdev->vf_handle >= 0) {
-		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
-		nv_vdev->vf_handle = -1;
-	}
+	nv_rs_vfio_detach_mediator_locked(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);
 
 	if (nv_vdev->bar3_io) {
@@ -364,9 +376,14 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 	struct iommufd_access *access;
 	u32 access_id;
+	bool restore_mediator;
 	int ret;
 
 	mutex_lock(&nv_vdev->lock);
+	if (nv_vdev->guest_access) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 	access = iommufd_access_create(vfio_iommufd_device_ictx(core_vdev),
 				      &nv_rs_vfio_access_ops, nv_vdev, &access_id);
 	if (IS_ERR(access)) {
@@ -374,15 +391,25 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 		goto unlock;
 	}
 	ret = iommufd_access_attach(access, *pt_id);
-	if (!ret)
-		ret = vfio_iommufd_physical_attach_ioas(core_vdev, pt_id);
-	if (ret) {
-		iommufd_access_destroy(access);
-		goto unlock;
+	if (ret)
+		goto destroy_access;
+	restore_mediator = nv_vdev->vf_handle < 0;
+	if (restore_mediator) {
+		ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);
+		if (ret)
+			goto destroy_access;
 	}
-	nv_rs_vfio_destroy_access(nv_vdev);
+	ret = vfio_iommufd_physical_attach_ioas(core_vdev, pt_id);
+	if (ret) {
+		if (restore_mediator)
+			nv_rs_vfio_detach_mediator_locked(nv_vdev);
+		goto destroy_access;
+	}
 	nv_vdev->guest_access = access;
+	goto unlock;
 
+destroy_access:
+	iommufd_access_destroy(access);
 unlock:
 	mutex_unlock(&nv_vdev->lock);
 	return ret;
@@ -394,6 +421,7 @@ static void nv_rs_vfio_detach_ioas(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
+	nv_rs_vfio_detach_mediator_locked(nv_vdev);
 	vfio_iommufd_physical_detach_ioas(core_vdev);
 	nv_rs_vfio_destroy_access(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);
@@ -405,6 +433,7 @@ static void nv_rs_vfio_unbind_iommufd(struct vfio_device *core_vdev)
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	mutex_lock(&nv_vdev->lock);
+	nv_rs_vfio_detach_mediator_locked(nv_vdev);
 	vfio_iommufd_physical_unbind(core_vdev);
 	nv_rs_vfio_destroy_access(nv_vdev);
 	mutex_unlock(&nv_vdev->lock);
