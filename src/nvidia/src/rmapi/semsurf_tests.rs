@@ -978,6 +978,28 @@ fn sem_surf_bind_unbind_channel_dup_and_fd_export_import() {
     );
     assert!(node.classes.sem_surf(cl_a, 0xda02).is_some());
 
+    // Stock `gpuresCopyConstruct` takes the GPU from the source for any parent, including
+    // the client handle.
+    let src_gpu = node.classes.find(cl_a, 0xda01).unwrap().gpu_id;
+    assert_ne!(src_gpu, 0);
+    assert_eq!(node.classes.find(cl_a, 0xda02).unwrap().gpu_id, src_gpu);
+    let mut dup_client = dup_top;
+    dup_client[4..8].copy_from_slice(&cl_a.to_le_bytes());
+    dup_client[8..12].copy_from_slice(&0xda03u32.to_le_bytes());
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who_a,
+            escape::RM_DUP_OBJECT,
+            &mut dup_client,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(node.classes.find(cl_a, 0xda03).unwrap().gpu_id, src_gpu);
+
     // Export 0xda01 to a POSIX FD, import into Client B, then close Client A:
     // Client B's imported surface must keep the backing pinned and record GPU dependency.
     let mut exp_p = [0u8; 24];
@@ -1053,6 +1075,24 @@ fn sem_surf_bind_unbind_channel_dup_and_fd_export_import() {
     );
     assert!(node.classes.sem_surf(cl_b, 0xdab1).is_some());
     assert!(node.client_has_gpu_dependency(cl_b, gpu_id));
+    let mut imp_client = imp_p;
+    imp_client[12..16].copy_from_slice(&cl_b.to_le_bytes());
+    imp_client[16..20].copy_from_slice(&0xdab2u32.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who_b,
+            cl_b,
+            cl_b,
+            0x0000_3d06,
+            0,
+            &mut imp_client
+        ),
+        0
+    );
+    assert_eq!(node.classes.find(cl_b, 0xdab2).unwrap().gpu_id, src_gpu);
 
     // Closing Client A + export FD still leaves backing pinned by Client B's imported 0xdab1.
     assert_eq!(node.close_full(&mut os, &mut eng, who_a.owner), 1);
@@ -9603,7 +9643,9 @@ fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pin
         "teardown must not double-unpin retired waiter"
     );
 
-    // Detach GPU A while both GPUs have waiters on backing A.
+    // Detach GPU A while a duplicate under GPU B's subdevice has a waiter on backing A. Stock
+    // `gpuresCopyConstruct` keeps the source GPU on the duplicate, and `rmapiDelPendingDevices`
+    // frees only GPU A's device subtree, so the duplicate and its waiter survive the detach.
     let alias = 0x4fa2u32;
     let mut dup = [0u8; 28];
     for (i, value) in [cl, sub_b, alias, cl, h_ss_a].into_iter().enumerate() {
@@ -9624,11 +9666,15 @@ fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pin
     register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_a, 70, 71);
     register_auto_waiter(&mut node, &mut os, &mut eng, alias, 80, 81);
     assert_eq!(active_pins(&os, tok_a), 2);
-    assert_eq!(node.classes.find(cl, alias).unwrap().parent, sub_b);
+    let dup_entry = node.classes.find(cl, alias).unwrap();
+    assert_eq!((dup_entry.parent, dup_entry.gpu_id), (sub_b, gpu_a));
     assert_eq!(node.detach_full(&mut os, &mut eng, gpu_a), 1);
-    assert_eq!(node.classes.find(cl, alias).unwrap().parent, sub_b);
+    let dup_entry = node.classes.find(cl, alias).unwrap();
+    assert_eq!((dup_entry.parent, dup_entry.gpu_id), (sub_b, gpu_a));
     assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), 80);
     assert_eq!(active_pins(&os, tok_a), 1);
+
+    // GPU B completion does not service a duplicate that keeps GPU A.
     os.write_u64(tok_a, 0, 80);
     let mut fired = [FiredSemWaiter::default()];
     assert_eq!(
@@ -9636,9 +9682,16 @@ fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pin
             .poll_semsurf_waiters(Some(gpu_b), &mut os, &mut fired),
         0
     );
-    assert_eq!(os.read_u64(tok_a, 0), 81);
-    assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+    assert_eq!(os.read_u64(tok_a, 0), 80);
+    assert_eq!(active_pins(&os, tok_a), 1);
+
+    // Freeing the last reference removes its waiters (`semsurfDestruct`) and releases backing A.
+    assert_eq!(
+        free_handle(&mut node, &mut os, &mut eng, who, cl, sub_b, alias),
+        0
+    );
     assert_eq!(active_pins(&os, tok_a), 0);
+    assert!(os.freed_pages.contains(&tok_a));
     assert_eq!(active_pins(&os, tok_b), 1);
     assert!(node.classes.has_semsurf_waiters());
 }
@@ -10101,7 +10154,7 @@ fn freeing_semsurf_alias_cancels_only_its_waiter() {
 }
 
 #[test]
-fn imported_semsurf_waiter_uses_destination_callback_queue() {
+fn imported_semsurf_keeps_source_gpu_across_source_detach() {
     struct CallbackOs<'a> {
         inner: &'a mut TestOs,
         gpu: u32,
@@ -10194,16 +10247,18 @@ fn imported_semsurf_waiter_uses_destination_callback_queue() {
         ),
         0
     );
+    // Stock `RmImportObject` dups the object (`pRmApi->DupObject`), and `gpuresCopyConstruct`
+    // keeps the source GPU regardless of the destination parent.
     let alias = node.classes.find(client, imported).unwrap();
     assert_eq!(alias.instance, source.instance);
-    assert_eq!(alias.gpu_id, destination_gpu);
-    assert_ne!(source.gpu_id, destination_gpu);
+    assert_eq!(alias.gpu_id, source.gpu_id);
+    assert_ne!(alias.gpu_id, destination_gpu);
     let mut wait = [0; 32];
     wait[8..16].copy_from_slice(&10u64.to_le_bytes());
     wait[24..32].copy_from_slice(&1u64.to_le_bytes());
     let mut callback_os = CallbackOs {
         inner: &mut os,
-        gpu: destination_gpu,
+        gpu: source.gpu_id,
     };
     assert_eq!(
         ctrl_with_flags(
@@ -10225,45 +10280,18 @@ fn imported_semsurf_waiter_uses_destination_callback_queue() {
     let mut fired = [FiredSemWaiter::default()];
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(Some(source.gpu_id), &mut os, &mut fired),
+            .poll_semsurf_waiters(Some(destination_gpu), &mut os, &mut fired),
         0
     );
-    assert_eq!(
-        node.retire_semsurf_waiters_for_gpu(source.gpu_id, &mut os),
-        0
-    );
+
+    // `rmapiDelPendingDevices` frees only the source GPU's device subtrees: the import under the
+    // destination subdevice survives with its waiter and the shared backing.
     assert_eq!(node.detach_full(&mut os, &mut eng, source.gpu_id), 1);
     node.gpus.remove(source.gpu_id).unwrap();
+    let alias = node.classes.find(client, imported).unwrap();
+    assert_eq!((alias.parent, alias.gpu_id), (parent, source.gpu_id));
+    assert!(node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
-    assert_eq!(
-        node.classes
-            .poll_ready_semsurf_waiters_with_callback_reservations(
-                Some(destination_gpu),
-                &mut os,
-                1,
-                |id| {
-                    assert_eq!(id, destination_gpu);
-                    Some(())
-                },
-                |i, completion, reservation| {
-                    assert_eq!(reservation, Some(()));
-                    fired[i] = completion;
-                },
-            ),
-        1
-    );
-    assert_eq!(
-        (
-            fired[0].gpu,
-            fired[0].client,
-            fired[0].handle,
-            fired[0].callback_fn,
-            fired[0].callback_arg
-        ),
-        (destination_gpu, client, imported, 2, 3)
-    );
-    assert_eq!(fired[0].status, status::OK);
-    assert!(!node.classes.has_semsurf_waiters());
 }
 
 #[test]

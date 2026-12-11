@@ -7605,7 +7605,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Retires pending `NV_SEMAPHORE_SURFACE` waiters whose handle belongs to `gpu_id`,
-    /// skipping clients where `should_skip_client(client)` returns `true`. Releases
+    /// skipping waiters where `should_skip(self, waiter)` returns `true`. Releases
     /// auto-update pins, cancels kernel callbacks, and reconciles the affected thresholds.
     ///
     /// Returns the number of retired waiters.
@@ -7613,7 +7613,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn retire_semsurf_waiters_for_gpu(
         &mut self,
         gpu_id: u32,
-        mut should_skip_client: impl FnMut(u32) -> bool,
+        mut should_skip: impl FnMut(&Self, &SemSurfWaiter) -> bool,
         os: &mut dyn OsMemory,
     ) -> usize {
         if gpu_id == 0 {
@@ -7624,11 +7624,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty = [(0u32, 0u64); 8];
             let mut dirty_count = 0usize;
             let mut more = false;
-            for wslot in self.semsurf_waiters.iter_mut() {
-                let Some(w) = *wslot else {
+            for slot in 0..self.semsurf_waiters.len() {
+                let Some(w) = self.semsurf_waiters[slot] else {
                     continue;
                 };
-                if w.gpu != gpu_id || should_skip_client(w.client) {
+                if w.gpu != gpu_id || should_skip(self, &w) {
                     continue;
                 }
                 let rec = self
@@ -7652,7 +7652,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         dirty_count += 1;
                     }
                 }
-                *wslot = None;
+                self.semsurf_waiters[slot] = None;
                 w.release_event_reservation(os);
                 retired += 1;
                 if w.atomic_pinned {
@@ -10299,6 +10299,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.consume_dma_map(client, dma, 0, va, size)
             .map(|(r, _)| r)
     }
+    /// Whether `(client, handle)` is a semaphore surface outside every device subtree on
+    /// `gpu_id`. Stock `rmapiDelPendingDevices` frees only those subtrees, and a duplicate keeps
+    /// its source GPU (`gpuresCopyConstruct`), so a duplicate parented elsewhere survives.
+    fn semsurf_outlives_gpu(&self, client: u32, handle: u32, gpu_id: u32) -> bool {
+        self.find(client, handle).is_some_and(|entry| {
+            entry.kind == Kind::SemaphoreSurface
+                && self
+                    .find(entry.client, entry.parent)
+                    .and_then(|parent| self.device_of(&parent))
+                    .is_none_or(|device| device.gpu_id != gpu_id)
+        })
+    }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
         match entry.kind {
@@ -10483,10 +10495,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.remove_semsurf_bindings(engine, |b| {
             b.gpu_id == gpu_id && !should_skip_client(b.client)
         });
-        self.retire_semsurf_waiters_for_gpu(gpu_id, &mut should_skip_client, os);
+        self.retire_semsurf_waiters_for_gpu(
+            gpu_id,
+            |classes, w| {
+                should_skip_client(w.client)
+                    || classes.semsurf_outlives_gpu(w.client, w.handle, gpu_id)
+            },
+            os,
+        );
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id
+                    && !should_skip_client(entry.client)
+                    && !self.semsurf_outlives_gpu(entry.client, entry.handle, gpu_id)
+                {
                     self.remove_object_with(entry.client, entry.handle, os, engine);
                 }
             }

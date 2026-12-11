@@ -1199,12 +1199,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
         dup_entry.resource_locks = [0; 3];
-        if dup_entry.kind == Kind::SemaphoreSurface {
-            dup_entry.gpu_id = self
-                .classes
-                .find(obj.client, obj.parent)
-                .map_or(0, |parent| parent.gpu_id);
-        }
         if self.classes.insert_entry(dup_entry).is_err() {
             rollback(self);
             return status::INSUFFICIENT_RESOURCES;
@@ -6027,12 +6021,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
         dup_entry.resource_locks = [0; 3];
-        if dup_entry.kind == Kind::SemaphoreSurface {
-            dup_entry.gpu_id = self
-                .classes
-                .find(obj.client, obj.parent)
-                .map_or(0, |parent| parent.gpu_id);
-        }
         if self.classes.insert_entry(dup_entry).is_err() {
             let mut no_os = NoOs;
             let mut no_eng = NoEngine;
@@ -6919,7 +6907,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     #[inline(never)]
     pub fn retire_semsurf_waiters_for_gpu(&mut self, gpu_id: u32, os: &mut dyn OsMemory) -> usize {
         self.classes
-            .retire_semsurf_waiters_for_gpu(gpu_id, |_| false, os)
+            .retire_semsurf_waiters_for_gpu(gpu_id, |_, _| false, os)
     }
 }
 
