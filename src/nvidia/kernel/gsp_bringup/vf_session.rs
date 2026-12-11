@@ -563,10 +563,11 @@ impl VfSession {
         (ch.phase == VfChannelPhase::Allocated && ch.lifetime == RmObjectLifetime::Live).then_some(*ch)
     }
 
+    /// A VF's channels live only in its own partition, so a doorbell looks at those 64 records alone.
     fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
-        self.channels.iter().find(|ch| {
-            ch.client != 0 && ch.gfid == gfid && ch.runlist == runlist && ch.guest_chid == chid
-        })
+        self.channels[Self::channel_partition(gfid)]
+            .iter()
+            .find(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == chid)
     }
 }
 
@@ -1463,10 +1464,14 @@ fn forward_vf_control(
     } else {
         None
     };
-    if let Some((client, handle)) = named
-        && let Err(st) = live_vf_channel(gpu, client, handle)
-    {
-        return st;
+    // Stock `subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL` resolves the named handle with `CliGetKernelChannel`
+    // and refuses one that is not a channel with NV_ERR_INVALID_CHANNEL: here, one that is not this VF's.
+    if let Some((client, handle)) = named {
+        match live_vf_channel(gpu, client, handle) {
+            Ok(Some(ch)) if ch.gfid == gpu.vf.clients[i].gfid => {}
+            Ok(_) => return status::INVALID_CHANNEL,
+            Err(st) => return st,
+        }
     }
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.bytes().len()) else {
@@ -2250,6 +2255,15 @@ pub(crate) fn vf_control_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
     pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| slot.control_publication.is_some())
 }
 
+/// Readies `gfid`'s VMMU slot on a test PF and sets its publication latch, as an accepted control whose publication
+/// GSP-RM cannot yet finish leaves it.
+#[cfg(test)]
+pub(crate) fn hold_vf_control_publication_for_test(gpu_id: u32, gfid: Gfid, publication: Option<(u32, u32)>) {
+    let gpu = pf(gpu_id).unwrap();
+    gpu.vf.slots[gfid] = tests::ready_slot();
+    gpu.vf.slots[gfid].control_publication = publication;
+}
+
 pub(crate) fn complete_vf_control_publication(gpu_id: u32, gfid: Gfid) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     complete_vf_control_publication_locked(pf(gpu_id).ok_or(ENODEV)?, gfid)
@@ -2883,7 +2897,7 @@ mod tests {
     const G3: Gfid = Gfid::new(3).unwrap();
     use nv_rs_core::{profile::v615_71_09, rmapi::control_table};
 
-    fn ready_slot() -> VfVmmuSlot {
+    pub(super) fn ready_slot() -> VfVmmuSlot {
         struct GeometryRegisters;
 
         impl RegisterIo for GeometryRegisters {
@@ -3470,10 +3484,20 @@ mod tests {
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, UPDATE_CHANNEL_INFO)] {
                     wr32(&mut top, off, value);
                 }
+                let channel = VfSession::channel_partition(G2).start;
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.channels[channel] = VfChannel { gfid: G2, client: fw2, handle: 0xcaf0_0030, ..gpu.vf.channels[channel] };
                 let mut info = [0; 32];
                 wr32(&mut info, 0, ROOT);
-                assert_eq!(escape(G2, 0x2a, &mut top, &mut info), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                wr32(&mut info, 4, 0xcaf0_0030);
+                assert_eq!(
+                    escape(G2, 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_ADDRESS))
+                );
                 assert_eq!((rd32(&top, 0), rd32(&info, 0)), (ROOT, ROOT));
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.channels[channel].client = 0;
+                gpu.vf.slots[G2].control_publication = None;
 
                 let mut dup = [0; 0x1c];
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, 0xcaf0_0010), (12, ROOT), (16, DEVICE)] {
@@ -3950,6 +3974,19 @@ mod tests {
                 }
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                for named in [CHANNEL, CHANNEL + 1] {
+                    let mut top = [0; 0x20];
+                    for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, FIFO_UPDATE_CHANNEL_INFO)] {
+                        wr32(&mut top, off, value);
+                    }
+                    let mut info = [0; 32];
+                    wr32(&mut info, 0, ROOT);
+                    wr32(&mut info, 4, named);
+                    assert_eq!(
+                        forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                        Some(VfEscapeOutcome::Complete(status::INVALID_CHANNEL))
+                    );
+                }
             });
         });
     }

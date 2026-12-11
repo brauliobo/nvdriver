@@ -2883,23 +2883,36 @@ enum PfResetFailure {
 
 /// The PF recovery step that refused a probe, as the probe reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub(crate) enum PfRecoveryRefusal {
     /// The FLR was refused or failed.
-    Reset = 1,
+    Reset,
     /// The FLR ran but the PF did not verify clean.
-    Verification = 2,
-    /// The reset verified; releasing the retained GSP-RM DMA or the removed engine is still pending.
-    Cleanup = 3,
+    Verification,
+    /// The reset verified and released the VF reservation; this cleanup is still pending.
+    Cleanup(PfCleanup),
+}
+
+/// The cleanup a verified PF reset is still waiting for, in the order it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PfCleanup {
+    /// The retained GSP-RM DMA is not reclaimed yet; the removed PCI engine retires after it.
+    GspDma,
+    /// The retained GSP-RM DMA is reclaimed; the removed PCI engine is not retired yet.
+    RemovedEngine,
 }
 
 impl PfRecoveryRefusal {
-    /// What the probe reports, NUL-terminated for the C side.
+    /// What the probe and the recovery log report, NUL-terminated for the C side.
     pub(crate) fn message(self) -> &'static [u8] {
         match self {
             Self::Reset => b"VF reservation of an earlier binding is unconfirmed and the PF reset was refused or failed\0",
             Self::Verification => b"VF reservation of an earlier binding is unconfirmed and the PF reset did not verify\0",
-            Self::Cleanup => b"PF reset verified and the VF reservation released; cleanup of the retained GSP-RM DMA is pending\0",
+            Self::Cleanup(PfCleanup::GspDma) => {
+                b"PF reset verified and the VF reservation released; the retained GSP-RM DMA is not reclaimed yet\0"
+            }
+            Self::Cleanup(PfCleanup::RemovedEngine) => {
+                b"PF reset verified and the GSP-RM DMA reclaimed; the removed PCI engine is not retired yet\0"
+            }
         }
     }
 }
@@ -3033,12 +3046,16 @@ fn reset_reserved_pf(
 
 fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     s.reclaim_after_pf_reset(|gpu| pf.reclaim(gpu));
-    if s.end_after_reset(gpu_id, |id| pf.quiesced(id)) {
+    let pending = if !s.gpu.load(Ordering::Relaxed).is_null() {
+        PfCleanup::GspDma
+    } else if !s.end_after_reset(gpu_id, |id| pf.quiesced(id)) {
+        PfCleanup::RemovedEngine
+    } else {
         return Ok(());
-    }
-    let what = b"PF reset on re-probe: verified; the retained GSP-RM DMA is not released yet, slot stays quarantined (gpu)\0";
-    ga10x_gsp::error(ptr::null_mut(), what, u64::from(gpu_id), 0, 0, 0);
-    Err(PfRecoveryRefusal::Cleanup)
+    };
+    let refusal = PfRecoveryRefusal::Cleanup(pending);
+    ga10x_gsp::error(ptr::null_mut(), refusal.message(), u64::from(gpu_id), 0, 0, 0);
+    Err(refusal)
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -3437,6 +3454,11 @@ mod tests {
     static RESERVATION: crate::gsp_bringup::VfReservation = crate::gsp_bringup::VfReservation::owned_for_test();
     const RESERVED_GPU_ID: u32 = 0x0005_0010;
 
+    /// Frees a GPU the test slot still retains, as the reclaim after a verified PF reset does.
+    fn release_retained_test_gpu() {
+        SLOTS[0].reclaim_after_pf_reset(|_| true);
+    }
+
     /// Quarantines a GPU with a VF reservation in slot 0; the slot owns it, as a retired binding's slot does.
     fn quarantine_reserved_pf() -> *mut Ga10xGpu {
         RESERVATION.own_for_test();
@@ -3462,16 +3484,20 @@ mod tests {
         let result = recover_pf_with(pdev as *mut c_void, RESERVED_GPU_ID, &mut pf);
         let state = SLOTS[0].state.load(Ordering::Acquire);
         let released = RESERVATION.released_for_test();
+        release_retained_test_gpu();
         reset_slots_for_test();
         (result, pf.resets, released, state)
     }
 
-    fn cleanup_failure_after_verified_reset_resumes_on_next_probe(fail: impl FnOnce(&mut TestPf)) {
+    fn cleanup_failure_after_verified_reset_resumes_on_next_probe(pending: PfCleanup, fail: impl FnOnce(&mut TestPf)) {
         let _guard = test_quarantine_lock();
         quarantine_reserved_pf();
         let mut pf = TestPf::new(Ok(()));
         fail(&mut pf);
-        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Err(PfRecoveryRefusal::Cleanup));
+        assert_eq!(
+            recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf),
+            Err(PfRecoveryRefusal::Cleanup(pending))
+        );
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
         assert_eq!(quarantine_state(RESERVED_GPU_ID), crate::gsp_bringup::PM_QUARANTINE_PERMANENT);
 
@@ -3489,7 +3515,10 @@ mod tests {
         let gpu = quarantine_reserved_pf();
         let mut pf = TestPf::new(Ok(()));
         pf.reclaimed = false;
-        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Err(PfRecoveryRefusal::Cleanup));
+        assert_eq!(
+            recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf),
+            Err(PfRecoveryRefusal::Cleanup(PfCleanup::GspDma))
+        );
         let slot = &SLOTS[0];
         assert_eq!(slot.gpu.load(Ordering::Relaxed), gpu);
         assert_eq!((slot.state.load(Ordering::Acquire), slot.reset.load(Ordering::Relaxed)), (QUARANTINED, RESET_PF));
@@ -3536,12 +3565,12 @@ mod tests {
 
     #[test]
     fn failed_dma_reclaim_after_verified_pf_reset_stays_quarantined_until_a_later_probe_reclaims_it() {
-        cleanup_failure_after_verified_reset_resumes_on_next_probe(|pf| pf.reclaimed = false);
+        cleanup_failure_after_verified_reset_resumes_on_next_probe(PfCleanup::GspDma, |pf| pf.reclaimed = false);
     }
 
     #[test]
     fn failed_removed_dma_drain_after_verified_pf_reset_stays_quarantined_until_a_later_probe_drains_it() {
-        cleanup_failure_after_verified_reset_resumes_on_next_probe(|pf| pf.drained = false);
+        cleanup_failure_after_verified_reset_resumes_on_next_probe(PfCleanup::RemovedEngine, |pf| pf.drained = false);
     }
 
     #[test]
