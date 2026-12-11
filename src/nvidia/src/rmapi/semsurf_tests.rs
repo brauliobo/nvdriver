@@ -9923,6 +9923,136 @@ fn semsurf_ownership_comes_only_from_a_device_and_cancels_on_the_owner_ring() {
 }
 
 #[test]
+fn fd_import_refuses_a_handle_held_by_a_forwarded_device() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let exporter = caller(321, false, 1);
+    let (source_client, source_surface, _) =
+        monitored_surface(&mut node, &mut os, &mut eng, exporter);
+    node.gpus.add(ga106(1, 0x141d)).unwrap();
+    node.gpu_open(1).unwrap();
+    let importer = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, true, 0b11)
+    };
+    let client = root(&mut node, &importer);
+    let (device, parent) = (0x1002, 0x2002);
+    let mut device_params = device_block(client);
+    device_params[..4].copy_from_slice(&1u32.to_le_bytes());
+    for (handle, parent, class, params) in [
+        (device, client, CLASS_DEVICE, device_params.as_mut_slice()),
+        (parent, device, CLASS_SUBDEVICE, &mut [0; 4]),
+    ] {
+        assert_eq!(
+            alloc_with(
+                &mut node, &mut os, &mut eng, importer, client, parent, handle, class, params
+            ),
+            0
+        );
+    }
+    let source = node.classes.find(source_client, source_surface).unwrap();
+
+    // `on_gsp_legacy_object_alloc` records a forwarded device only in `classes`.
+    let forwarded = 0x4f12u32;
+    let mirror = Entry {
+        handle: forwarded,
+        parent: client,
+        gpu_id: source.gpu_id,
+        ..node.classes.find(client, device).unwrap()
+    };
+    node.classes.insert_entry(mirror).unwrap();
+
+    let source_device = node
+        .classes
+        .find(source_client, source.parent)
+        .unwrap()
+        .parent;
+    let fd = 9i32;
+    os.ctl_fds.push((fd, 0xfd00_0009));
+    let mut export = [0; 24];
+    export[0..4].copy_from_slice(&1u32.to_le_bytes());
+    export[4..8].copy_from_slice(&source_device.to_le_bytes());
+    export[12..16].copy_from_slice(&source_surface.to_le_bytes());
+    export[16..20].copy_from_slice(&fd.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            exporter,
+            source_client,
+            source_client,
+            0x3d05,
+            0,
+            &mut export
+        ),
+        0
+    );
+    // Stock `clientValidateNewResourceHandle` looks the requested handle up in the client's
+    // single resource map, which holds the forwarded device too.
+    let mut import = [0; 20];
+    import[0..4].copy_from_slice(&fd.to_le_bytes());
+    import[4..8].copy_from_slice(&1u32.to_le_bytes());
+    import[12..16].copy_from_slice(&parent.to_le_bytes());
+    import[16..20].copy_from_slice(&forwarded.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            importer,
+            client,
+            client,
+            0x3d06,
+            0,
+            &mut import
+        ),
+        status::INSERT_DUPLICATE_NAME.0
+    );
+    let held = node.classes.find(client, forwarded).unwrap();
+    assert_eq!((held.kind, held.gpu_id), (Kind::Device, source.gpu_id));
+    assert!(node.server.resource_meta(client, forwarded).is_none());
+}
+
+#[test]
+fn gpu_teardown_frees_the_selected_slot_not_the_newest_holder_of_its_handle() {
+    let mut node = Box::new(Node::new());
+    let g_a = ga106(0, 0x151d);
+    let g_b = ga106(1, 0x252d);
+    let (gpu_a, gpu_b) = (g_a.card.gpu_id, g_b.card.gpu_id);
+    node.gpus.add(g_a).unwrap();
+    node.gpus.add(g_b).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(330, true, 3);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let cl = root(&mut node, &who);
+    let (dev_a, _) = subdevice_on(&mut node, &who, cl, 0);
+    let (_, sub_b) = subdevice_on(&mut node, &who, cl, 1);
+    let shared = 0x4f20u32;
+    let mirror = Entry {
+        handle: shared,
+        parent: cl,
+        ..node.classes.find(cl, dev_a).unwrap()
+    };
+    let newer = Entry {
+        handle: shared,
+        ..node.classes.find(cl, sub_b).unwrap()
+    };
+    node.classes.insert_entry(mirror).unwrap();
+    node.classes.insert_entry(newer).unwrap();
+    assert_eq!(node.classes.find(cl, shared).unwrap().gpu_id, gpu_b);
+
+    node.classes
+        .remove_gpu_except(gpu_a, |_| false, &mut os, &mut eng);
+    let survivor = node.classes.find(cl, shared).unwrap();
+    assert_eq!((survivor.kind, survivor.gpu_id), (Kind::Subdevice, gpu_b));
+    assert!(node.classes.device_on(gpu_a).is_none());
+}
+
+#[test]
 fn split_set_overwrites_a_payload_advanced_between_read_and_store() {
     use super::gpu::SEMSURF_MAX_SUBMITTED_OFF;
 

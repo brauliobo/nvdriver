@@ -9959,6 +9959,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn slot_owner(&self, slot: usize, entry: &Entry) -> u32 {
         self.entry_devices[slot].unwrap_or(entry.gpu_id)
     }
+    /// Whether `client` has an object `handle`; see [`Objects::holds`].
+    pub fn holds(&self, client: u32, handle: u32) -> bool {
+        self.entry_slot(client, handle).is_some()
+    }
     /// The GPU whose teardown frees `(client, handle)`; see [`Self::slot_owner`].
     pub fn gpu_owner(&self, client: u32, handle: u32) -> Option<u32> {
         let slot = self.entry_slot(client, handle)?;
@@ -9998,15 +10002,39 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
     ) -> Option<Entry> {
-        self.remove_semsurf_bindings(engine, |b| {
-            b.client == client && (b.sem_surf == handle || b.channel == handle)
-        });
-        let owner = self.gpu_owner(client, handle)?;
-        let entry = self.remove(client, handle)?;
+        let Some(slot) = self.entry_slot(client, handle) else {
+            self.remove_handle_semsurf_bindings(engine, client, handle);
+            return None;
+        };
+        self.remove_object_at(slot, os, engine)
+    }
+
+    /// Removes the object in `slot` itself, whatever its handle currently resolves to.
+    fn remove_object_at(
+        &mut self,
+        slot: usize,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) -> Option<Entry> {
+        let entry = self.entries[slot]?;
+        self.remove_handle_semsurf_bindings(engine, entry.client, entry.handle);
+        let owner = self.slot_owner(slot, &entry);
+        let entry = self.remove_slot(slot)?;
         if entry.kind == Kind::SemaphoreSurface {
             self.release_semsurf_object(&entry, owner, os, engine);
         }
         Some(entry)
+    }
+
+    fn remove_handle_semsurf_bindings(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+    ) {
+        self.remove_semsurf_bindings(engine, |b| {
+            b.client == client && (b.sem_surf == handle || b.channel == handle)
+        });
     }
 
     /// Releases a removed semaphore surface; `owner` is the GPU whose ring queued its callbacks.
@@ -10168,35 +10196,46 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for slot in 0..self.entries.len() {
             if let Some(entry) = self.entries[slot] {
                 if self.slot_owner(slot, &entry) == gpu_id && !should_skip_client(entry.client) {
-                    self.remove_object_with(entry.client, entry.handle, os, engine);
+                    self.remove_object_at(slot, os, engine);
                 }
             }
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
-        let entry = self.entry_slot(client, handle).and_then(|slot| {
-            let entry = self.entries.clear_slot(slot)?;
-            self.entry_index.remove(client, handle, slot);
-            Some(entry)
-        });
-        if entry.is_none_or(|e| e.kind != Kind::Memory) {
-            for s in self.spaces.iter_mut() {
-                if s.is_some_and(|e| e.client == client && e.handle == handle) {
-                    *s = None;
-                }
-            }
-            for s in self.p2p.iter_mut() {
-                if s.is_some_and(|e| e.client == client && e.handle == handle) {
-                    *s = None;
-                }
-            }
-            for s in self.p2p_links.iter_mut() {
-                if s.is_some_and(|e| e.client == client && e.handle == handle) {
-                    *s = None;
-                }
+        match self.entry_slot(client, handle) {
+            Some(slot) => self.remove_slot(slot),
+            None => {
+                self.remove_handle_objects(client, handle);
+                None
             }
         }
-        entry
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> Option<Entry> {
+        let entry = self.entries.clear_slot(slot)?;
+        self.entry_index.remove(entry.client, entry.handle, slot);
+        if entry.kind != Kind::Memory {
+            self.remove_handle_objects(entry.client, entry.handle);
+        }
+        Some(entry)
+    }
+
+    fn remove_handle_objects(&mut self, client: u32, handle: u32) {
+        for s in self.spaces.iter_mut() {
+            if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                *s = None;
+            }
+        }
+        for s in self.p2p.iter_mut() {
+            if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                *s = None;
+            }
+        }
+        for s in self.p2p_links.iter_mut() {
+            if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                *s = None;
+            }
+        }
     }
 }
 
@@ -12588,6 +12627,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 }
 
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+    fn holds(&self, client: u32, handle: u32) -> bool {
+        self.classes.holds(client, handle)
+    }
     fn construct(
         &mut self,
         object: &ObjectRef,

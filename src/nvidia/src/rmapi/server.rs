@@ -130,6 +130,11 @@ pub trait Objects {
     fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
         true
     }
+    /// Whether `client` holds `handle` outside the server's resources (a forwarded GSP-RM
+    /// object recorded only by the provider), which makes the handle unavailable.
+    fn holds(&self, _client: u32, _handle: u32) -> bool {
+        false
+    }
     /// An internal resource handle that `object`'s destructor frees via a nested
     /// `pRmApi->Free` (e.g., a channel's RM-allocated 0xa06c group, or a group's
     /// 0x90 KernelGraphicsContext when invalidated).
@@ -893,20 +898,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         &mut self,
         validated: ValidatedDup,
         dst_handle: &mut u32,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(validated.dst_client_slot)?
-        } else {
-            if *dst_handle == validated.dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(validated.dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(validated.dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -942,7 +936,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let validated = self.validate_dup(
             caller, dst_client, dst_parent, false, src_client, src_handle,
         )?;
-        self.commit_dup(validated, dst_handle)
+        self.commit_dup(validated, dst_handle, &|_| false)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
@@ -954,6 +948,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_parent: u32,
         dst_handle: &mut u32,
         class: u32,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -961,19 +956,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -1073,6 +1056,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         class: u32,
         internal_class: u32,
         high_priority: bool,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -1083,19 +1067,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -1269,14 +1241,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// `_nv019538rm` (clientGenResourceHandle).
-    fn generate_resource_handle(&mut self, slot: usize) -> Result<u32, NvStatus> {
+    /// `clientAssignResourceHandle` (`_nv019503rm`): a zero handle is generated, a requested one
+    /// must be valid and unused (`clientValidateNewResourceHandle`, `_nv019573rm`). Stock looks
+    /// the handle up in the client's single resource map; here that map is the server's resources
+    /// plus the objects `held` only outside it (forwarded GSP-RM objects recorded in `classes`).
+    fn assign_resource_handle(
+        &mut self,
+        slot: usize,
+        requested: u32,
+        held: &dyn Fn(u32) -> bool,
+    ) -> Result<u32, NvStatus> {
+        if requested == 0 {
+            return self.generate_resource_handle(slot, held);
+        }
+        let client = self.clients[slot].expect("client slot is live").handle;
+        if requested == client || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&requested) {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        }
+        if self.object_exists(client, requested) || held(requested) {
+            return Err(status::INSERT_DUPLICATE_NAME);
+        }
+        Ok(requested)
+    }
+
+    fn generate_resource_handle(
+        &mut self,
+        slot: usize,
+        held: &dyn Fn(u32) -> bool,
+    ) -> Result<u32, NvStatus> {
         let client = self.clients[slot].expect("client slot is live");
         let mut generator = client.generator;
         let mut first = None;
         let result = loop {
             let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
             generator = generator.wrapping_add(1);
-            if !self.object_exists(client.handle, handle) {
+            if !self.object_exists(client.handle, handle) && !held(handle) {
                 break Ok(handle);
             }
             match first {
@@ -1376,22 +1375,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return status::INVALID_OBJECT_PARENT;
             }
         }
-        // clientAssignResourceHandle (_nv019503rm).
-        let handle = if request.new == 0 {
-            match self.generate_resource_handle(client_slot) {
-                Ok(handle) => handle,
-                Err(status) => return status,
-            }
-        } else {
-            if request.new == request.root
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&request.new)
-            {
-                return status::INVALID_OBJECT_HANDLE;
-            }
-            if self.object_exists(request.root, request.new) {
-                return status::INSERT_DUPLICATE_NAME;
-            }
-            request.new
+        let root = request.root;
+        let handle = match self
+            .assign_resource_handle(client_slot, request.new, &|h| objects.holds(root, h))
+        {
+            Ok(handle) => handle,
+            Err(status) => return status,
         };
         request.new = handle;
         let Some(slot) = self.resources.alloc_slot() else {

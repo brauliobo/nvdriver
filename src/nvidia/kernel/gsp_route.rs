@@ -9135,7 +9135,7 @@ mod tests {
                 (&mut h_semsurf, 0xda),
             ] {
                 node.server
-                    .alloc_internal_resource(client, client, handle, class)
+                    .alloc_internal_resource(client, client, handle, class, &|_| false)
                     .unwrap();
             }
             let mm = MemMapper {
@@ -9196,7 +9196,7 @@ mod tests {
             let mut reused = operand;
             let class = [0x70, 0x3e, 0xda][(operand - 2) as usize];
             node.server
-                .alloc_internal_resource(client, client, &mut reused, class)
+                .alloc_internal_resource(client, client, &mut reused, class, &|_| false)
                 .unwrap();
             assert_eq!(reused, operand);
             let expected = if op_type <= 2 {

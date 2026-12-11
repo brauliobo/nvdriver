@@ -1185,7 +1185,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let obj = match self.server.commit_dup(validated, &mut dst_handle) {
+        let obj = match self.server.commit_dup(validated, &mut dst_handle, &|h| {
+            self.classes.holds(dst_client, h)
+        }) {
             Ok(obj) => obj,
             Err(st) => return st,
         };
@@ -5120,6 +5122,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             h_device,
             &mut h_sem,
             class_for(sem_src.backing),
+            &|h| self.classes.holds(request.client, h),
         ) {
             Ok(o) => o,
             Err(st) => return st,
@@ -5168,6 +5171,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 h_device,
                 &mut hm,
                 class_for(max_src.backing),
+                &|h| self.classes.holds(request.client, h),
             ) {
                 Ok(o) => o,
                 Err(st) => {
@@ -5544,10 +5548,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .is_some_and(|e| e.kind == Kind::Device)
         {
             let mut dev_h = device;
-            if let Err(st) = self
-                .server
-                .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
-            {
+            if let Err(st) = self.server.import_resource(
+                caller,
+                client,
+                client,
+                &mut dev_h,
+                0x0080,
+                0xe0ac20,
+                false,
+                &|_| false,
+            ) {
                 return st;
             }
         }
@@ -5592,6 +5602,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     crate::rmapi::gpu::CLASS_SUBDEVICE,
                     0x4b01b3,
                     false,
+                    &|_| false,
                 ) {
                     if !had_parent {
                         self.server.remove_resource(client, parent_dev);
@@ -5758,6 +5769,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             class,
             internal_class,
             false,
+            &|h| self.classes.holds(client, h),
         ) {
             return st;
         }
@@ -6021,6 +6033,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             exp.class,
             exp.internal_class,
             exp.high_priority,
+            &|h| self.classes.holds(dst_client, h),
         )?;
         let mut dup_entry = exp.entry;
         dup_entry.client = obj.client;
@@ -8736,7 +8749,16 @@ mod version_negotiation_tests {
         alloc_client_2(&mut node);
         let mut fh = filler;
         node.server
-            .import_resource(&caller, client, client, &mut fh, 0x0080, 0xe0ac20, false)
+            .import_resource(
+                &caller,
+                client,
+                client,
+                &mut fh,
+                0x0080,
+                0xe0ac20,
+                false,
+                &|_| false,
+            )
             .unwrap();
         insert_legacy(&mut node, gpu_id);
 
@@ -8757,7 +8779,8 @@ mod version_negotiation_tests {
                 &mut probe_h,
                 0x0080,
                 0xe0ac20,
-                false
+                false,
+                &|_| false
             )
             .is_ok());
 
@@ -8772,12 +8795,30 @@ mod version_negotiation_tests {
         let mut dh = dev;
         node2
             .server
-            .import_resource(&caller, client, client, &mut dh, 0x0080, 0xe0ac20, false)
+            .import_resource(
+                &caller,
+                client,
+                client,
+                &mut dh,
+                0x0080,
+                0xe0ac20,
+                false,
+                &|_| false,
+            )
             .unwrap();
         let mut fh2 = filler;
         node2
             .server
-            .import_resource(&caller, client, client, &mut fh2, 0x0080, 0xe0ac20, false)
+            .import_resource(
+                &caller,
+                client,
+                client,
+                &mut fh2,
+                0x0080,
+                0xe0ac20,
+                false,
+                &|_| false,
+            )
             .unwrap();
         insert_legacy(&mut node2, gpu_id2);
 
