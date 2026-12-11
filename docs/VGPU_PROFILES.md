@@ -4,13 +4,13 @@ A profile belongs to a VF on a specific PF. It describes the resources and guest
 
 ## Interface
 
-The VFIO variant exposes `vgpu_profile` on the bound VF under `/sys/bus/pci/devices/<vf>/`. The attribute reads and writes three space-separated sizes in MiB, in the order below. The kernel applies all three together after validation. The PF locates each VF through its `virtfn<N>` link. Unbind clears the profile.
+The VFIO variant exposes `vgpu_profile` on the bound VF under `/sys/bus/pci/devices/<vf>/`. The attribute reads and writes three space-separated sizes in MiB, in the order below, followed by a generation UUID. The kernel applies the sizes and generation together after validation. VFIO open snapshots the tuple in the read-only `vgpu_active_profile` attribute. The PF locates each VF through its `virtfn<N>` link. Unbind clears the profile.
 
 - `vram_mb` sets the framebuffer size in MiB. Zero selects the module `vgpu_vram_mb` default. A zero module default selects the VF's physical BAR1 size.
 - `bar1_mb` caps the guest BAR1 aperture to a power of two in MiB. Zero selects the native size. The requested aperture must fit in the VF's physical BAR1.
 - `plugin_heap_mb` reserves host-only framebuffer space. Zero selects the 64 MiB default. Explicit sizes must be at least 64 MiB.
 
-`tools/vgpu_profiles.py` accepts a local JSON array in VF order. It configures the requested VFs and uses the VFIO guest harness to run the same workload in a VM per VF when `--cmd` is supplied. Optional `device_id`, `sub_vendor_id`, and `sub_device_id` integers set the QEMU-visible PCI identity. For example, `profiles.json` can contain the following array.
+`tools/vgpu_profiles.py` accepts a local JSON array in VF order. It configures the requested VFs and uses the VFIO guest harness to run the same workload in a VM per VF when `--cmd` is supplied. QEMU starts paused and the harness resumes it after verifying the opened VF's snapshot. Optional `device_id`, `sub_vendor_id`, and `sub_device_id` integers set the QEMU-visible PCI identity. For example, `profiles.json` can contain the following array.
 
 ```json
 [

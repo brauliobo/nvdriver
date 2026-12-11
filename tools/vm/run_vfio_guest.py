@@ -14,6 +14,7 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gzip
 import json
 import lzma
@@ -22,6 +23,7 @@ import re
 import select
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1015,10 +1017,39 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def resume_with_profile(listener: socket.socket, active_profile: Path, expected: str, timeout: float) -> None:
+    listener.settimeout(timeout)
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rwb") as qmp:
+        connection.settimeout(timeout)
+        if "QMP" not in json.loads(qmp.readline()):
+            raise RuntimeError("QEMU did not start its QMP monitor")
+
+        def execute(command: str) -> dict:
+            qmp.write(json.dumps({"execute": command}).encode() + b"\n")
+            qmp.flush()
+            while line := qmp.readline():
+                response = json.loads(line)
+                if "error" in response:
+                    raise RuntimeError(f"QEMU rejected {command}: {response['error']['desc']}")
+                if "return" in response:
+                    return response["return"]
+            raise RuntimeError(f"QEMU disconnected during {command}")
+
+        execute("qmp_capabilities")
+        if execute("query-status").get("status") != "prelaunch":
+            raise RuntimeError("QEMU did not pause before guest execution")
+        if active_profile.read_text(encoding="ascii").strip() != expected:
+            raise RuntimeError("The opened VF has a different profile generation")
+        execute("cont")
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
     timeout: float,
+    *,
+    profile: tuple[Path, str] | None = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss."""
@@ -1026,7 +1057,16 @@ def run_qemu_streaming(
     chunks: List[bytes] = []
     timed_out = False
     deadline = time.monotonic() + timeout
-    with log_out.open("wb", buffering=0) as log_f:
+    with ExitStack() as stack:
+        listener = None
+        if profile is not None:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="nvrs-qmp-"))
+            endpoint = str(Path(directory) / "qmp")
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(endpoint)
+            listener.listen(1)
+            cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
+        log_f = stack.enter_context(log_out.open("wb", buffering=0))
         proc = subprocess.Popen(
             list(cmd),
             stdout=subprocess.PIPE,
@@ -1098,6 +1138,8 @@ def run_qemu_streaming(
                 _drain_available(0.0)
 
         try:
+            if profile is not None and listener is not None:
+                resume_with_profile(listener, *profile, min(timeout, 30.0))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1384,6 +1426,7 @@ def main() -> int:
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--mediated-vf", action="store_true", help="Use one VF already bound to nvidia_rs_vfio_pci")
+    ap.add_argument("--profile-snapshot", help="Start only with this committed VF profile and generation")
     for name in PCI_ID_PROPERTIES:
         ap.add_argument(f"--pci-{name}", type=lambda value: int(value, 0), help="Override a mediated VF's guest PCI ID")
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
@@ -1419,6 +1462,8 @@ def main() -> int:
                if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}
     if args.mediated_vf and (not args.bdf or len(bdfs) != 1 or not _BDF_RE.fullmatch(bdfs[0])):
         ap.error("--mediated-vf requires one explicit VF BDF")
+    if args.profile_snapshot and not args.mediated_vf:
+        ap.error("--profile-snapshot requires --mediated-vf")
     if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):
         ap.error("PCI ID overrides require --mediated-vf and IDs between 0x0001 and 0xfffe")
 
@@ -1481,8 +1526,14 @@ def main() -> int:
         pci_ids=pci_ids,
     )
 
+    profile = None
+    if args.profile_snapshot:
+        profile = (Path("/sys/bus/pci/devices") / bdfs[0] / "vgpu_active_profile", args.profile_snapshot)
     t0 = time.monotonic()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
+    try:
+        out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), profile=profile)
+    except (OSError, RuntimeError, ValueError) as error:
+        ap.error(str(error))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     suite_json = None

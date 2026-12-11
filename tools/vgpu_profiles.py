@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 
@@ -43,7 +44,7 @@ def write_setting(path: Path, value: str | int) -> None:
     path.write_text(f"{value}\n", encoding="ascii")
 
 
-def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[str]:
+def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tuple[str, str]]:
     pf = pci / "devices" / pf_bdf
     variant = pci / "drivers" / DRIVER
     if driver(pf) != "nvidia_rs" or not variant.is_dir():
@@ -72,17 +73,22 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[st
         if {dev.name for dev in group_devices.iterdir()} != {vf.name}:
             raise ValueError(f"VF {vf.name} needs its own IOMMU group")
 
+    applied = []
     for vf, profile in zip(vfs, profiles, strict=True):
         if driver(vf) is None:
             write_setting(vf / "driver_override", DRIVER)
             write_setting(variant / "bind", vf.name)
-        write_setting(vf / "vgpu_profile", " ".join(str(profile.get(name, 0)) for name in SETTINGS))
-    return [vf.name for vf in vfs]
+        generation = str(uuid.uuid4())
+        sizes = " ".join(str(profile.get(name, 0)) for name in SETTINGS)
+        snapshot = f"{sizes} {generation}"
+        write_setting(vf / "vgpu_profile", snapshot)
+        applied.append((vf.name, snapshot))
+    return applied
 
 
-def guest_command(vf: str, profile: dict[str, int], driver_name: str, command: str) -> list[str]:
+def guest_command(vf: str, snapshot: str, profile: dict[str, int], driver_name: str, command: str) -> list[str]:
     argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
-            "--driver", driver_name, "--cmd", command]
+            "--profile-snapshot", snapshot, "--driver", driver_name, "--cmd", command]
     for name in PCI_IDS:
         if name in profile:
             argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
@@ -101,18 +107,18 @@ def main() -> int:
         parser.error("--pf must be a PCI BDF with its domain")
     try:
         profiles = parse_profiles(json.loads(args.profiles.read_text()))
-        vfs = configure(Path("/sys/bus/pci"), args.pf, profiles)
+        applied = configure(Path("/sys/bus/pci"), args.pf, profiles)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    print("\n".join(vfs), flush=True)
+    print("\n".join(vf for vf, _ in applied), flush=True)
     if args.cmd is None:
         return 0
     args.logs.mkdir(parents=True, exist_ok=True)
     guests = []
-    for vf, profile in zip(vfs, profiles, strict=True):
+    for (vf, snapshot), profile in zip(applied, profiles, strict=True):
         with (args.logs / f"{vf}.log").open("w") as log:
-            guests.append(subprocess.Popen(guest_command(vf, profile, args.driver, args.cmd),
+            guests.append(subprocess.Popen(guest_command(vf, snapshot, profile, args.driver, args.cmd),
                                            stdout=log, stderr=subprocess.STDOUT))
     results = [guest.wait() for guest in guests]
     return int(any(results))

@@ -27,6 +27,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/uuid.h>
 #include <linux/version.h>
 #include <linux/vfio.h>
 #include <linux/vfio_pci_core.h>
@@ -49,6 +50,7 @@ struct nv_rs_vfio_profile_mb {
 	unsigned int vram;
 	unsigned int bar1;
 	unsigned int plugin_heap;
+	uuid_t generation;
 };
 
 #define NV_RS_VFIO_RETIRE_RETRY_MS 100
@@ -98,6 +100,7 @@ struct nv_rs_vfio_vdev {
 	struct nv_rs_vgpu_profile active;
 	u64 bar1_limit;
 	struct nv_rs_vfio_profile_mb profile_mb;
+	struct nv_rs_vfio_profile_mb active_profile;
 	int irq_index;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];
 	bool no_flr_reset;
@@ -111,7 +114,8 @@ static ssize_t vgpu_profile_show(struct device *dev, struct device_attribute *at
 	mutex_lock(&nv_vdev->lock);
 	profile = nv_vdev->profile_mb;
 	mutex_unlock(&nv_vdev->lock);
-	return sysfs_emit(buf, "%u %u %u\n", profile.vram, profile.bar1, profile.plugin_heap);
+	return sysfs_emit(buf, "%u %u %u %pUb\n", profile.vram, profile.bar1,
+			  profile.plugin_heap, &profile.generation);
 }
 
 static ssize_t vgpu_profile_store(struct device *dev, struct device_attribute *attr,
@@ -125,9 +129,11 @@ static ssize_t vgpu_profile_store(struct device *dev, struct device_attribute *a
 	fields = argv_split(GFP_KERNEL, buf, &n);
 	if (!fields)
 		return -ENOMEM;
-	if (n == 3 && !kstrtouint(fields[0], 10, &profile.vram) &&
+	if (n == 4 && !kstrtouint(fields[0], 10, &profile.vram) &&
 	    !kstrtouint(fields[1], 10, &profile.bar1) &&
-	    !kstrtouint(fields[2], 10, &profile.plugin_heap))
+	    !kstrtouint(fields[2], 10, &profile.plugin_heap) &&
+	    strlen(fields[3]) == UUID_STRING_LEN && !uuid_parse(fields[3], &profile.generation) &&
+	    !uuid_is_null(&profile.generation))
 		ret = 0;
 	argv_free(fields);
 	if (ret)
@@ -147,8 +153,27 @@ static ssize_t vgpu_profile_store(struct device *dev, struct device_attribute *a
 }
 static DEVICE_ATTR_RW(vgpu_profile);
 
+static ssize_t vgpu_active_profile_show(struct device *dev, struct device_attribute *attr,
+				       char *buf)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = dev_get_drvdata(dev);
+	ssize_t ret = -ENODEV;
+
+	mutex_lock(&nv_vdev->lock);
+	if (nv_vdev->active.vram_bytes) {
+		const struct nv_rs_vfio_profile_mb *profile = &nv_vdev->active_profile;
+
+		ret = sysfs_emit(buf, "%u %u %u %pUb\n", profile->vram, profile->bar1,
+				 profile->plugin_heap, &profile->generation);
+	}
+	mutex_unlock(&nv_vdev->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(vgpu_active_profile);
+
 static struct attribute *nv_rs_vfio_attrs[] = {
 	&dev_attr_vgpu_profile.attr,
+	&dev_attr_vgpu_active_profile.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_vfio);
@@ -478,6 +503,8 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 	ret = nv_rs_vfio_attach_mediator_locked(nv_vdev);
 	if (ret)
 		nv_vdev->active.vram_bytes = 0;
+	else
+		nv_vdev->active_profile = nv_vdev->profile_mb;
 	mutex_unlock(&nv_vdev->lock);
 	if (ret)
 		goto unmap_bar3;

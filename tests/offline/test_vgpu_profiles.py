@@ -1,12 +1,16 @@
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
 
-from run_vfio_guest import build_vfio_device_arg
+from run_vfio_guest import build_vfio_device_arg, resume_with_profile
 from vgpu_profiles import configure, guest_command, parse_profiles
 
 
@@ -37,15 +41,45 @@ class ProfileTests(unittest.TestCase):
                 (vf / "iommu_group/devices" / bdf).mkdir(parents=True)
                 (vf / "driver").symlink_to(pci / "drivers/nvidia_rs_vfio_pci")
                 (pf / f"virtfn{index}").symlink_to(vf)
-            self.assertEqual(configure(pci, pf_bdf, profiles), bdfs)
-            for bdf, settings in zip(bdfs, ["2048 128 0\n", "4096 0 0\n"], strict=True):
+            configured = configure(pci, pf_bdf, profiles)
+            self.assertEqual([bdf for bdf, _ in configured], bdfs)
+            for (bdf, snapshot), sizes in zip(configured, ["2048 128 0", "4096 0 0"], strict=True):
                 vf = pci / "devices" / bdf
-                self.assertEqual((vf / "vgpu_profile").read_text(), settings)
+                self.assertEqual((vf / "vgpu_profile").read_text(), snapshot + "\n")
+                self.assertEqual(snapshot.rsplit(" ", 1)[0], sizes)
+                self.assertEqual(uuid.UUID(snapshot.rsplit(" ", 1)[1]).version, 4)
                 self.assertEqual([p.name for p in vf.glob("vgpu_*")], ["vgpu_profile"])
-            self.assertEqual(guest_command(bdfs[0], profiles[0], "stock", "true")[-2:],
-                             ["--pci-device-id", "0x1234"])
+            argv = guest_command(*configured[0], profiles[0], "stock", "true")
+            self.assertEqual(argv[argv.index("--profile-snapshot") + 1], configured[0][1])
+            self.assertEqual(argv[-2:], ["--pci-device-id", "0x1234"])
             self.assertEqual(build_vfio_device_arg(bdfs[0], "rp0", pci_ids={"device-id": 0x1234}),
                              "vfio-pci,host=0000:02:00.0,bus=rp0,x-pci-device-id=0x1234")
+
+
+    @unittest.skipUnless(shutil.which("qemu-system-x86_64"), "QEMU is required")
+    def test_paused_qemu_requires_the_expected_profile_snapshot(self):
+        expected = "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"
+        for snapshot in (expected, "4096 128 0 76738cfc-717f-4617-91a6-44fa2e5437cf"):
+            with self.subTest(snapshot=snapshot), tempfile.TemporaryDirectory() as directory:
+                endpoint = Path(directory) / "qmp"
+                active = Path(directory) / "active"
+                active.write_text(snapshot + "\n")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(endpoint))
+                    listener.listen(1)
+                    qemu = subprocess.Popen([
+                        "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-nodefaults",
+                        "-display", "none", "-S", "-qmp", f"unix:{endpoint},server=off",
+                    ])
+                    try:
+                        if snapshot == expected:
+                            resume_with_profile(listener, active, expected, timeout=10)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "different profile generation"):
+                                resume_with_profile(listener, active, expected, timeout=10)
+                    finally:
+                        qemu.terminate()
+                        qemu.wait(timeout=10)
 
 
 if __name__ == "__main__":
