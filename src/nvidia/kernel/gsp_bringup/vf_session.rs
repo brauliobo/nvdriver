@@ -20,7 +20,7 @@ use nv_rs_core::{
         chip_arch::ArchFamily,
         gsp_rpc::func,
         registers::RegisterIo,
-        sriov_vgpu::{encode_tsg_gfid, Gfid, PerGfid, VmmuGeometry, VmmuOwnership},
+        sriov_vgpu::{encode_tsg_gfid, Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
         vf_client_fields::{self, ClientFields},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
@@ -33,6 +33,8 @@ use nv_rs_core::{
 };
 
 const PF_CHIDS: u32 = 128;
+/// Each VF's own share of the VF client table: a VF can exhaust only its own partition.
+const VF_CLIENTS_PER_GFID: usize = 16;
 const VF_CHIDS: u32 = 256;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
@@ -374,7 +376,7 @@ impl VfRunlist {
 pub(crate) struct VfSession {
     slots: PerGfid<VfVmmuSlot>,
     vmmu_ownership: VmmuOwnership,
-    clients: [VfClient; 64],
+    clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
@@ -752,6 +754,11 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
 }
 
 impl VfSession {
+    fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize - 1) * VF_CLIENTS_PER_GFID;
+        first..first + VF_CLIENTS_PER_GFID
+    }
+
     pub(crate) fn has_reservations(&self) -> bool {
         self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
     }
@@ -883,7 +890,9 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     if guest == 0 {
         return Err(status::INVALID_CLIENT);
     }
-    let i = gpu.vf.clients.iter().position(|c| c.handle == 0).ok_or(status::NO_MEMORY)?;
+    let i = VfSession::client_partition(gfid)
+        .find(|&i| gpu.vf.clients[i].handle == 0)
+        .ok_or(status::NO_MEMORY)?;
     let client = unsafe { rmapi_node::reserve_vf_firmware_client() }?;
     if client == gpu.mem.info.client || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client) {
         unsafe { rmapi_node::release_vf_firmware_client(client) };
@@ -3756,5 +3765,27 @@ mod tests {
         let sdk = [7u8; 1424];
         encode_floorsweeping(&sdk, 64, &mut guest);
         assert_eq!(&guest[..], &sdk[..FLOORSWEEPING_GUEST_STRIDE]);
+    }
+
+    #[test]
+    fn a_vf_that_fills_its_client_partition_leaves_its_peers_theirs() {
+        const GPU: u32 = 7;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                for i in VfSession::client_partition(G1) {
+                    gpu.vf.clients[i] = VfClient { gfid: G1, handle: 0x100 + i as u32, guest: 0x100 + i as u32, ..gpu.vf.clients[i] };
+                }
+                assert_eq!(ensure_vf_client(gpu, G1, 0x1234_0001), Err(status::NO_MEMORY));
+                let peer = ensure_vf_client(gpu, G2, 0x1234_0001).unwrap();
+                assert!(VfSession::client_partition(G2).contains(&peer));
+                assert!(VfSession::client_partition(G1).all(|i| gpu.vf.clients[i].gfid == G1));
+                gpu.vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
     }
 }
