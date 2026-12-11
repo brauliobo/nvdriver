@@ -5,6 +5,7 @@
 //! the physical GPU's GSP-RM session.
 
 use crate::gsp_bringup::{VfEscapeOutcome, VfReservation};
+use nv_rs_core::gpu::sriov_vgpu::Gfid;
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u64 as rd_u64};
@@ -58,7 +59,7 @@ struct VgpuLease {
 struct VgpuLeaseSession {
     blobs_ready: bool,
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Gfid,
     cb_ctx: *mut c_void,
     session: *mut VgpuSession,
     static_data: *mut u8,
@@ -67,12 +68,12 @@ struct VgpuLeaseSession {
 
 fn forward_pf_escape(
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Gfid,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
-    match crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, gfid, escape, top, params)? {
+    match crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, Some(gfid), escape, top, params)? {
         VfEscapeOutcome::Complete(st) => Some(st),
         VfEscapeOutcome::ControlAcceptedUnpublished => None,
     }
@@ -80,7 +81,7 @@ fn forward_pf_escape(
 
 struct KernelVgpuBackend {
     pf_gpu_id: u32,
-    gfid: u32,
+    gfid: Gfid,
     cb_ctx: *mut c_void,
     static_data: *mut u8,
     gr_static: *mut u8,
@@ -254,12 +255,10 @@ impl VgpuHostBackend for KernelVgpuBackend {
         unsafe { nv_rs_vgpu_cb_inject_irq(self.cb_ctx, vector) };
     }
 
-    fn on_session_retire(&mut self, gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
-        #[cfg(not(nv_rs_edu_guest))]
-        if !crate::gsp_bringup::retire_vf_guest_session(self.pf_gpu_id, gfid) {
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
+        if !crate::gsp_bringup::retire_vf_guest_session(self.pf_gpu_id, self.gfid) {
             return Err(EBUSY);
         }
-        let _ = gfid;
         Ok(())
     }
 
@@ -331,7 +330,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x04, object);
         wr_u32(&mut top, 0x08, cmd);
         wr_u32(&mut top, 0x18, params.len() as u32);
-        let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
+        let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, Some(self.gfid), 0x2a, &mut top, params) {
             Some(VfEscapeOutcome::Complete(st)) => st.0,
             Some(VfEscapeOutcome::ControlAcceptedUnpublished) => {
                 self.control_publication_pending = true;
@@ -515,6 +514,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     cb_ctx: *mut c_void,
     lease_out: *mut *mut c_void,
 ) -> i32 {
+    let Some(gfid) = Gfid::new(gfid) else {
+        return EINVAL;
+    };
     if cb_ctx.is_null() || lease_out.is_null() {
         return EINVAL;
     }
@@ -585,7 +587,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         return err;
     }
     unsafe {
-        (&mut *session_ptr).init_in_place(gfid, profile);
+        (&mut *session_ptr).init_in_place(gfid.get(), profile);
         lease_out.write(lease.cast());
     }
     0
