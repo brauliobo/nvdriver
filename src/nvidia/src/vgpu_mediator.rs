@@ -1644,11 +1644,15 @@ impl VgpuSession {
             // before the pending teardown acknowledgement has been delivered.
             return Err(-16);
         }
-        if self.pending_setup.is_some() {
-            return self.publish_setup_ack(backend);
+        let ctrl_gpa = ctrl_info.gpa();
+        if let Some(pending) = self.pending_setup {
+            if ctrl_gpa == Some(pending.ctrl_gpa) {
+                return self.publish_setup_ack(backend);
+            }
+            self.pending_setup = None;
         }
 
-        let Some(ctrl_gpa) = ctrl_info.gpa() else {
+        let Some(ctrl_gpa) = ctrl_gpa else {
             return Err(-22);
         };
         let mut ctrl_hdr = [0u8; 0x80];
@@ -4603,6 +4607,42 @@ mod tests {
         assert_eq!(reply_hdr.length as usize, total_len);
         assert_eq!(rd_u32(&reply, RPC_HEADER_BYTES + 0x28 + 60), 0xcafe_babe);
         assert_eq!(rd_u32(&reply, RPC_HEADER_BYTES + 0x28 + 4500), 0xfeed_face);
+    }
+
+    #[test]
+    fn setup_replaces_pending_ack_for_a_different_control_buffer() {
+        let mut session =
+            VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let stale_resp_gpa = BASE_GPA + 0x6000;
+        session.setup_complete = false;
+        session.pending_setup = Some(PendingSetup {
+            ctrl_gpa: BASE_GPA + 0x7000,
+            resp_gpa: stale_resp_gpa,
+            ctrl: VgpuGspCtrlBuf {
+                request_id: 99,
+                ..VgpuGspCtrlBuf::default()
+            },
+        });
+
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        let mut stale_resp = [0; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
+        backend
+            .read_guest_mem(stale_resp_gpa, &mut stale_resp)
+            .unwrap();
+        assert_eq!(stale_resp, [0; VgpuGspResponseBuf::WIRE_HEADER_BYTES]);
+        assert_eq!(session.response_buf_gpa, Some(RESP_GPA));
+        assert!(session.setup_complete);
+        assert!(session.pending_setup.is_none());
     }
 
     #[test]
