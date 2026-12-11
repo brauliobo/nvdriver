@@ -16,7 +16,14 @@ uvm-bridge: modules
 modeset-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(MODESET_CONFORMANCE_ARGS)
-vfio-vgpu: modules
+vfio-vgpu:
+	@version=$$($(MAKE) -s -C $(KERNEL_OUTPUT) kernelversion) && \
+	printf '%s\n' "$$version" | awk -F. '$$1 > 6 || ($$1 == 6 && $$2 >= 17) { supported = 1 } END { exit !supported }' || \
+	{ echo "vfio-vgpu requires Linux 6.17 or newer" >&2; exit 2; }
+	@config=$(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/include/config/auto.conf); \
+	grep -qsE '^CONFIG_VFIO_PCI_CORE=[ym]$$' "$$config" && grep -qs '^CONFIG_PCI_IOV=y$$' "$$config" || \
+	{ echo "vfio-vgpu requires configured kernel headers with CONFIG_VFIO_PCI_CORE and CONFIG_PCI_IOV" >&2; exit 2; }
+	$(MAKE) modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/vfio_vgpu KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules

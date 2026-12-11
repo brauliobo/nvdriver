@@ -741,8 +741,8 @@ pub trait VgpuHostBackend {
     fn write_guest_fbmem(&mut self, _bar2_off: u64, _src: &[u8]) -> Result<(), i32> {
         Err(-19)
     }
-    fn hw_bar0_read32(&mut self, _offset: u64) -> Option<u32> {
-        None
+    fn hw_bar0_read32(&mut self, _offset: u64) -> Result<Option<u32>, i32> {
+        Ok(None)
     }
     fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) -> Result<(), i32> {
         Ok(())
@@ -1208,7 +1208,7 @@ impl VgpuSession {
         &mut self,
         offset: u64,
         backend: &mut B,
-    ) -> u32 {
+    ) -> Result<u32, i32> {
         match offset {
             bar0_reg::VF_BAR1_BLOCK
             | bar0_reg::VF_BAR2_BLOCK
@@ -1220,13 +1220,13 @@ impl VgpuSession {
             | bar0_reg::VF_USERMODE_TIME_1
             | bar0_reg::VF_USERMODE_DOORBELL
             | bar0_reg::VF_USERMODE_ERR_CONT => {
-                if let Some(hw) = backend.hw_bar0_read32(offset) {
-                    return hw;
+                if let Some(hw) = backend.hw_bar0_read32(offset)? {
+                    return Ok(hw);
                 }
             }
             _ => {}
         }
-        self.bar0_read32(offset)
+        Ok(self.bar0_read32(offset))
     }
 
     /// Handles a trapped VF BAR0 32-bit write, triggering setup / RPC / HWS on doorbell writes.
@@ -1651,20 +1651,18 @@ impl VgpuSession {
             // before the pending teardown acknowledgement has been delivered.
             return Err(-16);
         }
-        let ctrl_gpa = ctrl_info.gpa();
-        if let Some(pending) = self.pending_setup {
-            if ctrl_gpa == Some(pending.ctrl_gpa) {
-                return self.publish_setup_ack(backend);
-            }
-            self.pending_setup = None;
-        }
-
-        let Some(ctrl_gpa) = ctrl_gpa else {
+        let Some(ctrl_gpa) = ctrl_info.gpa() else {
             return Err(-22);
         };
         let mut ctrl_hdr = [0u8; 0x80];
         backend.read_guest_mem(ctrl_gpa, &mut ctrl_hdr)?;
         let ctrl = VgpuGspCtrlBuf::decode(&ctrl_hdr).map_err(|_| -22)?;
+        if self.pending_setup.is_some_and(|pending| {
+            pending.ctrl_gpa == ctrl_gpa && pending.ctrl.request_id == ctrl.request_id
+        }) {
+            return self.publish_setup_ack(backend);
+        }
+        self.pending_setup = None;
 
         if ctrl.version != VGPU_GSP_CTRL_BUF_V1_VERSION
             && ctrl.version != VGPU_GSP_CTRL_BUF_V2_VERSION
@@ -3043,6 +3041,7 @@ pub struct MockVgpuHostBackend {
     pub bar_pde_updates: u32,
     pub hw_doorbell_writes: u32,
     pub last_hw_doorbell_val: u32,
+    pub hw_read_error: i32,
     pub hw_write_error: i32,
     pub sysinfo_ext_count: u32,
 }
@@ -3077,6 +3076,7 @@ impl MockVgpuHostBackend {
             bar_pde_updates: 0,
             hw_doorbell_writes: 0,
             last_hw_doorbell_val: 0,
+            hw_read_error: 0,
             hw_write_error: 0,
             sysinfo_ext_count: 0,
         }
@@ -3150,14 +3150,17 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
-    fn hw_bar0_read32(&mut self, offset: u64) -> Option<u32> {
-        match offset {
+    fn hw_bar0_read32(&mut self, offset: u64) -> Result<Option<u32>, i32> {
+        if self.hw_read_error != 0 {
+            return Err(self.hw_read_error);
+        }
+        Ok(match offset {
             bar0_reg::VF_USERMODE_TIME_0 => Some(0x1234_5678),
             bar0_reg::VF_USERMODE_TIME_1 => Some(0x0000_00ab),
             bar0_reg::VF_USERMODE_ERR_CONT => Some(0x0000_0001),
             bar0_reg::VF_USERMODE_DOORBELL => Some(self.last_hw_doorbell_val),
             _ => None,
-        }
+        })
     }
 
     fn hw_bar0_write32(&mut self, offset: u64, val: u32) -> Result<(), i32> {
@@ -4261,10 +4264,18 @@ mod tests {
         assert_eq!(backend.last_hw_doorbell_val, 0x0002_0007);
         assert_eq!(
             session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_TIME_0, &mut backend),
-            0x1234_5678
+            Ok(0x1234_5678)
         );
+        backend.hw_read_error = -5;
         assert_eq!(
-            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_DOORBELL, &mut backend),
+            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_TIME_0, &mut backend),
+            Err(-5)
+        );
+        backend.hw_read_error = 0;
+        assert_eq!(
+            session
+                .bar0_read32_with_backend(bar0_reg::VF_USERMODE_DOORBELL, &mut backend)
+                .unwrap(),
             0x0002_0007
         );
 
@@ -4639,7 +4650,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_replaces_pending_ack_for_a_different_control_buffer() {
+    fn setup_replaces_pending_ack_for_a_different_request() {
         let mut session =
             VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
@@ -4648,7 +4659,7 @@ mod tests {
         let stale_resp_gpa = BASE_GPA + 0x6000;
         session.setup_complete = false;
         session.pending_setup = Some(PendingSetup {
-            ctrl_gpa: BASE_GPA + 0x7000,
+            ctrl_gpa: CTRL_GPA,
             resp_gpa: stale_resp_gpa,
             ctrl: VgpuGspCtrlBuf {
                 request_id: 99,
@@ -4787,7 +4798,9 @@ mod tests {
         assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
         assert!(session.setup_complete);
         assert_eq!(session.ctrl_buf_gpa, Some(CTRL_GPA));
-        fb.inner.write_guest_mem(ctrl_b_gpa, &[0; 0x80]).unwrap();
+        ctrl_b.fill(0);
+        wr_u32(&mut ctrl_b, 4, 99);
+        fb.inner.write_guest_mem(ctrl_b_gpa, &ctrl_b).unwrap();
         fb.fail_write_gpa = None;
         session
             .bar0_write32(
@@ -4941,8 +4954,8 @@ mod tests {
         }
         .encode(&mut overlap_ctrl)
         .unwrap();
-        fb.inner.write_guest_mem(ctrl_b_gpa, &overlap_ctrl).unwrap();
-        let ctrl_raw = VgpuGspBufAddr::encode_sysmem(ctrl_b_gpa, VgpuBufSize::Size4K);
+        fb.inner.write_guest_mem(CTRL_GPA, &overlap_ctrl).unwrap();
+        let ctrl_raw = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
         session
             .bar0_write32(
                 bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
@@ -4983,7 +4996,7 @@ mod tests {
         .encode(&mut resp_event_overlap)
         .unwrap();
         fb.inner
-            .write_guest_mem(ctrl_b_gpa, &resp_event_overlap)
+            .write_guest_mem(CTRL_GPA, &resp_event_overlap)
             .unwrap();
         assert_eq!(
             session.bar0_write32(
