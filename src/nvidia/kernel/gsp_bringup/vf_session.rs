@@ -98,6 +98,7 @@ struct PendingPdeCopy {
     pre_entries: [u64; 3],
     confirmed_status: u32,
     confirmed: bool,
+    published: bool,
     response: [u8; 0x28],
 }
 
@@ -144,6 +145,7 @@ impl PendingPdeCopy {
     fn clear(&mut self) {
         self.client = 0;
         self.confirmed = false;
+        self.published = false;
     }
 }
 
@@ -1341,11 +1343,18 @@ fn forward_vf_copy_server_reserved_pdes(
         Ok(retry) => retry,
         Err(st) => return st,
     };
-    let pre_entries = retry.unwrap_or_else(|| reserved_pde_anchors(virt_lo, &levels).map(|addr| {
-        addr.map(|addr| host_pramin_read64(&gpu.mem, addr)).unwrap_or(0)
-    }));
+    let mut pre_entries = retry.unwrap_or([0; 3]);
+    if retry.is_none() {
+        for (entry, addr) in pre_entries.iter_mut().zip(reserved_pde_anchors(virt_lo, &levels)) {
+            if let Some(addr) = addr {
+                match gpu.mem.rd64_checked(addr) {
+                    Ok(value) => *entry = value,
+                    Err(error) => return rm_status(Err(error)),
+                }
+            }
+        }
+    }
     let pending = &gpu.vf.pending_pde_copies[slot_index];
-    let mut temporary = None;
     let reply = if pending.confirmed {
         copy(&mut block[..0x28], &pending.response);
         Ok(pending.confirmed_status)
@@ -1355,7 +1364,6 @@ fn forward_vf_copy_server_reserved_pdes(
                 Ok(handle) => handle,
                 Err(st) => return st,
             };
-            temporary = Some(handle);
             handle
         } else {
             object
@@ -1365,18 +1373,25 @@ fn forward_vf_copy_server_reserved_pdes(
     let st = rm_status(reply.map_err(|(err, _)| err));
     let unconfirmed = ga10x::is_ga10x_ambiguous_staged(reply);
     let reconcile = PendingPdeCopy::should_reconcile(retry.is_some(), reply);
-    if (unconfirmed || reconcile) && index.is_some() && retry.is_none() {
+    if (unconfirmed || reconcile) && (index.is_some() || object == 0) && retry.is_none() {
         gpu.vf.pending_pde_copies[slot_index].record(client, object, handle, request, pre_entries);
     }
-    let rewrite = if reconcile {
+    let rewrite = if reconcile && !gpu.vf.pending_pde_copies[slot_index].published {
         if gpu.vf.pending_pde_copies[slot_index].active() {
             gpu.vf.pending_pde_copies[slot_index].confirm(st.0, block);
         }
-        reconcile_vf_reserved_pdes(gpu, gfid, slot, virt_lo, &levels, pre_entries)
+        reconcile_vf_reserved_pdes(gpu, gfid, slot, virt_lo, &levels, pre_entries).map(|()| {
+            gpu.vf.pending_pde_copies[slot_index].published = true;
+        })
     } else {
         Ok(())
     };
-    let free = temporary.map_or(NvStatus::OK, |target| free_vf_object(gpu, i, device, target));
+    let temporary = gpu.vf.clients[i].temporary_vas;
+    let free = if object == 0 && temporary.tracked() {
+        free_vf_object(gpu, i, temporary.parent, temporary.handle)
+    } else {
+        NvStatus::OK
+    };
     if (st == NvStatus::OK || unconfirmed) && let Some(index) = index {
         let space = if object == 0 {
             &mut gpu.vf.device_default_vas[index]
@@ -1393,9 +1408,15 @@ fn forward_vf_copy_server_reserved_pdes(
     if let Err(error) = rewrite {
         return rm_status(Err(error));
     }
+    if free != NvStatus::OK {
+        return free;
+    }
+    if reconcile {
+        gpu.vf.pending_pde_copies[slot_index].clear();
+    }
     if st == NvStatus::OK {
         copy(&mut params[..0x28], &block[..0x28]);
-        free
+        st
     } else {
         trace(gpu, 88, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, st.0);
         st
@@ -1833,7 +1854,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
     let slot = gpu.vf.slot(ch.gfid).ok_or(EIO)?;
     for off in [0x200, 0x210].into_iter().chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
         let addr = ch.instance.address(off, 8).ok_or(EIO)?;
-        let entry = gpu.mem.rd64(addr);
+        let entry = gpu.mem.rd64_checked(addr)?;
         if off == 0x210 && entry & 4 != 0 {
             continue;
         }
@@ -1845,7 +1866,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
         }
     }
     let root_addr = ch.instance.address(0x200, 8).ok_or(EIO)?;
-    let root = gpu.mem.rd64(root_addr);
+    let root = gpu.mem.rd64_checked(root_addr)?;
     let vf = &mut gpu.vf;
     if root & 3 == 0
         && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
@@ -2597,10 +2618,6 @@ pub(crate) fn populate_vgpu_static_blobs(
     true
 }
 
-fn host_pramin_read64(mem: &Ga10xMem, addr: u64) -> u64 {
-    mem.rd64(addr)
-}
-
 fn reserved_pde_anchors(virt_lo: u64, levels: &ReservedPdeLevels) -> [Option<u64>; 3] {
     let indices = [
         (47, (virt_lo >> 47) & 3),
@@ -2633,9 +2650,7 @@ fn reconcile_vf_reserved_pdes(
     )? {
         trace(gpu, 119, gfid, (virt_lo >> 20) as u32);
     }
-    complete_vf_pdb_flush(gpu, gfid)?;
-    gpu.vf.pending_pde_copies[i].clear();
-    Ok(())
+    complete_vf_pdb_flush(gpu, gfid)
 }
 
 #[inline(never)]
@@ -2656,13 +2671,13 @@ fn convert_vf_reserved_pdes_to_gpa(
         for i in 0..(bytes / stride).min(512) {
             let addr = spa + i * stride;
             if shift == 21 {
-                let big = host_pramin_read64(mem, addr);
+                let big = mem.rd64_checked(addr)?;
                 if matches!(big & 7, 1 | 2) {
                     changed |= rewrite_vf_pde_address(mem, slot, addr, big, BIG_PDE_ADDRESS, pending)?;
                 }
             }
             let addr = addr + stride - 8;
-            let entry = host_pramin_read64(mem, addr);
+            let entry = mem.rd64_checked(addr)?;
             if entry & APERTURE == VIDEO_APERTURE {
                 changed |= rewrite_vf_pde_address(mem, slot, addr, entry, PDE_ADDRESS, pending)?;
             }
@@ -2674,7 +2689,7 @@ fn convert_vf_reserved_pdes_to_gpa(
                 && entry & APERTURE == VIDEO_APERTURE
                 && (entry & PDE_ADDRESS) << 4 < slot.bytes
             {
-                let current = host_pramin_read64(mem, addr);
+                let current = mem.rd64_checked(addr)?;
                 if current & APERTURE != VIDEO_APERTURE
                     || (current & PDE_ADDRESS) << 4 >= slot.bytes
                 {
@@ -3352,37 +3367,61 @@ mod tests {
     }
 
     #[test]
-    fn failed_pramin_rewrite_keeps_an_idle_vf_pde_copy_unconfirmed() {
-        #[repr(C)]
-        struct PraminFixture {
-            pde: u64,
-            write_error: i32,
-            writes: u32,
+    fn failed_pramin_access_keeps_an_idle_vf_pde_copy_unconfirmed() {
+        for (read_error_at, write_error) in [(u32::MAX, EIO), (1, 0)] {
+            let (gpu_id, gfid, client) = (7, 1, 9);
+            let slot = ready_slot();
+            let pde = (slot.base >> 4) | VIDEO_APERTURE;
+            let mut pramin = ga10x_mem::PraminFixture { pde, write_error, read_error_at, ..ga10x_mem::PraminFixture::default() };
+            let mut request = [0; COPY_PDES_BYTES];
+            wr32(&mut request, 0x20, 1);
+            wr64(&mut request, 0x30, 8);
+            wr32(&mut request, 0x38, 1);
+            request[0x3c] = 29;
+            let replies = [(0, &[0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES][..])];
+            crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_CONTROL, &replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let gpu = ga10x::get(gpu_id).unwrap();
+                    gpu.mem.regs = Regs((&raw mut pramin).cast());
+                    gpu.vf.slots[gfid as usize] = slot;
+                    assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                    assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut request), status::INVALID_STATE);
+                    let pending = &gpu.vf.pending_pde_copies[gfid as usize];
+                    assert!(pending.active() && pending.confirmed && !pending.published);
+                    assert_eq!(gpu.vf.slots[gfid as usize].pdb_flush_pending, write_error != 0);
+                    assert_eq!(pramin.pde, pde);
+                    assert_eq!(pramin.writes, 0);
+                    assert_eq!(complete_vf_pending_page_updates(gpu, gfid), Err(status::INVALID_STATE));
+                });
+            });
         }
+    }
+
+    #[test]
+    fn confirmed_pde_copy_retries_the_temporary_vas_free_without_replay() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
 
         let (gpu_id, gfid, client) = (7, 1, 9);
-        let slot = ready_slot();
-        let pde = (slot.base >> 4) | VIDEO_APERTURE;
-        let mut pramin = PraminFixture { pde, write_error: EIO, writes: 0 };
-        let mut request = [0; COPY_PDES_BYTES];
-        wr32(&mut request, 0x20, 1);
-        wr64(&mut request, 0x30, 8);
-        wr32(&mut request, 0x38, 1);
-        request[0x3c] = 29;
-        let replies = [(0, &[0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES][..])];
-        crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_CONTROL, &replies, |gsp| {
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &[0; RM_ALLOC_HEADER_BYTES + 56][..]),
+            (func::GSP_RM_CONTROL, 0, &[0; RM_CONTROL_HEADER_BYTES][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let gpu = ga10x::get(gpu_id).unwrap();
-                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                let slot = ready_slot();
                 gpu.vf.slots[gfid as usize] = slot;
                 assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
-                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut request), status::INVALID_STATE);
-                let pending = &gpu.vf.pending_pde_copies[gfid as usize];
-                assert!(pending.active() && pending.confirmed);
-                assert!(gpu.vf.slots[gfid as usize].pdb_flush_pending);
-                assert_eq!(pramin.pde, pde);
-                assert_eq!(pramin.writes, 0);
-                assert_eq!(complete_vf_pending_page_updates(gpu, gfid), Err(status::INVALID_STATE));
+                gpu.vf.clients[0].device = 2;
+                let mut request = [0; COPY_PDES_BYTES];
+                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut request), status::TIMEOUT);
+                assert!(gpu.vf.pending_pde_copies[gfid as usize].published);
+                assert!(gpu.vf.clients[0].temporary_vas.tracked());
+                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut request), NvStatus::OK);
+                assert!(!gpu.vf.pending_pde_copies[gfid as usize].active());
+                assert!(!gpu.vf.clients[0].temporary_vas.tracked());
             });
         });
     }

@@ -1901,31 +1901,57 @@ void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
     mutex_unlock(&p->pramin);
 }
 
+static int nv_rs_pci_pramin_select(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 bytes)
+{
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    lockdep_assert_held(&p->pramin);
+    lockdep_assert_held(&p->access);
+#endif
+    if (nv_rs_pci_is_removed(p))
+        return -ENODEV;
+    if (p->suspend_dma_revoked || pci_channel_offline(p->pdev))
+        return -EIO;
+    if (selector > p->length || p->length - selector < 4 ||
+        offset > p->length || bytes > p->length - offset)
+        return -ERANGE;
+    if (readl(p->bar0 + selector) != window) {
+        writel(window, p->bar0 + selector);
+        if (readl(p->bar0 + selector) != window)
+            return -EIO;
+    }
+    return 0;
+}
+
 static int nv_rs_pci_pramin_write(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset,
                                   const u32 *words, u32 count)
 {
-    int error = 0;
+    int error;
     u32 i;
 
-#ifndef NV_RS_PCI_HOST_FIXTURE
-    lockdep_assert_held(&p->pramin);
-#endif
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p))
-        error = -ENODEV;
-    else if (p->suspend_dma_revoked)
-        error = -EIO;
-    else if (selector > p->length || p->length - selector < 4 ||
-             offset > p->length || (u64)count * 4 > p->length - offset)
-        error = -ERANGE;
-    else {
+    error = nv_rs_pci_pramin_select(p, selector, window, offset, (u64)count * 4);
+    if (!error) {
         char __iomem *dst = p->bar0 + offset;
-        if (readl(p->bar0 + selector) != window) {
-            writel(window, p->bar0 + selector);
-            readl(p->bar0 + selector);
-        }
+
         for (i = 0; i < count; i++)
             writel(words ? words[i] : 0, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
+int nv_rs_pci_pramin_read64(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 *value)
+{
+    int error;
+
+    mutex_lock(&p->access);
+    error = nv_rs_pci_pramin_select(p, selector, window, offset, 8);
+    if (!error) {
+        char __iomem *src = p->bar0 + offset;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+
+        *value = (u64)lo | (u64)hi << 32;
     }
     mutex_unlock(&p->access);
     return error;
