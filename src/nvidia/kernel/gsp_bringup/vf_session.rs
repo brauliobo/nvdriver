@@ -1228,6 +1228,7 @@ fn forward_guest_escape(
     if creates_root
         && let Err(st) = check_root_shape(top)
             .and_then(|()| gates(gpu, top))
+            .and_then(|()| check_new_root_parent(gpu, gfid, top))
             .and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
     {
         return st;
@@ -1256,14 +1257,16 @@ fn allocates_root(top: &[u8]) -> bool {
     matches!(rd32(top, 12), 0 | 0x41)
 }
 
-/// A root allocation names its new client as the client and the new object alike, and as its parent (stock
-/// `rmapiAlloc` takes a zero `hParent` as `hClient`); anything else is refused before a firmware client exists.
+/// A root allocation names its new client as the client and the new object alike.
 fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
-    let (client, parent, object) = (rd32(top, 0), rd32(top, 4), rd32(top, 8));
-    if object != client {
-        return Err(status::INVALID_OBJECT_HANDLE);
-    }
-    if parent != client && parent != 0 { Err(status::INVALID_OBJECT_PARENT) } else { Ok(()) }
+    if rd32(top, 8) == rd32(top, 0) { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
+}
+
+/// A new client takes no parent: as 580's `serverAllocClient`, any `hObjectParent` is OBJECT_NOT_FOUND, after a
+/// client handle already in use is recognized and before the client exists.
+fn check_new_root_parent(gpu: &Ga10xGpu, gfid: Gfid, top: &[u8]) -> Result<(), NvStatus> {
+    let exists = gpu.vf.firmware_client(gfid, rd32(top, 0)).is_ok();
+    if exists || rd32(top, 4) == 0 { Ok(()) } else { Err(status::OBJECT_NOT_FOUND) }
 }
 
 /// A VF's unpublished channel control holds every later escape of that VF until it is published.
@@ -3581,7 +3584,7 @@ mod tests {
                 gpu.vf.slots[G1] = ready_slot();
                 gpu.vf.slots[G2] = ready_slot();
                 for gfid in [G1, G2] {
-                    let mut top = alloc(ROOT, ROOT, ROOT, 0x41);
+                    let mut top = alloc(ROOT, 0, ROOT, 0x41);
                     assert_eq!(escape(gfid, 0x2b, &mut top, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
                     assert_eq!(rd32(&top, 0), ROOT);
                 }
@@ -3672,7 +3675,7 @@ mod tests {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
-                let mut root = top(&[(0, ROOT), (4, ROOT), (8, ROOT), (12, 0x41)]);
+                let mut root = top(&[(0, ROOT), (4, 0), (8, ROOT), (12, 0x41)]);
                 assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
 
                 let mut control = top(&[(0, ROOT), (4, SUBDEVICE), (8, CTRL_CMD_GPU_INITIALIZE_CTX)]);
@@ -3907,7 +3910,7 @@ mod tests {
                 assert_eq!(escape(0x2b, &mut child, &mut [0; 56]), complete(status::INVALID_CLIENT));
                 assert_eq!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
 
-                let mut root = words(&[(0, ROOT), (4, ROOT), (8, ROOT), (12, 0x41)]);
+                let mut root = words(&[(0, ROOT), (4, 0), (8, ROOT), (12, 0x41)]);
                 assert_eq!(escape(0x2b, &mut root, &mut []), complete(NvStatus::OK));
 
                 ga10x::get(GPU).unwrap().vf.slots[G1].control_publication = Some((1, 4));
@@ -3965,7 +3968,7 @@ mod tests {
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);
@@ -3996,7 +3999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_allocation_names_its_client_or_nothing_as_its_parent() {
+    fn a_new_root_allocation_takes_no_parent() {
         const GPU: u32 = 7;
         const ROOT: u32 = 0x1234_0001;
         let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
@@ -4007,12 +4010,12 @@ mod tests {
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
                 let mut root = [0; 0x30];
-                for (off, value) in [(0, ROOT), (4, ROOT + 1), (8, ROOT), (12, 0x41)] {
+                for (off, value) in [(0, ROOT), (4, ROOT), (8, ROOT), (12, 0x41)] {
                     wr32(&mut root, off, value);
                 }
                 assert_eq!(
                     forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
-                    Some(VfEscapeOutcome::Complete(status::INVALID_OBJECT_PARENT))
+                    Some(VfEscapeOutcome::Complete(status::OBJECT_NOT_FOUND))
                 );
                 assert!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).is_err());
                 wr32(&mut root, 4, 0);
@@ -4052,7 +4055,7 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.slots[G1] = ready_slot();
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);
@@ -4104,7 +4107,7 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.slots[G1] = ready_slot();
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);
@@ -4159,7 +4162,7 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.slots[G1] = ready_slot();
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);
@@ -4282,7 +4285,7 @@ mod tests {
                 gpu.vf.slots[G1] = ready_slot();
                 gpu.vf.slots[G1].control_publication = Some((1, 4));
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);
@@ -4320,7 +4323,7 @@ mod tests {
                     assert_eq!(forward_escape_gfid(GPU, Some(G1), escape, &mut top[..needed - 1], &mut []), None);
                 }
                 let mut root = [0; 0x30];
-                for off in [0, 4, 8] {
+                for off in [0, 8] {
                     wr32(&mut root, off, ROOT);
                 }
                 wr32(&mut root, 12, 0x41);

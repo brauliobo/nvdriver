@@ -2646,7 +2646,7 @@ impl VgpuSession {
                 }
                 let h_client = rd_u32(payload, 0);
                 let st =
-                    backend.rm_alloc(h_client, h_client, h_client, rm_class::NV01_ROOT, payload);
+                    backend.rm_alloc(h_client, 0, h_client, rm_class::NV01_ROOT, payload);
                 rpc.rpc_result_private = st;
                 st
             }
