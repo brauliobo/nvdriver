@@ -119,7 +119,7 @@ impl ClientFields {
             }
         }
         for (off, handle) in staged.into_iter().flatten() {
-            params[off..off + 4].copy_from_slice(&handle.to_le_bytes());
+            crate::le::idx::put_u32(params, off, handle);
         }
         Ok(())
     }
