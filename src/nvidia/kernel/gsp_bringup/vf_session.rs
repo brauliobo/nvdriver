@@ -17,7 +17,7 @@ use nv_rs_core::{
         sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
-    rmapi::status,
+    rmapi::{r620_translate::is_channel_alloc_class, status},
     vgpu_mediator::{
         CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
         CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
@@ -142,6 +142,7 @@ struct VfClient {
     handle: u32,
     device: u32,
     gfid: u32,
+    root_alloc_unconfirmed: bool,
     root_free_unconfirmed: bool,
     device_free_unconfirmed: bool,
     temporary_vas: Option<VfTemporaryVas>,
@@ -155,6 +156,10 @@ impl VfClient {
         Ok(())
     }
 
+    fn is_active(self) -> bool {
+        !self.root_alloc_unconfirmed && !self.root_free_unconfirmed && !self.device_free_unconfirmed
+    }
+
     fn owns_channel(self, object: u32, ch: &VfChannel) -> bool {
         object != 0 && ch.client == self.handle
             && (object == self.handle || object == self.device || ch.handle == object || ch.parent == object)
@@ -164,7 +169,8 @@ impl VfClient {
         let root = object == self.handle;
         let device = object != 0 && object == self.device;
         let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
-        let mut retry = (root && self.root_free_unconfirmed) || (device && self.device_free_unconfirmed) || channel_retry;
+        let mut retry = (root && (self.root_alloc_unconfirmed || self.root_free_unconfirmed))
+            || (device && self.device_free_unconfirmed) || channel_retry;
         if let Some(vas) = self.temporary_vas.as_mut().filter(|vas| vas.handle.get() == object) {
             retry |= vas.free_unconfirmed;
             vas.free_unconfirmed |= ambiguous;
@@ -205,7 +211,7 @@ struct VfChannel {
     owned_method_bytes: u64,
     pdb_scan_on_submit: bool,
     phase: VfChannelPhase,
-    free_pending: Option<NonZeroU32>,
+    free_unconfirmed: bool,
 }
 
 impl VfChannel {
@@ -264,6 +270,10 @@ pub(crate) struct VfSession {
 }
 
 impl VfSession {
+    pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
+        client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
         if pri != 0
             && let Some(r) = self.runlists.get_mut(runlist as usize)
@@ -305,11 +315,27 @@ impl VfSession {
 
     fn active_client(&self, gfid: u32, client: u32) -> Result<usize, NvStatus> {
         let index = self.client(gfid, client).ok_or(status::INVALID_CLIENT)?;
-        let owner = self.clients[index];
-        if owner.root_free_unconfirmed || owner.device_free_unconfirmed {
+        if !self.clients[index].is_active() {
             return Err(status::INVALID_STATE);
         }
         Ok(index)
+    }
+
+    fn record_client_alloc(&mut self, index: usize, gfid: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> Result<usize, NvStatus> {
+        let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
+        let status = rm_status(reply.map_err(|(err, _)| err));
+        if status == NvStatus::OK || ambiguous {
+            self.clients[index] = VfClient {
+                handle,
+                device: 0,
+                gfid,
+                root_alloc_unconfirmed: ambiguous,
+                root_free_unconfirmed: false,
+                device_free_unconfirmed: false,
+                temporary_vas: None,
+            };
+        }
+        if status == NvStatus::OK { Ok(index) } else { Err(status) }
     }
 
     fn runlists_for_free(&self, client: VfClient, object: u32) -> u32 {
@@ -320,14 +346,10 @@ impl VfSession {
     fn confirm_free(&mut self, index: usize, object: u32, reply: Result<u32, (i32, bool)>) -> NvStatus {
         let owner = self.clients[index];
         let mut channel_retry = false;
-        if let Some(target) = NonZeroU32::new(object) {
-            let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
-            for ch in self.channels.iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
-                channel_retry |= ch.free_pending == Some(target);
-                if ambiguous && ch.free_pending.is_none() {
-                    ch.free_pending = Some(target);
-                }
-            }
+        let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
+        if let Some(ch) = self.channels.iter_mut().find(|ch| object != 0 && ch.client == owner.handle && ch.handle == object) {
+            channel_retry = ch.free_unconfirmed;
+            ch.free_unconfirmed |= ambiguous;
         }
         self.clients[index].free_status(object, reply, channel_retry)
     }
@@ -384,7 +406,7 @@ impl VfSession {
             ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid && ch.runlist == runlist
         })?;
         self.active_client(gfid, ch.client).ok()?;
-        (ch.phase == VfChannelPhase::Allocated && ch.free_pending.is_none()).then_some(i)
+        (ch.phase == VfChannelPhase::Allocated && !ch.free_unconfirmed).then_some(i)
     }
 }
 
@@ -655,7 +677,9 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
     if gpu.vf.client(gfid, client).is_some() {
         return gpu.vf.active_client(gfid, client);
     }
-    if client == 0 || gpu.vf.clients.iter().any(|c| c.handle == client) {
+    if client == 0 || client == gpu.mem.info.client || gpu.vf.owns_client_handle(client)
+        || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client)
+    {
         return Err(status::INVALID_CLIENT);
     }
     let i = gpu
@@ -667,25 +691,17 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
     let mut p = [0u8; 120];
     wr32(&mut p, 0, client);
     wr32(&mut p, 4, u32::MAX);
-    let st = rm_status(gpu.rm_alloc(client, 0, 0, 0, &mut p));
-    if st != NvStatus::OK {
-        return Err(st);
-    }
-    gpu.vf.clients[i] = VfClient {
-        handle: client,
-        device: 0,
-        gfid,
-        root_free_unconfirmed: false,
-        device_free_unconfirmed: false,
-        temporary_vas: None,
-    };
-    Ok(i)
+    let reply = gpu.rm_alloc_staged(client, 0, 0, 0, &mut p);
+    gpu.vf.record_client_alloc(i, gfid, client, reply)
 }
 
 fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvStatus {
     let owner = gpu.vf.clients[i];
     let client = owner.handle;
     let root = client == object;
+    if owner.root_alloc_unconfirmed && !root {
+        return status::INVALID_STATE;
+    }
     let device = object != 0 && owner.device == object;
     let runlists = gpu.vf.runlists_for_free(owner, object);
     for runlist in 0..gpu.vf.runlists.len() as u32 {
@@ -696,6 +712,8 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         }
     }
     let reply = gpu.rm_free_confirmed(client, parent, object);
+    let tsg_retry = gpu.objs.observe_vf_tsg_free(client, object, ga10x::is_ga10x_ambiguous_staged(reply));
+    let reply = if tsg_retry && reply == Ok(status::INVALID_OBJECT_HANDLE.0) { Ok(0) } else { reply };
     let st = gpu.vf.confirm_free(i, object, reply);
     if st != NvStatus::OK {
         return st;
@@ -723,6 +741,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         if device {
             gpu.vf.clients[i].device = 0;
             gpu.vf.clients[i].device_free_unconfirmed = false;
+            ga10x_objects::vf_device_tsgs_free(gpu, client, object);
         }
         ga10x_objects::obj_free(gpu, client, object);
     }
@@ -779,6 +798,7 @@ pub(crate) fn forward_escape_gfid(
     };
     let client = rd32(top, 0);
     let st = match escape {
+        0x2b if is_channel_alloc_class(rd32(top, 12)) => NvStatus::NOT_SUPPORTED,
         0x2b => match ensure_vf_client(gpu, gfid, client) {
             Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             Err(st) => st,
@@ -804,7 +824,7 @@ fn forward_vf_alloc(
     p: &mut [u8],
 ) -> NvStatus {
     let owner = gpu.vf.clients[i];
-    if let Err(st) = owner.check_new_handle(object) {
+    if let Err(st) = check_vf_object_allocation(gpu, owner, parent, object) {
         return st;
     }
     let client = owner.handle;
@@ -836,7 +856,7 @@ fn forward_vf_client_escape(
     match escape {
         0x2a => forward_vf_control(gpu, i, slot, rd32(top, 4), object, p),
         0x34 => {
-            if let Err(st) = gpu.vf.clients[i].check_new_handle(object) {
+            if let Err(st) = check_vf_object_allocation(gpu, gpu.vf.clients[i], rd32(top, 4), object) {
                 return st;
             }
             let src_client = rd32(top, 12);
@@ -864,6 +884,20 @@ fn forward_vf_client_escape(
         }
         _ => NvStatus::NOT_SUPPORTED,
     }
+}
+
+fn check_vf_object_allocation(gpu: &Ga10xGpu, owner: VfClient, parent: u32, object: u32) -> Result<(), NvStatus> {
+    owner.check_new_handle(object)?;
+    let client = owner.handle;
+    if gpu.objs.vf_tsg_free_pending(client, parent) {
+        return Err(status::INVALID_STATE);
+    }
+    if gpu.objs.vf_tsg_free_pending(client, object)
+        || gpu.vf.channels.iter().any(|ch| ch.client == client && ch.handle == object && ch.free_unconfirmed)
+    {
+        return Err(status::INSERT_DUPLICATE_NAME);
+    }
+    Ok(())
 }
 
 fn forward_vf_dma(gpu: &mut Ga10xGpu, function: u32, top: &mut [u8], len: usize) -> NvStatus {
@@ -930,7 +964,8 @@ fn forward_vf_control(
             .vf
             .channels
             .iter()
-            .find(|ch| ch.client == client && ch.handle == object && ch.phase == VfChannelPhase::Allocated)
+            .find(|ch| ch.client == client && ch.handle == object && ch.phase == VfChannelPhase::Allocated
+                && !ch.free_unconfirmed && !gpu.objs.vf_tsg_free_pending(ch.client, ch.parent))
             .copied()
     {
         patch_vf_channel_hw_gfid(gpu, ch);
@@ -1121,6 +1156,7 @@ fn alloc_vf_temporary_vas(gpu: &mut Ga10xGpu, index: usize) -> Result<u32, NvSta
     }
     const HANDLES: [NonZeroU32; 2] = [NonZeroU32::new(0x7f00_0001).unwrap(), NonZeroU32::new(0x7f00_0002).unwrap()];
     let handle = HANDLES[usize::from(owner.device == HANDLES[0].get())];
+    check_vf_object_allocation(gpu, gpu.vf.clients[index], owner.device, handle.get())?;
     let mut p = [0u8; 56];
     wr32(&mut p, 0, 3);
     let st = rm_status(gpu.rm_alloc(owner.handle, owner.device, handle.get(), 0x90f1, &mut p));
@@ -1158,7 +1194,9 @@ pub(crate) fn vf_alloc_memory_gsp(
     let Some(slot) = gpu.vf.slot(gfid) else {
         return Some(status::INVALID_STATE);
     };
-    if let Err(st) = gpu.vf.active_client(gfid, client).and_then(|index| gpu.vf.clients[index].check_new_handle(memory)) {
+    if let Err(st) = gpu.vf.active_client(gfid, client)
+        .and_then(|index| check_vf_object_allocation(gpu, gpu.vf.clients[index], device, memory))
+    {
         return Some(st);
     }
     let gmc = gpu.gmc();
@@ -1327,7 +1365,6 @@ fn alloc_vf_channel(
     }
     let slot = gpu.vf.slot(gfid).ok_or(status::INVALID_STATE)?;
     let client_index = gpu.vf.active_client(gfid, client)?;
-    gpu.vf.clients[client_index].check_new_handle(channel)?;
     if let Some(ch) = gpu
         .vf
         .channels
@@ -1340,9 +1377,11 @@ fn alloc_vf_channel(
         return Err(status::INVALID_STATE);
     }
     let group = rd32(guest, 0x98);
+    let group_or_device = if group != 0 { group } else { device };
+    check_vf_object_allocation(gpu, gpu.vf.clients[client_index], group_or_device, channel)?;
     let tsg = gpu
         .objs
-        .vf_tsg(client, if group != 0 { group } else { device });
+        .vf_tsg(client, group_or_device);
     let parent = if tsg.is_some() && group != 0 {
         group
     } else {
@@ -1406,7 +1445,7 @@ fn alloc_vf_channel(
         owned_method_bytes: 0,
         pdb_scan_on_submit: true,
         phase: VfChannelPhase::Allocated,
-        free_pending: None,
+        free_unconfirmed: false,
     };
     let layout = ga10x_objects::channel_layout(gpu);
     let mut backing = ga10x_mem::params(layout.bytes).map_err(|e| rm_status(Err(e)))?;
@@ -1589,9 +1628,11 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             .channels
             .iter()
             .find(|ch| {
-                ch.client != 0 && ch.phase != VfChannelPhase::Ambiguous && ch.free_pending.is_none()
+                ch.client != 0 && ch.phase != VfChannelPhase::Ambiguous && !ch.free_unconfirmed
                     && ch.chid == chid && ch.runlist == runlist
             })
+            .filter(|ch| !gpu.objs.vf_tsg_free_pending(ch.client, ch.parent)
+                && gpu.vf.clients.iter().any(|c| c.handle == ch.client && c.is_active()))
     };
     let mut changed = false;
     for i in 0..count {
@@ -1706,6 +1747,9 @@ pub(crate) fn prepare_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> O
     let gpu = pf(gpu_id)?;
     let i = gpu.vf.channel_for_token(gfid, guest_token)?;
     let ch = gpu.vf.channels[i];
+    if gpu.objs.vf_tsg_free_pending(ch.client, ch.parent) {
+        return None;
+    }
     recover_failed_vf_channels(gpu, gfid, ch.runlist).ok()?;
     if ch.pdb_scan_on_submit {
         patch_vf_channel_pdb_gpa(gpu, ch);
@@ -2721,6 +2765,20 @@ mod tests {
             assert_eq!(owner.free_status(ancestor, Ok(0), false), NvStatus::OK);
             assert!(owner.temporary_vas.is_none());
         }
+    }
+
+    #[test]
+    fn root_allocation_lost_reply_reserves_the_handle_until_free() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        assert_eq!(vf.record_client_alloc(0, 1, 9, Err((ETIMEDOUT, false))), Err(status::TIMEOUT));
+        assert!(!vf.owns_client_handle(9));
+
+        assert_eq!(vf.record_client_alloc(0, 1, 9, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
+        assert_eq!(vf.client(1, 9), Some(0));
+        assert!(vf.owns_client_handle(9));
+        assert_eq!(vf.active_client(1, 9), Err(status::INVALID_STATE));
+        assert_eq!(vf.client(2, 9), None);
+        assert_eq!(vf.confirm_free(0, 9, Ok(status::INVALID_CLIENT.0)), NvStatus::OK);
     }
 
     #[test]
