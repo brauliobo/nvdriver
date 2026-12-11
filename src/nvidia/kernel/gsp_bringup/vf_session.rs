@@ -860,9 +860,8 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
             return rm_status(Err(err));
         }
     }
-    let reply = gpu.rm_free_confirmed(client, parent, object);
-    let tsg_retry = gpu.objs.observe_vf_tsg_free(client, object, ga10x::is_ga10x_ambiguous_staged(reply));
-    let reply = if tsg_retry && reply == Ok(status::INVALID_OBJECT_HANDLE.0) { Ok(0) } else { reply };
+    let reply = ga10x_objects::free_tsg(gpu, client, object)
+        .unwrap_or_else(|| gpu.rm_free_confirmed(client, parent, object));
     let st = gpu.vf.confirm_free(i, object, reply);
     if st != NvStatus::OK {
         return st;
@@ -890,7 +889,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         if device {
             gpu.vf.clients[i].device = 0;
             gpu.vf.clients[i].device_lifetime = RmObjectLifetime::Live;
-            ga10x_objects::vf_device_tsgs_free(gpu, client, object);
+            ga10x_objects::device_tsgs_free(gpu, client, object);
         }
         ga10x_objects::obj_free(gpu, client, object);
     }
@@ -974,7 +973,7 @@ fn forward_vf_alloc(
     p: &mut [u8],
 ) -> NvStatus {
     let client = gpu.vf.clients[i].handle;
-    if let Err(st) = check_vf_object_allocation(gpu, client, parent, object) {
+    if let Err(st) = check_vf_object_allocation(gpu, client, parent, object, class == 0xa06c) {
         return st;
     }
     match class {
@@ -1009,7 +1008,7 @@ fn forward_vf_client_escape(
         0x2a if rd32(top, 4) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x2a => forward_vf_control(gpu, i, slot, rd32(top, 4), object, p),
         0x34 => {
-            if let Err(st) = check_vf_object_allocation(gpu, client, rd32(top, 4), object) {
+            if let Err(st) = check_vf_object_allocation(gpu, client, rd32(top, 4), object, false) {
                 return st;
             }
             let src_client = rd32(top, 12);
@@ -1049,11 +1048,13 @@ fn forward_vf_client_escape(
     }
 }
 
-fn check_vf_object_allocation(gpu: &Ga10xGpu, client: u32, parent: u32, object: u32) -> Result<(), NvStatus> {
+fn check_vf_object_allocation(
+    gpu: &Ga10xGpu, client: u32, parent: u32, object: u32, tsg_alloc: bool,
+) -> Result<(), NvStatus> {
     if parent == VF_TEMPORARY_VAS_HANDLE || gpu.objs.vf_tsg_free_pending(client, parent) {
         return Err(status::INVALID_STATE);
     }
-    if object == VF_TEMPORARY_VAS_HANDLE || gpu.objs.vf_tsg_free_pending(client, object)
+    if object == VF_TEMPORARY_VAS_HANDLE || (!tsg_alloc && gpu.objs.vf_tsg_free_pending(client, object))
         || gpu.vf.channels.iter().any(|ch| ch.client == client && ch.handle == object && ch.lifetime != RmObjectLifetime::Live)
     {
         return Err(status::INSERT_DUPLICATE_NAME);
@@ -1294,7 +1295,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     if let Err(st) = gpu.vf.active_client(gfid, client) {
         return Some(st);
     }
-    if let Err(st) = check_vf_object_allocation(gpu, client, device, memory) {
+    if let Err(st) = check_vf_object_allocation(gpu, client, device, memory, false) {
         return Some(st);
     }
     let gmc = gpu.gmc();
@@ -1476,7 +1477,7 @@ fn alloc_vf_channel(
     }
     let group = rd32(guest, 0x98);
     let group_or_device = if group != 0 { group } else { device };
-    check_vf_object_allocation(gpu, client, group_or_device, channel)?;
+    check_vf_object_allocation(gpu, client, group_or_device, channel, false)?;
     let tsg = gpu
         .objs
         .vf_tsg(client, group_or_device);
