@@ -866,8 +866,25 @@ impl Ga10xGpu {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
-        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Optional)
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Required)
             .map(|(st, _)| st)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_gsp(&mut self) -> &mut ga10x_gsp::Ga10xGsp {
+        unsafe { &mut *self.gsp }
+    }
+
+    /// The transport's record of the latest request, when it gave up on that request's reply.
+    pub(crate) fn last_rpc_stale(&self) -> Option<ga10x_gsp::StaleMark> {
+        if self.gsp.is_null() { None } else { unsafe { (&*self.gsp).last_request_stale() } }
+    }
+
+    /// Whether `mark`'s reply has yet to come, after taking any reply GSP-RM has posted meanwhile. Without a
+    /// transport it can never come.
+    pub(crate) fn awaits_late_reply(&mut self, mark: ga10x_gsp::StaleMark) -> bool {
+        self.drain_gsp_msgq();
+        self.gsp.is_null() || unsafe { (&*self.gsp).awaits_late_reply(mark) }
     }
 
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
@@ -2995,6 +3012,8 @@ enum PfResetFailure {
 /// The PF recovery step that refused a probe, as the probe reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PfRecoveryRefusal {
+    /// The PF still has SR-IOV VFs enabled, which the FLR must not reset under them.
+    VfsEnabled,
     /// The FLR was refused or failed.
     Reset,
     /// The FLR ran but the PF did not verify clean.
@@ -3016,6 +3035,9 @@ impl PfRecoveryRefusal {
     /// What the probe and the recovery log report, NUL-terminated for the C side.
     pub(crate) fn message(self) -> &'static [u8] {
         match self {
+            Self::VfsEnabled => {
+                b"VF reservation of an earlier binding is unconfirmed and the PF reset waits for its SR-IOV VFs to be disabled\0"
+            }
             Self::Reset => b"VF reservation of an earlier binding is unconfirmed and the PF reset was refused or failed\0",
             Self::Verification => b"VF reservation of an earlier binding is unconfirmed and the PF reset did not verify\0",
             Self::Cleanup(PfCleanup::GspDma) => {
@@ -3031,6 +3053,7 @@ impl PfRecoveryRefusal {
 impl PfResetFailure {
     fn refusal(self) -> PfRecoveryRefusal {
         match self {
+            Self::Flr(EBUSY) => PfRecoveryRefusal::VfsEnabled,
             Self::Flr(_) => PfRecoveryRefusal::Reset,
             Self::Unclean(_) => PfRecoveryRefusal::Verification,
         }
@@ -3693,6 +3716,7 @@ mod tests {
     fn failed_or_unverified_pf_reset_keeps_the_quarantine_and_refuses_probe() {
         for (failure, refusal) in [
             (PfResetFailure::Flr(-25), PfRecoveryRefusal::Reset),
+            (PfResetFailure::Flr(EBUSY), PfRecoveryRefusal::VfsEnabled),
             (PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)), PfRecoveryRefusal::Verification),
             (PfResetFailure::Unclean(PfFault::GfwBoot(0x55)), PfRecoveryRefusal::Verification),
         ] {

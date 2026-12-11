@@ -156,6 +156,10 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
+#ifdef CONFIG_PCI_IOV
+static void nv_rs_sriov_disable_unassigned(struct pci_dev *pdev);
+#endif
+
 static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -185,6 +189,9 @@ static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *i
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);
+#ifdef CONFIG_PCI_IOV
+        nv_rs_sriov_disable_unassigned(pdev);
+#endif
         return -EBUSY;
     }
     error = nv_rs_pci_open(pdev, &lease);
@@ -292,6 +299,36 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 #endif
 
 #ifdef CONFIG_PCI_IOV
+/* A removal leaves assigned VFs enabled, and the PF cannot be reset under enabled VFs. When a probe is refused while
+ * VFs remain enabled that nothing holds any more, they are disabled by the deferred SR-IOV work once the probe has
+ * returned (it never runs under the PF's device lock), and a later bind waits for it and can then reset the PF. */
+static void nv_rs_sriov_disable_unassigned(struct pci_dev *pdev)
+{
+    struct nv_rs_sriov_disable_work *dw;
+
+    if (!pdev->is_physfn || pci_num_vf(pdev) == 0)
+        return;
+    if (pci_vfs_assigned(pdev)) {
+        dev_warn(&pdev->dev, "%d SR-IOV VF(s) are still assigned; release them and retry the bind\n",
+                 pci_num_vf(pdev));
+        return;
+    }
+    dw = kzalloc(sizeof(*dw), GFP_KERNEL);
+    if (!dw) {
+        dev_warn(&pdev->dev, "cannot queue the disable of %d unassigned SR-IOV VF(s); retry the bind\n",
+                 pci_num_vf(pdev));
+        return;
+    }
+    INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
+    dw->pdev = pci_dev_get(pdev);
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
+    queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+    dev_info(&pdev->dev, "disabling %d unassigned SR-IOV VF(s); retry the bind once they are gone\n",
+             pci_num_vf(pdev));
+}
+
 /* Probe reserves the work item removal needs to disable SR-IOV, so removal never
  * fails to queue it. Any bound function gets one: SR-IOV reveal can make it a PF. */
 static int nv_rs_sriov_reserve_disable(struct pci_dev *pdev)

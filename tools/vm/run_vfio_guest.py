@@ -814,9 +814,11 @@ for bdf in $GPU_BDF_LIST; do
     echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
 done
 if rmmod nvidia_rs; then
-    echo "NV_RS_VFIO_RMMOD_OK"
+    dmesg -n 1 2>/dev/null || true
+    printf '\\nNV_RS_VFIO_RMMOD_OK\\n'
 else
-    echo "NV_RS_VFIO_RMMOD_FAIL"
+    dmesg -n 1 2>/dev/null || true
+    printf '\\nNV_RS_VFIO_RMMOD_FAIL\\n'
 fi
 """
 
@@ -877,6 +879,7 @@ echo "NV_RS_VFIO_RUN_START"
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
+dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 poweroff -f
