@@ -263,6 +263,15 @@ static void expect_early_aer_stop(struct pci_dev *pdev)
     assert(nv_rs_pci_is_aer_recovering(aer_lease));
     assert(!aer_lease->aer_publish_lock.held);
     assert(!aer_lease->access.held);
+    unsigned int calls = 0;
+    struct before_write_ctx ctx = { aer_lease, &calls };
+    u32 cursor = 1;
+    u32 head = mmio[1];
+    u32 tail = mmio[2];
+    assert(nv_rs_pci_store_queue_word(aer_lease, &cursor, 2, true) == -EIO && cursor == 1);
+    assert(nv_rs_pci_write32_boot(aer_lease, 4, 2, record_aer_publication, &ctx, U64_MAX) == -EAGAIN);
+    assert(nv_rs_pci_write32_pair_boot(aer_lease, 4, 2, 8, 2) == -EAGAIN);
+    assert(!calls && mmio[1] == head && mmio[2] == tail);
     pdev->master_clear_hook = NULL;
 }
 int main(void){
