@@ -207,6 +207,10 @@ identifies the original registered PCI function before replay. A journal created
 installer can replay only the addresses it recorded. Confirm those addresses still hold the original
 GPUs before resuming an earlier journal.
 
+If a development reload was interrupted after `pci_target` moved the binding to another GPU,
+rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the
+recovery message. This authorizes unbinding that GPU so rollback can restore the original binding.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:

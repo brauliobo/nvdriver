@@ -459,6 +459,50 @@ activation_loader() {
     activation_root sh "${activation_tools_dir:-tools}/load_nvdriver_module.sh" --locked "$@"
 }
 
+activation_verify_kmod_softdeps() {
+    local type module rest
+    while read -r type module rest; do
+        [ "$type" = softdep ] || continue
+        case "$module" in
+            nvidia[_-]rs|nvidia[_-]rs[_-]dma[_-]retention)
+                echo "ABORT: modprobe soft dependencies override the managed install hook for $module." >&2
+                return 1 ;;
+        esac
+    done
+}
+
+activation_verify_kmod_selection() (
+    local member expected selected plan action path rest config
+    config=$(modprobe -c) || return
+    activation_verify_kmod_softdeps <<CONFIG || return
+$config
+CONFIG
+    for member in nvidia_rs nvidia_rs_dma_retention; do
+        expected=$(dma_retention_pair_member "$1" "$member") || return
+        selected=$(modinfo -n "$member") || return
+        if [ ! "$expected" -ef "$selected" ]; then
+            echo "ABORT: kmod selects $selected instead of $expected." >&2
+            return 1
+        fi
+    done
+    plan=$(modprobe --show-depends nvidia_rs) || return
+    while read -r action path rest; do
+        [ "$action" = insmod ] || continue
+        case "${path##*/}" in
+            nvidia_rs.ko|nvidia_rs.ko.*) member=nvidia_rs ;;
+            nvidia_rs_dma_retention.ko|nvidia_rs_dma_retention.ko.*) member=nvidia_rs_dma_retention ;;
+            *) continue ;;
+        esac
+        expected=$(dma_retention_pair_member "$1" "$member") || return
+        if [ ! "$expected" -ef "$path" ]; then
+            echo "ABORT: kmod plans to insert $path instead of $expected." >&2
+            return 1
+        fi
+    done <<PLAN
+$plan
+PLAN
+)
+
 activation_new_identity() {
     activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
     restore_activation_id=restore-$activation_id
@@ -529,6 +573,15 @@ activation_begin_journal() {
     fi
 }
 
+activation_stage_transaction() {
+    activation_begin_journal || return
+    if [ "$journal_kind" = activation ]; then
+        activation_check_previous_core || return
+    fi
+    activation_publish_files || return
+    "$@"
+}
+
 activation_check_previous_core() {
     if [ "$previous_core_instance" = - ]; then
         [ ! -d /sys/module/nvidia_rs ] && return 0
@@ -544,8 +597,8 @@ activation_binding_identity() {
 }
 
 activation_verify_binding() {
-    local bdf=$1 expected=$2 current
-    if ! current=$(activation_binding_identity "/sys/bus/pci/devices/$bdf" 2>/dev/null) ||
+    local bdf=$1 expected=$2 path=${3:-/sys/bus/pci/devices/$1} current
+    if ! current=$(activation_binding_identity "$path" 2>/dev/null) ||
         [ "$current" != "$expected" ]; then
         echo "ABORT: the PCI function at $bdf differs from the rollback snapshot." >&2
         return 1
@@ -663,6 +716,9 @@ activation_refresh_dependencies() {
 }
 
 activation_commit() {
+    if [ "$#" -gt 0 ]; then
+        "$@" || return
+    fi
     activation_root rm -f "$activation_pending"
 }
 
@@ -750,23 +806,31 @@ activation_restore_snapshot() {
 }
 
 activation_recover() {
-    local verify_bindings=$1 teardown=$2 restore_files=$3 restore_devices=$4
+    local verify_bindings=$1 teardown=$2 restore_files=$3 restore_devices=$4 teardown_status=0
     if [ "$journal_kind" = disk ]; then
         "$restore_files" && activation_restore_configuration
         return
     fi
     "$verify_bindings" || return
     if [ -d /sys/module/nvidia_rs ] && ! activation_previous_core_is_loaded; then
-        activation_remove_replacement "$teardown" || return
+        activation_remove_replacement "$teardown" || teardown_status=$?
+        if [ "$teardown_status" != 0 ]; then
+            if [ "${activation_owner:-}" = stage1 ]; then
+                "$restore_files" && activation_restore_configuration || return
+            fi
+            return "$teardown_status"
+        fi
     fi
     "$restore_files" || return
+    activation_restore_configuration || return
+    "$verify_bindings" || return
     activation_restore_snapshot || return
     "$restore_devices"
 }
 
 activation_save_configuration() {
-    [ "$journal_kind" = disk ] || return 0
     local path=$1
+    activation_root install -d -m 0700 "$configuration_snapshot" || return
     if activation_root test -f "$configuration_snapshot/paths" &&
         activation_root grep -Fxq -- "$path" "$configuration_snapshot/paths"; then
         return 0
@@ -778,11 +842,9 @@ activation_save_configuration() {
 }
 
 activation_write_configuration() {
-    local path=$1 target=$1
-    if [ "$journal_kind" = disk ]; then
-        target=$(activation_root readlink -f -- "$path") || return
-        activation_save_configuration "$target" || return
-    fi
+    local target
+    target=$(activation_root readlink -f -- "$1") || return
+    activation_save_configuration "$target" || return
     activation_root tee "$target" >/dev/null
 }
 
@@ -979,11 +1041,16 @@ load_dma_retention_pair() {
 activate_dma_retention_pair() (
     retention=$1
     shift
-    prepare_dma_retention load "$retention" || return "$?"
-    "$@"
+    activate_dma_retention_pair_transaction load "$retention" "$@"
 )
 
 activate_dma_retention_pair_preserving() (
+    activate_dma_retention_pair_transaction preserve "$@"
+)
+
+activate_dma_retention_pair_transaction() (
+    mode=$1
+    shift
     retention=$1
     shift
     sysfs=/sys/module/nvidia_rs_dma_retention
@@ -1000,7 +1067,7 @@ activate_dma_retention_pair_preserving() (
 
     activation_status=0
     prepared=0
-    if prepare_dma_retention_with_policy preserve "$retention" ${policy:+"$policy"}; then
+    if prepare_dma_retention_with_policy "$mode" "$retention" ${policy:+"$policy"}; then
         prepared=1
         "$@" || activation_status=$?
     else

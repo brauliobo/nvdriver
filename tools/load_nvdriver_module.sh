@@ -17,8 +17,13 @@ case "$1" in
                 exit 1
             fi
         done
-        modinfo "$2" >/dev/null
-        modinfo "$retention" >/dev/null
+        for image in "$2" "$retention"; do
+            vermagic=$(modinfo -F vermagic "$image")
+            if [ "${vermagic%% *}" != "$3" ]; then
+                echo "ABORT: $image targets kernel ${vermagic%% *}. Expected $3." >&2
+                exit 1
+            fi
+        done
         exit 0 ;;
     --locked) shift ;;
     *) [ "${NVDRIVER_MODPROBE_LOCKED:-0}" = 1 ] || acquire_dma_retention_lock ;;
@@ -29,9 +34,13 @@ shift
 case "$mode" in
     --modprobe)
         [ "$1" = --rollback-snapshot ] || exit 2
+        activation_verify_kmod_selection "$tool_dir"
         export NVDRIVER_MODPROBE_LOCKED=1 NVDRIVER_ACTIVATION_SNAPSHOT="$2"
         shift 2
         modprobe nvidia_rs "$@"
+        ;;
+    --verify-kmod)
+        activation_verify_kmod_selection "$1"
         ;;
     --preflight-retention)
         activation_preflight_retention "$@"

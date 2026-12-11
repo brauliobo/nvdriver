@@ -162,6 +162,9 @@ check_saved_module_policy() {
   effective_compat=$compat_arg
   saved_install_rule=0
   override_managed_compat=0
+  if [[ $CONFIGURE_MODPROBE = 1 || -n $managed_install || -n $managed_retention_rule ]]; then
+    activation_verify_kmod_softdeps <<< "$saved_policy" || return
+  fi
   while read -r directive module options; do
     if [[ $directive = install && ( nvidia_rs == $module || nvidia_rs_dma_retention == $module ) ]]; then
       if [[ $module = nvidia_rs && -n $managed_install && $options = "$managed_install" ]]; then
@@ -210,6 +213,11 @@ check_saved_module_policy() {
   [[ $runtime_default = 0 ]] || boot_args+=(runtime_engines=1)
   boot_args+=("${common_args[@]}")
   [[ $effective_compat = none ]] || boot_args+=("$effective_compat")
+}
+
+use_managed_modprobe() {
+  [[ $CONFIGURE_MODPROBE = 0 && $saved_install_rule = 1 && $override_managed_compat = 0 &&
+     ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]
 }
 
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
@@ -512,18 +520,10 @@ read_saved_aliases() {
 }
 
 bind_saved_aliases() {
-  local phase=$1 alias bdf minor mapped=0
+  local alias bdf minor mapped=0
   local -a aliases=()
   for alias in "${saved_aliases[@]}"; do
     bdf=${alias_devices[$alias]}
-    if [[ $phase = activation ]]; then
-      if [[ $alias = nvidia-modeset && ( $LOAD_DESKTOP_KMS != 1 || $HAS_MODESET_KO != 1 ) ]]; then
-        continue
-      fi
-      if [[ -n $bdf && $activation_target != '*' && ,$activation_target, != *",$bdf,"* ]]; then
-        continue
-      fi
-    fi
     if [ -n "$bdf" ]; then
       verify_saved_bindings "$bdf" || return
       if [ "$mapped" = 0 ]; then
@@ -544,19 +544,15 @@ bind_saved_aliases() {
 
 activate_device_aliases() {
   [ "$BIND_DEV_NODES" = 1 ] || return 0
-  if [ "${#saved_aliases[@]}" -eq 0 ]; then
-    if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
-      echo "WARN: stock nvidia is still loaded; /dev/nvidia* aliases will bind after reboot." >&2
-      return 0
-    fi
-    sudo bash tools/bind_dev_nodes.sh --bind
-    return
+  if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
+    echo "WARN: stock nvidia is still loaded. /dev/nvidia* aliases will bind after reboot." >&2
+    return 0
   fi
-  bind_saved_aliases activation
+  sudo bash tools/bind_dev_nodes.sh --bind
 }
 
 restore_saved_aliases() {
-  if ! bind_saved_aliases rollback; then
+  if ! bind_saved_aliases; then
     echo "ABORT: recovery incomplete; could not restore the saved device aliases." >&2
     return 1
   fi
@@ -595,6 +591,8 @@ require_bindings() {
       echo "ABORT: recovery incomplete; could not restore the nvidia_rs binding for $bdf." >&2
       return 1
     fi
+    [ -z "${binding_devices[$bdf]}" ] ||
+      activation_verify_binding "$bdf" "${binding_devices[$bdf]}" "$driver/$bdf" || return
   done
   verify_saved_bindings "$@"
 }
@@ -742,12 +740,12 @@ esac
 previous_core_instance=$(activation_identity /sys/module/nvidia_rs)
 if [ "$preflight_status" = 2 ]; then
   journal_kind=disk
-  sudo rm -rf -- "$configuration_snapshot"
-  sudo install -d -m 0700 "$configuration_snapshot"
 fi
+sudo rm -rf -- "$configuration_snapshot"
 if [ "$previous_core_instance" != - ] || [ "$preflight_status" = 0 ]; then
   activation_loader --snapshot "$restore_dir" "$INSTALL_DIR" \
     "$stage_dir/nvidia_rs_dma_retention.ko" "$INSTALL_DIR/nvidia_rs.ko"
+  previous_core_instance=$(sudo cat "$restore_dir/core-instance")
 fi
 
 echo "== install =="
@@ -826,13 +824,15 @@ publish_staged_install() {
       sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null || return
     fi
   fi
-  activation_begin_journal || return
+  activation_stage_transaction teardown_install_snapshot
+}
+
+teardown_install_snapshot() {
   if [[ $journal_kind = activation ]]; then
-    activation_check_previous_core || return
+    if use_managed_modprobe; then activation_loader --verify-kmod "$INSTALL_DIR" || return; fi
     verify_saved_bindings "${saved_bindings[@]}" || return
     unload_driver || return
   fi
-  activation_publish_files
 }
 
 publish_staged_install || rollback_activation "$?"
@@ -841,8 +841,7 @@ activate_staged_install() {
   local -a rollback_args=(--rollback-snapshot "$restore_dir")
   local activation_arg="activation_id=$activation_id"
   echo "== reload =="
-  if [[ $CONFIGURE_MODPROBE = 0 && $override_managed_compat = 0 &&
-        ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
+  if use_managed_modprobe; then
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${rollback_args[@]}" \
       "${modprobe_args[@]}" "$activation_arg" ||
@@ -891,9 +890,9 @@ if [ "$preflight_status" = 0 ]; then
   activate_staged_install
   activate_device_aliases || rollback_activation "$?"
   restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
-  activation_commit
 fi
 
+write_install_configuration() {
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   {
@@ -941,7 +940,7 @@ EOF
     if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
       echo "options nvidia_rs_drm modeset=1"
     fi
-  } | activation_write_configuration "$modprobe_conf"
+  } | activation_write_configuration "$modprobe_conf" || return
   {
     echo "nvidia_rs"
     if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
@@ -956,12 +955,12 @@ EOF
       echo "nvidia_rs_uvm_bridge"
       echo "nvidia_rs_modeset_bridge"
     fi
-  } | activation_write_configuration /etc/modules-load.d/nvdriver.conf
+  } | activation_write_configuration /etc/modules-load.d/nvdriver.conf || return
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  activation_write_configuration /etc/udev/rules.d/70-nvdriver.rules <<'EOF'
+  activation_write_configuration /etc/udev/rules.d/70-nvdriver.rules <<'EOF' || return
 # Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
 # Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
 # symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
@@ -979,8 +978,8 @@ fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
   echo "== install boot-time /dev/nvidia* bind-mount service (Docker/CDI compatible) =="
-  activation_install_configuration 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes
-  activation_write_configuration /etc/systemd/system/nvdriver-devnodes.service <<'EOF'
+  activation_install_configuration 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes || return
+  activation_write_configuration /etc/systemd/system/nvdriver-devnodes.service <<'EOF' || return
 [Unit]
 Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
 After=systemd-modules-load.service systemd-udev-trigger.service
@@ -1004,28 +1003,34 @@ EOF
     if ! python3 -c 'import yaml' >/dev/null 2>&1; then
       echo "WARN: NVIDIA CDI integration requires PyYAML for python3. Install it and restart nvidia-cdi-refresh.service." >&2
     fi
-    activation_install_configuration 0755 tools/patch_cdi.py /usr/local/sbin/nvdriver-cdi-patch
-    sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d
-    activation_write_configuration /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf <<'EOF'
+    activation_install_configuration 0755 tools/patch_cdi.py /usr/local/sbin/nvdriver-cdi-patch || return
+    sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d || return
+    activation_write_configuration /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf <<'EOF' || return
 [Unit]
 After=nvdriver-devnodes.service
 [Service]
 ExecStartPost=-/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
 EOF
   fi
-fi
-
-if [[ $journal_kind = disk ]]; then
-  activation_commit
+  activation_save_configuration /etc/systemd/system/multi-user.target.wants/nvdriver-devnodes.service || return
+  sudo systemctl daemon-reload 2>/dev/null || true
+  sudo systemctl enable nvdriver-devnodes.service || return
 fi
 if [ "$CONFIGURE_UDEV" = "1" ]; then
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  sudo udevadm control --reload-rules || return
+  if [[ $journal_kind = activation ]]; then
+    sudo udevadm trigger --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
+    sudo udevadm settle || return
+  fi
 fi
-if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
-  sudo systemctl daemon-reload 2>/dev/null || true
-  sudo systemctl enable nvdriver-devnodes.service 2>/dev/null || true
-fi
+}
 
+write_install_configuration || rollback_activation "$?"
+if [[ $journal_kind = disk ]]; then
+  activation_commit
+else
+  activation_commit activation_core_has_id "$activation_id" || rollback_activation "$?"
+fi
 if [ "$preflight_status" = 2 ]; then
   sudo rm -f "$installation_snapshot" "$dependency_restore_pending"
   sudo rm -rf -- "$configuration_snapshot"

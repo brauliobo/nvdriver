@@ -192,7 +192,6 @@ prepare_stage1() {
     activation_snapshot_pair "${RUNNING}" "${MOD_DIR}" "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko" \
         "${MOD_DIR}/nvidia_rs.ko" "${REPO_ROOT}/kernel-open/nvidia_rs.ko"
     MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
-    if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
 
     SIGNED="${ROLLBACK_DIR}/replacement"
     mkdir "${SIGNED}"
@@ -352,28 +351,26 @@ verify_stage1_binding() {
     [ -z "$binding_identity" ] || activation_verify_binding "$PCI_BDF" "$binding_identity"
 }
 
-restore_stage1_files() {
-    activation_restore_files || return
-    if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
-        cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "$MODPROBE_MASK"
-    else
-        rm -f "$MODPROBE_MASK"
-    fi
-}
-
 restore_stage1_devices() {
+    local status=0
     if [ -n "$binding_identity" ]; then
         bind_nvidia_rs || return
+        activation_verify_binding "$PCI_BDF" "$binding_identity" "/sys/bus/pci/drivers/nvidia_rs/$PCI_BDF" || return
     fi
-    restore_removed_modules || return
+    restore_removed_modules || status=1
+    restore_stage1_aliases || status=1
+    restart_stage1_gdm || status=1
+    return "$status"
+}
+
+restore_stage1_aliases() {
     local aliases
     aliases=$(cat "$alias_snapshot") || return
-    (set -f; activation_bind_aliases --bind $aliases) || return
-    restart_stage1_gdm
+    (set -f; activation_bind_aliases --bind $aliases)
 }
 
 recover_stage1_activation() {
-    activation_recover verify_stage1_binding teardown_stage1_activation restore_stage1_files restore_stage1_devices ||
+    activation_recover verify_stage1_binding teardown_stage1_activation activation_restore_files restore_stage1_devices ||
         { report_incomplete_stage1_rollback; return 1; }
     activation_commit || return
     clean_stage1
@@ -472,7 +469,7 @@ if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs; fi
 echo "=== 3. Loading Stage 1 modules ==="
 activation_publish_files
 mkdir -p /run/modprobe.d
-cat > "$MODPROBE_MASK" <<'MASK'
+activation_write_configuration "$MODPROBE_MASK" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
@@ -507,10 +504,11 @@ insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
+restore_stage1_aliases
 
 echo "=== 4. Starting gdm3 ==="
 systemctl start gdm3
-activation_commit
+activation_commit activation_core_has_id "$activation_id"
 trap clean_stage1 EXIT
 
 echo "=== Loaded modules ==="

@@ -148,7 +148,7 @@ activation_load_recorded_retention "$PWD/record"
             ])
 
     def test_activation_library_stops_rollback_at_the_first_failed_phase(self):
-        stages = ("verify", "teardown", "files", "pair", "devices")
+        stages = ("verify", "teardown", "files", "configuration", "revalidate", "pair", "devices")
         for failure in ("foreign", *stages, "none"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -167,9 +167,18 @@ activation_id=recorded
 legacy_restore_pending="$PWD/no-legacy-restore"
 activation_previous_core_is_loaded() { return 1; }
 phase() { echo "$1"; [ "$1" != "$failure" ]; }
-verify() { phase verify; }
+verified=0
+verify() {
+    if [ "$verified" = 0 ]; then
+        verified=1
+        phase verify
+    else
+        phase revalidate
+    fi
+}
 teardown() { phase teardown; }
 files() { phase files; }
+activation_restore_configuration() { phase configuration; }
 activation_restore_snapshot() { phase pair; }
 devices() { phase devices; }
 failure=$1
@@ -180,6 +189,53 @@ activation_recover verify teardown files devices
                 self.assertEqual(proc.returncode, int(failure != "none"), proc.stderr)
                 count = len(stages) if failure == "none" else 1 if failure == "foreign" else stages.index(failure) + 1
                 self.assertEqual(proc.stdout.splitlines(), list(stages[:count]))
+
+    def test_stage1_reverses_publication_if_the_owned_core_cannot_be_torn_down(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core = root / "sys/module/nvidia_rs/parameters"
+            core.mkdir(parents=True)
+            (core / "activation_id").write_text("recorded\n")
+            helper = root / "activation.sh"
+            helper.write_text((REPO / "tools/dma_retention_module.sh").read_text()
+                              .replace("/sys/", f"{root}/sys/"))
+            command = """
+set -eu
+. ./activation.sh
+activation_owner=stage1
+journal_kind=activation
+activation_id=recorded
+activation_previous_core_is_loaded() { return 1; }
+teardown() { echo teardown; return 73; }
+files() { echo files; }
+activation_restore_configuration() { echo configuration; }
+activation_restore_snapshot() { echo pair; }
+activation_recover true teardown files true
+"""
+            proc = subprocess.run(["sh", "-c", command], cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 73, proc.stderr)
+            self.assertEqual(proc.stdout.splitlines(), ["teardown", "files", "configuration"])
+
+    def test_activation_library_refuses_a_kmod_plan_that_inserts_a_different_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko", "other/nvidia_rs.ko"):
+                image = root / name
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.touch()
+            helper = REPO / "tools/dma_retention_module.sh"
+            command = r'''
+set -eu
+. "$1"
+modinfo() { printf '%s/%s.ko\n' "$PWD" "$2"; }
+modprobe() { printf 'insmod %s/other/nvidia_rs.ko\n' "$PWD"; }
+activation_verify_kmod_selection "$PWD"
+'''
+            proc = subprocess.run(["sh", "-c", command, "sh", str(helper)], cwd=root,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("kmod plans to insert", proc.stderr)
+            self.assertIn("other/nvidia_rs.ko", proc.stderr)
 
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
         for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
@@ -207,7 +263,7 @@ activation_recover verify teardown files devices
                         keeps_snapshot=False,
                         loaded_companions=None,
                         load_state="loaded", activity=None, stop_status=0,
-                        interrupt=None, foreign_after_interrupt=False, rebuild_retention=False):
+                        interrupt=None, foreign_after_interrupt=False, rebuild_retention=False, resume_bdf=None):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -331,8 +387,8 @@ activation_recover verify teardown files devices
                     'rmmod_wait() { echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"; }\n'
                     'SAVED_ALIASES=\n', 1)
             if interrupt:
-                checkpoint = ("if modinfo -p" if interrupt == "after unload"
-                              else f"cp {root}/sys/module/nvidia_rs/notes/.note.gnu.build-id")
+                checkpoint = ('if [ "$supports_activation_id" -eq 1 ]' if interrupt == "after unload"
+                              else "PCI_TARGET=$(sudo cat")
                 self.assertIn(checkpoint, source)
                 source = source.replace(checkpoint, f'[ "${{TEST_INTERRUPT:-0}}" != 1 ] || kill -KILL "$$"\n{checkpoint}', 1)
             script = tools / "dev_reload.sh"
@@ -446,6 +502,7 @@ activation_recover verify teardown files devices
                              'case "$1" in\n'
                              'show) case "$3" in\n'
                              '  LoadState) echo "$TEST_LOAD_STATE" ;;\n'
+                             '  Job) echo 0 ;;\n'
                              '  ActiveState) if [ -n "$TEST_ACTIVITY" ]; then echo "$TEST_ACTIVITY";\n'
                              '    elif [ -e "$TEST_ROOT/service-active" ]; then echo active;\n'
                              '    else echo inactive; fi ;;\n'
@@ -513,6 +570,13 @@ activation_recover verify teardown files devices
                 if foreign_after_interrupt:
                     (params / "activation_id").write_text("independent\n")
                 env.pop("TEST_INTERRUPT")
+                if resume_bdf:
+                    refused = subprocess.run(["sh", str(script), "driver.ko"], env=env,
+                                             capture_output=True, text=True, timeout=30)
+                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                    self.assertIn(f"NV_RS_DEV_RELOAD_BDF={resume_bdf}", refused.stderr)
+                    self.assertTrue(pending.exists())
+                    env["NV_RS_DEV_RELOAD_BDF"] = resume_bdf
                 proc = subprocess.run(["sh", str(script), "driver.ko"], env=env,
                                       capture_output=True, text=True, timeout=30)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -539,6 +603,7 @@ activation_recover verify teardown files devices
                           (display_failure and display_failure[1] == 124) or bind_status or
                           pci_rebind_status or start_status or verify_status or start_timeout or
                           restore_health_status or restore_state != "live" or display_status or drm_status or
+                          replace_after_post or health_status or stop_status in (124, 137) or
                           (insmod_status and probe_binds == "all"))
             pending = root / "run/nvdriver-activation.pending"
             self.assertEqual(pending.is_file(), bool(incomplete or install_pending), proc.stderr)
@@ -738,6 +803,11 @@ activation_recover verify teardown files devices
                 self.assertNotIn("pci:bind", calls)
                 self.assertIn("service:start nvidia-persistenced", calls)
                 self.assertIn("health:post", calls)
+
+    def test_interrupted_move_requires_authorizing_the_gpu_to_unbind(self):
+        self.exercise_reload(retention_build="matching", probe_binds="target", second_gpu=True,
+                             module_args=("pci_target=0000:02:00.0",), interrupt="after load",
+                             resume_bdf="0000:02:00.0")
 
     def test_refuses_while_an_install_activation_is_pending(self):
         proc, calls = self.exercise_reload(retention_build="matching", persisted=True, install_pending=True)

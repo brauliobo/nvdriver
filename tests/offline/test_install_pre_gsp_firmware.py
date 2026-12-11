@@ -56,6 +56,9 @@ systemctl() {
 }
 modprobe() {
     case "$1" in
+        --show-depends)
+            printf 'insmod /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko\n'
+            printf 'insmod /lib/modules/test-kernel/updates/nvdriver/nvidia_rs_dma_retention.ko\n' ;;
         -c)
             if [ -f /work/policy-during-build ]; then
                 if flock -n /run/nvdriver-dma-retention.lock true; then
@@ -273,16 +276,18 @@ sudo() {
             fi ;;
         tee:/lib/modules/*) "$@" ;;
         tee:/etc/modprobe.d/nvdriver.conf)
-            if [ "${CHECK_DISK_CONFIG:-0}" = 1 ]; then "$@"; else cat > /work/modprobe.conf; fi ;;
+            if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then "$@"; else cat > /work/modprobe.conf; fi ;;
         tee:/etc/modules-load.d/nvdriver.conf)
-            if [ "${CHECK_DISK_CONFIG:-0}" = 1 ]; then
+            if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then
                 printf 'partial update\n' > "$2"
                 return 89
             fi
             cat >/dev/null ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
+        tee:/etc/udev/rules.d/*) "$@" ;;
+        udevadm:*) printf '%s\n' "$*" >> /work/udev-events ;;
         readlink:/etc/*|cp:/run/*|cp:/etc/*) "$@" ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|test:/etc/*|rm:/etc/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
+        test:/usr/local/sbin/*|rm:/usr/local/sbin/*|systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|test:/etc/*|rm:/etc/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
         bash:*)
             case "$3" in
                 --list-bound)
@@ -414,6 +419,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             modprobe_config.mkdir()
             modules_load = work / "modules-load.d"
             modules_load.mkdir()
+            systemd_units = work / "systemd"
+            systemd_units.mkdir()
+            udev_rules = work / "udev"
+            udev_rules.mkdir()
             if settings.get("CHECK_DISK_CONFIG"):
                 (modprobe_config / "nvdriver.conf").write_text("# previous modprobe configuration\n")
                 (modules_load / "nvdriver.conf").write_text("# previous autoload configuration\n")
@@ -602,6 +611,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work / "run"), "/run", "--bind", str(modprobe_config), "/etc/modprobe.d",
                 "--bind", str(modules_load), "/etc/modules-load.d",
+                "--bind", str(systemd_units), "/etc/systemd/system",
+                "--bind", str(udev_rules), "/etc/udev/rules.d",
                 "--bind", str(work), "/work", "--ro-bind", self.modinfo, "/work/host-tools/modinfo",
                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
                 "--chdir", "/work", "--clearenv",
@@ -628,23 +639,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("CONFIGURE_UDEV") == "1":
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue((udev_rules / "70-nvdriver.rules").is_file())
+                self.assertEqual((work / "udev-events").read_text().splitlines(), [
+                    "udevadm control --reload-rules",
+                    "udevadm trigger --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
+                    "udevadm settle",
+                ])
             if settings.get("CHECK_DISK_CONFIG"):
                 pending = work / "run/nvdriver-activation.pending"
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertTrue(pending.exists())
-                self.assertFalse((installed / "previous-install").exists())
-                self.assertIn("partial update", (modules_load / "nvdriver.conf").read_text())
-                self.assertIn("Managed by nvdriver", (modprobe_config / "nvdriver.conf").read_text())
-                recovery = [*sandbox, "--unsetenv", "CHECK_DISK_CONFIG", "--setenv", "FAIL_BUILD", "1"]
-                proc = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
-                                      capture_output=True, text=True, timeout=15)
-                self.assertIn("Previous driver installation restored", proc.stderr)
                 self.assertFalse(pending.exists())
                 self.assertTrue((installed / "previous-install").exists())
                 self.assertEqual((modules_load / "nvdriver.conf").read_text(), "# previous autoload configuration\n")
                 self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), "# previous modprobe configuration\n")
                 self.assertEqual(core_note.read_bytes(), previous)
-                self.assertFalse((work / "module-commands").exists())
+                self.assertEqual((work / "module-commands").exists(), settings["CHECK_DISK_CONFIG"] == "runtime")
                 return proc
             if settings.get("CHECK_INVALID_RETENTION") or settings.get("CHECK_DISK_RECOVERY"):
                 pending = work / "run/nvdriver-activation.pending"
@@ -709,8 +720,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
                     self.assertEqual((installed / "previous-install").exists(), phase == "before exchange")
                     self.assertEqual((work / "depmod-events").exists(), phase == "after depmod")
+                    self.assertTrue(binding.exists())
+                    self.assertFalse((work / "unbind-events").exists())
                     recovery = [*sandbox, "--unsetenv", "INTERRUPT_PUBLISH", "--setenv", "FAIL_BUILD", "1"]
                     if settings.get("FOREIGN_ACTIVATION"):
+                        shutil.rmtree(core_note.parent.parent)
                         core_note.parent.mkdir(parents=True)
                         core_note.write_bytes(note)
                         params = core_note.parent.parent / "parameters"
@@ -734,15 +748,19 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertTrue((work / "service-active").exists())
                     self.assertTrue((work / "nvidiactl-mounted").exists())
                     self.assertEqual(core_note.read_bytes(), note)
-                    self.assertEqual((work / "unbind-events").read_text(), "0000:01:00.0\n")
-                    self.assertEqual((work / "service-events").read_text(), "stop\n")
-                    self.assertEqual((work / "alias-events").read_text(), "unmount\n")
+                    if phase:
+                        for name in ("unbind-events", "service-events", "alias-events"):
+                            self.assertFalse((work / name).exists())
+                    else:
+                        self.assertEqual((work / "unbind-events").read_text(), "0000:01:00.0\n")
+                        self.assertEqual((work / "service-events").read_text(), "stop\n")
+                        self.assertEqual((work / "alias-events").read_text(), "unmount\n")
                 else:
                     self.assertIn("Previous driver activation restored", proc.stderr)
                     self.assertFalse(pending.exists())
                     self.assertTrue(binding.exists())
                     self.assertTrue((installed / "previous-install").exists())
-                    self.assertIn("runtime_engines=N", (work / "modprobe-args").read_text())
+                    self.assertFalse((work / "module-commands").exists())
                 return proc
             if settings.get("INTERRUPT_AFTER_ACTIVATION"):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -817,7 +835,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual((work / "gpu-alias-events").read_text().splitlines(), [
                     "bash tools/bind_dev_nodes.sh --unbind --only nvidia1",
-                    "bash tools/bind_dev_nodes.sh --bind --only nvidia0",
+                    "bash tools/bind_dev_nodes.sh --bind",
                 ])
                 return proc
             if settings.get("CHECK_MANAGED_RULE") == "1":
@@ -857,7 +875,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertTrue((work / "nvidiactl-mounted").exists())
                 self.assertFalse((work / "nvidia-modeset-mounted").exists())
                 self.assertEqual((work / "alias-events").read_text().splitlines(),
-                                 ["unmount", "bind"] if mounted_alias else ["bind default"])
+                                 ["unmount", "bind default"] if mounted_alias else ["bind default"])
                 return proc
             if interrupted == "core still loaded":
                 self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
@@ -1522,6 +1540,47 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_failed_deferred_configuration_recovers_files_and_configuration(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
                       CONFIGURE_MODPROBE="1", CHECK_DISK_CONFIG="1")
+
+    def test_failed_runtime_configuration_recovers_files_and_previous_activation(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      CONFIGURE_MODPROBE="1", CHECK_DISK_CONFIG="runtime")
+
+    def test_runtime_install_replays_udev_for_the_already_created_device_nodes(self):
+        self.exercise(PACKS, CONFIGURE_UDEV="1")
+
+    def test_managed_retention_rejects_a_soft_dependency_before_teardown(self):
+        result = self.exercise(
+            PACKS, saved_options=f"softdep {RETENTION} pre: hwmon\n", refuse_policy=True,
+            working_core=True, retention_refs=1, persistenced=True, CONFIGURE_MODPROBE="1",
+        )
+        self.assertIn(f"modprobe soft dependencies override the managed install hook for {RETENTION}", result.stderr)
+
+    def test_real_kmod_prefers_a_resolvable_soft_dependency_to_the_retention_hook(self):
+        depmod = shutil.which("depmod")
+        if not depmod:
+            self.skipTest("requires installed depmod")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            release = "9.9.9-fixture"
+            modules = root / "lib/modules" / release
+            modules.mkdir(parents=True)
+            for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+                (modules / name).touch()
+            for name in ("hwmon", RETENTION):
+                image, _ = self.module_with_build_id(root, name)
+                shutil.move(image, modules / image.name)
+            subprocess.run([depmod, "-b", str(root), release], check=True)
+            conf = root / "modprobe.conf"
+            conf.write_text(f"install {RETENTION} /bin/false\nsoftdep {RETENTION} pre: hwmon\n")
+            plan = subprocess.check_output(
+                [self.modprobe, "-d", str(root), "-S", release, "-C", str(conf), "--show-depends", RETENTION],
+                text=True,
+            )
+            self.assertEqual(
+                [Path(line.split()[1]).name for line in plan.splitlines() if line.startswith("insmod ")],
+                ["hwmon.ko", RETENTION + ".ko"],
+            )
+            self.assertNotIn("/bin/false", plan)
 
     def test_invalid_retention_policy_leaves_driver_active(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",

@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from run_vgpu_vkpeak import detect_kernel_release
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
@@ -667,11 +669,12 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def check_rust_guest_modules(root: Path) -> None:
-    loader = root / "tools/load_nvdriver_module.sh"
-    for script in (loader, root / "tools/dma_retention_module.sh"):
+def check_rust_guest_modules(pair: Path, release: str) -> None:
+    loader = pair / "load_nvdriver_module.sh"
+    for script in (loader, pair / "dma_retention_module.sh"):
         subprocess.run(["sh", "-n", str(script)], check=True)
-    subprocess.run(["sh", str(loader), "--check-pair", str(root / "kernel-open/nvidia_rs.ko")], check=True)
+    subprocess.run(["sh", str(loader), "--check-pair", str(pair / "nvidia_rs.ko"), release],
+                   capture_output=True, text=True, check=True)
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
@@ -691,6 +694,22 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
+    if not VMLINUZ.exists():
+        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
+        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+    if driver == "rust":
+        guest_release = detect_kernel_release(VMLINUZ)
+        if guest_release != kver:
+            raise RuntimeError(f"Guest kernel release {guest_release} does not match staged kernel {kver}.")
+        pair = fs / "kmods"
+        for name in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko"):
+            shutil.copyfile(ROOT / "kernel-open" / name, pair / name)
+        for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
+            shutil.copyfile(ROOT / "tools" / name, pair / name)
+        try:
+            check_rust_guest_modules(pair, kver)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(error.stderr.strip()) from error
     kbase = Path(f"/lib/modules/{kver}")
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
@@ -723,10 +742,6 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
-
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
@@ -752,7 +767,7 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if sh /repo/tools/load_nvdriver_module.sh /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if sh /kmods/load_nvdriver_module.sh /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -1399,17 +1414,32 @@ def run_self_check() -> int:
     # 8. Guest module pairing rejects a core without its DMA retention module.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        (root / "tools").mkdir()
-        (root / "kernel-open").mkdir()
-        (root / "kernel-open/nvidia_rs.ko").touch()
+        (root / "nvidia_rs.ko").touch()
         for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
-            shutil.copyfile(ROOT / "tools" / name, root / "tools" / name)
+            shutil.copyfile(ROOT / "tools" / name, root / name)
         try:
-            check_rust_guest_modules(root)
+            check_rust_guest_modules(root, "6.12.0-test")
         except subprocess.CalledProcessError as error:
-            _check(error.cmd[2] == "--check-pair", "pair rejected by the guest loader")
+            _check("nvidia_rs_dma_retention.ko" in error.stderr, "diagnostic identifies missing retention")
         else:
             raise AssertionError("guest loader accepted a core without a retention module")
+        retention = root / "nvidia_rs_dma_retention.ko"
+        retention.write_text("6.12.0-test SMP\n")
+        (root / "nvidia_rs.ko").write_text("6.12.0-test SMP\n")
+        modinfo = root / "modinfo"
+        modinfo.write_text('#!/bin/sh\ncat "$3"\n')
+        modinfo.chmod(0o755)
+        from unittest.mock import patch
+        with patch.dict(os.environ, PATH=f"{root}{os.pathsep}{os.defpath}"):
+            check_rust_guest_modules(root, "6.12.0-test")
+            retention.write_text("6.12.1-test SMP\n")
+            try:
+                check_rust_guest_modules(root, "6.12.0-test")
+            except subprocess.CalledProcessError as error:
+                _check("nvidia_rs_dma_retention.ko targets kernel 6.12.1-test" in error.stderr,
+                       "diagnostic identifies wrong-kernel retention")
+            else:
+                raise AssertionError("guest loader accepted retention for a different kernel")
 
     print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
     return 0
@@ -1452,8 +1482,6 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
-    if args.driver == "rust":
-        check_rust_guest_modules(ROOT)
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())

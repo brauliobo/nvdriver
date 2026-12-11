@@ -61,19 +61,18 @@ bind_one() {
     local src="$1"
     local dst="$2"
     [ -c "$src" ] || return "$SELECTIVE"
-    local src_dev
-    src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+    local mount_status=0
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        inspect_owned_mount "$dst" "$src" || mount_status=$?
+        case "$mount_status" in
+            0) return 0 ;;
+            32) ;;
+            *) return 1 ;;
+        esac
+    fi
     if [ -L "$dst" ]; then
         # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
         rm -f "$dst" || return 1
-    fi
-    if mountpoint -q "$dst" 2>/dev/null; then
-        local dst_dev
-        dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
-        if [ "$dst_dev" = "$src_dev" ]; then
-            return 0
-        fi
-        umount "$dst" || return 1
     fi
     local created_stub=0
     if [ ! -e "$dst" ]; then

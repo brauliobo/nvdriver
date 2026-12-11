@@ -40,6 +40,7 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 driver=/sys/bus/pci/drivers/nvidia_rs
 binding=$driver/$NV_RS_DEV_RELOAD_BDF
+original_bdf=$NV_RS_DEV_RELOAD_BDF
 was_bound=0
 [ ! -e "$binding" ] || was_bound=1
 acquire_sudo_dma_retention_lock --recovery || exit 1
@@ -59,10 +60,12 @@ elif [ -z "$resume_dir" ] && [ "$was_bound" -eq 1 ] && [ -d /sys/module/nvidia_r
 else
     selected_bound=0
 fi
-for d in "$driver"/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
+if [ -z "$resume_dir" ]; then
+    for d in "$driver"/*:*:*.*; do
+        [ -e "$d" ] || continue
+        [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+    done
+fi
 
 RELOAD_MODESET=0
 RELOAD_DRM=0
@@ -81,7 +84,7 @@ read_bool_param() {
 v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 [ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
 
-if [ -e /sys/module/nvidia_rs_modeset ]; then
+if [ -z "$resume_dir" ] && [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
     for p in virtual_display modeset_sysfs_compat; do
@@ -96,7 +99,7 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
     done
 fi
 
-if [ -e /sys/module/nvidia_rs_drm ]; then
+if [ -z "$resume_dir" ] && [ -e /sys/module/nvidia_rs_drm ]; then
     [ -f "$DRM_KO" ] || { echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"; exit 2; }
     RELOAD_DRM=1
     for p in modeset fbdev compat_drm_name; do
@@ -167,15 +170,20 @@ clean_reload_snapshot() {
     if [ "$keep_snapshot" -ne 0 ]; then
         echo "Snapshot kept at $restore_dir." >&2
     else
-        rm -rf "$restore_dir"
+        activation_root rm -rf -- "$restore_dir" || echo "Could not remove reload snapshot $restore_dir." >&2
     fi
 }
 trap clean_reload_snapshot EXIT
 
 replacement_dir=$restore_dir/replacement
 replacement_core=$replacement_dir/${KO##*/}
+supports_activation_id=0
 if [ -z "$resume_dir" ]; then
     activation_stage_reload_pair "$KO" "$replacement_dir" || exit 1
+    objcopy --only-section=.note.gnu.build-id -O binary "$replacement_core" "$restore_dir/activated-build-id" || exit 1
+    [ -s "$restore_dir/activated-build-id" ] || exit 1
+    parameters=$(modinfo -p "$replacement_core") || exit 1
+    if printf '%s\n' "$parameters" | grep -q '^activation_id:'; then supports_activation_id=1; fi
     activation_loader --preflight-retention "$restore_dir" "$replacement_dir/nvidia_rs_dma_retention.ko" || exit 1
 
     previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
@@ -200,12 +208,18 @@ restore_companions() {
 }
 
 restore_binding() {
-    if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
-        if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
-           [ ! -e "$binding" ]; then
-            echo "failed to restore the binding for $NV_RS_DEV_RELOAD_BDF" >&2
+    [ "$selected_bound" -ne 0 ] || return 0
+    local previous_binding=$driver/$original_bdf
+    verify_reload_binding || return
+    if [ ! -e "$previous_binding" ]; then
+        if ! printf '%s\n' "$original_bdf" | sudo tee "$driver/bind" >/dev/null; then
+            echo "failed to restore the binding for $original_bdf" >&2
             return 1
         fi
+    fi
+    if ! activation_verify_binding "$original_bdf" "$previous_binding_identity" "$previous_binding"; then
+        echo "failed to restore the binding for $original_bdf" >&2
+        return 1
     fi
 }
 
@@ -224,7 +238,7 @@ restore_aliases() {
 restore_persistence() {
     [ "$PERSISTED" -ne 0 ] || return 0
     PERSISTED=0
-    if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
+    if [ "$selected_bound" -ne 0 ] && [ ! -e "$driver/$original_bdf" ]; then
         echo "selected PCI binding is missing; could not restore nvidia-persistenced" >&2
         return 1
     fi
@@ -255,14 +269,14 @@ restore_persistence() {
 }
 
 verify_reload_binding() {
-    [ "$selected_bound" -eq 0 ] || activation_verify_binding "$NV_RS_DEV_RELOAD_BDF" "$previous_binding_identity"
+    [ -z "$previous_binding_identity" ] || activation_verify_binding "$original_bdf" "$previous_binding_identity"
 }
 
 restore_reload_devices() {
     local status=0 device owned=
     restore_binding || return
     if [ -e "$restored_core_snapshot" ] || activation_core_has_id "$restore_activation_id"; then
-        [ "$selected_bound" -ne 0 ] && owned=$NV_RS_DEV_RELOAD_BDF
+        [ "$selected_bound" -ne 0 ] && owned=$original_bdf
         for device in "$driver"/*:*:*.*; do
             [ -e "$device" ] && [ "${device##*/}" != "$owned" ] || continue
             echo "rollback incomplete: the restored core also owns ${device##*/}" >&2
@@ -280,10 +294,11 @@ remove_reload_core() {
     for device in "$driver"/*:*:*.*; do
         [ -e "$device" ] || continue
         if [ "${device##*/}" != "$NV_RS_DEV_RELOAD_BDF" ]; then
-            echo "refusing rollback: another GPU is bound to the replacement core" >&2
+            echo "refusing rollback: rerun with NV_RS_DEV_RELOAD_BDF=${device##*/} to authorize unbinding the replacement GPU." >&2
             return 1
         fi
     done
+    stop_persistence rollback || return
     local aliases
     aliases=$(activation_snapshot_aliases) || return
     if [ -n "$aliases" ]; then
@@ -301,6 +316,9 @@ remove_reload_core() {
 }
 
 rollback_reload() {
+    persistence_job_finished || return
+    selected_bound=0
+    [ -z "$previous_binding_identity" ] || selected_bound=1
     if ! activation_recover verify_reload_binding remove_reload_core activation_restore_files restore_reload_devices; then
         preserve_reload_snapshot "could not restore the saved module pair and device state"
         return 1
@@ -315,8 +333,16 @@ recover_loaded_core() {
     exit 1
 }
 
+persistence_job_finished() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local job
+    job=$(systemctl show -p Job --value nvidia-persistenced) || return
+    case "$job" in ''|0) ;; *) echo "A persistence service job is still active." >&2; return 1 ;; esac
+}
+
 stop_persistence() {
     command -v systemctl >/dev/null 2>&1 || return 0
+    persistence_job_finished || return
     load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
     case "$load_state" in
         loaded|masked|not-found) ;;
@@ -330,13 +356,17 @@ stop_persistence() {
         *) return 1 ;;
     esac
     # A timed-out stop job may still be running. Never race it with teardown or restart.
-    touch "$restore_dir/persistence-active" || return
-    if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
+    if [ "${1:-}" != rollback ]; then
+        touch "$restore_dir/persistence-active" || return
+    fi
+    local status=0
+    sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced || status=$?
+    if [ "$status" -ne 0 ]; then
         echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
         echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
-        return 1
+        return "$status"
     fi
-    PERSISTED=1
+    if [ "${1:-}" != rollback ]; then PERSISTED=1; fi
 }
 
 PERSISTED=0
@@ -345,16 +375,19 @@ previous_binding_identity=
 activation_restore_target=pci_target=
 if [ -n "$resume_dir" ]; then
     activation_read_journal || exit 1
-    read -r saved_bdf previous_binding_identity < "$binding_snapshot" || exit 1
-    if [ "$saved_bdf" != "$NV_RS_DEV_RELOAD_BDF" ]; then
-        echo "ABORT: rerun the interrupted reload with NV_RS_DEV_RELOAD_BDF=$saved_bdf." >&2
-        exit 1
+    read -r original_bdf previous_binding_identity < "$binding_snapshot" || exit 1
+    if [ "$original_bdf" != "$NV_RS_DEV_RELOAD_BDF" ]; then
+        PCI_TARGET=$(cat "$restore_dir/replacement-target") || exit 1
+        if ! activation_core_has_id "$activation_id" || ! target_selects "$NV_RS_DEV_RELOAD_BDF" || [ ! -e "$binding" ]; then
+            echo "ABORT: rerun the interrupted reload with NV_RS_DEV_RELOAD_BDF=$original_bdf." >&2
+            exit 1
+        fi
     fi
     SAVED_ALIASES=$(cat "$alias_snapshot") || exit 1
     selected_bound=0
     if [ -n "$previous_binding_identity" ]; then
         selected_bound=1
-        activation_restore_target=pci_target=$saved_bdf
+        activation_restore_target=pci_target=$original_bdf
     fi
     [ ! -e "$restore_dir/persistence-active" ] || PERSISTED=1
     if rollback_reload; then
@@ -372,13 +405,21 @@ SAVED_ALIASES=$(activation_snapshot_aliases) || {
 }
 printf '%s %s\n' "$NV_RS_DEV_RELOAD_BDF" "$previous_binding_identity" > "$binding_snapshot" || exit 1
 printf '%s\n' "$SAVED_ALIASES" > "$alias_snapshot" || exit 1
-activation_begin_journal || exit 1
+replacement_target=$NV_RS_DEV_RELOAD_BDF
+for arg do
+    case "$arg" in pci_target=*|pci-target=*) replacement_target=${arg#*=} ;; esac
+done
+printf '%s\n' "$replacement_target" > "$restore_dir/replacement-target" || exit 1
 keep_snapshot=1
-activation_check_previous_core || exit 1
+activation_stage_transaction true || exit 1
 if [ -e /sys/module/nvidia_rs ]; then
     stop_persistence || {
+        stop_status=$?
         echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
-        activation_commit && keep_snapshot=0
+        case "$stop_status" in
+            124|137) ;;
+            *) if persistence_job_finished && activation_commit; then keep_snapshot=0; fi ;;
+        esac
         exit 1
     }
     H=$(holders)
@@ -437,7 +478,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-if modinfo -p "$replacement_core" | grep -q '^activation_id:'; then
+if [ "$supports_activation_id" -eq 1 ]; then
     set -- "$@" "activation_id=$activation_id"
 fi
 if ! activation_loader --replace-retention "$restore_dir" "$replacement_core" "$@"; then
@@ -448,10 +489,9 @@ if ! activation_loader --replace-retention "$restore_dir" "$replacement_core" "$
     exit 1
 fi
 
-cp /sys/module/nvidia_rs/notes/.note.gnu.build-id "$restore_dir/activated-build-id" || exit 1
-PCI_TARGET=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || exit 1
+PCI_TARGET=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || recover_loaded_core
 if ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then selected_bound=0; fi
-restore_binding || exit 1
+restore_binding || recover_loaded_core
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
@@ -475,9 +515,19 @@ if ! restore_aliases; then
 fi
 restore_persistence || exit 1
 [ "$activation_status" -eq 0 ] || exit 1
-activation_commit || exit 1
-keep_snapshot=0
-[ "$UDEV_FAILED" -eq 0 ] || exit 3
+verify_replacement_core() {
+    if ! cmp -s "$restore_dir/activated-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id ||
+       { [ "$supports_activation_id" -eq 1 ] && ! activation_core_has_id "$activation_id"; }; then
+        echo "the loaded nvidia_rs is no longer the core this reload activated" >&2
+        return 1
+    fi
+}
+
+if [ "$UDEV_FAILED" -ne 0 ]; then
+    activation_commit verify_replacement_core || exit 1
+    keep_snapshot=0
+    exit 3
+fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset 2>&1
@@ -485,8 +535,5 @@ else
     ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 fi
 sh tools/dev_health.sh post || exit
-# The retention lock was released for udev, so another reload may have replaced the core since.
-if ! cmp -s "$restore_dir/activated-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id; then
-    echo "the loaded nvidia_rs is no longer the core this reload activated" >&2
-    exit 1
-fi
+activation_commit verify_replacement_core || exit 1
+keep_snapshot=0
