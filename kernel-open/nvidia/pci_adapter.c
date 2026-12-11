@@ -270,6 +270,10 @@ bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
 {
     return pci_dev_is_disconnected(p->pdev);
 }
+bool nv_rs_pci_channel_online(struct nv_rs_pci *p)
+{
+    return !pci_channel_offline(p->pdev);
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
