@@ -13,7 +13,7 @@ use nv_rs_core::{
         chip_arch::ArchFamily,
         gsp_rpc::func,
         registers::RegisterIo,
-        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, MAX_VF_VMMU_GFIDS},
+        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::status,
@@ -215,6 +215,7 @@ impl VfRunlist {
 
 pub(crate) struct VfSession {
     slots: [VfVmmuSlot; MAX_VF_VMMU_GFIDS],
+    vmmu_ownership: [VmmuOwnership; MAX_VF_VMMU_GFIDS],
     clients: [VfClient; 64],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
@@ -467,7 +468,7 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
         return false;
     }
     gpu.vf.slots[gfid as usize].vmmu_started = true;
-    if geometry.program(&mut io, gfid, base, bytes).is_err()
+    if geometry.program(&mut io, &mut gpu.vf.vmmu_ownership[gfid as usize], gfid, base, bytes).is_err()
         || invalidate_pf(gpu).is_err()
         || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
             .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
@@ -501,7 +502,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
     }
     let mut io = bar0(gpu.pci);
     if slot.vmmu_started
-        && (slot.geometry.clear(&mut io, gfid, slot.base, slot.bytes).is_err()
+        && (slot.geometry.clear(&mut io, &mut gpu.vf.vmmu_ownership[gfid as usize], gfid, slot.base, slot.bytes).is_err()
             || invalidate_pf(gpu).is_err())
     {
         return false;
@@ -517,6 +518,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
     if gpu.vf.runlists.iter_mut().any(|r| r.restore_gfid(&mut io, gfid, vf_limit.is_none()).is_err()) {
         return false;
     }
+    gpu.vf.vmmu_ownership[gfid as usize].release();
     gpu.vf.slots[gfid as usize] = VfVmmuSlot::empty(slot.geometry);
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
