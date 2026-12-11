@@ -14,9 +14,13 @@ file is the current entry point; go to the history file for detail on any item.
 - **Change:** an SR-IOV PF sends `RMSetSriovMode=1`, `gspVFInfo` (system info +0x358) and the vGPU WPR layout;
   VF provisioning sends the plugin bootload (one FB segment, heap, three logs, control buffer, ChID base on every
   non-SW engine) and retires the VF on refusal.
-- **Hardware run plan (single-GPU workstation, user-approved remove + rescan):** stop GPU services, unload stock,
-  remove the GPU functions, load `nvidia_rs` with the SR-IOV reveal armed, rescan, enable VFs, open GFID 1 through
-  the VFIO variant, record the bootload status. Logs in the run directory named in the PR.
+- **Hardware result (single-GPU GA106 workstation, user-approved remove + rescan):** the reveal populated SR-IOV
+  state on rescan, and an empty-bus rescan let the kernel grow the root port windows for the VF BARs. GSP-RM booted
+  with the 581 MiB vGPU heap and three VFs took 2/4/1 GiB profiles. The GFID 1 bootload reached GSP but never
+  completed: GSP-RM stopped consuming commands (`-110`, no NV status), and SEC2 Booter Unload then timed out, leaving
+  WPR2 up. Stock refuses to boot over WPR2, so the GPU needs a reset (reboot) before the stock driver returns.
+- **Next:** REA of the 0x20804001 handler past the GFID-active write and of the plugin task boot, to find what it
+  waits on, before any further hardware run.
 
 ## 0-W. RUSD for 620 userspace on GSP-RM 580: power.draw, power.draw.instant, temperature.gpu (2026-12-08 UTC)
 
