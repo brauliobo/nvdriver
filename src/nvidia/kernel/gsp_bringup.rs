@@ -4776,9 +4776,33 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 }
 
 #[cfg(test)]
-pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
+std::thread_local! {
+    static TEST_QUARANTINE_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Serializes tests over the driver's global state (the quarantine slots, the GSP-RM mirror table); while it is held,
+/// [`test_quarantine_held`] is true on this thread.
+#[cfg(test)]
+pub(crate) struct TestQuarantineGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestQuarantineGuard {
+    fn drop(&mut self) {
+        TEST_QUARANTINE_HELD.set(false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_lock() -> TestQuarantineGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_QUARANTINE_HELD.set(true);
+    TestQuarantineGuard(guard)
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_held() -> bool {
+    TEST_QUARANTINE_HELD.get()
 }
 
 #[cfg(test)]
