@@ -2735,11 +2735,12 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
                         && !nv_rs_pci_is_suspend_dma_revoked(gpu.pci)
                 }
             {
+                let gmc = gpu.gmc();
                 let (dma_leaked, pending_hbm) = gpu.teardown();
                 if !dma_leaked {
                     let pci = gpu.pci as usize;
                     let dsn = s.dsn.load(Ordering::Relaxed);
-                    if gpu.gmc() {
+                    if gmc {
                         gmc_rearm(gpu_id, dsn);
                     }
                     s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
