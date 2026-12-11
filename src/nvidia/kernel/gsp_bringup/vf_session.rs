@@ -14,6 +14,7 @@ use nv_rs_core::{
         gsp_rpc::func,
         registers::RegisterIo,
         sriov_vgpu::{encode_tsg_gfid, Gfid, PerGfid, VmmuGeometry, VmmuOwnership},
+        vf_client_fields::{self, ClientFields},
     },
     le::idx::{copy, eq, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{gpu::is_gpfifo_class, status},
@@ -259,6 +260,7 @@ impl VfChildObject {
 #[derive(Clone, Copy)]
 struct VfClient {
     handle: u32,
+    guest: u32,
     device: u32,
     gfid: Gfid,
     root_lifetime: RmObjectLifetime,
@@ -490,6 +492,15 @@ impl VfSession {
             .position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
     }
 
+    fn firmware_client(&self, gfid: Gfid, guest: u32) -> Result<u32, NvStatus> {
+        self.clients.iter().find(|c| c.handle != 0 && c.gfid == gfid && c.guest == guest)
+            .map(|c| c.handle).ok_or(status::INVALID_CLIENT)
+    }
+
+    fn guest_client(&self, gfid: Gfid, handle: u32) -> u32 {
+        self.clients.iter().find(|c| c.handle != 0 && c.gfid == gfid && c.handle == handle).map_or(0, |c| c.guest)
+    }
+
     fn active_client(&self, gfid: Gfid, client: u32) -> Result<usize, NvStatus> {
         let index = self.client(gfid, client).ok_or(status::INVALID_CLIENT)?;
         if !self.clients[index].is_active() {
@@ -498,11 +509,14 @@ impl VfSession {
         Ok(index)
     }
 
-    fn record_client_alloc(&mut self, index: usize, gfid: Gfid, handle: u32, reply: Result<u32, (i32, bool)>) -> Result<usize, NvStatus> {
+    fn record_client_alloc(
+        &mut self, index: usize, gfid: Gfid, guest: u32, handle: u32, reply: Result<u32, (i32, bool)>,
+    ) -> Result<usize, NvStatus> {
         let status = rm_status(reply.map_err(|(err, _)| err));
         if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
             self.clients[index] = VfClient {
                 handle,
+                guest,
                 device: 0,
                 gfid,
                 root_lifetime,
@@ -512,6 +526,13 @@ impl VfSession {
             };
         }
         if status == NvStatus::OK { Ok(index) } else { Err(status) }
+    }
+
+    fn release_clients(&mut self) {
+        for client in self.clients.iter_mut().filter(|c| c.handle != 0) {
+            unsafe { rmapi_node::release_vf_firmware_client(client.handle) };
+            client.handle = 0;
+        }
     }
 
     fn runlists_for_free(&self, client: VfClient, object: u32) -> u32 {
@@ -794,6 +815,7 @@ pub(crate) fn retire_pf_vfs(gpu: &mut Ga10xGpu) -> bool {
 }
 
 pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    vf.release_clients();
     for (gfid, slot) in vf.slots.iter_mut() {
         if slot.reservation.is_some() {
             vf.pending_pde_copies[gfid].clear();
@@ -904,26 +926,85 @@ pub(crate) fn log_vgpu_gsp_trace(gpu_id: u32, stage: u32, a: u32, b: u32) {
     }
 }
 
-fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32) -> Result<usize, NvStatus> {
-    if gpu.vf.client(gfid, client).is_some() {
+/// The VF's root `guest` stands for a client generated in the PF namespace, so guests on
+/// different GFIDs can use the same handles and never name a PF client.
+fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize, NvStatus> {
+    if let Ok(client) = gpu.vf.firmware_client(gfid, guest) {
         return gpu.vf.active_client(gfid, client);
     }
-    if client == 0 || client == VF_TEMPORARY_VAS_HANDLE || client == gpu.mem.info.client || gpu.vf.owns_client_handle(client)
-        || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client)
-    {
+    if guest == 0 {
         return Err(status::INVALID_CLIENT);
     }
-    let i = gpu
-        .vf
-        .clients
-        .iter()
-        .position(|c| c.handle == 0)
-        .ok_or(status::NO_MEMORY)?;
+    let i = gpu.vf.clients.iter().position(|c| c.handle == 0).ok_or(status::NO_MEMORY)?;
+    let client = unsafe { rmapi_node::reserve_vf_firmware_client() }?;
+    if client == gpu.mem.info.client || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client) {
+        unsafe { rmapi_node::release_vf_firmware_client(client) };
+        return Err(status::INVALID_CLIENT);
+    }
     let mut p = [0u8; 120];
     wr32(&mut p, 0, client);
     wr32(&mut p, 4, u32::MAX);
     let reply = gpu.rm_alloc_staged(client, 0, 0, 0, &mut p);
-    gpu.vf.record_client_alloc(i, gfid, client, reply)
+    if RmObjectLifetime::after_alloc(reply).is_none() {
+        unsafe { rmapi_node::release_vf_firmware_client(client) };
+    }
+    gpu.vf.record_client_alloc(i, gfid, guest, client, reply)
+}
+
+/// Guest handles a request carries in its top-level block, rewritten to firmware handles for
+/// the call and put back for the reply.
+struct GuestTop {
+    fields: [(usize, u32); 4],
+    count: usize,
+}
+
+impl GuestTop {
+    fn translate(vf: &VfSession, gfid: Gfid, escape: u32, top: &mut [u8]) -> Result<Self, NvStatus> {
+        let guest = rd32(top, 0);
+        let client = vf.firmware_client(gfid, guest)?;
+        let mut this = Self { fields: [(0, 0); 4], count: 0 };
+        this.rewrite(top, 0, guest, client);
+        let roots: &[usize] = match escape {
+            0x29 | 0x2b => &[4, 8],
+            0x2a => &[4],
+            0x34 => &[4],
+            _ => &[],
+        };
+        for &off in roots {
+            if rd32(top, off) == guest {
+                this.rewrite(top, off, guest, client);
+            }
+        }
+        if escape == 0x34 {
+            let source = rd32(top, 12);
+            let source_client = vf.firmware_client(gfid, source)?;
+            this.rewrite(top, 12, source, source_client);
+            if rd32(top, 16) == source {
+                this.rewrite(top, 16, source, source_client);
+            }
+        }
+        Ok(this)
+    }
+
+    fn rewrite(&mut self, top: &mut [u8], off: usize, guest: u32, client: u32) {
+        self.fields[self.count] = (off, guest);
+        self.count += 1;
+        wr32(top, off, client);
+    }
+
+    fn restore(&self, top: &mut [u8]) {
+        for &(off, guest) in &self.fields[..self.count] {
+            wr32(top, off, guest);
+        }
+    }
+}
+
+fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
+    match escape {
+        0x2a => vf_client_fields::control_fields(rd32(top, 8)),
+        0x2b => vf_client_fields::alloc_fields(rd32(top, 12)),
+        _ => ClientFields::None,
+    }
 }
 
 pub(crate) fn prepare_vf_subtree_free(gpu: &mut Ga10xGpu, client: u32, object: u32) -> Result<(), i32> {
@@ -987,6 +1068,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
     }
     if root {
         gpu.vf.clients[i].handle = 0;
+        unsafe { rmapi_node::release_vf_firmware_client(client) };
         ga10x_objects::client_free(gpu, client);
     } else {
         if device {
@@ -1064,14 +1146,65 @@ pub(crate) fn forward_escape_gfid(
         wr32(top, status_offset, st.0);
         return Some(VfEscapeOutcome::Complete(st));
     }
+    let st = if escape == 0x2b && is_gpfifo_class(rd32(top, 12)) {
+        NvStatus::NOT_SUPPORTED
+    } else {
+        forward_guest_escape(gpu, gfid, slot, escape, top, params)
+    };
+    if escape == 0x2a && st == NvStatus::OK && gpu.vf.slots[gfid].control_publication.is_some() {
+        wr32(top, status_offset, status::BUSY_RETRY.0);
+        return Some(VfEscapeOutcome::ControlAcceptedUnpublished);
+    }
+    wr32(top, status_offset, st.0);
+    Some(VfEscapeOutcome::Complete(st))
+}
+
+/// Runs a VF escape with its guest client handles replaced by firmware handles, and puts the
+/// guest handles back into the reply.
+fn forward_guest_escape(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    slot: VfVmmuSlot,
+    escape: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+) -> NvStatus {
+    if matches!(escape, 0x2b | 0x34) && gpu.vf.pending_pde_copies[gfid].active() {
+        return status::INVALID_STATE;
+    }
+    if escape == 0x2b && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
+        return st;
+    }
+    let guest = match GuestTop::translate(&gpu.vf, gfid, escape, top) {
+        Ok(guest) => guest,
+        Err(st) => return st,
+    };
+    let fields = embedded_client_fields(escape, top);
+    let st = match fields.rewrite(params, |handle| gpu.vf.firmware_client(gfid, handle)) {
+        Ok(()) => {
+            let st = dispatch_vf_escape(gpu, gfid, slot, escape, top, params);
+            fields.rewrite(params, |handle| Ok(gpu.vf.guest_client(gfid, handle))).map_or_else(|err| err, |()| st)
+        }
+        Err(st) => st,
+    };
+    guest.restore(top);
+    st
+}
+
+fn dispatch_vf_escape(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    slot: VfVmmuSlot,
+    escape: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+) -> NvStatus {
     let client = rd32(top, 0);
     let pending = &gpu.vf.pending_pde_copies[gfid];
-    let st = match escape {
-        0x2b if is_gpfifo_class(rd32(top, 12)) => NvStatus::NOT_SUPPORTED,
-        0x2b | 0x34 if pending.active() => status::INVALID_STATE,
-        0x2b => match ensure_vf_client(gpu, gfid, client) {
-            Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
-            Err(st) => st,
+    match escape {
+        0x2b => match gpu.vf.client(gfid, client) {
+            Some(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
+            None => status::INVALID_CLIENT,
         },
         0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x29 if !pending.permits_guest_free(client) => status::INVALID_STATE,
@@ -1081,14 +1214,8 @@ pub(crate) fn forward_escape_gfid(
         _ => match gpu.vf.active_client(gfid, client) {
             Ok(i) => forward_vf_client_escape(gpu, i, slot, escape, top, params),
             Err(st) => st,
-        }
-    };
-    if escape == 0x2a && st == NvStatus::OK && gpu.vf.slots[gfid].control_publication.is_some() {
-        wr32(top, status_offset, status::BUSY_RETRY.0);
-        return Some(VfEscapeOutcome::ControlAcceptedUnpublished);
+        },
     }
-    wr32(top, status_offset, st.0);
-    Some(VfEscapeOutcome::Complete(st))
 }
 
 fn forward_vf_alloc(
@@ -1473,7 +1600,7 @@ fn alloc_vf_temporary_vas(gpu: &mut Ga10xGpu, index: usize) -> Result<u32, NvSta
 pub(crate) fn vf_alloc_memory_gsp(
     gpu_id: u32,
     gfid: Gfid,
-    client: u32,
+    guest: u32,
     device: u32,
     memory: u32,
     class: u32,
@@ -1495,6 +1622,11 @@ pub(crate) fn vf_alloc_memory_gsp(
     if gpu.vf.pending_pde_copies[gfid].active() {
         return Some(status::INVALID_STATE);
     }
+    let client = match gpu.vf.firmware_client(gfid, guest) {
+        Ok(client) => client,
+        Err(st) => return Some(st),
+    };
+    let device = if device == guest { client } else { device };
     if let Err(st) = gpu.vf.active_client(gfid, client)
         .and_then(|_| check_vf_object_allocation(gpu, client, device, memory, false))
     {
@@ -1560,17 +1692,27 @@ pub(crate) fn vf_idle_channels_gsp(gpu_id: u32, gfid: Gfid, payload: &[u8]) -> O
     if count > (payload.len() - 12) / 12 {
         return Some(NvStatus::INVALID_ARGUMENT);
     }
-    for i in 0..count {
-        if let Err(st) = gpu.vf.active_client(gfid, rd32(payload, 12 + i * 12)) {
+    let total = 12 + count * 12;
+    let Ok(mut request) = ga10x_mem::params(total) else {
+        return Some(status::NO_MEMORY);
+    };
+    let q = request.get();
+    copy(q, &payload[..total]);
+    for off in (0..count).map(|i| 12 + i * 12) {
+        let client = match gpu.vf.firmware_client(gfid, rd32(q, off)) {
+            Ok(client) => client,
+            Err(st) => return Some(st),
+        };
+        if let Err(st) = gpu.vf.active_client(gfid, client) {
             return Some(st);
         }
+        wr32(q, off, client);
     }
-    let total = 12 + count * 12;
     let p = match gpu.scratch(total) {
         Ok(p) => p,
         Err(e) => return Some(rm_status(Err(e))),
     };
-    copy(p, &payload[..total]);
+    copy(p, &q[..total]);
     Some(rm_status(
         gpu.rpc_scratch(func::IDLE_CHANNELS, total)
             .map(|(st, _)| st),
@@ -1646,7 +1788,8 @@ pub(crate) fn vf_alloc_channel_dma_gsp(
 ) -> Option<(NvStatus, u32)> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id)?;
-    let result = alloc_vf_channel(gpu, gfid, client, device, channel, class, guest_chid, guest);
+    let result = gpu.vf.firmware_client(gfid, client)
+        .and_then(|client| alloc_vf_channel(gpu, gfid, client, device, channel, class, guest_chid, guest));
     Some(match result {
         Ok(chid) => (NvStatus::OK, chid),
         Err(st) => (st, 0),
@@ -2828,7 +2971,7 @@ mod tests {
     fn doorbell_channel_keys_include_the_vf_and_runlist() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         vf.slots[G1] = ready_slot();
-        assert_eq!(vf.record_client_alloc(0, G1, 1, Ok(0)), Ok(0));
+        assert_eq!(vf.record_client_alloc(0, G1, 1, 1, Ok(0)), Ok(0));
         vf.channels[0] = VfChannel { gfid: G1, client: 1, runlist: 2, guest_chid: 4, ..vf.channels[0] };
 
         assert!(vf.channel_for_doorbell(G1, 2, 4).is_some());
@@ -3210,7 +3353,7 @@ mod tests {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
-                assert_eq!(vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                assert_eq!(vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
 
                 let mut request = [0; 16];
                 wr32(&mut request, 0, client);
@@ -3239,10 +3382,10 @@ mod tests {
     #[test]
     fn root_allocation_lost_reply_reserves_the_handle_until_free() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
-        assert_eq!(vf.record_client_alloc(0, G1, 9, Err((ETIMEDOUT, false))), Err(status::TIMEOUT));
+        assert_eq!(vf.record_client_alloc(0, G1, 9, 9, Err((ETIMEDOUT, false))), Err(status::TIMEOUT));
         assert!(!vf.owns_client_handle(9));
 
-        assert_eq!(vf.record_client_alloc(0, G1, 9, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
+        assert_eq!(vf.record_client_alloc(0, G1, 9, 9, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
         assert_eq!(vf.client(G1, 9), Some(0));
         assert!(vf.owns_client_handle(9));
         assert_eq!(vf.active_client(G1, 9), Err(status::INVALID_STATE));
@@ -3278,7 +3421,7 @@ mod tests {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
-                assert_eq!(vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                assert_eq!(vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
                 assert_eq!(vf.clients[0].record_device_alloc(client, 2, Ok(0)), NvStatus::OK);
 
                 let mut request = [0; 32];
@@ -3300,6 +3443,105 @@ mod tests {
         assert!(is_gpfifo_class(0xc76f));
         assert!(is_gpfifo_class(0xcb6f));
         assert!(!is_gpfifo_class(0xa06c));
+    }
+
+    #[test]
+    fn two_vfs_use_the_same_guest_handles_in_separate_firmware_clients() {
+        use crate::ga10x_gsp::test_sent_payload_word as sent;
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0xc1d0_0001;
+        const DEVICE: u32 = 0xcaf0_0001;
+        const UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
+        let (fw1, fw2) = (0xc1d0_0000, 0xc1d0_0001);
+        let mut control_reply = [0; RM_CONTROL_HEADER_BYTES + 32];
+        wr32(&mut control_reply, 0x10, 32);
+        wr32(&mut control_reply, RM_CONTROL_HEADER_BYTES, fw2);
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 120];
+        let device_reply = |share: u32| {
+            let mut reply = [0; RM_ALLOC_HEADER_BYTES + 56];
+            wr32(&mut reply, RM_ALLOC_HEADER_BYTES + 4, share);
+            reply
+        };
+        let device = device_reply(fw2);
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::GSP_RM_ALLOC, 0, &device[..]),
+            (func::GSP_RM_CONTROL, 0, &control_reply[..]),
+            (func::DUP_OBJECT, 0, &[0; 0x1c][..]),
+            (func::FREE, 0, &[0; 16][..]),
+        ];
+        let rmapi = crate::rmapi_node::test_rmapi_node();
+        let escape = |gfid, code, top: &mut [u8], params: &mut [u8]| {
+            forward_escape_gfid(GPU, Some(gfid), code, top, params)
+        };
+        let alloc = |client, parent, object, class| {
+            let mut top = [0; 0x30];
+            for (off, value) in [(0, client), (4, parent), (8, object), (12, class)] {
+                wr32(&mut top, off, value);
+            }
+            top
+        };
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.slots[G2] = ready_slot();
+                for gfid in [G1, G2] {
+                    let mut top = alloc(ROOT, ROOT, ROOT, 0x41);
+                    assert_eq!(escape(gfid, 0x2b, &mut top, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                    assert_eq!(rd32(&top, 0), ROOT);
+                }
+                let mut top = alloc(ROOT, ROOT, DEVICE, 0x80);
+                let mut device = [0; 56];
+                wr32(&mut device, 4, ROOT);
+                assert_eq!(escape(G2, 0x2b, &mut top, &mut device), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                assert_eq!((rd32(&top, 0), rd32(&top, 4), rd32(&device, 4)), (ROOT, ROOT, ROOT));
+                let mut top = [0; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, UPDATE_CHANNEL_INFO)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut info = [0; 32];
+                wr32(&mut info, 0, ROOT);
+                assert_eq!(escape(G2, 0x2a, &mut top, &mut info), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                assert_eq!((rd32(&top, 0), rd32(&info, 0)), (ROOT, ROOT));
+
+                let mut dup = [0; 0x1c];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, 0xcaf0_0010), (12, ROOT), (16, DEVICE)] {
+                    wr32(&mut dup, off, value);
+                }
+                assert_eq!(escape(G2, 0x34, &mut dup, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                assert_eq!((rd32(&dup, 0), rd32(&dup, 12)), (ROOT, ROOT));
+
+                let mut foreign = alloc(ROOT, ROOT, 0xcaf0_0002, 0x80);
+                let mut share = [0; 56];
+                wr32(&mut share, 4, 0x1234);
+                assert_eq!(
+                    escape(G1, 0x2b, &mut foreign, &mut share),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_CLIENT))
+                );
+                assert_eq!(rd32(&share, 4), 0x1234);
+
+                let mut free = [0; 0x10];
+                for off in [0, 4, 8] {
+                    wr32(&mut free, off, ROOT);
+                }
+                assert_eq!(escape(G1, 0x29, &mut free, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
+                assert_eq!(gpu.vf.firmware_client(G2, ROOT), Ok(fw2));
+            });
+            for (index, client) in [(0, fw1), (1, fw2), (2, fw2)] {
+                assert_eq!(sent(gsp, index, 0), client);
+            }
+            assert_eq!(sent(gsp, 2, RM_ALLOC_HEADER_BYTES + 4), fw2);
+            assert_eq!((sent(gsp, 3, 0), sent(gsp, 3, RM_CONTROL_HEADER_BYTES)), (fw2, fw2));
+            assert_eq!((sent(gsp, 4, 0), sent(gsp, 4, 12)), (fw2, fw2));
+            assert_eq!((sent(gsp, 5, 0), sent(gsp, 5, 8)), (fw1, fw1));
+        });
+        let node = unsafe { &*rmapi.node };
+        assert!(!node.server.client_exists(fw1) && node.server.client_exists(fw2));
     }
 
     #[test]
@@ -3500,7 +3742,7 @@ mod tests {
                     let gpu = ga10x::get(gpu_id).unwrap();
                     gpu.mem.regs = Regs((&raw mut pramin).cast());
                     gpu.vf.slots[gfid] = slot;
-                    assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                    assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
                     assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut request), status::INVALID_STATE);
                     let pending = &gpu.vf.pending_pde_copies[gfid];
                     assert!(pending.active() && pending.confirmed && !pending.published);
@@ -3529,7 +3771,7 @@ mod tests {
                 let gpu = ga10x::get(gpu_id).unwrap();
                 let slot = ready_slot();
                 gpu.vf.slots[gfid] = slot;
-                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
                 gpu.vf.clients[0].device = 2;
                 let mut request = [0; COPY_PDES_BYTES];
                 assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut request), status::TIMEOUT);
