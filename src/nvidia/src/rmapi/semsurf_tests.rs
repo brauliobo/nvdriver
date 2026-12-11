@@ -9713,6 +9713,109 @@ fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pin
     assert!(node.classes.has_semsurf_waiters());
 }
 
+#[test]
+fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_source() {
+    let mut node = Box::new(Node::new());
+    let g_a = ga106(0, 0x111d);
+    let g_b = ga106(1, 0x222d);
+    let (gpu_a, gpu_b) = (g_a.card.gpu_id, g_b.card.gpu_id);
+    node.gpus.add(g_a).unwrap();
+    node.gpus.add(g_b).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(328, true, 3);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let cl = root(&mut node, &who);
+    let (_, sub_a) = subdevice_on(&mut node, &who, cl, 0);
+    let (dev_b, sub_b) = subdevice_on(&mut node, &who, cl, 1);
+    let (backing, surface, alias) = (0x3fc1u32, 0x4fc1u32, 0x4fc2u32);
+    let mut params = sysmem_params(0x1000);
+    let mut ss = surface_params(backing);
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev_b,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut params
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            sub_b,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut ss
+        ),
+        0
+    );
+    let tok = match node.classes.memory.find(cl, backing).unwrap().backing {
+        super::memory::Backing::System { pages, .. } => pages,
+        _ => panic!("expected system backing"),
+    };
+    let mut dup = [0u8; 28];
+    for (i, value) in [cl, sub_a, alias, cl, surface].into_iter().enumerate() {
+        dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_DUP_OBJECT,
+            &mut dup,
+            &mut []
+        ),
+        0
+    );
+    let dup_entry = node.classes.find(cl, alias).unwrap();
+    assert_eq!((dup_entry.parent, dup_entry.gpu_id), (sub_a, gpu_b));
+    let mut top = [0u8; 32];
+    top[0..4].copy_from_slice(&cl.to_le_bytes());
+    top[4..8].copy_from_slice(&alias.to_le_bytes());
+    top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    top[16..24].copy_from_slice(&0x7ffe_2200u64.to_le_bytes());
+    top[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let mut waiter = [0u8; 32];
+    waiter[8..16].copy_from_slice(&40u64.to_le_bytes());
+    waiter[16..24].copy_from_slice(&41u64.to_le_bytes());
+    assert_eq!(
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_CONTROL,
+            &mut top,
+            &mut waiter
+        ),
+        0
+    );
+    assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(os.atomic_pins.iter().filter(|&&t| t == tok).count(), 1);
+
+    // Stock `rmapiDelPendingDevices` frees GPU A's device subtree, which holds the duplicate.
+    node.classes
+        .remove_gpu_except(gpu_a, |_| false, &mut os, &mut eng);
+    assert!(node.classes.find(cl, alias).is_none());
+    assert!(node.classes.find(cl, sub_a).is_none());
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.atomic_unpins.iter().filter(|&&t| t == tok).count(), 1);
+    assert_eq!(node.classes.find(cl, surface).unwrap().gpu_id, gpu_b);
+}
+
 fn subdevice_on(node: &mut Node, who: &Caller, client: u32, minor: u32) -> (u32, u32) {
     let mut params = device_block(client);
     params[..4].copy_from_slice(&minor.to_le_bytes());

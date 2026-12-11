@@ -6906,8 +6906,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Imported handles on other GPUs retain their waiters and keep the shared backing pinned.
     #[inline(never)]
     pub fn retire_semsurf_waiters_for_gpu(&mut self, gpu_id: u32, os: &mut dyn OsMemory) -> usize {
+        if gpu_id == 0 {
+            return 0;
+        }
         self.classes
-            .retire_semsurf_waiters_for_gpu(gpu_id, |_, _| false, os)
+            .retire_semsurf_waiters(|_, w| w.gpu == gpu_id, os)
     }
 }
 
