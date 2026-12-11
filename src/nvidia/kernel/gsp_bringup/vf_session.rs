@@ -535,10 +535,11 @@ impl VfSession {
         (ch.phase == VfChannelPhase::Allocated && ch.lifetime == RmObjectLifetime::Live).then_some(*ch)
     }
 
+    /// A VF's channels live only in its own partition, so a doorbell looks at those 64 records alone.
     fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
-        self.channels.iter().find(|ch| {
-            ch.client != 0 && ch.gfid == gfid && ch.runlist == runlist && ch.guest_chid == chid
-        })
+        self.channels[Self::channel_partition(gfid)]
+            .iter()
+            .find(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == chid)
     }
 }
 
