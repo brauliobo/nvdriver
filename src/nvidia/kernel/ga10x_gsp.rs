@@ -5358,6 +5358,13 @@ pub(crate) fn with_test_rm_replies<T>(
     with_test_rpc_replies(&replies, run)
 }
 
+/// Word `off` of the payload of the `index`th request a test transport sent.
+#[cfg(test)]
+pub(crate) fn test_sent_payload_word(gsp: &Ga10xGsp, index: u32, off: usize) -> u32 {
+    let payload = fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES + off;
+    gsp.shm_rd32(gsp.queues.cmdq_entry(index) + payload as u64)
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_rpc_replies<T>(
     replies: &[(u32, u32, &[u8])],
