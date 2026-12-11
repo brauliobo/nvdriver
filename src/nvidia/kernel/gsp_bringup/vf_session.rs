@@ -15,7 +15,7 @@ use crate::{
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::gsp_rpc::{MapMemoryDmaPayload, VfMapMemoryDma, MAP_MEMORY_DMA_PAYLOAD_BYTES, VF_MAP_MEMORY_DMA_BYTES};
+use nv_rs_core::gpu::gsp_rpc::{MapMemoryDmaPayload, VfMapMemoryDma, MAP_MEMORY_DMA_PAYLOAD_BYTES};
 use nv_rs_core::{
     gpu::{
         chip_arch::ArchFamily,
@@ -2816,6 +2816,7 @@ pub(crate) fn populate_vgpu_static_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nv_rs_core::gpu::gsp_rpc::VF_MAP_MEMORY_DMA_BYTES;
 
     const G1: Gfid = Gfid::new(1).unwrap();
     const G2: Gfid = Gfid::new(2).unwrap();
