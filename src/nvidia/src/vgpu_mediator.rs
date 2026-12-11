@@ -1980,14 +1980,14 @@ impl VgpuSession {
             0,
             &mut hdr_bytes,
         )?;
-        if let Some(pending) = self.pending_rpc_reply {
-            // A new request first needs the abandoned control's hardware publication, except a
-            // FREE: the PF admits it while publication is pending, and freeing the channel retires
-            // that publication.
-            let free = RpcHeader::decode(&hdr_bytes).is_ok_and(|h| h.function == vgpu_func::FREE);
-            if pending.control_publication_pending && !free {
-                backend.complete_control_publication()?;
-            }
+        // A new request first needs any pending control publication completed, except a FREE: the
+        // PF admits it while publication is pending, and freeing the channel retires that
+        // publication. The PF owns that state, so a rejected request cannot clear it.
+        let free = RpcHeader::decode(&hdr_bytes).is_ok_and(|h| h.function == vgpu_func::FREE);
+        if !free && backend.control_publication_pending() {
+            backend.complete_control_publication()?;
+        }
+        if self.pending_rpc_reply.is_some() {
             // A different requestId indicates a genuinely new request; record that a
             // completed reply was abandoned for this session, clear stale pending state,
             // and run normal frame validation and dispatch.
@@ -2956,6 +2956,7 @@ pub struct MockVgpuHostBackend {
     pub idle_chan_count: u32,
     pub control_count: u32,
     pub control_publication_error: i32,
+    publication_pending: bool,
     pub last_control_cmd: u32,
     pub last_control_params_len: usize,
     pub last_sched_params: [u8; 3],
@@ -2990,6 +2991,7 @@ impl MockVgpuHostBackend {
             idle_chan_count: 0,
             control_count: 0,
             control_publication_error: 0,
+            publication_pending: false,
             last_control_cmd: 0,
             last_control_params_len: 0,
             last_sched_params: [0u8; 3],
@@ -3110,25 +3112,26 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     }
 
     fn rm_free(&mut self, _client: u32, _parent: u32, _object: u32) -> u32 {
-        self.control_publication_error = 0;
+        self.publication_pending = false;
         self.free_count += 1;
         rpc_result::SUCCESS
     }
 
     fn control_publication_pending(&self) -> bool {
-        self.control_publication_error != 0
+        self.publication_pending
     }
 
     fn complete_control_publication(&mut self) -> Result<(), i32> {
-        if self.control_publication_error == 0 {
-            Ok(())
-        } else {
-            Err(self.control_publication_error)
+        if self.control_publication_error != 0 {
+            return Err(self.control_publication_error);
         }
+        self.publication_pending = false;
+        Ok(())
     }
 
     fn rm_control(&mut self, _client: u32, _object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
+        self.publication_pending = self.control_publication_error != 0;
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
@@ -4556,6 +4559,47 @@ mod tests {
         assert_eq!(backend.free_count, 1);
         assert!(!session.has_pending_rpc_reply());
         assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 29);
+    }
+
+    #[test]
+    fn a_rejected_free_leaves_the_pending_publication_fenced() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let mut frame = [0; RPC_HEADER_BYTES + 0x28 + 16];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
+            .encode(&mut frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
+        backend.write_guest_mem(MSG_GPA, &frame).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes())
+            .unwrap();
+        backend.control_publication_error = -5;
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+
+        let mut free = [0; RPC_HEADER_BYTES + 13];
+        RpcHeader::request(vgpu_func::FREE, 13, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.write_guest_mem(MSG_GPA, &free).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes())
+            .unwrap();
+        let _ = session.service_message_doorbell(&mut backend);
+        assert_eq!(backend.free_count, 0);
+
+        let mut control = frame;
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 3, 1)
+            .encode(&mut control[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.write_guest_mem(MSG_GPA, &control).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &29u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+        assert_eq!(backend.control_count, 1);
     }
 
     #[test]
