@@ -1028,3 +1028,87 @@ fn constructor_internal_handles_skip_handles_the_provider_holds() {
     );
     assert_eq!(request.new, RESOURCE_HANDLE_BASE + 3);
 }
+
+std::thread_local! {
+    static GROWTH_FROZEN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Vector storage that cannot grow while [`GROWTH_FROZEN`] is set.
+struct FreezableVec<T>(Vec<T>);
+impl<T> super::slab::VecStorage<T> for FreezableVec<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn try_push(&mut self, value: T) -> bool {
+        if GROWTH_FROZEN.get() && self.0.len() == self.0.capacity() {
+            return false;
+        }
+        self.0.push(value);
+        true
+    }
+    fn pop(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        if min_cap <= self.0.capacity() {
+            return true;
+        }
+        !GROWTH_FROZEN.get() && self.0.try_reserve(min_cap - self.0.len()).is_ok()
+    }
+}
+struct FreezableAlloc;
+impl super::slab::RmAlloc for FreezableAlloc {
+    type Slots<T> = Vec<Option<T>>;
+    type Vec<T> = FreezableVec<T>;
+}
+
+#[test]
+fn freeing_a_tree_needs_no_memory() {
+    let mut server = std::boxed::Box::new(Server::<4, 0, FreezableAlloc>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut alloc = |server: &mut Server<4, 0, FreezableAlloc>,
+                     root: u32,
+                     parent: u32,
+                     new: u32,
+                     class: u32| {
+        let size = resources::parameter_size(class, true).map_or(0, |size| size as usize);
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent,
+            new,
+            class,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut request, size != 0, &mut params, &mut objects),
+            status::OK
+        );
+        request.new
+    };
+    let root = alloc(&mut server, 0, 0, 0, 0x41);
+    let mut parent = alloc(&mut server, root, root, 0x100, 0x80);
+    alloc(&mut server, root, parent, 0x101, 0x2080);
+    for handle in 0x200..0x240u32 {
+        alloc(&mut server, root, 0x100, handle, 0x3e);
+    }
+    parent = 0x101;
+    for handle in 0x300..0x304u32 {
+        parent = alloc(&mut server, root, parent, handle, 0x2);
+    }
+    GROWTH_FROZEN.set(true);
+    let freed = server.free(&CALLER, root, 0x100, &mut objects);
+    GROWTH_FROZEN.set(false);
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(objects.destroyed.len(), 2 + 0x40 + 4);
+    assert!(server.resource_meta(root, parent).is_none());
+}

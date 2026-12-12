@@ -930,7 +930,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     ) -> Result<ObjectRef, NvStatus> {
         let handle = self.assign_resource_handle(validated.dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -988,7 +988,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource {
@@ -1101,7 +1101,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1121,6 +1121,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    /// A free resource slot, with the pending-free list able to hold every slot, so that building
+    /// a free order never allocates (stock links resources into it with `listPrependExisting`).
+    fn alloc_resource_slot(&mut self) -> Option<usize> {
+        let slot = self.resources.alloc_slot()?;
+        self.order
+            .reserve_total(self.resources.len())
+            .then_some(slot)
     }
 
     /// Records `res` in `slot`. A zero `depth` becomes the parent's depth plus one.
@@ -1449,7 +1458,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         request.new = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         let resource = Resource {
@@ -1544,7 +1553,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
-            if let Some(child_slot) = self.resources.alloc_slot() {
+            if let Some(child_slot) = self.alloc_resource_slot() {
                 self.insert_resource_at(
                     child_slot,
                     Resource {
@@ -1610,7 +1619,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.object_exists(root, handle) {
             return status::INSERT_DUPLICATE_NAME;
         }
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         self.insert_resource_at(
@@ -1647,9 +1656,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             Some(position) => position,
             None => {
-                if !self.order.try_push(slot) {
-                    return;
-                }
+                let listed = self.order.try_push(slot);
+                assert!(listed, "the pending-free list holds every resource slot");
                 self.order.len() - 1
             }
         };
