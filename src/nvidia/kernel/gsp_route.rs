@@ -1516,20 +1516,6 @@ pub(crate) fn pre(
         }
         return None;
     }
-    if escape == 0x2b && top.len() >= 0x20 {
-        let (client, object) = (rd(top, 0), rd(top, 8));
-        if accepted_escape(escape, top, control_node)
-            && owns_client(node, owner, client)
-            && let Some(device) = owned_retiring_device(owner, client, object)
-        {
-            let st = retry_device_free(&mut node.gpu_nice, device);
-            if st != 0 {
-                wr(top, if top.len() >= 0x30 { 40 } else { 28 }, st);
-                return Some(0);
-            }
-        }
-        return None;
-    }
     if escape == 0x58 && top.len() >= 0x30 {
         if let Some(st) = pre_unmap_memory_dma(node, owner, top) {
             wr(top, 0x28, st);
@@ -5450,7 +5436,7 @@ fn post_alloc(
     params: &mut [u8],
     owner: u64,
 ) -> Option<u32> {
-    if let Some(device) = retiring_device(client, object) {
+    if let Some(device) = owned_retiring_device(owner, client, object) {
         let st = retry_device_free(&mut node.gpu_nice, device);
         if st != 0 {
             return Some(st);
@@ -9521,7 +9507,6 @@ mod tests {
         let (gpu, owner, client, device, subdevice) = (7, 1, 2, 3, 4);
         let replies = [
             (func::FREE, 0, &[][..]),
-            (func::FREE, status::TIMEOUT.0, &[][..]),
             (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
         ];
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
@@ -9544,8 +9529,11 @@ mod tests {
                 for (off, value) in [(0, client), (4, device), (8, subdevice), (12, 0x2080)] {
                     wr(&mut alloc, off, value);
                 }
-                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x2b, &mut alloc, &mut [], &mut []), Some(0));
-                assert_eq!(rd(&alloc, 40), status::TIMEOUT.0);
+                // An ALLOC below the retiring device is validated natively first: its parent is gone, as in stock.
+                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x2b, &mut alloc, &mut [], &mut []), None);
+                wr(&mut alloc, 40, status::OBJECT_NOT_FOUND.0);
+                post(&mut node, &mut nv_rs_core::rmapi::memory::NoOs, &mut NoEngine, 0x2b, &mut alloc, &mut [], owner, 0);
+                assert_eq!(rd(&alloc, 40), status::OBJECT_NOT_FOUND.0);
                 assert!(retiring_device(client, device).is_some());
 
                 wr(&mut free, 12, 0);
