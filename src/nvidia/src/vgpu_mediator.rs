@@ -932,44 +932,67 @@ pub struct VgpuSessionStats {
 }
 
 /// The replies the mediator still owes the guest, each kept under its own request ID: the saved reply of the last
-/// dispatched request (its bytes in one of the session's two frames) and a FREE executed while that reply waits for
-/// publication. A retry of either request is answered from its own entry, and neither entry's retry or refusal
-/// touches the other. A newer request is read into the frame the saved reply does not occupy, so reading it cannot
-/// disturb either entry; an entry goes only when its own acknowledgment completes, or when a newer request is
-/// admitted or answered, which shows the guest moved on from it.
+/// dispatched request, a FREE executed while that reply waits for publication, and the error reply to a newer
+/// request. A retry of any of them is answered from its own entry, and no entry's retry or refusal touches another.
+/// The saved reply and the FREE each hold one of the session's frames, and a newer request is read into the frame
+/// neither holds, so reading it cannot disturb them; an entry goes only when its own acknowledgment completes, or
+/// when a newer request is admitted or answered, which shows the guest moved on from it.
 #[derive(Clone, Copy)]
 struct RpcReplies {
     saved: Option<SavedReply>,
     free: Option<ExecutedFree>,
+    error: Option<ErrorReply>,
 }
 
-/// The saved reply and the frame that holds its bytes. An error reply answers a request newer than any recorded
-/// FREE, so once the guest has it, that record is superseded.
+/// The saved reply and the frame that holds its bytes.
 #[derive(Clone, Copy)]
 struct SavedReply {
     reply: PendingRpcReply,
     frame: usize,
-    supersedes_free: bool,
 }
 
 impl RpcReplies {
     const NONE: Self = Self {
         saved: None,
         free: None,
+        error: None,
     };
 
     const fn pending(&self) -> bool {
-        self.saved.is_some() || self.free.is_some()
+        self.saved.is_some() || self.free.is_some() || self.error.is_some()
+    }
+
+    /// Whether the saved reply or the recorded FREE holds `frame`.
+    fn holds(&self, frame: usize) -> bool {
+        self.saved.is_some_and(|s| s.frame == frame) || self.free.is_some_and(|f| f.frame == frame)
+    }
+
+    /// The frame neither the saved reply nor the recorded FREE holds.
+    fn spare_frame(&self) -> usize {
+        (0..RPC_FRAMES)
+            .find(|&frame| !self.holds(frame))
+            .unwrap_or(0)
     }
 }
 
 /// A FREE executed behind a saved reply, kept apart from that reply until its own response is delivered, so a
-/// retry of the FREE is answered from it instead of freeing again.
+/// retry of the FREE is answered from it instead of freeing again. Its frame holds the whole declared reply.
 #[derive(Clone, Copy)]
 struct ExecutedFree {
     reply: PendingRpcReply,
-    frame: [u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES],
+    frame: usize,
 }
+
+/// The header-only error reply to a request the mediator refused unadmitted. Until the guest has it, the replies
+/// owed to older requests stay for their retries; once it does, they are superseded.
+#[derive(Clone, Copy)]
+struct ErrorReply {
+    reply: PendingRpcReply,
+    header: [u8; RPC_HEADER_BYTES],
+}
+
+/// The session's request frames: one each for the saved reply, the recorded FREE, and the request being read.
+const RPC_FRAMES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingRpcReply {
@@ -1054,10 +1077,11 @@ pub struct VgpuSession {
     large_rpc_expected: usize,
     large_rpc_received: usize,
     large_rpc_next_seq: u32,
-    /// Two request frames (128 KiB max each) kept in the session struct so stack frames stay far below
+    /// Request frames (128 KiB max each) kept in the session struct so stack frames stay far below
     /// `tools/check_kernel_module.py`'s 1,024-byte kernel limit: requests are read into and dispatched from
-    /// `frames[staging]`, and a saved reply keeps its frame until a newer request is admitted or answered.
-    frames: [[u8; VGPU_MAX_RPC_FRAME_BYTES]; 2],
+    /// `frames[staging]`, and a saved reply or recorded FREE keeps its frame until a newer request is admitted or
+    /// answered.
+    frames: [[u8; VGPU_MAX_RPC_FRAME_BYTES]; RPC_FRAMES],
     staging: usize,
 }
 
@@ -1143,7 +1167,7 @@ impl VgpuSession {
             large_rpc_expected: 0,
             large_rpc_received: 0,
             large_rpc_next_seq: 0,
-            frames: [[0u8; VGPU_MAX_RPC_FRAME_BYTES]; 2],
+            frames: [[0u8; VGPU_MAX_RPC_FRAME_BYTES]; RPC_FRAMES],
             staging: 0,
         }
     }
@@ -1936,7 +1960,6 @@ impl VgpuSession {
         let Some(SavedReply {
             reply: pending,
             frame,
-            supersedes_free,
         }) = self.replies.saved
         else {
             return Ok(());
@@ -1954,9 +1977,6 @@ impl VgpuSession {
         )?;
         self.acknowledge(backend, resp_gpa, pending)?;
         self.replies.saved = None;
-        if supersedes_free {
-            self.supersede_executed_free();
-        }
         Ok(())
     }
 
@@ -1981,10 +2001,10 @@ impl VgpuSession {
         Ok(())
     }
 
-    /// A well-formed FREE behind a saved reply whose control publication is still pending at the PF runs without
-    /// touching the frame: its parameters and reply use their own buffers. The saved reply goes only once the PF
-    /// reports that publication cleared (the FREE retired its channel); otherwise it stays for a retry of its own
-    /// request.
+    /// A well-formed FREE behind a saved reply whose control publication is still pending at the PF runs in the frame
+    /// neither the saved reply nor an earlier recorded FREE holds, which then keeps its whole declared reply. It ends
+    /// any partly read continuation, as any other request does. The saved reply goes only once the PF reports that
+    /// publication cleared (the FREE retired its channel); otherwise it stays for a retry of its own request.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn free_behind_saved_reply<B: VgpuHostBackend>(
@@ -1998,8 +2018,10 @@ impl VgpuSession {
         resp_gpa: u64,
         backend: &mut B,
     ) -> Result<(), i32> {
-        let mut reply = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-        let (header, params) = reply.split_at_mut(RPC_HEADER_BYTES);
+        self.large_rpc_active = false;
+        let frame = self.replies.spare_frame();
+        let reply_len = rpc.length as usize;
+        // The whole declared frame is read, as the dispatcher reads it, before anything is freed.
         Self::read_buf_at(
             msg_ap,
             msg_gpa,
@@ -2007,44 +2029,29 @@ impl VgpuSession {
             msg_buf_bytes,
             backend,
             RPC_HEADER_BYTES as u64,
-            params,
+            &mut self.frames[frame][RPC_HEADER_BYTES..reply_len],
         )?;
-        // The whole declared frame is read, as the dispatcher reads it, before anything is freed.
-        let mut rest = [0u8; 64];
-        let mut off = RPC_HEADER_BYTES + FREE_PARAMS_BYTES;
-        while off < rpc.length as usize {
-            let n = (rpc.length as usize - off).min(rest.len());
-            Self::read_buf_at(
-                msg_ap,
-                msg_gpa,
-                msg_bar2_off,
-                msg_buf_bytes,
-                backend,
-                off as u64,
-                &mut rest[..n],
-            )?;
-            off += n;
-        }
+        let (header, params) = self.frames[frame].split_at_mut(RPC_HEADER_BYTES);
         let status = backend.rm_free(rd_u32(params, 0), rd_u32(params, 4), rd_u32(params, 8));
         wr_u32(params, 12, status);
-        if !backend.control_publication_pending() {
-            self.abandon_pending_reply();
-        }
         rpc.rpc_result = status;
         if rpc.rpc_result_private == rpc_result::RPC_PENDING {
             rpc.rpc_result_private = status;
         }
         rpc.encode(header).map_err(|_| -22)?;
+        if !backend.control_publication_pending() {
+            self.abandon_pending_reply();
+        }
         self.supersede_executed_free();
         self.replies.free = Some(ExecutedFree {
             reply: PendingRpcReply {
                 request_id,
-                reply_len: rpc.length as usize,
+                reply_len,
                 stat_func: rpc.function,
                 stat_seq: rpc.sequence,
                 status,
             },
-            frame: reply,
+            frame,
         });
         self.publish_executed_free(
             backend,
@@ -2057,8 +2064,7 @@ impl VgpuSession {
     }
 
     /// Delivers the recorded FREE's response; the record goes only once the guest has it. The reply keeps the
-    /// request's declared length, as the dispatcher's does: its bytes past the parameters are the request's own,
-    /// left in place in `msgBuf`.
+    /// request's declared length, as the dispatcher's does: its bytes past the parameters are the request's own.
     #[allow(clippy::too_many_arguments)]
     fn publish_executed_free<B: VgpuHostBackend>(
         &mut self,
@@ -2078,7 +2084,7 @@ impl VgpuSession {
             msg_bar2_off,
             msg_buf_bytes,
             backend,
-            &free.frame,
+            &self.frames[free.frame][..free.reply.reply_len],
         )?;
         self.acknowledge(backend, resp_gpa, free.reply)?;
         self.replies.free = None;
@@ -2100,14 +2106,12 @@ impl VgpuSession {
         stat_seq: u32,
         status: u32,
     ) -> Result<(), i32> {
-        self.abandon_pending_reply();
         err_hdr.length = RPC_HEADER_BYTES as u32;
         err_hdr.rpc_result = status;
         err_hdr.rpc_result_private = status;
-        err_hdr
-            .encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES])
-            .map_err(|_| -22)?;
-        self.replies.saved = Some(SavedReply {
+        let mut header = [0u8; RPC_HEADER_BYTES];
+        err_hdr.encode(&mut header).map_err(|_| -22)?;
+        let error = ErrorReply {
             reply: PendingRpcReply {
                 request_id,
                 reply_len: RPC_HEADER_BYTES,
@@ -2115,10 +2119,12 @@ impl VgpuSession {
                 stat_seq,
                 status,
             },
-            frame: self.staging,
-            supersedes_free: true,
-        });
-        self.publish_pending_rpc_reply(
+            header,
+        };
+        if self.replies.error.replace(error).is_some() {
+            self.had_abandoned_rpc_reply = true;
+        }
+        self.publish_error_reply(
             backend,
             msg_ap,
             msg_gpa,
@@ -2128,9 +2134,42 @@ impl VgpuSession {
         )
     }
 
-    /// A different requestId is a new request: the completed reply it replaces is recorded as abandoned.
+    /// Delivers the recorded error reply. Once the guest has it, it supersedes the replies owed to older requests.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_error_reply<B: VgpuHostBackend>(
+        &mut self,
+        backend: &mut B,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        resp_gpa: u64,
+    ) -> Result<(), i32> {
+        let Some(error) = self.replies.error else {
+            return Ok(());
+        };
+        if backend.control_publication_pending() {
+            backend.complete_control_publication()?;
+        }
+        Self::place_reply(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+            &error.header,
+        )?;
+        self.acknowledge(backend, resp_gpa, error.reply)?;
+        self.replies.error = None;
+        self.abandon_pending_reply();
+        self.supersede_executed_free();
+        Ok(())
+    }
+
+    /// A different requestId is a new request: the completed replies it replaces are recorded as abandoned.
     fn abandon_pending_reply(&mut self) {
-        if self.replies.saved.take().is_some() {
+        let (saved, error) = (self.replies.saved.take(), self.replies.error.take());
+        if saved.is_some() || error.is_some() {
             self.had_abandoned_rpc_reply = true;
         }
     }
@@ -2153,17 +2192,18 @@ impl VgpuSession {
     }
 
     /// Before any other request is read, the saved reply's control publication must complete at the PF; until it
-    /// does, the request is refused unread. The request is then read into the frame the saved reply does not hold,
-    /// so the reply stays intact for a retry of its own request until the new one is admitted or answered.
-    fn stage_beside_saved_reply<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
-        let Some(saved) = self.replies.saved else {
-            return Ok(());
-        };
-        if backend.control_publication_pending() {
+    /// does, the request is refused unread. The request is then read into the frame neither the saved reply nor the
+    /// recorded FREE holds, so both stay intact for retries of their own requests until the new one is admitted or
+    /// answered.
+    fn stage_beside_owed_replies<B: VgpuHostBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        if self.replies.saved.is_some() && backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
-        if saved.frame == self.staging {
-            self.staging ^= 1;
+        if self.replies.holds(self.staging) {
+            self.staging = self.replies.spare_frame();
         }
         Ok(())
     }
@@ -2240,6 +2280,20 @@ impl VgpuSession {
                 );
             }
         }
+        if self
+            .replies
+            .error
+            .is_some_and(|error| error.reply.request_id == request_id)
+        {
+            return self.publish_error_reply(
+                backend,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                resp_gpa,
+            );
+        }
 
         // Read the raw 32-byte "VRPC" header at msgBuf + 0.
         let mut hdr_bytes = [0u8; RPC_HEADER_BYTES];
@@ -2265,7 +2319,7 @@ impl VgpuSession {
                 backend,
             );
         }
-        self.stage_beside_saved_reply(backend)?;
+        self.stage_beside_owed_replies(backend)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -2398,7 +2452,6 @@ impl VgpuSession {
                     status,
                 },
                 frame: self.staging,
-                supersedes_free: false,
             });
             return self.publish_pending_rpc_reply(
                 backend,
@@ -2582,7 +2635,6 @@ impl VgpuSession {
                 status,
             },
             frame: self.staging,
-            supersedes_free: false,
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -5330,12 +5382,12 @@ mod tests {
             .unwrap();
         assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
 
-        // A trailing byte that cannot be read fails the FREE before anything is freed.
+        // A frame that cannot be read fails the FREE before anything is freed.
         backend.write_guest_mem(MSG_GPA, &free).unwrap();
         backend
             .write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes())
             .unwrap();
-        backend.fail_read_gpa = Some(MSG_GPA + (RPC_HEADER_BYTES + FREE_PARAMS_BYTES + 64) as u64);
+        backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
         assert_eq!(session.service_message_doorbell(&mut backend), Err(-14));
         assert_eq!(backend.free_count, 0);
         backend.fail_read_gpa = None;
@@ -5361,6 +5413,82 @@ mod tests {
             &reply[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..],
             &free[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..]
         );
+    }
+
+    #[test]
+    fn a_padded_free_retry_restores_its_whole_reply_without_freeing_again() {
+        let mut free = [0x5au8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES + 100];
+        free[RPC_HEADER_BYTES..RPC_HEADER_BYTES + FREE_PARAMS_BYTES].fill(0);
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32 + 100, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
+            Err(-5)
+        );
+
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Err(-14));
+        backend.fail_write_gpa = None;
+        let tail = MSG_GPA + (RPC_HEADER_BYTES + FREE_PARAMS_BYTES + 60) as u64;
+        backend.write_guest_mem(tail, &[0xee]).unwrap();
+
+        assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
+        assert_eq!(
+            (
+                backend.free_count,
+                rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0)
+            ),
+            (1, 28)
+        );
+        let reply = backend.guest_slice(MSG_GPA, free.len()).unwrap();
+        assert_eq!(
+            &reply[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..],
+            &free[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..]
+        );
+    }
+
+    #[test]
+    fn an_unacknowledged_error_reply_leaves_the_saved_reply_for_its_retry() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let control = arch_info_control(1);
+        backend.control_publication_error = -5;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&control), 27),
+            Err(-5)
+        );
+        backend.control_publication_error = 0;
+
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&[0xee; RPC_HEADER_BYTES]),
+                28
+            ),
+            Err(-14)
+        );
+        backend.fail_write_gpa = None;
+
+        assert_eq!(ring(&mut session, &mut backend, Some(&control), 27), Ok(()));
+        assert_eq!(
+            (
+                backend.control_count,
+                rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0)
+            ),
+            (1, 27)
+        );
+        assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        assert!(!session.has_pending_rpc_reply());
+        assert_eq!(backend.control_count, 1);
     }
 
     #[test]
@@ -6022,7 +6150,7 @@ mod tests {
             ),
             Err(-5)
         );
-        assert!(session.replies.saved.is_some());
+        assert!(session.replies.error.is_some());
         fb.fail_write_gpa = None;
         wr_u32(&mut req_id, 0, 58);
         fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
@@ -6035,7 +6163,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fb.unload_calls, 2);
-        assert!(session.replies.saved.is_none());
+        assert!(session.replies.saved.is_none() && session.replies.error.is_none());
         fb.read_guest_mem(RESP_GPA, &mut resp_id_out).unwrap();
         assert_eq!(rd_u32(&resp_id_out, 0), 58);
     }
