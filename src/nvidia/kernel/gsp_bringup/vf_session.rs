@@ -1125,7 +1125,7 @@ pub(crate) fn prepare_vf_subtree_free(gpu: &mut Ga10xGpu, client: u32, object: u
     let runlists = gpu.vf.runlists_for_free(owner, object);
     for runlist in 0..gpu.vf.runlists.len() as u32 {
         if runlists & (1 << runlist) != 0 {
-            complete_pending_vf_runlist(gpu, runlist)?;
+            complete_pending_vf_runlist(gpu, runlist, |ch| ch.gfid == owner.gfid && owner.owns_channel(object, ch))?;
         }
     }
     Ok(())
@@ -2328,11 +2328,38 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) {
     }
 }
 
+/// Holds again every channel on `runlist` whose hold its channel RAM has not confirmed, other than one `freeing`
+/// names, and returns whether all of them are now confirmed: until they are, the runlist stays unpublished, whichever
+/// VF's channel publishes it.
+fn confirm_runlist_holds(
+    vf: &mut VfSession,
+    ram: &impl ChannelRam,
+    runlist: u32,
+    freeing: impl Fn(&VfChannel) -> bool,
+) -> bool {
+    let unconfirmed = |ch: &VfChannel| {
+        let held = matches!(ch.userd_hold, UserdHold::Unconfirmed { .. });
+        ch.client != 0 && ch.runlist == runlist && held && !freeing(ch)
+    };
+    for i in 0..vf.channels.0.len() {
+        let ch = vf.channels.0[i];
+        if unconfirmed(&ch) {
+            vf.disable_unfollowed_channel(ram, ch.gfid, ch.client, ch.handle);
+        }
+    }
+    !vf.channels.0.iter().any(unconfirmed)
+}
+
+/// Patches and resubmits `runlist` for its VF channels. A channel whose hold stays unconfirmed refuses it, unless
+/// `freeing` names it: its free is what ends the hold.
 #[inline(never)]
-fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
+fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32, freeing: impl Fn(&VfChannel) -> bool) -> Result<(), i32> {
+    let regs = gpu.mem.regs;
+    if !confirm_runlist_holds(&mut gpu.vf, &regs, runlist, freeing) {
+        return Err(EIO);
+    }
     let state = &mut gpu.vf.runlists[runlist as usize];
     let r = state.pri;
-    let regs = gpu.mem.regs;
     let lo = regs.rd(r + 0x80);
     let hi = regs.rd(r + 0x84);
     let submit = regs.rd(r + 0x88);
@@ -2414,16 +2441,21 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn complete_pending_vf_runlist(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
+fn complete_pending_vf_runlist(
+    gpu: &mut Ga10xGpu,
+    runlist: u32,
+    freeing: impl Fn(&VfChannel) -> bool,
+) -> Result<(), i32> {
     if gpu.vf.runlists[runlist as usize].pending {
-        patch_vf_runlist_gfids(gpu, runlist)?;
+        patch_vf_runlist_gfids(gpu, runlist, freeing)?;
     }
     Ok(())
 }
 
 #[inline(never)]
 fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), NvStatus> {
-    complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
+    let retiring = |ch: &VfChannel| ch.gfid == gfid && ch.phase == VfChannelPhase::Retiring;
+    complete_pending_vf_runlist(gpu, runlist, retiring).map_err(|err| rm_status(Err(err)))?;
     for index in VfChannels::partition(gfid) {
         let ch = gpu.vf.channels[index];
         if ch.client != 0 && ch.runlist == runlist && ch.phase == VfChannelPhase::Retiring {
@@ -2452,7 +2484,7 @@ fn preempt_vf_runlist(regs: Regs, runlist: &mut VfRunlist, changed: &mut bool) -
 
 fn patch_vf_channel_hw_gfid(gpu: &mut Ga10xGpu, ch: VfChannel) -> bool {
     patch_vf_channel_pdb_gpa(gpu, ch);
-    complete_vf_pdb_flush(gpu, ch.gfid).is_ok() && patch_vf_runlist_gfids(gpu, ch.runlist).is_ok()
+    complete_vf_pdb_flush(gpu, ch.gfid).is_ok() && patch_vf_runlist_gfids(gpu, ch.runlist, |_| false).is_ok()
 }
 
 fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: Gfid) -> Result<(), i32> {
@@ -4841,6 +4873,56 @@ mod tests {
         assert_eq!(ram.writes.get(), 6);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
+    }
+
+    #[test]
+    fn an_unconfirmed_hold_keeps_its_runlist_unpublished_for_every_vf_until_it_is_confirmed_or_freed() {
+        use core::cell::Cell;
+        struct Ram(Cell<Option<u32>>);
+        impl ChannelRam for Ram {
+            fn read(&self, _: u32) -> Result<u32, i32> {
+                self.0.get().ok_or(EIO)
+            }
+            fn write(&self, _: u32, _: u32) -> Result<(), i32> {
+                Ok(())
+            }
+        }
+        let mut vf = unsafe { crate::ga10x_gsp::Heap::<VfSession>::zeroed() }.unwrap();
+        let vf = vf.get();
+        vf.runlists[2].chram = 0x4000;
+        let (i, peer) = (VfChannels::partition(G1).start, VfChannels::partition(G2).start);
+        let hold = UserdHold::Unconfirmed { written: true };
+        let ch = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: 5, userd_hold: hold, ..vf.channels[i] };
+        vf.channels.0[i] = ch;
+        vf.channels.0[peer] = VfChannel { gfid: G2, client: 1, handle: 4, runlist: 2, chid: 6, ..vf.channels[peer] };
+        let ram = Ram(Cell::new(None));
+        assert!(!confirm_runlist_holds(vf, &ram, 2, |_| false));
+        assert!(vf.channels[i].userd_hold == hold);
+        assert!(confirm_runlist_holds(vf, &ram, 3, |_| false));
+        assert!(confirm_runlist_holds(vf, &ram, 2, |ch| ch.gfid == G1 && ch.handle == 3));
+        ram.0.set(Some(0));
+        assert!(confirm_runlist_holds(vf, &ram, 2, |_| false));
+        assert!(vf.channels[i].userd_hold == UserdHold::Disabled);
+    }
+
+    #[test]
+    fn a_peer_channel_publication_refuses_a_runlist_with_an_unconfirmed_hold() {
+        const GPU: u32 = 7;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let i = VfChannels::partition(G1).start;
+                let hold = UserdHold::Unconfirmed { written: false };
+                let ch = gpu.vf.channels[i];
+                let ch = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, userd_hold: hold, ..ch };
+                gpu.vf.channels.0[i] = ch;
+                assert_eq!(patch_vf_runlist_gfids(gpu, 2, |_| false), Err(EIO));
+                gpu.vf.runlists[2].pending = true;
+                assert_eq!(complete_pending_vf_runlist(gpu, 2, |_| false), Err(EIO));
+                gpu.vf.runlists[2].pending = false;
+                gpu.vf.channels.0[i] = VfChannel { client: 0, ..gpu.vf.channels[i] };
+            });
+        });
     }
 
     #[test]
