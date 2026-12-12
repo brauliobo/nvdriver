@@ -1769,11 +1769,8 @@ fn translate_fbmem(
     bytes: u64,
     framebuffer: bool,
 ) -> Result<(), NvStatus> {
-    if bytes == 0 {
+    if bytes == 0 || !framebuffer {
         return Ok(());
-    }
-    if !framebuffer {
-        return Err(NvStatus::NOT_SUPPORTED);
     }
     let spa = slot
         .spa(p.u64(off)?, bytes)
@@ -4038,30 +4035,29 @@ mod tests {
     }
 
     #[test]
-    fn context_and_pde_controls_require_framebuffer_backing() {
+    fn context_and_pde_controls_translate_framebuffer_and_pass_system_memory_through() {
         let slot = ready_slot();
         let mut init = [0; 0x38];
         wr32(&mut init, 0x20, 1);
+        wr64(&mut init, 0x18, 0x1234_5000);
         wr64(&mut init, 0x30, 0x1000);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), Ok(()));
+        assert_eq!(rd64(&init, 0x18), 0x1234_5000);
         wr32(&mut init, 0x20, 4);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
-            Ok(())
-        );
+        wr64(&mut init, 0x18, 0);
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), Ok(()));
         assert_eq!(rd64(&init, 0x18), slot.base);
 
         let mut promote = [0; 0x30 + 2 * 32];
         wr32(&mut promote, 0x28, 2);
+        wr64(&mut promote, 0x30, 0x1000);
+        wr64(&mut promote, 0x30 + 16, 0x1000);
+        wr64(&mut promote, 0x30 + 32, 0x5678_9000);
         wr64(&mut promote, 0x30 + 32 + 16, 0x1000);
         wr32(&mut promote, 0x30 + 32 + 24, 2);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), Ok(()));
+        assert_eq!((rd64(&promote, 0x30), rd64(&promote, 0x30 + 32)), (slot.base + 0x1000, 0x5678_9000));
+        wr64(&mut promote, 0x30, 0x1000);
         assert_eq!(
             translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote[..0x50])),
             Err(status::INVALID_PARAM_STRUCT)
@@ -4069,18 +4065,14 @@ mod tests {
 
         let mut pdes = [0; COPY_PDES_BYTES];
         wr32(&mut pdes, 0x20, 1);
+        wr64(&mut pdes, 0x28, 0x9abc_d000);
         wr64(&mut pdes, 0x30, 0x1000);
         wr32(&mut pdes, 0x38, 2);
-        assert_eq!(
-            translate_reserved_pdes(slot, &mut pdes),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes), Ok(()));
+        assert_eq!(rd64(&pdes, 0x28), 0x9abc_d000);
         wr32(&mut pdes, 0x38, 1);
         wr64(&mut pdes, 0x28, slot.bytes);
-        assert_eq!(
-            translate_reserved_pdes(slot, &mut pdes),
-            Err(status::INVALID_ADDRESS)
-        );
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes), Err(status::INVALID_ADDRESS));
         wr64(&mut pdes, 0x28, 0x1000);
         assert_eq!(translate_reserved_pdes(slot, &mut pdes), Ok(()));
         assert_eq!(rd64(&pdes, 0x28), slot.base + 0x1000);
