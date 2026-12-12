@@ -2184,6 +2184,11 @@ fn copy_server_reserved_pdes(
         gpu.rm_control_staged(client, target, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, block)
     };
     let st = rm_status(reply.map_err(|(err, _)| err));
+    let tracing = unsafe { nv_rs_vgpu_trace() };
+    if tracing {
+        trace(gpu, 100 << 16, (virt_lo >> 20) as u32, (rd64(block, 0x18) >> 20) as u32);
+        trace_reserved_pde_anchors(gpu, virt_lo, &levels, pre_entries, 0);
+    }
     let unconfirmed = ga10x::is_ga10x_ambiguous_staged(reply);
     let reconcile = PendingPdeCopy::should_reconcile(retry.is_some(), reply);
     if (unconfirmed || reconcile) && retry.is_none() {
@@ -2199,6 +2204,9 @@ fn copy_server_reserved_pdes(
     } else {
         Ok(())
     };
+    if tracing {
+        trace_reserved_pde_anchors(gpu, virt_lo, &levels, pre_entries, 0x20);
+    }
     let temporary = gpu.vf.clients[i].temporary_vas;
     let free = if object == 0 && temporary.tracked() {
         free_vf_object(gpu, i, temporary.parent, temporary.handle)
@@ -3011,12 +3019,19 @@ pub(crate) fn submit_vf_doorbell(
 ) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id).ok_or(EIO)?;
-    let mut hw_token = None;
+    let tracing = unsafe { nv_rs_vgpu_trace() };
+    let (regs, chrams) = (gpu.mem.regs, gpu.vf.runlists.map(|r| r.chram));
+    let (mut hw_token, mut chram_before) = (None, u32::MAX);
     let result = submit_vf_doorbell_locked(gpu, gfid, guest_token, |token| {
         hw_token = Some(token);
+        if tracing {
+            let chid = gfid_chid_start(gfid) + (token & 0xffff);
+            chram_before = regs.rd(chrams[(token >> 16) as usize & 15] + chid * 4);
+        }
         submit(token)
     });
-    if unsafe { nv_rs_vgpu_trace() } {
+    if tracing {
+        trace(gpu, 95, chram_before, hw_token.unwrap_or(u32::MAX));
         trace_vf_doorbell(gpu, gfid, guest_token, hw_token, result);
     }
     result
@@ -3094,6 +3109,84 @@ fn trace_vf_runlist_entry(gpu: &Ga10xGpu, ch: VfChannel) {
     trace(gpu, 78, u32::MAX, ch.chid);
 }
 
+fn trace_vf_va_walk(gpu: &Ga10xGpu, ch: VfChannel, va: u64) {
+    let (Some(slot), Some(inst)) = (gpu.vf.slot(ch.gfid), ch.instance.address(0x200, 8)) else {
+        return;
+    };
+    let mut table = u64::from(gpu.mem.rd32(inst) & !0xfff) | u64::from(gpu.mem.rd32(inst + 4)) << 32;
+    for (shift, mask, stride) in [(47, 3, 8), (38, 0x1ff, 8), (29, 0x1ff, 8), (21, 0xff, 16)] {
+        let Some(at) = slot.spa(table + ((va >> shift) & mask) * stride, stride) else {
+            return trace(gpu, 96 << 16 | shift as u32, table as u32, u32::MAX);
+        };
+        let (lo, hi) = (gpu.mem.rd64(at), gpu.mem.rd64(at + stride - 8));
+        trace(gpu, 96 << 16 | shift as u32, lo as u32, (lo >> 32) as u32);
+        let entry = if stride == 16 {
+            trace(gpu, 96 << 16 | 20, hi as u32, (hi >> 32) as u32);
+            if hi & APERTURE == VIDEO_APERTURE { hi } else { return walk_vf_pte(gpu, slot, va, (lo & BIG_PDE_ADDRESS) << 8, 16) }
+        } else {
+            lo
+        };
+        if entry & APERTURE != VIDEO_APERTURE {
+            return trace_vf_table_entries(gpu, slot, table, stride);
+        }
+        table = (entry & PDE_ADDRESS) << 4;
+    }
+    walk_vf_pte(gpu, slot, va, table, 12);
+}
+
+fn trace_vf_table_entries(gpu: &Ga10xGpu, slot: VfVmmuSlot, table: u64, stride: u64) {
+    let Some(base) = slot.spa(table, 0x1000) else {
+        return;
+    };
+    let live = (0..0x1000 / stride).map(|i| (i, gpu.mem.rd64(base + i * stride))).filter(|&(_, e)| e != 0);
+    for (i, entry) in live.take(8) {
+        trace(gpu, 97 << 16 | i as u32, entry as u32, (entry >> 32) as u32);
+    }
+    let spaces = gpu.vf.va_spaces.iter().chain(&gpu.vf.device_default_vas);
+    for space in spaces.filter(|s| s.client != 0) {
+        trace(gpu, 98 << 16 | space.gfid.get(), space.pde3 as u32, (space.reserved_va_lo >> 20) as u32);
+        for &(spa, bytes, shift) in space.reserved_levels.iter().filter(|l| l.0 != 0) {
+            trace(gpu, 99 << 16 | u32::from(shift), spa as u32, (spa >> 32) as u32 | (bytes as u32) << 8);
+            let at = spa + ((space.reserved_va_lo >> shift) & 0x1ff) * if shift == 21 { 16 } else { 8 };
+            let entry = gpu.mem.rd64(if shift == 47 { spa } else { at });
+            trace(gpu, 99 << 16 | 0x100 | u32::from(shift), entry as u32, (entry >> 32) as u32);
+            let live = (0..bytes / 8).filter(|i| gpu.mem.rd64(spa + i * 8) != 0);
+            let (count, first) = live.fold((0u32, u32::MAX), |(n, f), i| (n + 1, f.min(i as u32)));
+            trace(gpu, 99 << 16 | 0x200 | u32::from(shift), count, first);
+        }
+    }
+}
+
+fn walk_vf_pte(gpu: &Ga10xGpu, slot: VfVmmuSlot, va: u64, table: u64, page_shift: u32) {
+    let Some(at) = slot.spa(table + ((va >> page_shift) & ((1 << (21 - page_shift)) - 1)) * 8, 8) else {
+        return trace(gpu, 96 << 16 | page_shift, table as u32, u32::MAX);
+    };
+    let pte = gpu.mem.rd64(at);
+    trace(gpu, 96 << 16 | page_shift, pte as u32, (pte >> 32) as u32);
+    let page = ((pte & PDE_ADDRESS) << 4) + (va & ((1 << page_shift) - 1));
+    if pte & 7 == 1 && let Some(entry) = slot.spa(page, 8) {
+        trace(gpu, 96 << 16 | 99, gpu.mem.rd32(entry), gpu.mem.rd32(entry + 4));
+    }
+}
+
+fn trace_vf_pbdma(gpu: &Ga10xGpu, ch: VfChannel, faulted: bool) {
+    let (regs, r) = (gpu.mem.regs, gpu.vf.runlists[ch.runlist as usize].pri);
+    let cfg = regs.rd(r + 0x10);
+    if cfg & 0x8000_0000 == 0 || cfg & 0xfff0_0000 == 0xbad0_0000 {
+        return trace(gpu, 93, cfg, u32::MAX);
+    }
+    let pb = cfg & 0x03ff_fc00;
+    trace(gpu, 93, pb, regs.rd(r + 0x100));
+    for [a, b] in [[0x100, 0x104], [0x108, 0x148], [0x048, 0x04c], [0x050, 0x058]] {
+        trace(gpu, 93, regs.rd(pb + a), regs.rd(pb + b));
+    }
+    if faulted {
+        for off in (0..0x200).step_by(8) {
+            trace(gpu, 94 << 16 | off, regs.rd(pb + off), regs.rd(pb + off + 4));
+        }
+    }
+}
+
 /// Polls the channel for up to 2 ms after its doorbell and logs where it stands.
 #[inline(never)]
 fn post_vf_doorbell_diag(gpu: &Ga10xGpu, ch: VfChannel, write_ok: bool) {
@@ -3114,9 +3207,16 @@ fn post_vf_doorbell_diag(gpu: &Ga10xGpu, ch: VfChannel, write_ok: bool) {
     }
     trace(gpu, 76, state, ch.chid);
     trace(gpu, 79, get, put);
-    if let Some(inst) = ch.instance.address(0, 0x220) {
+    if let Some(inst) = ch.instance.address(0, 0x2a4) {
         trace(gpu, 81, gpu.mem.rd32(inst + 0x200), gpu.mem.rd32(inst + 0x204));
         trace(gpu, 85, gpu.mem.rd32(inst + 0x08), gpu.mem.rd32(inst + 0x0c));
+        trace(gpu, 91, gpu.mem.rd32(inst + 0x48), gpu.mem.rd32(inst + 0x4c));
+        trace(gpu, 91, gpu.mem.rd32(inst + 0xfc), gpu.mem.rd32(inst + 0x2a0));
+    }
+    trace_vf_pbdma(gpu, ch, state & 0x10 != 0);
+    if let Some(inst) = ch.instance.address(0x48, 8) {
+        let gp_base = u64::from(gpu.mem.rd32(inst) & !7) | u64::from(gpu.mem.rd32(inst + 4) & 0xff) << 32;
+        trace_vf_va_walk(gpu, ch, gp_base);
     }
     for (tag, lo, hi) in [
         (86, 0x0010_0e30, 0x0010_0e60),
@@ -3764,6 +3864,18 @@ pub(crate) fn populate_vgpu_static_blobs(
     wr32(sd, 0x12e88 + 0x10, 2160); // maxVResolution
 
     true
+}
+
+fn trace_reserved_pde_anchors(gpu: &Ga10xGpu, virt_lo: u64, levels: &ReservedPdeLevels, pre: [u64; 3], tag: u32) {
+    for (k, (addr, pre)) in reserved_pde_anchors(virt_lo, levels).into_iter().zip(pre).enumerate() {
+        let now = addr.map_or(u64::MAX, |addr| gpu.mem.rd64(addr));
+        trace(gpu, 100 << 16 | tag | k as u32, pre as u32, (pre >> 32) as u32);
+        trace(gpu, 100 << 16 | tag | 0x10 | k as u32, now as u32, (now >> 32) as u32);
+    }
+    let pd0 = levels.iter().find(|l| l.0 != 0 && l.2 == 21).map(|l| l.0 + ((virt_lo >> 21) & 0x1ff) * 16);
+    if let Some(at) = pd0 {
+        trace(gpu, 100 << 16 | tag | 3, gpu.mem.rd32(at), gpu.mem.rd32(at + 8));
+    }
 }
 
 fn reserved_pde_anchors(virt_lo: u64, levels: &ReservedPdeLevels) -> [Option<u64>; 3] {
