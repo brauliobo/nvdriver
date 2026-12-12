@@ -1723,14 +1723,19 @@ impl VfSession {
     }
 
     /// A channel disabled while its USERD was not followed is enabled again, once the runlist names the USERD the
-    /// record follows. A failed enable keeps it disabled and is returned, so the publication stays pending.
+    /// record follows, and the enable is read back. An enable that fails or does not take keeps it disabled and is
+    /// returned, so the publication stays pending.
     fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
         let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
         let ch = self.channels[i];
         if ch.userd_hold != UserdHold::Disabled {
             return Ok(());
         }
-        ram.write(self.runlists[ch.runlist as usize].chram + ch.chid * 4, CHRAM_UPDATE_ENABLE_CHANNEL)?;
+        let reg = self.runlists[ch.runlist as usize].chram + ch.chid * 4;
+        ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL)?;
+        if ram.read(reg)? & CHRAM_ENABLE == 0 {
+            return Err(EIO);
+        }
         self.channels[i].userd_hold = UserdHold::Open;
         Ok(())
     }
@@ -4799,12 +4804,14 @@ mod tests {
         assert_eq!(hold(vf), UserdHold::Disabled);
         assert_eq!((ram.state.get(), ram.writes.get()), (0, 1));
 
-        // An enable that fails is reported and leaves the channel disabled for the next attempt.
+        // An enable that fails, or that does not take, is reported and leaves the channel disabled for the next attempt.
         ram.fail_write.set(true);
         ram.ignore_write.set(true);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
         assert!(vf.channels[i].userd_hold == UserdHold::Disabled && ram.state.get() == 0);
         ram.fail_write.set(false);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        assert!(vf.channels[i].userd_hold == UserdHold::Disabled && ram.state.get() == 0);
         ram.ignore_write.set(false);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
@@ -4817,7 +4824,7 @@ mod tests {
         ram.state.set(0);
         assert_eq!(hold(vf), UserdHold::Open);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
-        assert_eq!((ram.state.get(), ram.writes.get()), (0, 3));
+        assert_eq!((ram.state.get(), ram.writes.get()), (0, 4));
 
         // A disable whose write fails, or that does not take, stays unconfirmed and is issued again; a disable that
         // landed despite a failed write is still ours to enable again.
@@ -4828,10 +4835,10 @@ mod tests {
         ram.ignore_write.set(false);
         ram.fail_write.set(true);
         assert_eq!(hold(vf), UserdHold::Unconfirmed { written: true });
-        assert_eq!((ram.state.get(), ram.writes.get()), (0, 5));
+        assert_eq!((ram.state.get(), ram.writes.get()), (0, 6));
         ram.fail_write.set(false);
         assert_eq!(hold(vf), UserdHold::Disabled);
-        assert_eq!(ram.writes.get(), 5);
+        assert_eq!(ram.writes.get(), 6);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
     }
