@@ -90,6 +90,23 @@ unsigned fixture_tlb_flush_count(void){return fixture_tlb_flushes;}
 u32 fixture_tlb_target_low(void){return fixture_tlb_low;}
 u32 fixture_tlb_target_high(void){return fixture_tlb_high;}
 u32 fixture_tlb_trigger(void){return fixture_tlb_command;}
+/* Programmed MMIO: a read returns the value programmed for its offset (0 otherwise); a write is only counted. */
+static bool fixture_mmio_enabled;
+static u64 fixture_mmio_offsets[16];
+static u32 fixture_mmio_values[16];
+static unsigned fixture_mmio_written[16],fixture_mmio_slots;
+static unsigned fixture_mmio_slot(u64 offset)
+{
+ for(unsigned i=0;i<fixture_mmio_slots;i++)if(fixture_mmio_offsets[i]==offset)return i;
+ assert(fixture_mmio_slots<16);
+ fixture_mmio_offsets[fixture_mmio_slots]=offset;fixture_mmio_values[fixture_mmio_slots]=fixture_mmio_written[fixture_mmio_slots]=0;
+ return fixture_mmio_slots++;
+}
+void fixture_mmio_enable(void){fixture_mmio_enabled=true;fixture_mmio_slots=0;}
+void fixture_mmio_disable(void){fixture_mmio_enabled=false;}
+bool fixture_mmio_active(void){return fixture_mmio_enabled;}
+void fixture_mmio_program(u64 offset,u32 value){fixture_mmio_values[fixture_mmio_slot(offset)]=value;}
+unsigned fixture_mmio_writes(u64 offset){return fixture_mmio_written[fixture_mmio_slot(offset)];}
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
@@ -106,6 +123,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
  fixture_register_calls++;
  if(p->removed)return -ENODEV;
  if(offset==0x88004){*value=p->bus_master ? 4 : 0;return 0;}
+ if(fixture_mmio_enabled){*value=fixture_mmio_values[fixture_mmio_slot(offset)];return 0;}
  if(fixture_vram_enabled)return fixture_vram_read(offset,value);
  if(fixture_fault_size_enabled && offset==0x100e34) {
   if(!fixture_fault_size_held)return -EPERM;
@@ -130,6 +148,7 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
 {
  fixture_register_calls++;
  if(p->removed)return -ENODEV;
+ if(fixture_mmio_enabled){fixture_mmio_written[fixture_mmio_slot(offset)]++;return 0;}
  if(fixture_vram_enabled)return fixture_vram_write(offset,value);
  if(fixture_fault_size_enabled && offset==0x100e34) {
   if(!fixture_fault_size_held)return -EPERM;
