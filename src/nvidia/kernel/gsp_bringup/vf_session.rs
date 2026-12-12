@@ -2148,7 +2148,7 @@ fn alloc_vf_channel(
         .filter(|r| r.pri != 0)
         .ok_or(status::INVALID_STATE)?
         .config;
-    recover_failed_vf_channels(gpu, gfid, runlist)?;
+    ready_vf_runlist(gpu, gfid, runlist)?;
     let channel_slot = gpu.vf.free_channel_slot(gfid)?;
     let start = gfid_chid_start(gfid);
     let end = (start + VF_CHIDS).min(runlist_capacity(config));
@@ -2448,9 +2448,11 @@ fn complete_pending_vf_runlist(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i
     Ok(())
 }
 
+/// Readies `runlist` for new work of `gfid`: the channels a failed allocation of `gfid` left retiring are freed, and
+/// a pending publication is completed. Unlike a FREE, new work never goes ahead while a hold still unconfirmed keeps
+/// the runlist unpublished, since the publication it needs would schedule that hold's stale USERD.
 #[inline(never)]
-fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), NvStatus> {
-    complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
+fn ready_vf_runlist(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), NvStatus> {
     for index in VfChannels::partition(gfid) {
         let ch = gpu.vf.channels[index];
         if ch.client != 0 && ch.runlist == runlist && ch.phase == VfChannelPhase::Retiring {
@@ -2460,6 +2462,10 @@ fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> R
                 return Err(status);
             }
         }
+    }
+    complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
+    if gpu.vf.runlists[runlist as usize].pending {
+        return Err(status::INVALID_STATE);
     }
     Ok(())
 }
@@ -2540,7 +2546,7 @@ pub(crate) fn submit_vf_doorbell(
     if ch.userd_lost {
         return Err(EIO);
     }
-    recover_failed_vf_channels(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
+    ready_vf_runlist(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
     if !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
@@ -4921,8 +4927,10 @@ mod tests {
         });
     }
 
+    /// Two VFs share a runlist that is ready to be submitted but for the peer's unconfirmed hold. FREEs of both VFs
+    /// go ahead without submitting it, new work waits for it, and once no hold is left it is submitted.
     #[test]
-    fn channels_with_unconfirmed_holds_are_freed_without_publishing_their_shared_runlist() {
+    fn an_unconfirmed_hold_keeps_a_shared_runlist_unsubmitted_while_frees_go_ahead_and_new_work_waits() {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -4947,37 +4955,43 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.pci = pci;
                 gpu.mem.regs = crate::ga10x_gsp::Regs(pci);
-                let hold = UserdHold::Unconfirmed { written: true };
-                // Firmware client handles are unique on a GPU; each VF owns one.
-                let mut owners = [(G1, 1, 0, 0), (G2, 4, 0, 0)];
-                for (gfid, handle, client_index, channel_index) in &mut owners {
+                let held = UserdHold::Unconfirmed { written: true };
+                // Firmware client handles are unique on a GPU; only the peer's hold is unconfirmed.
+                let mut owners = [(G1, 1, UserdHold::Open, 0, 0), (G2, 4, held, 0, 0)];
+                for (gfid, handle, hold, client_index, channel_index) in &mut owners {
                     *client_index = VfSession::client_partition(*gfid).start;
                     *channel_index = VfChannels::partition(*gfid).start;
                     gpu.vf.slots[*gfid] = ready_slot();
                     let client = gpu.vf.clients[*client_index];
                     gpu.vf.clients[*client_index] = VfClient { gfid: *gfid, handle: *handle, device: 2, ..client };
                     let ch = VfChannel { gfid: *gfid, client: *handle, handle: 3, ..gpu.vf.channels[*channel_index] };
-                    gpu.vf.channels.0[*channel_index] = VfChannel { parent: 2, runlist: 2, userd_hold: hold, ..ch };
+                    gpu.vf.channels.0[*channel_index] = VfChannel { parent: 2, runlist: 2, userd_hold: *hold, ..ch };
                 }
                 gpu.vf.runlists[2] = VfRunlist { pri: PRI, pending: true, ..gpu.vf.runlists[2] };
+                let sent_free = |gpu: &mut Ga10xGpu, index| {
+                    [0, 4, 8].map(|off| crate::ga10x_gsp::test_sent_payload_word(gpu.test_gsp(), index, off))
+                };
+                let [(_, first_handle, _, first_client, first), (_, peer_handle, _, peer_client, peer)] = owners;
 
-                // Each VF's FREE reaches the firmware though the other VF's hold is unconfirmed, and none submits
-                // the runlist that still names a held channel.
-                let [(_, _, first_client, first), (_, peer_handle, peer_client, peer)] = owners;
                 assert_eq!(free_vf_object(gpu, first_client, 2, 3), NvStatus::OK);
+                assert_eq!(sent_free(gpu, 0), [first_handle, 2, 3]);
                 assert_eq!(gpu.vf.channels[first].client, 0);
+                assert!(gpu.vf.runlists[2].pending && submits() == 0);
+                assert_eq!(ready_vf_runlist(gpu, G1, 2), Err(status::INVALID_STATE));
                 assert!(gpu.vf.runlists[2].pending && submits() == 0);
 
                 // A FREE the firmware refuses keeps its channel held and the runlist unsubmitted, and so does its
                 // retry, readied while that channel is still held.
                 assert_eq!(free_vf_object(gpu, peer_client, 2, 3), status::STATE_IN_USE);
-                assert!(gpu.vf.channels[peer].client == peer_handle && gpu.vf.channels[peer].userd_hold == hold);
+                assert_eq!(sent_free(gpu, 1), [peer_handle, 2, 3]);
+                assert!(gpu.vf.channels[peer].client == peer_handle && gpu.vf.channels[peer].userd_hold == held);
                 assert!(gpu.vf.runlists[2].pending && submits() == 0);
                 assert_eq!(free_vf_object(gpu, peer_client, 2, 3), NvStatus::OK);
+                assert_eq!(sent_free(gpu, 2), [peer_handle, 2, 3]);
                 assert!(gpu.vf.runlists[2].pending && submits() == 0);
 
-                // With no hold left, the same runlist is submitted.
-                assert_eq!(complete_pending_vf_runlist(gpu, 2), Ok(()));
+                // With no hold left, new work submits the same runlist.
+                assert_eq!(ready_vf_runlist(gpu, G1, 2), Ok(()));
                 assert_eq!((gpu.vf.runlists[2].pending, writes(PRI + 0x80), submits()), (false, 1, 1));
             });
         });
