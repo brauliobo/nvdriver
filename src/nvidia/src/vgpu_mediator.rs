@@ -4976,18 +4976,6 @@ mod tests {
             wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
             frame
         };
-        let ring = |session: &mut VgpuSession,
-                    backend: &mut MockVgpuHostBackend,
-                    frame: Option<&[u8]>,
-                    id: u32| {
-            if let Some(frame) = frame {
-                backend.write_guest_mem(MSG_GPA, frame).unwrap();
-            }
-            backend
-                .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
-                .unwrap();
-            session.service_message_doorbell(backend)
-        };
 
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
@@ -5046,33 +5034,12 @@ mod tests {
     #[test]
     fn a_free_that_fails_or_the_pf_refuses_leaves_the_saved_reply_for_its_retry() {
         const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
-        let control = |request: u32| {
-            let mut frame = [0u8; LEN];
-            RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, request, 1)
-                .encode(&mut frame[..RPC_HEADER_BYTES])
-                .unwrap();
-            wr_u32(&mut frame[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
-            wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
-            frame
-        };
-        let ring = |session: &mut VgpuSession,
-                    backend: &mut MockVgpuHostBackend,
-                    frame: Option<&[u8]>,
-                    id: u32| {
-            if let Some(frame) = frame {
-                backend.write_guest_mem(MSG_GPA, frame).unwrap();
-            }
-            backend
-                .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
-                .unwrap();
-            session.service_message_doorbell(backend)
-        };
 
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&control(1)), 27),
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
             Ok(())
         );
         let mut expected = [0u8; LEN];
@@ -5083,7 +5050,7 @@ mod tests {
         setup_test_session(&mut session, &mut backend);
         backend.control_publication_error = -5;
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&control(1)), 27),
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
             Err(-5)
         );
 
@@ -5118,34 +5085,12 @@ mod tests {
 
     #[test]
     fn a_free_whose_response_write_fails_is_answered_from_its_record_on_retry() {
-        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
         for failing in [MSG_GPA, RESP_GPA] {
-            let mut control = [0u8; LEN];
-            RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
-                .encode(&mut control[..RPC_HEADER_BYTES])
-                .unwrap();
-            wr_u32(
-                &mut control[RPC_HEADER_BYTES..],
-                8,
-                CTRL_CMD_MC_GET_ARCH_INFO,
-            );
-            wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+            let control = arch_info_control(1);
             let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
             RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
                 .encode(&mut free[..RPC_HEADER_BYTES])
                 .unwrap();
-            let ring = |session: &mut VgpuSession,
-                        backend: &mut MockVgpuHostBackend,
-                        frame: Option<&[u8]>,
-                        id: u32| {
-                if let Some(frame) = frame {
-                    backend.write_guest_mem(MSG_GPA, frame).unwrap();
-                }
-                backend
-                    .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
-                    .unwrap();
-                session.service_message_doorbell(backend)
-            };
 
             let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
             let mut backend = MockVgpuHostBackend::new(BASE_GPA);
@@ -5356,17 +5301,7 @@ mod tests {
 
     #[test]
     fn a_free_with_trailing_bytes_behind_a_saved_reply_is_read_whole_and_retires_once() {
-        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
-        let mut control = [0u8; LEN];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
-            .encode(&mut control[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut control[RPC_HEADER_BYTES..],
-            8,
-            CTRL_CMD_MC_GET_ARCH_INFO,
-        );
-        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let control = arch_info_control(1);
         let mut free = [0x5au8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES + 100];
         free[RPC_HEADER_BYTES..RPC_HEADER_BYTES + FREE_PARAMS_BYTES].fill(0);
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32 + 100, 2, 1)
@@ -5493,50 +5428,34 @@ mod tests {
 
     #[test]
     fn a_recorded_free_outlives_an_unacknowledged_error_reply_to_a_newer_request() {
-        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
-        let mut control = [0u8; LEN];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
-            .encode(&mut control[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut control[RPC_HEADER_BYTES..],
-            8,
-            CTRL_CMD_MC_GET_ARCH_INFO,
-        );
-        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let control = arch_info_control(1);
         let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
             .encode(&mut free[..RPC_HEADER_BYTES])
             .unwrap();
-        let ring = |session: &mut VgpuSession, backend: &mut MockVgpuHostBackend, id: u32| {
-            backend
-                .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
-                .unwrap();
-            session.service_message_doorbell(backend)
-        };
         for error_reply_first in [false, true] {
             let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
             let mut backend = MockVgpuHostBackend::new(BASE_GPA);
             setup_test_session(&mut session, &mut backend);
             backend.write_guest_mem(MSG_GPA, &control).unwrap();
             backend.control_publication_error = -5;
-            assert_eq!(ring(&mut session, &mut backend, 27), Err(-5));
+            assert_eq!(ring(&mut session, &mut backend, None, 27), Err(-5));
             backend.write_guest_mem(MSG_GPA, &free).unwrap();
             backend.fail_write_gpa = Some(RESP_GPA);
-            assert_eq!(ring(&mut session, &mut backend, 28), Err(-14));
+            assert_eq!(ring(&mut session, &mut backend, None, 28), Err(-14));
 
             backend
                 .write_guest_mem(MSG_GPA, &[0xee; RPC_HEADER_BYTES])
                 .unwrap();
-            assert_eq!(ring(&mut session, &mut backend, 29), Err(-14));
+            assert_eq!(ring(&mut session, &mut backend, None, 29), Err(-14));
             backend.fail_write_gpa = None;
             if error_reply_first {
-                assert_eq!(ring(&mut session, &mut backend, 29), Ok(()));
+                assert_eq!(ring(&mut session, &mut backend, None, 29), Ok(()));
                 assert!(!session.has_pending_rpc_reply());
             } else {
-                assert_eq!(ring(&mut session, &mut backend, 28), Ok(()));
+                assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
                 assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
-                assert_eq!(ring(&mut session, &mut backend, 29), Ok(()));
+                assert_eq!(ring(&mut session, &mut backend, None, 29), Ok(()));
             }
             assert_eq!(backend.free_count, 1);
         }
@@ -5544,17 +5463,7 @@ mod tests {
 
     #[test]
     fn a_recorded_free_awaiting_its_response_id_is_a_pending_reply() {
-        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
-        let mut control = [0u8; LEN];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
-            .encode(&mut control[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut control[RPC_HEADER_BYTES..],
-            8,
-            CTRL_CMD_MC_GET_ARCH_INFO,
-        );
-        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let control = arch_info_control(1);
         let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
             .encode(&mut free[..RPC_HEADER_BYTES])
@@ -5586,40 +5495,24 @@ mod tests {
 
     #[test]
     fn a_free_whose_reply_is_intact_in_an_unwritable_msgbuf_completes_with_its_response_id() {
-        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
-        let mut control = [0u8; LEN];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
-            .encode(&mut control[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut control[RPC_HEADER_BYTES..],
-            8,
-            CTRL_CMD_MC_GET_ARCH_INFO,
-        );
-        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let control = arch_info_control(1);
         let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
         RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
             .encode(&mut free[..RPC_HEADER_BYTES])
             .unwrap();
-        let ring = |session: &mut VgpuSession, backend: &mut MockVgpuHostBackend, id: u32| {
-            backend
-                .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
-                .unwrap();
-            session.service_message_doorbell(backend)
-        };
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
         backend.write_guest_mem(MSG_GPA, &control).unwrap();
         backend.control_publication_error = -5;
-        assert_eq!(ring(&mut session, &mut backend, 27), Err(-5));
+        assert_eq!(ring(&mut session, &mut backend, None, 27), Err(-5));
 
         backend.write_guest_mem(MSG_GPA, &free).unwrap();
         backend.free_status = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
         backend.fail_write_gpa = Some(RESP_GPA);
-        assert_eq!(ring(&mut session, &mut backend, 28), Err(-14));
+        assert_eq!(ring(&mut session, &mut backend, None, 28), Err(-14));
         backend.fail_write_gpa = Some(MSG_GPA);
-        assert_eq!(ring(&mut session, &mut backend, 28), Ok(()));
+        assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
         assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
         assert_eq!(backend.free_count, 1);
 
@@ -5631,11 +5524,11 @@ mod tests {
         backend.fail_write_gpa = None;
         backend.write_guest_mem(MSG_GPA, &other).unwrap();
         backend.fail_write_gpa = Some(RESP_GPA);
-        assert_eq!(ring(&mut session, &mut backend, 29), Err(-14));
+        assert_eq!(ring(&mut session, &mut backend, None, 29), Err(-14));
         backend.fail_write_gpa = None;
         backend.write_guest_mem(MSG_GPA, &[0xee; 8]).unwrap();
         backend.fail_write_gpa = Some(MSG_GPA);
-        assert_eq!(ring(&mut session, &mut backend, 29), Err(-14));
+        assert_eq!(ring(&mut session, &mut backend, None, 29), Err(-14));
         assert_eq!(backend.free_count, 2);
     }
 
