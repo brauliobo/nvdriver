@@ -262,9 +262,9 @@ struct Mirror {
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
-    /// A device whose GSP-RM FREE is unconfirmed, and every mirror below it: hidden from lookups and kept, with the
-    /// device's identity, for the FREE's retry.
-    retiring: bool,
+    /// The retired tree of a device whose GSP-RM FREE is unconfirmed, on that device and every mirror below it: hidden
+    /// from lookups and kept, with the device's identity, for the FREE's retry.
+    retired: Option<RetiredTree>,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -280,6 +280,23 @@ impl Mirror {
     }
 }
 
+/// A device tree whose GSP-RM FREE is unconfirmed: the GPU whose session holds it and the generation of the FREE that
+/// left it. Its handles can name other objects again, in a reassigned client and on any GPU, so its mirrors are found
+/// by this identity and never by handle alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RetiredTree {
+    gpu: u32,
+    generation: u32,
+}
+
+static RETIRED_GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+impl RetiredTree {
+    fn next(gpu: u32) -> Self {
+        Self { gpu, generation: RETIRED_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
 const EMPTY: Mirror = Mirror {
     used: false,
     gpu: 0,
@@ -292,7 +309,7 @@ const EMPTY: Mirror = Mirror {
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
-    retiring: false,
+    retired: None,
     next: 0,
 };
 
@@ -801,26 +818,26 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
-/// Every mirror a scan may answer with. Retiring mirrors (a device whose FREE is unconfirmed, and its subtree) are
-/// kept only for that FREE's retry and its release, which walk the table themselves.
+/// Every mirror a scan may answer with. Retired trees (a device whose FREE is unconfirmed, and its subtree) are kept
+/// only for that FREE's retry and its release, which find them by their identity.
 fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
-    mirrors()[..mirror_hi()].iter().filter(|m| m.used && !m.retiring)
+    mirrors()[..mirror_hi()].iter().filter(|m| m.used && m.retired.is_none())
 }
 
-/// Slot index of a live mirrored object (not a client root, not retiring) via O(1) hash lookup.
+/// Slot index of a live mirrored object (not a client root, not retired) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    slot_of(client, object, false)
+    slot_of(client, object, None)
 }
 
-/// Slot index of a mirrored object (not a client root) that is retiring or live. A client handle the server gave to
-/// another file can name a live mirror and an earlier client's retiring one at once.
-fn slot_of(client: u32, object: u32, retiring: bool) -> Option<usize> {
+/// Slot index of a mirrored object (not a client root) that is live (`tree` `None`) or in retired tree `tree`. A
+/// handle names at most one live mirror, and at most one in each retired tree.
+fn slot_of(client: u32, object: u32, tree: Option<RetiredTree>) -> Option<usize> {
     let t = mirrors();
     let mut cur = mirror_bucket_heads()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT && m.retiring == retiring {
+        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT && m.retired == tree {
             return Some(idx);
         }
         cur = m.next;
@@ -929,11 +946,10 @@ fn try_unlock_nvenc_acquire(
         && g.acquire_nvenc_overflow(client, object)
 }
 
-/// Drops `object` of `client` on `gpu` and every mirror below it, and nothing else of the client.
+/// Drops live `object` of `client` on `gpu` and every live mirror below it, and nothing else of the client.
 /// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
 /// present; firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is
 /// `true` (GSP-RM confirmed the free).
-#[inline(never)]
 fn drop_subtree(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
@@ -942,38 +958,58 @@ fn drop_subtree(
     client: u32,
     object: u32,
 ) {
+    drop_tree(gpu_nice, g, release_fw, Mirror { gpu, client, object, ..EMPTY });
+}
+
+/// [`drop_subtree`] of `top` within its own tree: live, or the retired tree it belongs to.
+#[inline(never)]
+fn drop_tree(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
+    top: Mirror,
+) {
     let mut g = g;
-    let below = |e: &Mirror| e.used && e.gpu == gpu && e.client == client && e.class != CLASS_ROOT;
+    each_deepest_first(top, |i, e| drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e));
+}
+
+/// Calls `f` on every mirror below `top` in `top`'s own tree (live, or its retired tree), deepest first, and then on
+/// `top`. A call may change the slot it is given: each mirror's parent links are read before any mirror above it.
+fn each_deepest_first(top: Mirror, mut f: impl FnMut(usize, Mirror)) {
+    let below = |e: &Mirror| {
+        e.used && e.gpu == top.gpu && e.client == top.client && e.class != CLASS_ROOT && e.retired == top.retired
+    };
     let deepest = mirrors()[..mirror_hi()]
         .iter()
         .filter(|e| below(e))
-        .filter_map(|e| depth_below(client, object, e))
+        .filter_map(|e| depth_below(top.client, top.object, e))
         .max()
         .unwrap_or(0);
     for depth in (1..=deepest).rev() {
         for i in 0..mirror_hi() {
             let e = table()[i];
-            if below(&e) && depth_below(client, object, &e) == Some(depth) {
-                drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
+            if below(&e) && depth_below(top.client, top.object, &e) == Some(depth) {
+                f(i, e);
             }
         }
     }
     for i in 0..mirror_hi() {
         let e = table()[i];
-        if below(&e) && e.object == object {
-            drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
+        if below(&e) && e.object == top.object {
+            f(i, e);
         }
     }
 }
 
-/// How many parent links lead from `e` up to `object`, when `e` is below it.
+/// How many parent links lead from `e` up to `object`, when `e` is below it. Each parent is resolved in `e`'s own
+/// tree, so a handle another tree reuses never joins the chain.
 fn depth_below(client: u32, object: u32, e: &Mirror) -> Option<usize> {
     let mut parent = e.parent;
     for depth in 1..=MAX_SUBTREE_DEPTH {
         if parent == object {
             return Some(depth);
         }
-        parent = mirrors()[slot_of(client, parent, e.retiring)?].parent;
+        parent = mirrors()[slot_of(client, parent, e.retired)?].parent;
     }
     None
 }
@@ -986,7 +1022,7 @@ const MAX_SUBTREE_DEPTH: usize = 16;
 fn drop_client_keeping_retiring(gpu: u32, client: u32) {
     for i in 0..mirror_hi() {
         let e = table()[i];
-        if e.used && e.gpu == gpu && e.client == client && !e.retiring {
+        if e.used && e.gpu == gpu && e.client == client && e.retired.is_none() {
             clear_mirror_slot(i);
         }
     }
@@ -1064,7 +1100,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
-        retiring: false,
+        retired: None,
         next: 0,
     };
     if add(root) {
@@ -1466,9 +1502,11 @@ pub(crate) fn pre(
         if accepted
             && caller_owns_client
             && node.classes.find(client, object).is_none()
-            && let Some(device) = owned_retiring_device(owner, client, object).filter(|m| m.object == object)
+            && let Some(st) = retry_retired(&mut node.gpu_nice, || {
+                owned_retired_device(owner, client, object).filter(|m| m.object == object)
+            })
         {
-            wr(top, 12, retry_device_free(&mut node.gpu_nice, device));
+            wr(top, 12, st);
             return Some(0);
         }
         if object != client
@@ -3681,10 +3719,14 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 free_client(&mut node.gpu_nice, root);
-            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true)
-                && retiring_device(root, object).is_some()
-            {
-                wr(top, 12, status(r));
+            } else {
+                let device = find(root, object).is_some_and(|m| m.is_device());
+                if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true)
+                    && device
+                    && leaves_retired(r)
+                {
+                    wr(top, 12, status(r));
+                }
             }
             clear_pre_unmapped_dma();
         }
@@ -3756,12 +3798,11 @@ fn post_dup_object(
     let src_handle = rd(top, 16);
     let flags = rd(top, 20);
     let src_m = find(src_client, src_handle)?;
-    if let Some(device) = owned_retiring_device(owner, dst_client, dst_handle) {
-        let st = retry_device_free(&mut node.gpu_nice, device);
-        if st != 0 {
-            node.drop_failed_alloc(os, owner, dst_client, dst_handle);
-            return Some(st);
-        }
+    if let Some(st) = retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, dst_client, dst_handle))
+        && st != 0
+    {
+        node.drop_failed_alloc(os, owner, dst_client, dst_handle);
+        return Some(st);
     }
     if let Some(par) = find(dst_client, dst_parent) {
         if src_m.gpu != par.gpu {
@@ -3808,7 +3849,7 @@ fn post_dup_object(
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
-        retiring: false,
+        retired: None,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5437,11 +5478,10 @@ fn post_alloc(
     params: &mut [u8],
     owner: u64,
 ) -> Option<u32> {
-    if let Some(device) = owned_retiring_device(owner, client, object) {
-        let st = retry_device_free(&mut node.gpu_nice, device);
-        if st != 0 {
-            return Some(st);
-        }
+    if let Some(st) = retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, object))
+        && st != 0
+    {
+        return Some(st);
     }
     let mirror = |gpu: u32| Mirror {
         used: true,
@@ -5455,7 +5495,7 @@ fn post_alloc(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
-        retiring: false,
+        retired: None,
         next: 0,
     };
     match class {
@@ -6037,89 +6077,95 @@ fn rm_free_object(
     Some(r)
 }
 
-/// GSP-RM freed `m`: its bindings, its subtree with its kernel-side state, and a device's channel groups go.
+/// GSP-RM freed `m`: its bindings, its subtree (in `m`'s own tree) with its kernel-side state, and a device's channel
+/// groups go.
 fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) {
     disp_instmem_unbind_all(g, m.client, m.object);
     purge_and_unbind_modeset(Some(g), m.client, m.object);
-    drop_subtree(gpu_nice, Some(g), true, m.gpu, m.client, m.object);
+    drop_tree(gpu_nice, Some(g), true, m);
     if m.is_device() {
         objs::device_tsgs_free(g, m.client, m.object);
     }
 }
 
-/// Device `m`'s FREE reached GSP-RM without a confirmed answer: it and every mirror below it become retiring.
+/// A first device FREE that reached GSP-RM without a confirmed answer: its device stays, retired.
+fn leaves_retired(r: Result<u32, i32>) -> bool {
+    matches!(r, Err(_) | Ok(ST_TIMEOUT))
+}
+
+/// Live device `m`'s first FREE reached GSP-RM without a confirmed answer: the device and every live mirror below it
+/// become one new retired tree.
 fn mark_retiring(m: Mirror) {
-    let Some(device) = slot_of(m.client, m.object, false) else { return };
-    table()[device].retiring = true;
-    loop {
-        let mut changed = false;
-        for i in 0..mirror_hi() {
-            let e = table()[i];
-            if e.used
-                && !e.retiring
-                && e.gpu == m.gpu
-                && e.client == m.client
-                && e.class != CLASS_ROOT
-                && slot_of(m.client, e.parent, true).is_some()
-            {
-                table()[i].retiring = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
+    if m.retired.is_some() || slot_of(m.client, m.object, None).is_none_or(|i| table()[i].gpu != m.gpu) {
+        return;
     }
+    let tree = Some(RetiredTree::next(m.gpu));
+    each_deepest_first(m, |i, _| table()[i].retired = tree);
 }
 
-/// The retiring device that `object` of `client` is, or is below.
-/// The retiring device above `object` when `owner`'s file allocated it: a client handle the server reassigned to
-/// another file names a different client, which must not retry the retired one's FREE.
-fn owned_retiring_device(owner: u64, client: u32, object: u32) -> Option<Mirror> {
-    retiring_device(client, object).filter(|m| m.owner == owner)
+/// The device of retired tree `tree`.
+fn retired_device(tree: RetiredTree) -> Option<Mirror> {
+    mirrors()[..mirror_hi()].iter().find(|m| m.used && m.retired == Some(tree) && m.is_device()).copied()
 }
 
-fn retiring_device(client: u32, object: u32) -> Option<Mirror> {
-    let mut m = table()[slot_of(client, object, true)?];
-    for _ in 0..mirror_hi() {
-        if !m.retiring {
-            return None;
-        }
-        if m.is_device() {
-            return Some(m);
-        }
-        m = table()[slot_of(client, m.parent, true)?];
-    }
-    None
+/// The devices of the retired trees that hold `object` of `client`.
+fn retired_devices_holding(client: u32, object: u32) -> impl Iterator<Item = Mirror> {
+    mirrors()[..mirror_hi()]
+        .iter()
+        .filter(move |m| m.used && m.client == client && m.object == object && m.class != CLASS_ROOT)
+        .filter_map(|m| retired_device(m.retired?))
+}
+
+/// The device of a retired tree `owner`'s file allocated that holds `object` of `client`: a client handle the server
+/// reassigned to another file names a different client, which must not retry the retired one's FREE.
+fn owned_retired_device(owner: u64, client: u32, object: u32) -> Option<Mirror> {
+    retired_devices_holding(client, object).find(|m| m.owner == owner)
 }
 
 /// GSP-RM's FREE of device `m`, whose native object is gone. Confirmed, or answered with the device (or its client)
-/// already gone after an unconfirmed attempt, its subtree goes with its kernel-side state. Without a confirmed answer it becomes,
-/// or stays, retiring with its saved identity; a first attempt GSP-RM refused drops its mirrors and keeps the
-/// kernel-side state GSP-RM may still use.
+/// already gone after an unconfirmed attempt, its tree goes with its kernel-side state. A first attempt without a
+/// confirmed answer retires it with its saved identity, and a retry without one leaves its retired tree as it is; a
+/// first attempt GSP-RM refused drops its mirrors and keeps the kernel-side state GSP-RM may still use.
 fn free_device(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) -> Result<u32, i32> {
     let r = g.rm_free_confirmed(m.client, m.parent, m.object).map_err(|(error, _)| error);
-    trace(b"free device (client, object, retiring, status)\0", m.client, m.object, m.retiring as u32, err(r));
+    let retry = m.retired.is_some();
+    trace(b"free device (client, object, retry, status)\0", m.client, m.object, retry as u32, err(r));
     let gone = |st| st == ST_INVALID_OBJECT_HANDLE || st == nv_rs_core::rmapi::status::INVALID_CLIENT.0;
-    if r == Ok(0) || (m.retiring && r.is_ok_and(gone)) {
+    if r == Ok(0) || (retry && r.is_ok_and(gone)) {
         release_freed(gpu_nice, g, m);
         return Ok(0);
     }
-    if m.retiring || matches!(r, Err(_) | Ok(ST_TIMEOUT)) {
+    if retry {
+        return r;
+    }
+    if leaves_retired(r) {
         mark_retiring(m);
     } else {
-        drop_subtree(gpu_nice, Some(g), false, m.gpu, m.client, m.object);
+        drop_tree(gpu_nice, Some(g), false, m);
     }
     r
 }
 
-/// The FREE of retiring device `m` again, with its saved identity. Returns the status.
+/// The FREE of retired device `m` again, with its saved identity. Returns the status.
 fn retry_device_free(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, m: Mirror) -> u32 {
     let Some(g) = ga10x::get(m.gpu) else {
-        drop_subtree(gpu_nice, None, false, m.gpu, m.client, m.object);
+        drop_tree(gpu_nice, None, false, m);
         return 0;
     };
     status(free_device(gpu_nice, g, m))
+}
+
+/// The FREE of each retired device `next` names, with its saved identity, until one stays unconfirmed. Returns that
+/// status, 0 once every one was confirmed, or `None` when `next` named none.
+fn retry_retired(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, next: impl Fn() -> Option<Mirror>) -> Option<u32> {
+    let mut device = next()?;
+    loop {
+        let st = retry_device_free(gpu_nice, device);
+        match next() {
+            Some(again) if st == 0 => device = again,
+            _ => return Some(st),
+        }
+    }
 }
 
 /// The GPUs that answered an early free ([`free_channel_groups_first`]) with an RPC error: they get no more. Only a
@@ -7651,7 +7697,7 @@ pub(crate) fn test_seed_client_root_and_action(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
-        retiring: false,
+        retired: None,
         next: 0,
     }));
     set_nonstall_action(client, source, ev_idx, action);
@@ -7690,15 +7736,16 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
     }
 }
 
-/// nvdriver destroyed objects of `gpu` on its own (the last device-file close: `gpu_release_with`): their GSP-RM
-/// mirrors go too, so a client reopening the GPU can use the same handles again. A retiring device's native object is
-/// already gone, so a native object under a reassigned handle never holds back its retry.
+/// The last device-file close of `gpu` (`gpu_release_with`): the mirrors of the objects nvdriver destroyed on its own
+/// go, so a client reopening the GPU can use the same handles again, and every retired tree of the GPU gets its FREE
+/// retried. A retired device's native object is already gone, so a native object under a reused handle never holds
+/// back its retry.
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
     let Some(g) = ga10x::get(gpu) else { return };
     for i in 0..mirror_hi() {
         let m = table()[i];
-        if m.is_device_of(gpu) && (m.retiring || node.classes.find(m.client, m.object).is_none()) {
+        if m.is_device_of(gpu) && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none()) {
             let _ = free_device(&mut node.gpu_nice, g, m);
         }
     }
@@ -8883,7 +8930,7 @@ pub(crate) fn modeset_gsp_register_mem(
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
-            retiring: false,
+            retired: None,
             next: 0,
         },
     )
@@ -9278,8 +9325,11 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
 mod tests {
     use super::*;
 
+    /// Any mirror, live or in a retired tree, of `object` of `client`.
     fn held(client: u32, object: u32) -> Option<usize> {
-        slot_of(client, object, false).or(slot_of(client, object, true))
+        mirrors()[..mirror_hi()]
+            .iter()
+            .position(|m| m.used && m.client == client && m.object == object && m.class != CLASS_ROOT)
     }
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
@@ -9529,7 +9579,7 @@ mod tests {
                 post(&mut node, &mut nv_rs_core::rmapi::memory::NoOs, &mut NoEngine, 0x29, &mut free, &mut [], owner, 0);
                 assert_eq!(rd(&free, 12), ST_INVALID_STATE);
                 assert!(find(client, device).is_none() && find(client, subdevice).is_none());
-                assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(retired_devices_holding(client, subdevice).next().map(|m| m.object), Some(device));
 
                 let mut alloc = [0; 0x30];
                 for (off, value) in [(0, client), (4, device), (8, subdevice), (12, 0x2080)] {
@@ -9540,13 +9590,13 @@ mod tests {
                 wr(&mut alloc, 40, status::OBJECT_NOT_FOUND.0);
                 post(&mut node, &mut nv_rs_core::rmapi::memory::NoOs, &mut NoEngine, 0x2b, &mut alloc, &mut [], owner, 0);
                 assert_eq!(rd(&alloc, 40), status::OBJECT_NOT_FOUND.0);
-                assert!(retiring_device(client, device).is_some());
+                assert!(retired_devices_holding(client, device).next().is_some());
 
                 wr(&mut free, 12, 0);
                 let mut oversized = [0; 20];
                 oversized[..16].copy_from_slice(&free);
                 assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut oversized, &mut [], &mut []), None);
-                assert!(retiring_device(client, device).is_some());
+                assert!(retired_devices_holding(client, device).next().is_some());
                 assert_eq!(pre(&mut node, &mut NoEngine, owner + 1, true, 0x29, &mut free, &mut [], &mut []), None);
                 assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut free, &mut [], &mut []), Some(0));
                 assert_eq!(rd(&free, 12), status::OK.0);
@@ -9581,7 +9631,7 @@ mod tests {
                 // The native path hands out the old subdevice's handle again: the device's FREE is retried first.
                 let alloc = |node: &mut Node| post_alloc(node, client, new_device, subdevice, 0x2080, &mut [0; 4], owner);
                 assert_eq!(alloc(&mut node), Some(status::TIMEOUT.0));
-                assert!(retiring_device(client, subdevice).is_some());
+                assert!(retired_devices_holding(client, subdevice).next().is_some());
                 assert_eq!(alloc(&mut node), Some(0));
                 assert_eq!(find(client, subdevice).map(|m| m.parent), Some(new_device));
                 assert!(held(client, device).is_none());
@@ -9623,9 +9673,9 @@ mod tests {
 
                 free_client(&mut node.gpu_nice, client);
                 assert!(find_root(gpu, client).is_none() && held(client, other).is_none());
-                assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
-                assert_eq!(owned_retiring_device(owner, client, subdevice).map(|m| m.object), Some(device));
-                assert!(owned_retiring_device(owner + 1, client, device).is_none());
+                assert_eq!(retired_devices_holding(client, subdevice).next().map(|m| m.object), Some(device));
+                assert_eq!(owned_retired_device(owner, client, subdevice).map(|m| m.object), Some(device));
+                assert!(owned_retired_device(owner + 1, client, device).is_none());
 
                 sync_gpu(&mut node, gpu);
                 assert!(held(client, device).is_none() && held(client, subdevice).is_none());
@@ -9660,7 +9710,7 @@ mod tests {
                 // Only device 3's FREE is confirmed: device 5 and its subdevice keep their retirement records.
                 sync_gpu(&mut node, gpu);
                 assert!(held(client, 3).is_none() && held(client, 4).is_none());
-                assert_eq!(retiring_device(client, 6).map(|m| m.object), Some(5));
+                assert_eq!(retired_devices_holding(client, 6).next().map(|m| m.object), Some(5));
                 drop_client(gpu, client);
             });
         });
@@ -9692,7 +9742,7 @@ mod tests {
                     wr(&mut top, off, value);
                 }
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(status::TIMEOUT.0));
-                assert!(retiring_device(client, subdevice).is_some());
+                assert!(retired_devices_holding(client, subdevice).next().is_some());
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(0));
                 assert!(held(client, device).is_none());
                 assert_eq!(find(client, subdevice).map(|m| m.class), Some(0x3e));
@@ -9730,11 +9780,11 @@ mod tests {
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), None);
                 wr(&mut top, 16, foreign);
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner + 1), Some(ST_INVALID_STATE));
-                assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(retired_devices_holding(client, subdevice).next().map(|m| m.object), Some(device));
                 wr(&mut top, 16, source);
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(status::TIMEOUT.0));
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(0));
-                assert!(retiring_device(client, subdevice).is_none());
+                assert!(retired_devices_holding(client, subdevice).next().is_none());
                 drop_client(gpu, client);
                 drop_client(gpu + 1, client);
             });
@@ -9751,8 +9801,8 @@ mod tests {
         mark_retiring(find(client, device).unwrap());
         assert!(add(Mirror { gpu: 8, owner: owner + 1, client, parent: client, object: device, class: 0x80, ..EMPTY }));
         assert_eq!(find(client, device).map(|m| (m.gpu, m.owner)), Some((8, owner + 1)));
-        assert_eq!(retiring_device(client, device).map(|m| (m.gpu, m.owner)), Some((7, owner)));
-        assert!(owned_retiring_device(owner + 1, client, device).is_none());
+        assert_eq!(retired_devices_holding(client, device).next().map(|m| (m.gpu, m.owner)), Some((7, owner)));
+        assert!(owned_retired_device(owner + 1, client, device).is_none());
         for i in 0..mirror_hi() {
             if table()[i].client == client {
                 clear_mirror_slot(i);
@@ -9776,9 +9826,98 @@ mod tests {
                 assert!(node.classes.find(client, device).is_some());
 
                 sync_gpu(&mut node, gpu);
-                assert!(retiring_device(client, device).is_none());
+                assert!(retired_devices_holding(client, device).next().is_none());
                 assert_eq!(find(client, device).map(|m| (m.gpu, m.owner)), Some((8, owner + 1)));
                 drop_client(8, client);
+            });
+        });
+    }
+
+    fn add_device_tree(gpu: u32, owner: u64, client: u32, [device, subdevice, channel]: [u32; 3]) {
+        assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: subdevice, object: channel, class: 0xa06c, ..EMPTY }));
+    }
+
+    fn clear_client_mirrors(client: u32) {
+        for i in 0..mirror_hi() {
+            if table()[i].client == client {
+                clear_mirror_slot(i);
+            }
+        }
+    }
+
+    /// The live mirrors of `objects`, as `(gpu, owner)`.
+    fn live_owners(client: u32, objects: &[u32]) -> std::vec::Vec<Option<(u32, u64)>> {
+        objects.iter().map(|&object| find(client, object).map(|m| (m.gpu, m.owner))).collect()
+    }
+
+    /// Another file's client reuses every handle of a retired tree, on another GPU and on the same one. A retry GSP-RM
+    /// times out, a second device of the reusing file retiring, and the retry GSP-RM confirms each touch only the tree
+    /// they belong to.
+    #[test]
+    fn a_retired_tree_keeps_its_identity_whatever_reuses_its_handles() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu, owner, client, other) = (7, 1, 0xc1d0_0035, 2);
+        let handles = [3, 4, 5];
+        let replies = [(func::FREE, status::TIMEOUT.0, &[][..]), (func::FREE, 0, &[0; 16][..])];
+        for reuse_gpu in [8, gpu] {
+            crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    add_device_tree(gpu, owner, client, handles);
+                    mark_retiring(find(client, 3).unwrap());
+                    let old = retired_devices_holding(client, 5).next().unwrap();
+                    add_device_tree(reuse_gpu, other, client, handles);
+                    let _ = node.classes.insert_gsp_placeholder(client, 3, client, 0x80);
+                    let reused = [Some((reuse_gpu, other)); 3];
+
+                    sync_gpu(&mut node, gpu);
+                    assert_eq!(retired_devices_holding(client, 5).collect::<std::vec::Vec<_>>().len(), 1);
+                    assert_eq!(retired_devices_holding(client, 5).next().map(|m| m.retired), Some(old.retired));
+                    assert_eq!(live_owners(client, &handles), reused);
+                    mark_retiring(old);
+                    assert_eq!(live_owners(client, &handles), reused);
+
+                    add_device_tree(reuse_gpu, other, client, [6, 7, 8]);
+                    mark_retiring(find(client, 6).unwrap());
+                    assert_eq!(live_owners(client, &handles), reused);
+                    assert!(retired_devices_holding(client, 8).all(|m| m.object == 6 && m.gpu == reuse_gpu));
+
+                    assert_eq!(retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 4)), Some(0));
+                    assert!(retired_devices_holding(client, 5).next().is_none());
+                    assert_eq!(live_owners(client, &handles), reused);
+                    assert!(retired_devices_holding(client, 8).next().is_some_and(|m| m.object == 6));
+                    clear_client_mirrors(client);
+                });
+            });
+        }
+    }
+
+    /// Two retired trees of a reused client handle share their lower handles under different devices: releasing one
+    /// resolves each parent in its own tree, so its grandchild goes and the other tree stays whole.
+    #[test]
+    fn releasing_a_retired_tree_resolves_parents_in_that_tree() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_0036);
+        let replies = [(func::FREE, 0, &[0; 16][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                mark_retiring(find(client, 3).unwrap());
+                add_device_tree(8, owner + 1, client, [6, 4, 5]);
+                mark_retiring(find(client, 6).unwrap());
+
+                sync_gpu(&mut node, gpu);
+                assert!(retired_devices_holding(client, 5).all(|m| m.object == 6));
+                assert_eq!(mirrors()[..mirror_hi()].iter().filter(|m| m.used && m.client == client).count(), 3);
+                clear_client_mirrors(client);
             });
         });
     }
@@ -9838,10 +9977,10 @@ mod tests {
                 assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
                 assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
                 assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, device, true), Some(Err(crate::ga10x_gsp::EIO)));
-                assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(retired_devices_holding(client, subdevice).next().map(|m| m.object), Some(device));
 
                 sync_gpu(&mut node, gpu);
-                assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(retired_devices_holding(client, subdevice).next().map(|m| m.object), Some(device));
                 sync_gpu(&mut node, gpu);
                 assert!(held(client, device).is_none() && held(client, subdevice).is_none());
                 drop_client(gpu, client);
