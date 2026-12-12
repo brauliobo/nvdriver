@@ -591,16 +591,8 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     let session_ptr = raw.cast::<VgpuSession>();
     // `nv_rs_vgpu_kvzalloc` returns zero-initialized storage; initialize fields in-place
     // so neither a 4 KiB stack temporary nor a GOT `memset` relocation is emitted.
-    let profile = VgpuStaticProfile::ga106_vgpu(
-        vram_bytes,
-        if boot42_override != 0 {
-            Some(boot42_override)
-        } else {
-            None
-        },
-    )
-    .with_bar1_size(bar1_size_bytes);
-    unsafe { (&mut *session_ptr).init_in_place(gfid, profile) };
+    let boot42 = (boot42_override != 0).then_some(boot42_override);
+    unsafe { (&mut *session_ptr).init_in_place(gfid, vram_bytes, boot42, bar1_size_bytes) };
 
     *slot = VgpuSlot {
         in_use: true,
