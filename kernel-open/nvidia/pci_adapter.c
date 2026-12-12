@@ -558,39 +558,69 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
 }
-/* Probe holds the device lock and the PCI core has resumed the function.
- * Give an earlier binding its drain opportunity before taking BAR0 or
- * changing the device's resources. Its worker still owns DMA teardown. */
-static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+/* References the earlier binding of pdev that still retains DMA into *old, or
+ * leaves it NULL without one; -EAGAIN while its last reference goes. */
+static int nv_rs_pci_get_retained(struct pci_dev *pdev, struct nv_rs_pci **old)
 {
-    struct nv_rs_pci *old;
     int error = 0;
 
     mutex_lock(&retained_lock);
-    for (old = retained_pci; old; old = old->next_retained) {
-        if (old->pdev == pdev) {
-            if (!nv_rs_pci_get(old)) {
-                mutex_unlock(&retained_lock);
-                return -EAGAIN;
-            }
-            break;
-        }
-    }
+    for (*old = retained_pci; *old && (*old)->pdev != pdev; *old = (*old)->next_retained)
+        ;
+    if (*old && !nv_rs_pci_get(*old))
+        error = -EAGAIN;
     mutex_unlock(&retained_lock);
-    if (!old)
-        return 0;
+    return error;
+}
 
-    mutex_lock(&old->access);
+/* Probe holds the device lock and the PCI core has resumed the function, so
+ * the removed binding's DMA drains here, where its unbound worker cannot take
+ * that lock. Its worker still owns DMA teardown. */
+static int nv_rs_pci_drain_retained_locked(struct nv_rs_pci *old)
+{
+    int error;
+
     if (!old->removed)
-        error = -EBUSY;
-    else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
-        error = nv_rs_pci_quiesce_dma_locked(old);
-        if (!error)
-            WRITE_ONCE(old->removed_dma_drained, true);
-    }
+        return -EBUSY;
+    if (old->removed_dma_drained || pci_dev_is_disconnected(old->pdev))
+        return 0;
+    error = nv_rs_pci_quiesce_dma_locked(old);
+    if (!error)
+        WRITE_ONCE(old->removed_dma_drained, true);
+    return error;
+}
+
+/* Returns 1 when an earlier binding exists and drained, 0 without one. */
+static int nv_rs_pci_drain_earlier_binding(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *old;
+    int error = nv_rs_pci_get_retained(pdev, &old);
+
+    if (error || !old)
+        return error;
+    mutex_lock(&old->access);
+    error = nv_rs_pci_drain_retained_locked(old);
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
-    return error ? error : -EAGAIN;
+    return error ? error : 1;
+}
+
+int nv_rs_pci_drain_retained(struct pci_dev *pdev)
+{
+    int error;
+
+    device_lock_assert(&pdev->dev);
+    error = nv_rs_pci_drain_earlier_binding(pdev);
+    return error < 0 ? error : 0;
+}
+
+/* Give an earlier binding its drain opportunity before taking BAR0 or
+ * changing the device's resources; probe then waits for its teardown. */
+static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+{
+    int error = nv_rs_pci_drain_earlier_binding(pdev);
+
+    return error > 0 ? -EAGAIN : error;
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
@@ -1325,14 +1355,15 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     return error;
 }
 
-/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. */
+/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. A PF the
+ * kernel enumerated with SR-IOV still has the capability, so not finding it means its config reads failed. */
 static int nv_rs_pci_vf_enable_clear(struct pci_dev *pdev)
 {
     int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
     u16 ctrl;
 
     if (!pos)
-        return 0;
+        return pdev->is_physfn ? -EIO : 0;
     if (pci_read_config_word(pdev, pos + PCI_SRIOV_CTRL, &ctrl) || ctrl == U16_MAX)
         return -EIO;
     return ctrl & PCI_SRIOV_CTRL_VFE ? -EBUSY : 0;
