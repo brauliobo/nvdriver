@@ -4288,6 +4288,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pdb_write_stops_the_vf_tlb_invalidate_before_its_trigger() {
+        use core::cell::Cell;
+
+        let (waits, mut writes) = (Cell::new(0), std::vec::Vec::new());
+        let result = VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            || {
+                waits.set(waits.get() + 1);
+                Ok(())
+            },
+            |reg, value| {
+                writes.push((reg, value));
+                if writes.len() == 2 {
+                    Err(-5)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err(-5));
+        assert_eq!(writes, [(0xb8_30a0, 0x3456_7890), (0xb8_30a4, 0x12)]);
+        assert_eq!(waits.get(), 1);
+    }
+
+    #[test]
     fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
         use core::cell::Cell;
 
