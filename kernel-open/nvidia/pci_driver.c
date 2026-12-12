@@ -984,10 +984,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 nv_rs_pci_put(lease);
             }
         }
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
-        dev_err(&pdev->dev,
-                "nvidia_rs: refusing AER slot_reset for permanently DMA-quarantined GSP session (gpu_id=0x%08x); disconnecting device\n",
-                gpu_id);
+        if (nv_rs_gpu_pm_retry_retained_cleanup(gpu_id))
+            dev_err(&pdev->dev,
+                    "nvidia_rs: refusing AER slot_reset for permanently DMA-quarantined GSP session (gpu_id=0x%08x); disconnecting device\n",
+                    gpu_id);
+        else
+            dev_err(&pdev->dev,
+                    "nvidia_rs: AER slot_reset completed the DMA-quarantined GSP session's cleanup (gpu_id=0x%08x); disconnecting device\n",
+                    gpu_id);
         return PCI_ERS_RESULT_DISCONNECT;
     }
 

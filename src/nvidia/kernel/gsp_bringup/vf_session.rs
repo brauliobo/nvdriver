@@ -589,6 +589,7 @@ impl VfSession {
             return Err(st);
         };
         ch.lifetime = lifetime;
+        ch.phase = if lifetime == RmObjectLifetime::Live { VfChannelPhase::Allocated } else { VfChannelPhase::Retiring };
         self.channels[slot] = ch;
         if st == NvStatus::OK { Ok(()) } else { Err(st) }
     }
@@ -3600,6 +3601,7 @@ mod tests {
             assert_eq!(vf.record_channel_alloc(0, ch, reply, &mut sys), status);
             assert_eq!(vf.channels[0].client != 0, retained, "{reply:?}");
             assert_eq!(vf.channels[0].lifetime == RmObjectLifetime::AllocUnconfirmed, retained && status.is_err(), "{reply:?}");
+            assert_eq!(vf.channels[0].phase == VfChannelPhase::Retiring, retained && status.is_err(), "{reply:?}");
             assert_eq!(vf.channel_for_token(G1, 0).is_some(), status.is_ok(), "{reply:?}");
 
             if retained {
