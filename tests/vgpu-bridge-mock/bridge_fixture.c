@@ -27,7 +27,13 @@ void mutex_unlock(struct mutex *m)
 				    (!watched_binding || watched_binding->unbinds == 1);
 }
 
-void iommufd_device_unbind(struct iommufd_device *idev) { assert(!idev->unbinds); idev->unbinds++; }
+void iommufd_device_unbind(struct iommufd_device *idev)
+{
+	assert(!idev->unbinds);
+	if (watching)
+		assert(vf.dev.locked && !list_empty(&nv_rs_vgpu_records));
+	idev->unbinds++;
+}
 
 void device_lock(struct device *dev) { assert(!dev->locked); dev->locked = true; }
 void device_unlock(struct device *dev) { assert(dev->locked); dev->locked = false; }

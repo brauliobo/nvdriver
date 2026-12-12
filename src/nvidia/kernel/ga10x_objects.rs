@@ -84,6 +84,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
@@ -1305,7 +1306,7 @@ fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
     crate::gsp_bringup::prepare_vf_subtree_free(g, client, handle)?;
     let reply = g.rm_free_confirmed(client, parent, handle);
     let retry = g.objs.tsg[i].lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(reply));
-    if reply == Ok(0) || (retry && reply == Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0)) {
+    if reply == Ok(0) || (retry && matches!(reply, Ok(ST_OBJECT_NOT_FOUND | ST_INVALID_OBJECT_HANDLE))) {
         crate::gsp_bringup::release_vf_subtree_channels(g, client, handle);
         tsg_release(g, i);
         return Ok(0);
@@ -3061,6 +3062,23 @@ mod tests {
                 assert_eq!(retry_tsg_free(g, 1, 3), Some(Ok(status::TIMEOUT.0)));
                 assert!(g.objs.vf_tsg_free_pending(1, 3));
                 assert_eq!(tsg_alloc(g, 1, 2, 3, &mut []), Ok(status::NOT_SUPPORTED.0));
+                assert_eq!(g.objs.tsg(1, 3), None);
+            });
+        });
+    }
+
+    #[test]
+    fn a_pending_tsg_free_retry_accepts_object_not_found_as_confirmed_absence() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+        let replies = [(func::FREE, status::TIMEOUT.0, &[][..]), (func::FREE, ST_OBJECT_NOT_FOUND, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(7, gsp, || {
+                let g = crate::ga10x::get(7).unwrap();
+                let tsg = &mut g.objs.tsg[0];
+                (tsg.client, tsg.parent, tsg.handle, tsg.lifetime) = (1, 2, 3, RmObjectLifetime::Live);
+                assert_eq!(free_tsg(g, 1, 3), Some(Ok(status::TIMEOUT.0)));
+                assert_eq!(retry_tsg_free(g, 1, 3), Some(Ok(0)));
                 assert_eq!(g.objs.tsg(1, 3), None);
             });
         });

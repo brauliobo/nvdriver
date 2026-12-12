@@ -143,9 +143,10 @@ def guest_vmlinuz(kver: str) -> Path:
     staged = ROOT / f"target/vm/vmlinuz-{kver}"
     if not staged.exists():
         staged.parent.mkdir(parents=True, exist_ok=True)
-        partial = staged.with_suffix(".partial")
-        sh(f"sudo -n cat {host_kernel_image(kver)} > {partial}")
-        partial.replace(staged)
+        with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+            partial = Path(tmp) / staged.name
+            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            partial.replace(staged)
     return staged
 
 
@@ -477,6 +478,28 @@ def validate_nvidia_gpu_device(
                 )
 
 
+MEDIATED_STOCK_VERSION = "580.178.04"
+STOCK_MODULES = ("nvidia.ko", "nvidia-uvm.ko")
+
+
+def kmod_version(path: Path) -> str:
+    return subprocess.run(["modinfo", "-F", "version", str(path)], text=True, capture_output=True,
+                          check=True).stdout.strip()
+
+
+def host_stock_kmods(kbase: Path, required: str | None) -> list[Tuple[str, Path]] | None:
+    """The host's DKMS stock modules to stage, or None to load target/stock-580-kmods. A `required` version is
+    met by one of the two or refused before the guest starts."""
+    host = [resolve_host_kmod_kind(kbase, f"updates/dkms/{name}") for name in STOCK_MODULES]
+    present = all(src is not None for _, src in host)
+    if present and (required is None or all(kmod_version(src) == required for _, src in host)):
+        return host
+    local = [ROOT / "target/stock-580-kmods" / name for name in STOCK_MODULES]
+    if required is not None and not all(path.exists() and kmod_version(path) == required for path in local):
+        raise RuntimeError(f"no stock {required} nvidia.ko/nvidia-uvm.ko in updates/dkms or target/stock-580-kmods")
+    return None
+
+
 def guest_driver(mediated_vf: bool, requested: str | None) -> str:
     """The guest driver: a mediated VF boots only under stock 580, which takes the guest vGPU path."""
     if not mediated_vf:
@@ -746,7 +769,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, stock_version: str | None = None) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -801,11 +824,10 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
-        stock_modules = ("nvidia.ko", "nvidia-uvm.ko")
-        stock_paths = [resolve_host_kmod_kind(kbase, f"updates/dkms/{name}") for name in stock_modules]
+        stock_paths = host_stock_kmods(kbase, stock_version)
         stock_dir = "/repo/target/stock-580-kmods"
-        if all(src is not None for _, src in stock_paths):
-            for name, (kind, src) in zip(stock_modules, stock_paths, strict=True):
+        if stock_paths:
+            for name, (kind, src) in zip(STOCK_MODULES, stock_paths, strict=True):
                 stage_host_kmod(kind, src, fs / "kmods" / name)
             stock_dir = "/kmods"
         load_block = f"""
@@ -1719,7 +1741,9 @@ def main() -> int:
             ap.error(str(error))
     else:
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    stock_version = MEDIATED_STOCK_VERSION if args.mediated_vf else None
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
+                    stock_version)
 
     qemu_cmd = build_qemu_cmd(
         bdfs,

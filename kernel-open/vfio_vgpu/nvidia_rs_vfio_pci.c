@@ -840,7 +840,8 @@ static void nv_rs_vfio_install_eventfds(struct nv_rs_vfio_vdev *nv_vdev, u32 ind
 }
 
 /* The core keeps a vector's context exactly while an eventfd is registered on it, and a failed update only unsets
- * vectors. After any core SET_IRQS, a mediated trigger stays only where the core still has one. */
+ * vectors. After a core SET_IRQS, a trigger that mirrors a core vector stays only where the core still has one; the
+ * virtual MSI has no core vector and is left to its own disable. */
 static void nv_rs_vfio_follow_core_irqs(struct nv_rs_vfio_vdev *nv_vdev)
 {
 	struct vfio_pci_core_device *core = &nv_vdev->core_vdev;
@@ -848,6 +849,8 @@ static void nv_rs_vfio_follow_core_irqs(struct nv_rs_vfio_vdev *nv_vdev)
 	unsigned long flags;
 	u32 i;
 
+	if (nv_rs_vfio_virtual_irq(nv_vdev, nv_vdev->irq_index))
+		return;
 	mutex_lock(&core->igate);
 	if (core->irq_type != nv_vdev->irq_index)
 		nv_vdev->irq_index = -1;
@@ -929,6 +932,10 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 
 	eventfds = hdr.index <= VFIO_PCI_MSIX_IRQ_INDEX &&
 		   nv_rs_vfio_irq_op(hdr.flags, hdr.count) == NV_RS_VFIO_IRQ_EVENTFDS;
+	/* As vfio_pci_set_intx_trigger() and vfio_pci_set_msi_trigger(): another interrupt mode is not enabled while
+	 * MSI is the active one. */
+	if (eventfds && nv_rs_vfio_virtual_irq(nv_vdev, nv_vdev->irq_index))
+		return -EINVAL;
 	if (eventfds) {
 		ret = nv_rs_vfio_stage_eventfds(nv_vdev, arg + minsz, hdr.count);
 		if (ret) {
