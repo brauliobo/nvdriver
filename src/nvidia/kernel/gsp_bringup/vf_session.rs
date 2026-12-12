@@ -2872,7 +2872,15 @@ pub(crate) fn submit_vf_doorbell(
     submit: impl FnOnce(u32) -> Result<(), i32>,
 ) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
-    let gpu = pf(gpu_id).ok_or(EIO)?;
+    submit_vf_doorbell_locked(pf(gpu_id).ok_or(EIO)?, gfid, guest_token, submit)
+}
+
+fn submit_vf_doorbell_locked(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    guest_token: u32,
+    submit: impl FnOnce(u32) -> Result<(), i32>,
+) -> Result<(), i32> {
     if gpu.vf.pending_pde_copies[gfid].active() {
         return Err(EIO);
     }
@@ -2889,8 +2897,9 @@ pub(crate) fn submit_vf_doorbell(
     }
     complete_vf_pdb_flush(gpu, ch.gfid)?;
     patch_vf_runlist_gfids(gpu, ch.runlist)?;
+    submit((ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))?;
     gpu.vf.channels[i].pdb_scan_on_submit = false;
-    submit((ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
+    Ok(())
 }
 
 #[inline(never)]
@@ -5494,6 +5503,51 @@ mod tests {
                     }
                 }
                 gpu.vf.runlists[1].pri = 0;
+                gpu.mem.regs = Regs(core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn a_failed_submit_keeps_the_channel_pdb_scan_for_its_retry() {
+        use crate::ga10x_mem::PraminFixture;
+        const GPU: u32 = 7;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let mut memory = [0u64; 0x1000 / 8];
+                let mut pramin = PraminFixture {
+                    read_error_at: u32::MAX,
+                    runlist_pri: 0x2000,
+                    memory: memory.as_mut_ptr() as usize,
+                    memory_bytes: 0x1000,
+                    ..PraminFixture::default()
+                };
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                gpu.vf.runlists[0].pri = 0x2000;
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient { gfid: G1, handle: 1, ..gpu.vf.clients[0] };
+                gpu.vf.channels[0] = VfChannel {
+                    gfid: G1,
+                    client: 1,
+                    handle: 2,
+                    chid: gfid_chid_start(G1),
+                    instance: VfChannelBacking { gpa: 0x1000, spa: 0, bytes: 0x1000 },
+                    pdb_scan_on_submit: true,
+                    ..gpu.vf.channels[0]
+                };
+                let mut submitted = false;
+                let fail = |_| {
+                    submitted = true;
+                    Err(EIO)
+                };
+                assert_eq!(submit_vf_doorbell_locked(gpu, G1, 0, fail), Err(EIO));
+                assert!(submitted && gpu.vf.channels[0].pdb_scan_on_submit);
+                assert_eq!(submit_vf_doorbell_locked(gpu, G1, 0, |_| Ok(())), Ok(()));
+                assert!(!gpu.vf.channels[0].pdb_scan_on_submit);
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
+                gpu.vf.runlists[0].pri = 0;
                 gpu.mem.regs = Regs(core::ptr::null_mut());
             });
         });
