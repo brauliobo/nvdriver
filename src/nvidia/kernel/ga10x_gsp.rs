@@ -2214,10 +2214,16 @@ impl Ga10xGsp {
         }
         let watched = self.watched.iter().any(|w| w.0 == function && w.0 != 0 && w.1 == seq);
         let known = stale.is_some() || watched;
-        if known {
+        if known || self.issued_reply(function, seq) {
             self.note_answered(seq);
         }
         known
+    }
+
+    /// Whether `(function, seq)` is a reply to a request this transport sent, recorded or not.
+    fn issued_reply(&self, function: u32, seq: u32) -> bool {
+        let issued = self.rpc_seq.wrapping_sub(seq).wrapping_sub(1) < 1 << 31;
+        function != 0 && function < nv_rs_core::gpu::gsp_rpc::event::FIRST_EVENT && issued
     }
 
     fn note_answered(&mut self, seq: u32) {
@@ -5748,6 +5754,28 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_reply_settles_its_request_after_its_stale_record_and_watch_are_evicted() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let function = 0x4c;
+    gsp.rpc_seq = 11;
+    gsp.mark_stale(function, 10);
+    let original = gsp.watch_last_request().unwrap();
+    for seq in 20..20 + fw::RPC_STALE_SLOTS as u32 {
+        gsp.rpc_seq = seq + 1;
+        gsp.mark_stale(function, seq);
+        gsp.watch_last_request().unwrap();
+    }
+    assert!(!gsp.stale.contains(&(function, 10)) && !gsp.watched.contains(&(function, 10)));
+    assert!(!gsp.take_stale(function, gsp.rpc_seq));
+    assert!(!gsp.take_stale(0x1001, 10));
+    assert!(gsp.awaits_late_reply(original));
+    assert!(!gsp.take_stale(function, 10));
+    assert!(!gsp.awaits_late_reply(original));
 }
 
 #[cfg(test)]
