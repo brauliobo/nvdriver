@@ -122,6 +122,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+    error = nv_rs_pci_drain_retained(pdev);
+    if (error) {
+        dev_err(&pdev->dev, "retained DMA of an earlier binding did not drain (%d); probe refused\n", error);
+        return error;
+    }
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);

@@ -231,6 +231,24 @@ int main(void){
  CHECK(!nv_rs_pci_open(&p,&second_lease));
  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
 
+ /* Probe drains the old binding under its device lock before any reset
+  * cleanup check, so the unbound worker's trylock no longer gates reprobe. */
+ p=initial();p.pcie=true;p.dev.locked=true;
+ CHECK(!nv_rs_pci_drain_retained(&p));
+ p.dev.locked=false;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ p.dev.locked=true;p.master=true;
+ CHECK(nv_rs_pci_drain_retained(&p)==-EBUSY&&p.master);
+ p.pending_timeout=true;
+ nv_rs_pci_mark_removed(lease);
+ CHECK(nv_rs_pci_drain_retained(&p)==-ETIMEDOUT);
+ p.pending_timeout=false;
+ CHECK(!nv_rs_pci_drain_retained(&p)&&!p.master);
+ CHECK(!nv_rs_pci_drain_retained(&p));
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+
  p=initial();p.pcie=true;
  CHECK(!nv_rs_pci_open(&p,&lease));
  CHECK(nv_rs_pci_get(lease));
