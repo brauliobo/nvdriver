@@ -1112,3 +1112,98 @@ fn freeing_a_tree_needs_no_memory() {
     assert_eq!(objects.destroyed.len(), 2 + 0x40 + 4);
     assert!(server.resource_meta(root, parent).is_none());
 }
+
+std::thread_local! {
+    static SLOT_BUDGET: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
+/// Slot storage that can grow only [`SLOT_BUDGET`] more times.
+struct BudgetSlots<T>(Vec<Option<T>>);
+impl<T> super::slab::SlotStorage<T> for BudgetSlots<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[Option<T>] {
+        &self.0
+    }
+    fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        &mut self.0
+    }
+    fn push_none(&mut self) -> Option<usize> {
+        let budget = SLOT_BUDGET.get();
+        if budget == 0 {
+            return None;
+        }
+        SLOT_BUDGET.set(budget - 1);
+        self.0.push(None);
+        Some(self.0.len() - 1)
+    }
+}
+struct BudgetAlloc;
+impl super::slab::RmAlloc for BudgetAlloc {
+    type Slots<T> = BudgetSlots<T>;
+    type Vec<T> = Vec<T>;
+}
+
+/// Class 0x80 asks for two internal children and fails when one is refused.
+struct TwoInternal {
+    granted: Vec<u32>,
+}
+impl Objects for TwoInternal {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if object.class != 0x80 {
+            return status::OK;
+        }
+        for _ in 0..2 {
+            match (scope.internal)(object.handle, 0x2080) {
+                Some(handle) => self.granted.push(handle),
+                None => return status::INSUFFICIENT_RESOURCES,
+            }
+        }
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+}
+
+#[test]
+fn constructors_get_internal_handles_only_for_slots_secured_before_they_run() {
+    SLOT_BUDGET.set(usize::MAX);
+    let mut server = std::boxed::Box::new(Server::<2, 0, BudgetAlloc>::new());
+    let mut objects = TwoInternal {
+        granted: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    SLOT_BUDGET.set(2);
+    let mut params = std::vec![0u8; resources::parameter_size(0x80, true).unwrap() as usize];
+    let mut request = Alloc {
+        root,
+        parent: root,
+        new: 0x100,
+        class: 0x80,
+        flags: 0,
+    };
+    let st = server.alloc(&CALLER, &mut request, true, &mut params, &mut objects);
+    SLOT_BUDGET.set(usize::MAX);
+    assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+    assert_eq!(objects.granted.len(), 1);
+    assert!(server.resource_meta(root, 0x100).is_none());
+    assert!(server.resource_meta(root, objects.granted[0]).is_none());
+}

@@ -1458,9 +1458,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         request.new = handle;
-        let Some(slot) = self.alloc_resource_slot() else {
+        // Everything the allocation records is secured before the constructor runs: the slots of
+        // the resource and of the internal children it may ask for, and their pending-free room.
+        let mut slots = [0usize; INTERNAL_PER_REQUEST + 1];
+        let Some(first) = self.resources.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        slots[0] = first;
+        let mut secured = 1;
+        while secured < slots.len() {
+            let Some(next) = self.resources.alloc_slot_from(slots[secured - 1] + 1) else {
+                break;
+            };
+            slots[secured] = next;
+            secured += 1;
+        }
+        if !self.order.reserve_total(self.resources.len()) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let resource = Resource {
             instance_id: 0,
             client: request.root,
@@ -1520,10 +1535,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let generator = core::cell::Cell::new(start);
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
-        let free_slots = self.resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let internal = |parent: u32, class: u32| {
             let index = count.get();
-            if index >= planned_len || index + 1 >= free_slots {
+            if index >= planned_len || index + 1 >= secured || resources::lookup(class).is_none() {
                 return None;
             }
             let (found, after) = planned[index];
@@ -1548,32 +1562,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if constructed != status::OK {
             return constructed;
         }
-        self.insert_resource_at(slot, resource);
-        for (handle, parent, class) in pending.iter().take(count) {
-            let Some(descriptor) = resources::lookup(*class) else {
-                continue;
-            };
-            if let Some(child_slot) = self.alloc_resource_slot() {
-                self.insert_resource_at(
-                    child_slot,
-                    Resource {
-                        instance_id: 0,
-                        client: request.root,
-                        handle: *handle,
-                        parent: *parent,
-                        class: *class,
-                        internal_class: descriptor.internal_class,
-                        high_priority: descriptor.free_priority != 0,
-                        invalidated: false,
-                        shared_all: false,
-                        shared_pid: 0,
-                        child_count: 0,
-                        // The resource under construction is still depth 0 (rs_client.c:1042).
-                        depth: if *parent == resource.handle { 1 } else { 0 },
-                        walk: PendingVisit::IDLE,
-                    },
-                );
-            }
+        self.insert_resource_at(slots[0], resource);
+        for ((handle, parent, class), child_slot) in pending.iter().take(count).zip(&slots[1..]) {
+            let descriptor =
+                resources::lookup(*class).expect("internal class checked when granted");
+            self.insert_resource_at(
+                *child_slot,
+                Resource {
+                    instance_id: 0,
+                    client: request.root,
+                    handle: *handle,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                    high_priority: descriptor.free_priority != 0,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                    child_count: 0,
+                    // The resource under construction is still depth 0 (rs_client.c:1042).
+                    depth: if *parent == resource.handle { 1 } else { 0 },
+                    walk: PendingVisit::IDLE,
+                },
+            );
         }
         if self.exceeds_max_depth(resource.client, resource.handle) {
             self.free_object(resource.client, resource.handle, objects);
