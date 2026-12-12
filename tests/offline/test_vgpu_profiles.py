@@ -60,6 +60,28 @@ class ProfileTests(unittest.TestCase):
                              "vfio-pci,host=0000:02:00.0,bus=rp0,x-pci-device-id=0x1234")
 
 
+    def test_fresh_vfs_get_their_bars_from_a_rescan_of_the_pf_bus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = Path(tmp)
+            pf_bdf, vf_bdf = "0000:01:00.0", "0000:01:00.4"
+            pf, vf = pci / "devices" / pf_bdf, pci / "devices" / vf_bdf
+            pf.mkdir(parents=True)
+            for name in ("nvidia_rs", "nvidia_rs_vfio_pci"):
+                (pci / "drivers" / name).mkdir(parents=True)
+            (pf / "driver").symlink_to(pci / "drivers/nvidia_rs")
+            (pf / "sriov_numvfs").write_text("0\n")
+            (pf / "sriov_totalvfs").write_text("8\n")
+            (pf / "sriov_drivers_autoprobe").write_text("1\n")
+            bus = pci / "devices/pci_bus/0000:01"
+            bus.mkdir(parents=True)
+            (vf / "iommu_group/devices" / vf_bdf).mkdir(parents=True)
+            (vf / "driver").symlink_to(pci / "drivers/nvidia_rs_vfio_pci")
+            (pf / "virtfn0").symlink_to(vf)
+            configure(pci, pf_bdf, parse_profiles([{"vram_mb": 1024}]))
+            self.assertEqual((pf / "sriov_numvfs").read_text(), "1\n")
+            self.assertEqual((bus / "rescan").read_text(), "1\n")
+            self.assertEqual((pf / "sriov_drivers_autoprobe").read_text(), "1\n")
+
     @unittest.skipUnless(shutil.which("qemu-system-x86_64"), "QEMU is required")
     def test_paused_qemu_requires_the_expected_profile_snapshot(self):
         expected = "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"

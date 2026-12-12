@@ -44,6 +44,11 @@ def write_setting(path: Path, value: str | int) -> None:
     path.write_text(f"{value}\n", encoding="ascii")
 
 
+def pf_bus(pf: Path) -> Path:
+    """The PF's own bus, whose rescan assigns the new VFs' BARs; a rescan through the root port leaves them unset."""
+    return pf.resolve().parent / "pci_bus" / pf.name.rsplit(":", 1)[0]
+
+
 def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tuple[str, str]]:
     pf = pci / "devices" / pf_bdf
     variant = pci / "drivers" / DRIVER
@@ -62,6 +67,7 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
         write_setting(autoprobe, 0)
         try:
             write_setting(numvfs, count)
+            write_setting(pf_bus(pf) / "rescan", 1)
         finally:
             write_setting(autoprobe, original)
 
