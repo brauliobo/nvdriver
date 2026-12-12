@@ -1177,9 +1177,17 @@ pub struct VgpuSession {
 }
 
 impl VgpuSession {
-    /// Initializes an already zero-initialized `VgpuSession` in-place (avoids 4 KiB stack temporaries).
-    pub fn init_in_place(&mut self, gfid: u32, profile: VgpuStaticProfile) {
-        self.profile = profile;
+    /// Initializes an already zero-initialized `VgpuSession` in-place, building its profile there too,
+    /// so neither the 4 KiB session nor the profile passes through a stack temporary.
+    pub fn init_in_place(
+        &mut self,
+        gfid: u32,
+        vram_bytes: u64,
+        boot42_override: Option<u32>,
+        bar1_size_bytes: u64,
+    ) {
+        self.profile = VgpuStaticProfile::ga106_vgpu(vram_bytes, boot42_override)
+            .with_bar1_size(bar1_size_bytes);
         self.gfid = gfid;
         self.negotiated_vgx_major = VGX_MAJOR_VERSION_NUMBER_620;
         self.negotiated_vgx_minor = VGX_MINOR_VERSION_NUMBER_620;
