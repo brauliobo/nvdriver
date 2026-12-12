@@ -50,6 +50,7 @@ int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx_ptr, u64 offset, u32 *val_out);
 int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx_ptr, u64 offset, u32 val);
 void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
+bool nv_rs_vgpu_trace(void);
 
 /*
  * A VF record's steps. The record exists from the variant's probe to its removal, or
@@ -183,10 +184,22 @@ void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector)
 		ctx->ops.inject_irq(ctx->opaque, vector);
 }
 
+static bool vgpu_trace;
+module_param(vgpu_trace, bool, 0644);
+MODULE_PARM_DESC(vgpu_trace, "Log every vGPU mediator event and trace each VF doorbell submit (debug; default: 0)");
+
+bool nv_rs_vgpu_trace(void)
+{
+	return READ_ONCE(vgpu_trace);
+}
+
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
 {
-	pr_info_ratelimited("nvidia_rs: vgpu tag=%u a=0x%x b=0x%x c=0x%x\n",
-			    tag, a, b, c);
+	if (nv_rs_vgpu_trace())
+		pr_info("nvidia_rs: vgpu tag=%u a=0x%x b=0x%x c=0x%x\n", tag, a, b, c);
+	else
+		pr_info_ratelimited("nvidia_rs: vgpu tag=%u a=0x%x b=0x%x c=0x%x\n",
+				    tag, a, b, c);
 }
 
 /* Registers the record for a VF the variant binds: one per PF and GFID, refused while

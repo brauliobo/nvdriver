@@ -40,6 +40,7 @@ const VF_CLIENTS_PER_GFID: usize = 16;
 /// its own partition.
 const VF_CHANNELS_PER_GFID: usize = 64;
 const VF_CHIDS: u32 = 256;
+const VF_DOORBELL_TRACES: u8 = 32;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
 /// `NV_RAMFC_USERD` and `NV_RAMFC_USERD_HI` (RAMFC words 2 and 3 of the instance block, published `dev_ram.h`).
@@ -98,6 +99,7 @@ impl VfReservation {
 unsafe extern "C" {
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
     fn nv_rs_os_tgid() -> u32;
+    fn nv_rs_vgpu_trace() -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -543,7 +545,7 @@ pub(crate) struct VfSession {
     pending_pde_copies: PerGfid<PendingPdeCopy>,
     runlists: [VfRunlist; 16],
     pf_video_last: u64,
-    stall_logs: u8,
+    doorbell_traces: u8,
 }
 
 impl VfSession {
@@ -3008,7 +3010,16 @@ pub(crate) fn submit_vf_doorbell(
     submit: impl FnOnce(u32) -> Result<(), i32>,
 ) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
-    submit_vf_doorbell_locked(pf(gpu_id).ok_or(EIO)?, gfid, guest_token, submit)
+    let gpu = pf(gpu_id).ok_or(EIO)?;
+    let mut hw_token = None;
+    let result = submit_vf_doorbell_locked(gpu, gfid, guest_token, |token| {
+        hw_token = Some(token);
+        submit(token)
+    });
+    if unsafe { nv_rs_vgpu_trace() } {
+        trace_vf_doorbell(gpu, gfid, guest_token, hw_token, result);
+    }
+    result
 }
 
 fn submit_vf_doorbell_locked(
@@ -3038,23 +3049,54 @@ fn submit_vf_doorbell_locked(
     Ok(())
 }
 
+/// Traces one VF doorbell (`vgpu_trace=1`): the guest token, what it decoded to and the submit result, the
+/// channel's runlist entry, then its channel RAM, USERD GP_GET/GP_PUT, instance block and the MMU fault registers.
 #[inline(never)]
-pub(crate) fn post_vf_doorbell_diag(
-    gpu_id: u32,
-    gfid: Gfid,
-    guest_token: u32,
-    hw_token: u32,
-    write_ok: bool,
-) {
-    let _lock = NodeLockGuard::acquire();
-    let Some(gpu) = pf(gpu_id) else { return };
+fn trace_vf_doorbell(gpu: &mut Ga10xGpu, gfid: Gfid, guest_token: u32, hw_token: Option<u32>, result: Result<(), i32>) {
+    if gpu.vf.doorbell_traces >= VF_DOORBELL_TRACES {
+        return;
+    }
+    gpu.vf.doorbell_traces += 1;
+    trace(gpu, 74, guest_token, hw_token.unwrap_or(u32::MAX));
+    trace(gpu, 75, gfid.get(), result.err().unwrap_or(0) as u32);
     let Some(i) = gpu.vf.channel_for_token(gfid, guest_token) else {
+        for ch in gpu.vf.channels.of(gfid).iter().filter(|ch| ch.client != 0) {
+            trace(gpu, 84, (ch.runlist << 16) | ch.guest_chid, (ch.phase as u32) << 16 | ch.chid);
+        }
         return;
     };
     let ch = gpu.vf.channels[i];
-    if gpu.vf.stall_logs >= 8 {
-        return;
+    trace(gpu, 76, ch.chid, (ch.runlist << 16) | ch.guest_chid);
+    trace_vf_runlist_entry(gpu, ch);
+    post_vf_doorbell_diag(gpu, ch, hw_token.is_some() && result.is_ok());
+}
+
+fn trace_vf_runlist_entry(gpu: &Ga10xGpu, ch: VfChannel) {
+    let (regs, r) = (gpu.mem.regs, gpu.vf.runlists[ch.runlist as usize].pri);
+    let (lo, hi, submit) = (regs.rd(r + 0x80), regs.rd(r + 0x84), regs.rd(r + 0x88));
+    trace(gpu, 82, lo, hi);
+    trace(gpu, 83, submit, regs.rd(r + 0x8c));
+    let base = (u64::from(hi & 0xff) << 32) | u64::from(lo & !0xfff);
+    let mut header = 0;
+    for i in 0..u64::from(submit & 0xffff) {
+        let (Ok(head), Ok(tail)) = (gpu.mem.rd64_checked(base + i * 16), gpu.mem.rd64_checked(base + i * 16 + 8)) else {
+            break;
+        };
+        if head & 1 != 0 {
+            header = head;
+        } else if tail as u32 & 0xfff == ch.chid {
+            trace(gpu, 80, header as u32, (header >> 32) as u32);
+            trace(gpu, 77, head as u32, (head >> 32) as u32);
+            trace(gpu, 78, tail as u32, (tail >> 32) as u32);
+            return;
+        }
     }
+    trace(gpu, 78, u32::MAX, ch.chid);
+}
+
+/// Polls the channel for up to 2 ms after its doorbell and logs where it stands.
+#[inline(never)]
+fn post_vf_doorbell_diag(gpu: &Ga10xGpu, ch: VfChannel, write_ok: bool) {
     let chram = gpu.vf.runlists[ch.runlist as usize].chram;
     let userd = ch.userd.address(0x88, 8);
     let (mut state, mut get, mut put) = (0, 0xdead_beef, 0xdead_beef);
@@ -3062,27 +3104,20 @@ pub(crate) fn post_vf_doorbell_diag(
         if chram != 0 {
             state = gpu.mem.regs.rd(chram + ch.chid * 4);
         }
-        if state & 0x10 != 0 || !write_ok {
-            break;
-        }
         if let Some(addr) = userd {
-            get = gpu.mem.rd32(addr);
-            put = gpu.mem.rd32(addr + 4);
-            if get == put {
-                return;
-            }
-        } else if state & 0x0c != 0 {
-            return;
+            (get, put) = (gpu.mem.rd32(addr), gpu.mem.rd32(addr + 4));
+        }
+        if state & 0x10 != 0 || !write_ok || get == put {
+            break;
         }
         unsafe { nv_rs_os_busy_us(100) };
     }
-    if write_ok && state & 0x10 == 0 && state & 0x0c != 0 {
-        return;
-    }
-    gpu.vf.stall_logs += 1;
-    trace(gpu, 74, guest_token, hw_token | (u32::from(write_ok) << 31));
     trace(gpu, 76, state, ch.chid);
     trace(gpu, 79, get, put);
+    if let Some(inst) = ch.instance.address(0, 0x220) {
+        trace(gpu, 81, gpu.mem.rd32(inst + 0x200), gpu.mem.rd32(inst + 0x204));
+        trace(gpu, 85, gpu.mem.rd32(inst + 0x08), gpu.mem.rd32(inst + 0x0c));
+    }
     for (tag, lo, hi) in [
         (86, 0x0010_0e30, 0x0010_0e60),
         (66, 0x0010_0e4c, 0x0010_0e50),

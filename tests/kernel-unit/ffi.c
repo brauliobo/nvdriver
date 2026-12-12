@@ -602,3 +602,4 @@ int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx, u64 off, u32 *val) { (void)ctx, (voi
 int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx, u64 off, u32 val) { (void)ctx, (void)off, (void)val; return 0; }
 void nv_rs_vgpu_cb_inject_irq(void *ctx, u32 vector) { (void)ctx, (void)vector; }
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c) { (void)tag, (void)a, (void)b, (void)c; }
+bool nv_rs_vgpu_trace(void) { return false; }
