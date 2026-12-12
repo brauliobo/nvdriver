@@ -210,6 +210,35 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     )
 
 
+class StockKmodSelectionTests(unittest.TestCase):
+    def select(self, versions: dict, required: str | None):
+        with tempfile.TemporaryDirectory() as td:
+            kbase, root = Path(td) / "mods", Path(td) / "repo"
+            for path in versions:
+                full = Path(td) / path
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_bytes(b"ko")
+            version = lambda path: versions[str(Path(path).relative_to(td))]
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "kmod_version", side_effect=version):
+                picked = vfio.host_stock_kmods(kbase, required)
+            return picked and [src.relative_to(td).as_posix() for _, src in picked]
+
+    def test_a_mediated_guest_skips_host_dkms_modules_of_another_version(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "620.1" for n in vfio.STOCK_MODULES}
+        versions |= {f"repo/target/stock-580-kmods/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
+        self.assertIsNone(self.select(versions, "580.178.04"))
+        self.assertEqual(self.select(versions, None), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
+
+    def test_a_mediated_guest_without_a_matching_module_is_refused(self) -> None:
+        versions = {f"repo/target/stock-580-kmods/{n}": "620.1" for n in vfio.STOCK_MODULES}
+        with self.assertRaises(RuntimeError):
+            self.select(versions, "580.178.04")
+
+    def test_matching_host_dkms_modules_are_staged(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
+        self.assertEqual(self.select(versions, "580.178.04"), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
+
+
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
 
