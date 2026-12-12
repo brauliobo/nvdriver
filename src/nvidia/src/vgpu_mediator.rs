@@ -1947,6 +1947,9 @@ impl VgpuSession {
         }
     }
 
+    /// Delivers the saved reply. A successful one waits for its control publication at the PF, so the guest never
+    /// learns of a channel it cannot schedule yet; a failure is definite and goes at once, and the publication still
+    /// fences the next request's admission.
     #[allow(clippy::too_many_arguments)]
     fn publish_pending_rpc_reply<B: VgpuHostBackend>(
         &mut self,
@@ -1964,7 +1967,7 @@ impl VgpuSession {
         else {
             return Ok(());
         };
-        if backend.control_publication_pending() {
+        if pending.status == rpc_result::SUCCESS && backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
         Self::place_reply(
@@ -2134,7 +2137,8 @@ impl VgpuSession {
         )
     }
 
-    /// Delivers the recorded error reply. Once the guest has it, it supersedes the replies owed to older requests.
+    /// Delivers the recorded error reply, a definite failure that waits for no control publication. Once the guest
+    /// has it, it supersedes the replies owed to older requests.
     #[allow(clippy::too_many_arguments)]
     fn publish_error_reply<B: VgpuHostBackend>(
         &mut self,
@@ -2148,9 +2152,6 @@ impl VgpuSession {
         let Some(error) = self.replies.error else {
             return Ok(());
         };
-        if backend.control_publication_pending() {
-            backend.complete_control_publication()?;
-        }
         Self::place_reply(
             msg_ap,
             msg_gpa,
@@ -3293,6 +3294,8 @@ pub struct MockVgpuHostBackend {
     pub idle_chan_count: u32,
     pub control_count: u32,
     pub control_publication_error: i32,
+    /// Status every control returns.
+    control_status: u32,
     publication_pending: bool,
     /// The (client, object) whose FREE retires the pending publication.
     publication_owner: (u32, u32),
@@ -3336,6 +3339,7 @@ impl MockVgpuHostBackend {
             idle_chan_count: 0,
             control_count: 0,
             control_publication_error: 0,
+            control_status: rpc_result::SUCCESS,
             publication_pending: false,
             publication_owner: (0, 0),
             free_status: rpc_result::SUCCESS,
@@ -3510,7 +3514,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             // Echo a marker beyond byte 8 to verify RM_API_CONTROL / GSP_RM_ALLOC full frame copies.
             wr_u32(params, 60, 0xcafe_babe);
         }
-        rpc_result::SUCCESS
+        self.control_status
     }
 
     fn rm_dup_object(
@@ -5348,6 +5352,34 @@ mod tests {
             &reply[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..],
             &free[RPC_HEADER_BYTES + FREE_PARAMS_BYTES..]
         );
+    }
+
+    #[test]
+    fn a_failed_control_that_latches_the_publication_is_answered_and_fences_the_next_request() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        backend.control_status = rpc_result::INVALID_STATE;
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
+            Err(-14)
+        );
+        backend.fail_write_gpa = None;
+
+        assert_eq!(ring(&mut session, &mut backend, None, 27), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
+        let reply =
+            RpcHeader::decode(backend.guest_slice(MSG_GPA, RPC_HEADER_BYTES).unwrap()).unwrap();
+        assert_eq!(reply.rpc_result, rpc_result::INVALID_STATE);
+        assert!(backend.control_publication_pending() && !session.has_pending_rpc_reply());
+
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(2)), 28),
+            Err(-5)
+        );
+        assert_eq!(backend.control_count, 1);
     }
 
     #[test]
