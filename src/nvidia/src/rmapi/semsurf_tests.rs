@@ -3257,17 +3257,31 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     // 3) Split-counter epoch-change race:
     //    max=0xffff_ffff, payload=0xffff_fffe advancing to max=0x1_0000_0002, payload=2
     //    after max1 read and before payload read during SET_VALUE(3):
-    //    SET_VALUE(3) writes the low word and preserves the advanced maxSubmitted.
-    os.write_u64(tok_x, 0, 0xffff_fffe);
-    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 0xffff_ffff);
-    os.race_after_max_read = Some((
+    //    a reader retries the mixed (max=0xffff_ffff, payload=2) pair and returns the new epoch,
+    //    and SET_VALUE(3) writes the low word and preserves the advanced maxSubmitted.
+    let race = (
         tok_m1,
         SEMSURF_MAX_SUBMITTED_OFF,
         0x1_0000_0002,
         tok_x,
         0,
         2,
-    ));
+    );
+    let rec_race = node
+        .classes
+        .find_semsurf(node.classes.find(cl, 0xda41).unwrap().instance)
+        .unwrap();
+    os.write_u64(tok_x, 0, 0xffff_fffe);
+    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 0xffff_ffff);
+    os.race_after_max_read = Some(race);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec_race, 0, &mut os),
+        Ok(0x1_0000_0002)
+    );
+    assert!(os.race_after_max_read.is_none());
+    os.write_u64(tok_x, 0, 0xffff_fffe);
+    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 0xffff_ffff);
+    os.race_after_max_read = Some(race);
     let mut sv3 = [0u8; 16];
     sv3[8..16].copy_from_slice(&3u64.to_le_bytes());
     assert_eq!(
@@ -3799,6 +3813,10 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
             Ok(0x1_0000_000a)
         );
     }
+    assert_eq!(
+        os.read_u64(tok_set_max, SEMSURF_MAX_SUBMITTED_OFF),
+        0x1_0000_0030
+    );
     assert_eq!(
         node.classes.read_semsurf_value(&rec_set, 0, &mut os),
         Ok(0x1_0000_000a)
