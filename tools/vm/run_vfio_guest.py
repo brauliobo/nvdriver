@@ -141,9 +141,10 @@ def guest_vmlinuz(kver: str) -> Path:
     staged = ROOT / f"target/vm/vmlinuz-{kver}"
     if not staged.exists():
         staged.parent.mkdir(parents=True, exist_ok=True)
-        partial = staged.with_suffix(".partial")
-        sh(f"sudo -n cat {host_kernel_image(kver)} > {partial}")
-        partial.replace(staged)
+        with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+            partial = Path(tmp) / staged.name
+            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            partial.replace(staged)
     return staged
 
 
