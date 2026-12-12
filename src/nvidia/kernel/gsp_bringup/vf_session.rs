@@ -3674,7 +3674,7 @@ fn convert_vf_reserved_pdes_to_gpa(
                     || (current & PDE_ADDRESS) << 4 >= slot.bytes
                 {
                     *pending = true;
-                    mem.wr64(addr, entry)?;
+                    mem.wr64_confirmed(addr, entry)?;
                     changed = true;
                 }
             }
@@ -3697,7 +3697,7 @@ fn rewrite_vf_pde_address(
         return Ok(false);
     };
     *pending = true;
-    mem.wr64(addr, rewritten)?;
+    mem.wr64_confirmed(addr, rewritten)?;
     Ok(true)
 }
 
@@ -4913,6 +4913,33 @@ mod tests {
         assert!(!PendingPdeCopy::should_reconcile(true, Ok(status::TIMEOUT.0)));
         assert!(!PendingPdeCopy::should_reconcile(true, Err((ENOMEM, false))));
         assert!(!PendingPdeCopy::should_reconcile(true, Err((EIO, true))));
+    }
+
+    #[test]
+    fn a_reserved_pde_rewrite_that_does_not_read_back_stays_pending_for_the_retry() {
+        use crate::ga10x_mem::PraminFixture;
+        let slot = ready_slot();
+        let spa_entry = (((slot.base + 0x1000) >> 4) & PDE_ADDRESS) | VIDEO_APERTURE;
+        let mut memory = [0, spa_entry, 0, 0];
+        let mut pramin = PraminFixture {
+            read_error_at: u32::MAX,
+            memory: memory.as_mut_ptr() as usize,
+            memory_bytes: 32,
+            drop_writes: true,
+            ..PraminFixture::default()
+        };
+        let fixture = &raw mut pramin;
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.regs = Regs(fixture.cast());
+        let mut levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
+        levels[0] = (8, 8, 38);
+        let mut pending = false;
+        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Err(EIO));
+        assert!(pending);
+        unsafe { (*fixture).drop_writes = false };
+        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Ok(true));
+        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Ok(false));
+        assert_eq!(memory[1], (0x1000 >> 4) | VIDEO_APERTURE);
     }
 
     #[test]
