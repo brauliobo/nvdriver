@@ -883,6 +883,13 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
             "Bind it to vfio-pci/nvidia_rs_vfio_pci first or pass --bind-vfio."
         )
 
+    pf_drv_link = dev_dir / "physfn" / "driver"
+    if pf_drv_link.exists() and pf_drv_link.resolve().name == "nvidia_rs":
+        raise RuntimeError(
+            f"{bdf} is a VF of an nvidia_rs PF: bind it to nvidia_rs_vfio_pci, whose probe waits for the VF's "
+            "retirement; refusing a generic vfio-pci bind."
+        )
+
     vfio_bind_path = Path("/sys/bus/pci/drivers/vfio-pci/bind")
     if not vfio_bind_path.exists():
         raise RuntimeError(

@@ -459,6 +459,16 @@ def validate_nvidia_gpu_device(
                 )
 
 
+def validate_not_nvidia_rs_vf(dev: str, sys_root: Path = Path("/sys")) -> None:
+    """Refuse a generic vfio-pci bind of a VF whose PF nvidia_rs drives: only nvidia_rs_vfio_pci's probe waits for
+    the VF's retirement record to be released."""
+    if bound_driver(f"{dev}/physfn", sys_root=sys_root) == "nvidia_rs":
+        raise RuntimeError(
+            f"refusing to bind {dev} to vfio-pci: it is a VF of an nvidia_rs PF; bind it to nvidia_rs_vfio_pci, "
+            "whose probe waits for the VF's retirement"
+        )
+
+
 def validate_vfio_targets(
     bdfs: Sequence[str],
     *,
@@ -487,6 +497,8 @@ def validate_vfio_targets(
         # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+        for dev in bindable:
+            validate_not_nvidia_rs_vf(dev, sys_root=sys_root)
 
         # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
         if not force_unbind:
@@ -1447,6 +1459,19 @@ def run_self_check() -> int:
                 raise AssertionError(f"expected rejection for {bad_bdf} / {bad_members}")
             except RuntimeError:
                 pass
+
+        # A VF of an nvidia_rs PF is refused a generic vfio-pci bind; a VF of another driver's PF is not.
+        pf, vf = sysfs / "bus/pci/devices/0000:26:00.0", sysfs / "bus/pci/devices/0000:26:00.4"
+        (sysfs / "bus/pci/drivers/nvidia_rs").mkdir(parents=True)
+        vf.mkdir()
+        os.symlink(pf, vf / "physfn")
+        validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+        os.symlink(sysfs / "bus/pci/drivers/nvidia_rs", pf / "driver")
+        try:
+            validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+            raise AssertionError("expected rejection for a VF of an nvidia_rs PF")
+        except RuntimeError:
+            pass
 
     print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
