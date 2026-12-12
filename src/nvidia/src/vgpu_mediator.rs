@@ -2258,19 +2258,16 @@ impl VgpuSession {
         .then_some((free, frame))
     }
 
-    /// Before any other request is read, the saved reply's control publication must complete at the PF; until it
-    /// does, the request is refused unread. A continuation record is then read into the partly read continuation's
-    /// frame, and any other request into a frame neither an owed reply nor that continuation holds, so each stays
-    /// intact (for a retry of its own request, or for the continuation's next record) until the new request is
-    /// admitted or answered.
+    /// A continuation record is read into the partly read continuation's frame, and any other request into a frame
+    /// neither an owed reply nor that continuation holds, so each stays intact (for a retry of its own request, or for
+    /// the continuation's next record) until the new request is admitted or answered. With no such frame the request
+    /// waits (`-16`) and the publication stays as it is. Before a request is read, the saved reply's control
+    /// publication must complete at the PF; until it does, the request is refused unread with that error.
     fn stage_beside_owed_replies<B: VgpuHostBackend>(
         &mut self,
         backend: &mut B,
         continuing: bool,
     ) -> Result<(), i32> {
-        if self.replies.saved().is_some() && backend.control_publication_pending() {
-            backend.complete_control_publication()?;
-        }
         let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
         if let (true, Some(frame)) = (continuing, continuation) {
             self.staging = frame;
@@ -2280,6 +2277,9 @@ impl VgpuSession {
                 .spare_frames()
                 .find(|&f| Some(f) != continuation)
                 .ok_or(-16)?;
+        }
+        if self.replies.saved().is_some() && backend.control_publication_pending() {
+            backend.complete_control_publication()?;
         }
         Ok(())
     }
@@ -5867,7 +5867,8 @@ mod tests {
     /// 3. a request refused because no entry or frame is free (`-16`) changes no owed reply, no continuation and no
     ///    acknowledgment;
     /// 4. an owed reply goes only when the guest acknowledges a reply or a newer request is admitted;
-    /// 5. a FREE behind a pending publication runs whenever an entry and any frame are free.
+    /// 5. a FREE behind a pending publication runs whenever an entry and any frame are free;
+    /// 6. a new request with no frame to be read into waits (`-16`), whether or not the publication would fail.
     #[test]
     fn owed_replies_and_request_frames_keep_their_invariants_under_any_request_sequence() {
         let control = arch_info_control(1);
@@ -5882,6 +5883,7 @@ mod tests {
         let mut ran_free_on_last_frame = false;
         let mut refused_beside_continuation = false;
         let mut bounded_refused_beside_continuation = false;
+        let mut waited_beside_failing_publication = false;
         for seed in 1..=1000u64 {
             let mut rng = Xorshift(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
@@ -5925,6 +5927,15 @@ mod tests {
                     && backend.control_publication_pending()
                     && session.replies.spare_frames().next().is_some();
                 let last_frame = session.replies.spare_frames().count() == 1;
+                let continuation_frame =
+                    session.large_rpc_active.then_some(session.large_rpc_frame);
+                let exhausted = matches!(op, 0 | 2 | 3 | 7)
+                    && session
+                        .replies
+                        .spare_frames()
+                        .all(|f| Some(f) == continuation_frame);
+                let failing_publication =
+                    backend.control_publication_pending() && backend.control_publication_error != 0;
 
                 let result = ring(&mut session, &mut backend, frame, id);
                 let after = owed(&session);
@@ -5965,6 +5976,15 @@ mod tests {
                             "seed {seed}: retry of {retried} not answered from its entry"
                         );
                     }
+                }
+                if exhausted {
+                    assert_eq!(
+                        result,
+                        Err(-16),
+                        "seed {seed}: a request with no frame did not wait"
+                    );
+                    waited_beside_failing_publication |=
+                        failing_publication && session.replies.saved().is_some();
                 }
                 if result == Err(-16) {
                     assert_eq!(after, before, "seed {seed}");
@@ -6007,9 +6027,10 @@ mod tests {
             (
                 ran_free_on_last_frame,
                 refused_beside_continuation,
-                bounded_refused_beside_continuation
+                bounded_refused_beside_continuation,
+                waited_beside_failing_publication
             ),
-            (true, true, true)
+            (true, true, true, true)
         );
     }
 

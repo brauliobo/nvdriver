@@ -2835,9 +2835,10 @@ fn complete_pending_vf_runlist(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i
     Ok(())
 }
 
-/// Readies `runlist` for new work of `gfid`: the channels a failed allocation of `gfid` left retiring are freed, and
-/// a pending publication is completed. Unlike a FREE, new work never goes ahead while a hold still unconfirmed keeps
-/// the runlist unpublished, since the publication it needs would schedule that hold's stale USERD.
+/// Readies `runlist` for new work of `gfid`: the channels a failed allocation of `gfid` left retiring are freed, a
+/// pending publication is completed, and every hold on the runlist is confirmed again. Unlike a FREE, new work never
+/// goes ahead while any hold on it stays unconfirmed, pending publication or not, since the publication it needs
+/// would schedule that hold's stale USERD.
 #[inline(never)]
 fn ready_vf_runlist(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), NvStatus> {
     for index in VfChannels::partition(gfid) {
@@ -2851,7 +2852,8 @@ fn ready_vf_runlist(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), 
         }
     }
     complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
-    if gpu.vf.runlists[runlist as usize].pending {
+    let regs = gpu.mem.regs;
+    if gpu.vf.runlists[runlist as usize].pending || !confirm_runlist_holds(&mut gpu.vf, &regs, runlist) {
         return Err(status::INVALID_STATE);
     }
     Ok(())
@@ -6197,7 +6199,7 @@ mod tests {
         let confirmed = (func::FREE, 0, &[0u8; 16][..]);
         let refused = (func::FREE, status::STATE_IN_USE.0, &[][..]);
         let submits = || unsafe { fixture_mmio_writes(u64::from(PRI + 0x88)) };
-        let (mut refused_work, mut submitted_after_hold) = (0, 0);
+        let (mut refused_work, mut refused_published, mut submitted_after_hold) = (0, 0, 0);
         let pci = unsafe { fixture_pci_create() };
         for seed in 1..=300u64 {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -6226,6 +6228,7 @@ mod tests {
                 };
             }
             let initial = [0; 4].map(|_| (holds[below(4) as usize], [0, CHRAM_ENABLE][below(2) as usize]));
+            let published = below(2) == 0;
             unsafe {
                 fixture_mmio_enable();
                 fixture_mmio_program(u64::from(PRI + 0x80), 0x1000);
@@ -6251,7 +6254,7 @@ mod tests {
                         chram[k] = value;
                         unsafe { fixture_mmio_program(u64::from(CHRAM + (k as u32 + 1) * 4), value) };
                     }
-                    gpu.vf.runlists[2] = VfRunlist { pri: PRI, chram: CHRAM, pending: true, ..gpu.vf.runlists[2] };
+                    gpu.vf.runlists[2] = VfRunlist { pri: PRI, chram: CHRAM, pending: !published, ..gpu.vf.runlists[2] };
                     let mut sent = 0;
                     for step in steps {
                         let before = submits();
@@ -6278,10 +6281,15 @@ mod tests {
                                 });
                                 let result = ready_vf_runlist(gpu, gfid, 2);
                                 let pending = gpu.vf.runlists[2].pending;
-                                assert_eq!(result.is_err(), pending, "seed {seed}");
-                                if pending {
+                                let unconfirmed = (0..4).any(|k| {
+                                    let ch = gpu.vf.channels[index[k].1];
+                                    ch.client != 0 && matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
+                                });
+                                assert_eq!(result.is_err(), pending || unconfirmed, "seed {seed}");
+                                if result.is_err() {
                                     assert_eq!(result, Err(status::INVALID_STATE), "seed {seed}");
                                     refused_work += 1;
+                                    refused_published += u32::from(!pending);
                                 }
                                 assert!(stuck || !pending, "seed {seed}: no hold left, yet the runlist stays pending");
                             }
@@ -6301,7 +6309,7 @@ mod tests {
             });
             unsafe { fixture_mmio_disable() };
         }
-        assert!(refused_work > 0 && submitted_after_hold > 0);
+        assert!(refused_work > 0 && refused_published > 0 && submitted_after_hold > 0);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
