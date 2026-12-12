@@ -1580,8 +1580,8 @@ def main() -> int:
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     vmlinuz = guest_vmlinuz(os.uname().release)
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
     qemu_cmd = build_qemu_cmd(
         bdfs,

@@ -671,6 +671,22 @@ class StockLoadBlockTests(unittest.TestCase):
         self.assertNotIn("&&", line)
 
 
+class MainOrderTests(unittest.TestCase):
+    def test_an_initramfs_that_cannot_be_built_leaves_the_gpu_binding_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(vfio, "OUT", Path(td)), mock.patch.object(
+            vfio, "hole64_gb_for", return_value=0
+        ), mock.patch.object(vfio, "check_host_aperture"), mock.patch.object(
+            vfio, "guest_vmlinuz", return_value=Path(td) / "vmlinuz"
+        ), mock.patch.object(
+            vfio, "build_initramfs", side_effect=FileNotFoundError("modinfo")
+        ), mock.patch.object(vfio, "ensure_all_vfio_bound") as bind, mock.patch.object(
+            sys, "argv", ["run_vfio_guest.py", "--bdf", "0000:00:00.0"]
+        ):
+            with self.assertRaises(FileNotFoundError):
+                vfio.main()
+        bind.assert_not_called()
+
+
 class StageBusyboxTests(unittest.TestCase):
     """A dynamically linked busybox must bring its interpreter and libraries.
 
