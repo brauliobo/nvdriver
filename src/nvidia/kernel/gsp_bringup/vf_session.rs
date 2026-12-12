@@ -1001,6 +1001,9 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     if RmObjectLifetime::after_alloc(reply).is_none() {
         unsafe { rmapi_node::release_vf_firmware_client(client) };
     }
+    if reply == Ok(0) {
+        crate::gsp_route::release_retired_trees_of(gpu, client);
+    }
     gpu.vf.record_client_alloc(i, gfid, guest, client, reply)
 }
 
@@ -4791,6 +4794,35 @@ mod tests {
                 let peer = ensure_vf_client(gpu, G2, 0x1234_0001).unwrap();
                 assert!(VfSession::client_partition(G2).contains(&peer));
                 assert!(VfSession::client_partition(G1).all(|i| gpu.vf.clients[i].gfid == G1));
+                gpu.vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
+    }
+
+    /// A VF client GSP-RM creates under a handle a retired tree holds proves that tree's client gone, as a native
+    /// client does: the tree goes before the guest's objects can take its handles.
+    #[test]
+    fn a_vf_client_under_a_retired_trees_handle_releases_that_tree_first() {
+        const GPU: u32 = 7;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let reserve = || unsafe { rmapi_node::reserve_vf_firmware_client() }.unwrap();
+                let (first, second) = (reserve(), reserve());
+                unsafe {
+                    rmapi_node::release_vf_firmware_client(first);
+                    rmapi_node::release_vf_firmware_client(second);
+                }
+                let next = second + (second - first);
+                crate::gsp_route::test_retire_device(GPU, next, 3);
+
+                let gpu = ga10x::get(GPU).unwrap();
+                let i = ensure_vf_client(gpu, G1, 0x1234_0001).unwrap();
+                assert_eq!(gpu.vf.clients[i].handle, next);
+                assert!(!crate::gsp_route::test_holds_retired(next, 3));
                 gpu.vf.clients = unsafe { core::mem::zeroed() };
             });
         });
