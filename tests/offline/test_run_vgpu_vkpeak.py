@@ -424,6 +424,27 @@ VGPU_VKPEAK_GPU_DONE
             self.assertIn("cpio failed", str(ctx.exception))
             self.assertFalse(out.exists())
 
+    def test_ensure_vfio_bound_refuses_a_generic_bind_of_an_nvidia_rs_vf(self) -> None:
+        dev = "/sys/bus/pci/devices/0000:01:00.4"
+        orig_exists, orig_resolve = Path.exists, Path.resolve
+
+        def _exists(p: Path) -> bool:
+            return str(p) in (f"{dev}/physfn/driver", "/sys/bus/pci/drivers/vfio-pci/bind") or orig_exists(p)
+
+        def _resolve(p: Path, strict: bool = False) -> Path:
+            if str(p) == f"{dev}/physfn/driver":
+                return Path("/sys/bus/pci/drivers/nvidia_rs")
+            return orig_resolve(p, strict=strict)
+
+        with mock.patch.object(harness, "resolve_vfio_group", return_value=7), mock.patch.object(
+            harness, "check_vfio_group_idle"
+        ), mock.patch.object(harness, "_sysfs_write_privileged") as write, mock.patch.object(
+            Path, "exists", _exists
+        ), mock.patch.object(Path, "resolve", _resolve):
+            with self.assertRaisesRegex(RuntimeError, "nvidia_rs_vfio_pci"):
+                harness.ensure_vfio_bound("0000:01:00.4", allow_bind=True)
+        write.assert_not_called()
+
     def test_ensure_vfio_bound_restores_host_driver_on_bind_failure(self) -> None:
         writes: list[tuple[str, str]] = []
 

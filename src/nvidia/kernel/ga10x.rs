@@ -3086,8 +3086,9 @@ fn retry_retained_dma_with(gpu_id: u32, pf: &mut impl PfRecovery) -> bool {
                 continue;
             }
             s.retire_disconnected(ptr, |pci| pf.disconnected(pci));
-            drained &= s.gpu.load(Ordering::Relaxed).is_null();
-            s.end_after_reset(gpu_id, |id| pf.quiesced(id));
+            let vfs_reset = s.reset.load(Ordering::Relaxed) == RESET_VFS;
+            let retired = s.gpu.load(Ordering::Relaxed).is_null();
+            drained &= retired && (s.end_after_reset(gpu_id, |id| pf.quiesced(id)) || !vfs_reset);
         }
     }
     drained
@@ -3276,10 +3277,12 @@ fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> 
         {
             continue;
         }
-        if s.reset.load(Ordering::Relaxed) != RESET_PF && !reset_reserved_pf(s, pdev, gpu_id, pf)? {
-            continue;
+        match s.reset.load(Ordering::Relaxed) {
+            RESET_VFS => release_after_vf_reset(s, gpu_id, pf)?,
+            RESET_PF => release_after_pf_reset(s, gpu_id, pf)?,
+            _ if reset_reserved_pf(s, pdev, gpu_id, pf)? => release_after_pf_reset(s, gpu_id, pf)?,
+            _ => {}
         }
-        release_after_pf_reset(s, gpu_id, pf)?;
     }
     Ok(())
 }
@@ -3311,6 +3314,16 @@ fn reset_reserved_pf(
 
 fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     s.reclaim_after_pf_reset(|gpu| pf.reclaim(gpu));
+    refuse_pending_cleanup(s, gpu_id, pf)
+}
+
+/// After a confirmed VF reset the GPU is abandoned rather than reclaimed: its PF was not reset.
+fn release_after_vf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
+    s.retire_disconnected(s.gpu.load(Ordering::Relaxed), |pci| pf.disconnected(pci));
+    refuse_pending_cleanup(s, gpu_id, pf)
+}
+
+fn refuse_pending_cleanup(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     let pending = if !s.gpu.load(Ordering::Relaxed).is_null() {
         PfCleanup::GspDma
     } else if !s.end_after_reset(gpu_id, |id| pf.quiesced(id)) {
@@ -3860,6 +3873,28 @@ mod tests {
     }
 
     #[test]
+    fn a_reprobe_after_a_confirmed_vf_reset_is_refused_until_its_cleanup_completes() {
+        let _guard = test_quarantine_lock();
+        let gpu = quarantine_reserved_pf();
+        let slot = &SLOTS[0];
+        crate::gsp_bringup::confirm_pf_vfs_reset(&mut unsafe { &mut *gpu }.vf);
+        slot.reset.store(RESET_VFS, Ordering::Relaxed);
+        let mut pf = TestPf::new(Err(PfResetFailure::Flr(-25)));
+        pf.drained = false;
+        assert_eq!(
+            recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf),
+            Err(PfRecoveryRefusal::Cleanup(PfCleanup::RemovedEngine))
+        );
+        assert!(slot.gpu.load(Ordering::Relaxed).is_null());
+        assert_eq!((slot.state.load(Ordering::Acquire), pf.resets), (QUARANTINED, 0));
+
+        pf.drained = true;
+        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Ok(()));
+        assert_eq!((slot.state.load(Ordering::Acquire), pf.resets), (FREE, 0));
+        reset_slots_for_test();
+    }
+
+    #[test]
     fn a_retired_gpu_ends_its_slot_only_after_a_confirmed_reset_and_quiesced_dma() {
         let _guard = test_quarantine_lock();
         for reset in [RESET_VFS, RESET_PF] {
@@ -3891,7 +3926,7 @@ mod tests {
 
         pf.disconnected = true;
         pf.drained = false;
-        assert!(retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
+        assert!(!retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
         assert!(RESERVATION.released_for_test());
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
         assert_eq!((slot.state.load(Ordering::Acquire), slot.reset.load(Ordering::Relaxed)), (QUARANTINED, RESET_VFS));

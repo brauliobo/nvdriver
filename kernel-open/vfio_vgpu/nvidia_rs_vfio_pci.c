@@ -798,25 +798,120 @@ static bool nv_rs_vfio_virtual_irq(struct nv_rs_vfio_vdev *nv_vdev, u32 index)
 	       pci_msi_vec_count(nv_vdev->core_vdev.pdev) <= 0;
 }
 
+/* Copies the request's eventfds into nv_vdev->irq_update, holding a reference on each. */
+static int nv_rs_vfio_stage_eventfds(struct nv_rs_vfio_vdev *nv_vdev, unsigned long data, u32 count)
+{
+	struct eventfd_ctx **updates = nv_vdev->irq_update;
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		s32 fd;
+
+		if (copy_from_user(&fd, (s32 __user *)data + i, sizeof(fd)))
+			return -EFAULT;
+		if (fd < -1)
+			return -EINVAL;
+		if (fd >= 0) {
+			updates[i] = eventfd_ctx_fdget(fd);
+			if (IS_ERR(updates[i])) {
+				int ret = PTR_ERR(updates[i]);
+
+				updates[i] = NULL;
+				return ret;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Swaps the staged eventfds into vectors start.. of index, then drops the ones they replace. */
+static void nv_rs_vfio_install_eventfds(struct nv_rs_vfio_vdev *nv_vdev, u32 index, u32 start, u32 count)
+{
+	struct eventfd_ctx **updates = nv_vdev->irq_update;
+	unsigned long flags;
+	u32 i;
+
+	nv_vdev->irq_index = index;
+	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	for (i = 0; i < count; i++)
+		swap(updates[i], nv_vdev->irq_triggers[start + i]);
+	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+	nv_rs_vfio_put_irq_contexts(updates, count);
+}
+
+/* The core keeps a vector's context exactly while an eventfd is registered on it, and a failed update only unsets
+ * vectors. After any core SET_IRQS, a mediated trigger stays only where the core still has one. */
+static void nv_rs_vfio_follow_core_irqs(struct nv_rs_vfio_vdev *nv_vdev)
+{
+	struct vfio_pci_core_device *core = &nv_vdev->core_vdev;
+	struct eventfd_ctx **dropped = nv_vdev->irq_update;
+	unsigned long flags;
+	u32 i;
+
+	mutex_lock(&core->igate);
+	if (core->irq_type != nv_vdev->irq_index)
+		nv_vdev->irq_index = -1;
+	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	for (i = 0; i < nv_vdev->irq_capacity; i++)
+		if (nv_vdev->irq_index < 0 || !xa_load(&core->ctx, i))
+			swap(dropped[i], nv_vdev->irq_triggers[i]);
+	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+	mutex_unlock(&core->igate);
+	nv_rs_vfio_put_irq_contexts(dropped, nv_vdev->irq_capacity);
+}
+
+/* vfio_pci_set_msi_trigger() for the virtual MSI vector, which only the mediator raises. */
+static int nv_rs_vfio_set_virtual_irqs(struct nv_rs_vfio_vdev *nv_vdev, const struct vfio_irq_set *hdr,
+				       unsigned long data)
+{
+	enum nv_rs_vfio_irq_op op = nv_rs_vfio_irq_op(hdr->flags, hdr->count);
+	bool armed = nv_vdev->irq_index == hdr->index;
+	unsigned long flags;
+	u32 i;
+	int ret;
+
+	if (op == NV_RS_VFIO_IRQ_UNSUPPORTED)
+		return -ENOTTY;
+	if (op == NV_RS_VFIO_IRQ_DISABLE && armed) {
+		nv_rs_vfio_clear_irq_triggers(nv_vdev);
+		return 0;
+	}
+	if (op == NV_RS_VFIO_IRQ_EVENTFDS) {
+		if (!armed && nv_vdev->irq_index >= 0)
+			return -EINVAL;
+		ret = nv_rs_vfio_stage_eventfds(nv_vdev, data, hdr->count);
+		if (ret)
+			nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, hdr->count);
+		else
+			nv_rs_vfio_install_eventfds(nv_vdev, hdr->index, hdr->start, hdr->count);
+		return ret;
+	}
+	if (!armed)
+		return -EINVAL;
+	for (i = 0; i < hdr->count; i++) {
+		u8 fire = 1;
+
+		if ((hdr->flags & VFIO_IRQ_SET_DATA_BOOL) && copy_from_user(&fire, (u8 __user *)data + i, 1))
+			return -EFAULT;
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		if (fire && nv_vdev->irq_triggers[hdr->start + i])
+			eventfd_signal(nv_vdev->irq_triggers[hdr->start + i]);
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+	}
+	return 0;
+}
+
 static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 				      unsigned long arg)
 {
 	struct vfio_irq_set hdr;
-	unsigned long minsz;
+	unsigned long minsz = offsetofend(struct vfio_irq_set, count);
 	size_t data_size = 0;
-	struct eventfd_ctx **updates = nv_vdev->irq_update;
-	unsigned long flags;
-	bool clear_all = false;
-	bool update_range = false;
-	bool virtual_mode;
-	u32 count = 0;
-	u32 i;
+	u32 max_vecs = 1;
+	bool eventfds;
 	int ret;
 
-	u32 max_vecs = 1;
-
 	lockdep_assert_held(&nv_vdev->lock);
-	minsz = offsetofend(struct vfio_irq_set, count);
 	if (copy_from_user(&hdr, (void __user *)arg, minsz))
 		return -EFAULT;
 
@@ -826,92 +921,27 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 		max_vecs = max(1, pci_msix_vec_count(nv_vdev->core_vdev.pdev));
 	max_vecs = min(max_vecs, nv_vdev->irq_capacity);
 
-	ret = vfio_set_irqs_validate_and_prepare(&hdr, max_vecs,
-						 VFIO_PCI_NUM_IRQS,
-						 &data_size);
+	ret = vfio_set_irqs_validate_and_prepare(&hdr, max_vecs, VFIO_PCI_NUM_IRQS, &data_size);
 	if (ret)
 		return ret;
+	if (nv_rs_vfio_virtual_irq(nv_vdev, hdr.index))
+		return nv_rs_vfio_set_virtual_irqs(nv_vdev, &hdr, arg + minsz);
 
-	virtual_mode = nv_rs_vfio_virtual_irq(nv_vdev, hdr.index);
-	if (hdr.index <= VFIO_PCI_MSIX_IRQ_INDEX &&
-	    (hdr.flags & VFIO_IRQ_SET_ACTION_TRIGGER)) {
-		if (nv_vdev->irq_index >= 0 && nv_vdev->irq_index != hdr.index)
-			return -EINVAL;
-		if ((hdr.flags & VFIO_IRQ_SET_DATA_NONE) && hdr.count == 0) {
-			if (nv_vdev->irq_index != hdr.index || hdr.start)
-				return -EINVAL;
-			clear_all = true;
-		} else if ((hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD) &&
-			   hdr.count >= 1) {
-			count = hdr.count;
-			for (i = 0; i < count; i++) {
-				s32 fd = -1;
-
-				if (copy_from_user(&fd,
-						   (s32 __user *)(arg + minsz) + i,
-						   sizeof(fd))) {
-					ret = -EFAULT;
-					goto err_put_new;
-				}
-				if (fd < -1) {
-					ret = -EINVAL;
-					goto err_put_new;
-				}
-				if (fd >= 0) {
-					updates[i] = eventfd_ctx_fdget(fd);
-					if (IS_ERR(updates[i])) {
-						ret = PTR_ERR(updates[i]);
-						updates[i] = NULL;
-						goto err_put_new;
-					}
-				}
-			}
-			update_range = true;
+	eventfds = hdr.index <= VFIO_PCI_MSIX_IRQ_INDEX &&
+		   nv_rs_vfio_irq_op(hdr.flags, hdr.count) == NV_RS_VFIO_IRQ_EVENTFDS;
+	if (eventfds) {
+		ret = nv_rs_vfio_stage_eventfds(nv_vdev, arg + minsz, hdr.count);
+		if (ret) {
+			nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, hdr.count);
+			return ret;
 		}
 	}
-
-	if (virtual_mode) {
-		if (!clear_all && !update_range) {
-			ret = -ENOTTY;
-			goto err_put_new;
-		}
-		ret = 0;
-	} else {
-		ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
-		if (nv_rs_vfio_core_irqs_unchanged(ret))
-			goto err_put_new;
-		if (ret)
-			goto err_core;
-	}
-
-	if (clear_all) {
-		nv_rs_vfio_clear_irq_triggers(nv_vdev);
-	} else if (update_range) {
-		nv_vdev->irq_index = hdr.index;
-		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
-		for (i = 0; i < count; i++)
-			swap(updates[i], nv_vdev->irq_triggers[hdr.start + i]);
-		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
-		nv_rs_vfio_put_irq_contexts(updates, count);
-	}
-
-	return ret;
-
-err_put_new:
-	nv_rs_vfio_put_irq_contexts(updates, count);
-	return ret;
-
-err_core:
-	nv_rs_vfio_put_irq_contexts(updates, count);
-	if (update_range) {
-		/* The core may have dropped some of the old hardware triggers before it failed,
-		 * so the mediated ones for this range no longer match it: drop them too. */
-		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
-		for (i = 0; i < count; i++)
-			swap(updates[i], nv_vdev->irq_triggers[hdr.start + i]);
-		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
-		nv_rs_vfio_put_irq_contexts(updates, count);
-	}
+	ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
+	if (eventfds && !ret)
+		nv_rs_vfio_install_eventfds(nv_vdev, hdr.index, hdr.start, hdr.count);
+	else if (eventfds)
+		nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, hdr.count);
+	nv_rs_vfio_follow_core_irqs(nv_vdev);
 	return ret;
 }
 
