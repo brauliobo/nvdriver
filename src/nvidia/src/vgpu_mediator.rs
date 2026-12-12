@@ -970,6 +970,13 @@ impl RpcReplies {
         self.saved.is_some() || self.free.is_some() || self.error.is_some()
     }
 
+    /// Drops every owed reply by its tag alone: a whole-struct store would fill the record payloads too.
+    fn clear(&mut self) {
+        self.saved = None;
+        self.free = None;
+        self.error = None;
+    }
+
     /// Whether the saved reply or the recorded FREE holds `frame`.
     fn holds(&self, frame: usize) -> bool {
         self.saved.is_some_and(|s| s.frame == frame) || self.free.is_some_and(|f| f.frame == frame)
@@ -1117,7 +1124,7 @@ impl VgpuSession {
         self.pending_setup = None;
         self.hide_vf_on_first_boot1_read = true;
         self.boot1_probe_read_done = false;
-        self.replies = RpcReplies::NONE;
+        self.replies.clear();
         self.had_abandoned_rpc_reply = false;
         self.large_rpc_active = false;
         self.large_rpc_hdr = RpcHeader::request(0, 0, 0, gfid);
@@ -1674,7 +1681,7 @@ impl VgpuSession {
             self.retirement_pending = Some(had_unpublished);
             self.setup_complete = false;
             self.large_rpc_active = false;
-            self.replies = RpcReplies::NONE;
+            self.replies.clear();
             self.had_abandoned_rpc_reply = false;
         }
         if let Some(had_unpublished) = self.retirement_pending {
@@ -1929,7 +1936,7 @@ impl VgpuSession {
         self.put_event_buf = 0;
         self.guest_os_type = ctrl.guest_os_type;
         self.large_rpc_active = false;
-        self.replies = RpcReplies::NONE;
+        self.replies.clear();
         self.had_abandoned_rpc_reply = false;
         self.teardown_pending = false;
         self.teardown_request_id = None;
