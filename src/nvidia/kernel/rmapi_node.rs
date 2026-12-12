@@ -6858,8 +6858,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
                 let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too
-            if freed > 0 {
+            // The last close owns the GPU's GSP-RM reconciliation: mirrors of device trees nvdriver freed go, and
+            // retired trees get their FREE retried even when no native device was left to free.
+            if freed > 0 || last_open_gpu == Some(gpu_id) {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 crate::gsp_route::rusd_reconcile(&mut *node);
             }
