@@ -437,7 +437,8 @@ class TestDevLoopScripts(unittest.TestCase):
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False):
+    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False,
+                   foreign_mount_ns=False, extra_env=None, container_marker=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -457,10 +458,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
             for name in ("dev", "sys", "proc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
+                "/run/.containerenv", f"{root}/run/.containerenv")
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             for name in ("nvidiactl", *node_names):
                 (root / "dev" / name).touch()
+            if container_marker:
+                (root / ".dockerenv").touch()
+            if foreign_mount_ns:
+                for pid in ("1", "self"):
+                    (root / "proc" / pid / "ns").mkdir(parents=True)
+                    (root / "proc" / pid / "ns" / "mnt").touch()
             log = root / "commands.log"
             for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
@@ -473,7 +482,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 )
                 command.chmod(0o755)
             env = os.environ.copy()
+            env.pop("NV_RS_BIND_ALLOW_NONHOST_NS", None)
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
+            env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -521,6 +532,21 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def test_bind_refuses_a_foreign_mount_namespace(self):
+        proc, calls = self.run_script(["--bind"], foreign_mount_ns=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not in the host mount namespace", proc.stderr)
+        self.assertEqual(calls, "")
+        proc, _ = self.run_script(["--bind"], foreign_mount_ns=True,
+                                  extra_env={"NV_RS_BIND_ALLOW_NONHOST_NS": "1"})
+        self.assertNotIn("not in the host mount namespace", proc.stderr)
+
+    def test_bind_refuses_a_container_marker(self):
+        proc, calls = self.run_script(["--bind"], container_marker=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not in the host mount namespace", proc.stderr)
+        self.assertEqual(calls, "")
 
     def test_builtin_uvm_sysfs_alias_allows_binding(self):
         proc, calls = self.run_script(["--bind"], uvm_entry="nvidia_rs")
