@@ -2676,8 +2676,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
         let spa = entry & 0xff_ffff_f000;
         if entry & 3 == 0 && spa >= slot.base && spa - slot.base < slot.bytes {
             gpu.vf.slots[ch.gfid].pdb_flush_pending = true;
-            gpu.mem
-                .wr64(addr, (entry & !0xff_ffff_f000) | (spa - slot.base))?;
+            gpu.mem.wr64_confirmed(addr, (entry & !0xff_ffff_f000) | (spa - slot.base))?;
         }
     }
     let root_addr = ch.instance.address(0x200, 8).ok_or(EIO)?;
@@ -5652,6 +5651,41 @@ mod tests {
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
                 gpu.vf.runlists[0].pri = 0;
+                gpu.mem.regs = Regs(core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn a_pdb_rewrite_that_does_not_read_back_keeps_the_channel_scan_pending() {
+        use crate::ga10x_mem::PraminFixture;
+        const GPU: u32 = 7;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let slot = ready_slot();
+                let mut memory = [0u64; 0x1000 / 8];
+                memory[0x200 / 8] = slot.base + 0x1000;
+                let mut pramin = PraminFixture {
+                    read_error_at: u32::MAX,
+                    memory: memory.as_mut_ptr() as usize,
+                    memory_bytes: 0x1000,
+                    drop_writes: true,
+                    ..PraminFixture::default()
+                };
+                let fixture = &raw mut pramin;
+                gpu.mem.regs = Regs(fixture.cast());
+                gpu.vf.slots[G1] = slot;
+                let ch = VfChannel {
+                    gfid: G1,
+                    instance: VfChannelBacking { gpa: 0x1000, spa: 0, bytes: 0x1000 },
+                    ..gpu.vf.channels[0]
+                };
+                assert_eq!(patch_vf_channel_pdb_gpa(gpu, ch), Err(EIO));
+                assert!(gpu.vf.slots[G1].pdb_flush_pending);
+                unsafe { (*fixture).drop_writes = false };
+                assert_eq!(patch_vf_channel_pdb_gpa(gpu, ch), Ok(()));
+                assert_eq!(memory[0x200 / 8], 0x1000);
                 gpu.mem.regs = Regs(core::ptr::null_mut());
             });
         });
