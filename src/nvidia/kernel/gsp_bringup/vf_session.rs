@@ -1528,7 +1528,7 @@ fn forward_vf_control(
         return forward_vf_copy_server_reserved_pdes(gpu, i, slot, object, p);
     }
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
-        return NvStatus::NOT_SUPPORTED;
+        return check_vf_zombie_subctx_pdb(slot, p).err().unwrap_or(NvStatus::OK);
     }
     let named = if cmd == FIFO_UPDATE_CHANNEL_INFO {
         match p.u32(0).and_then(|client| Ok((client, p.u32(4)?))) {
@@ -1776,6 +1776,20 @@ fn translate_fbmem(
         .spa(p.u64(off)?, bytes)
         .ok_or(status::INVALID_ADDRESS)?;
     p.put_u64(off, spa)
+}
+
+/// A stock guest's FIFO state load fails unless its zombie subcontext PDB is accepted; the guest builds its own
+/// instance blocks, so a PDB in the VF's framebuffer only has to lie inside it.
+fn check_vf_zombie_subctx_pdb(slot: VfVmmuSlot, p: &VfParams) -> Result<(), NvStatus> {
+    const ADDR_FBMEM: u32 = 2;
+    let (base, bytes, aperture) = (p.u64(0)?, p.u64(8)?, p.u32(0x10)?);
+    if bytes == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if aperture == ADDR_FBMEM {
+        slot.spa(base, bytes).ok_or(status::INVALID_ADDRESS)?;
+    }
+    Ok(())
 }
 
 fn translate_reserved_pdes(
@@ -4032,6 +4046,22 @@ mod tests {
         assert!(vf.channel_for_token(G1, 1).is_none());
         assert_eq!(vf.active_client(G1, 1), Err(status::INVALID_STATE));
         assert_eq!(vf.confirm_free(0, 2, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
+    }
+
+    #[test]
+    fn a_zombie_subcontext_pdb_is_accepted_inside_the_vf_framebuffer() {
+        let slot = ready_slot();
+        let mut p = [0u8; 24];
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Err(NvStatus::INVALID_ARGUMENT));
+        wr64(&mut p, 8, 0x1000);
+        wr32(&mut p, 0x10, 1);
+        wr64(&mut p, 0, 0x8_0000_0000);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Ok(()));
+        wr32(&mut p, 0x10, 2);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Err(status::INVALID_ADDRESS));
+        wr64(&mut p, 0, 0x1000);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Ok(()));
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p[..16])), Err(status::INVALID_PARAM_STRUCT));
     }
 
     #[test]
