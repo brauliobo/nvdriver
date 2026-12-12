@@ -673,9 +673,16 @@ class StockLoadBlockTests(unittest.TestCase):
 
 class MainOrderTests(unittest.TestCase):
     def test_an_initramfs_that_cannot_be_built_leaves_the_gpu_binding_untouched(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(vfio, "OUT", Path(td)), mock.patch.object(
-            vfio, "hole64_gb_for", return_value=0
-        ), mock.patch.object(vfio, "check_host_aperture"), mock.patch.object(
+        read_text = Path.read_text
+
+        def untainted(path: Path, *args, **kwargs) -> str:
+            return "0\n" if path == Path("/proc/sys/kernel/tainted") else read_text(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(Path, "read_text", untainted), mock.patch.object(
+            vfio, "OUT", Path(td)
+        ), mock.patch.object(vfio, "hole64_gb_for", return_value=0), mock.patch.object(
+            vfio, "check_host_aperture"
+        ), mock.patch.object(
             vfio, "guest_vmlinuz", return_value=Path(td) / "vmlinuz"
         ), mock.patch.object(
             vfio, "build_initramfs", side_effect=FileNotFoundError("modinfo")
