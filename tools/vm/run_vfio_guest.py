@@ -830,7 +830,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -1041,7 +1041,7 @@ def build_qemu_cmd(
                 "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
             ]
     qemu_cmd += [
-        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(vmlinuz),
