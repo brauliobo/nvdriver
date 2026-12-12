@@ -829,20 +829,22 @@ fn find_slot(client: u32, object: u32) -> Option<usize> {
     slot_of(client, object, None)
 }
 
+/// Every mirror (not a client root) of `object` of `client`, live and retired, with its slot: its hash bucket alone.
+fn mirrors_of(client: u32, object: u32) -> impl Iterator<Item = (usize, Mirror)> {
+    let t = mirrors();
+    let mut cur = mirror_bucket_heads()[mirror_bucket_idx(client, object)];
+    core::iter::from_fn(move || {
+        let idx = usize::from(cur.checked_sub(1)?);
+        cur = t[idx].next;
+        Some((idx, t[idx]))
+    })
+    .filter(move |(_, m)| m.used && m.client == client && m.object == object && m.class != CLASS_ROOT)
+}
+
 /// Slot index of a mirrored object (not a client root) that is live (`tree` `None`) or in retired tree `tree`. A
 /// handle names at most one live mirror, and at most one in each retired tree.
 fn slot_of(client: u32, object: u32, tree: Option<RetiredTree>) -> Option<usize> {
-    let t = mirrors();
-    let mut cur = mirror_bucket_heads()[mirror_bucket_idx(client, object)];
-    while cur != 0 {
-        let idx = (cur - 1) as usize;
-        let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT && m.retired == tree {
-            return Some(idx);
-        }
-        cur = m.next;
-    }
-    None
+    mirrors_of(client, object).find(|(_, m)| m.retired == tree).map(|(idx, _)| idx)
 }
 
 /// A mirrored object (not a client root) via O(1) hash lookup.
@@ -909,8 +911,8 @@ fn drop_mirror_slot(
     e: Mirror,
 ) {
     clear_mirror_slot(slot);
-    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-        gpu_nice.remove_object(client, e.object);
+    if e.retired.is_none() {
+        forget_scheduling(gpu_nice, client, &e);
     }
     if let Some(g) = g {
         if e.class == 0x2080 {
@@ -926,6 +928,13 @@ fn drop_mirror_slot(
         } else {
             objs::mark_vas_retained(g, client, e.object);
         }
+    }
+}
+
+/// Stops scheduling `e` of `client` when it is a channel group, a channel or a subdevice.
+fn forget_scheduling(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32, e: &Mirror) {
+    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+        gpu_nice.remove_object(client, e.object);
     }
 }
 
@@ -6094,13 +6103,17 @@ fn leaves_retired(r: Result<u32, i32>) -> bool {
 }
 
 /// Live device `m`'s first FREE reached GSP-RM without a confirmed answer: the device and every live mirror below it
-/// become one new retired tree.
-fn mark_retiring(m: Mirror) {
+/// become one new retired tree. They stop being scheduled now, while their handles still name them alone; scheduling
+/// keys objects by handle, which a client reusing them may name again before the tree is released.
+fn mark_retiring(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, m: Mirror) {
     if m.retired.is_some() || slot_of(m.client, m.object, None).is_none_or(|i| table()[i].gpu != m.gpu) {
         return;
     }
     let tree = Some(RetiredTree::next(m.gpu));
-    each_deepest_first(m, |i, _| table()[i].retired = tree);
+    each_deepest_first(m, |i, e| {
+        forget_scheduling(gpu_nice, m.client, &e);
+        table()[i].retired = tree;
+    });
 }
 
 /// The device of retired tree `tree`.
@@ -6110,10 +6123,7 @@ fn retired_device(tree: RetiredTree) -> Option<Mirror> {
 
 /// The devices of the retired trees that hold `object` of `client`.
 fn retired_devices_holding(client: u32, object: u32) -> impl Iterator<Item = Mirror> {
-    mirrors()[..mirror_hi()]
-        .iter()
-        .filter(move |m| m.used && m.client == client && m.object == object && m.class != CLASS_ROOT)
-        .filter_map(|m| retired_device(m.retired?))
+    mirrors_of(client, object).filter_map(|(_, m)| retired_device(m.retired?))
 }
 
 /// The device of a retired tree `owner`'s file allocated that holds `object` of `client`: a client handle the server
@@ -6139,7 +6149,7 @@ fn free_device(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xG
         return r;
     }
     if leaves_retired(r) {
-        mark_retiring(m);
+        mark_retiring(gpu_nice, m);
     } else {
         drop_tree(gpu_nice, Some(g), false, m);
     }
@@ -9797,8 +9807,9 @@ mod tests {
         let (owner, client, device) = (1, 0xc1d0_0033, 3);
         drop_client(7, client);
         drop_client(8, client);
+        let mut node = Node::new();
         assert!(add(Mirror { gpu: 7, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
-        mark_retiring(find(client, device).unwrap());
+        mark_retiring(&mut node.gpu_nice, find(client, device).unwrap());
         assert!(add(Mirror { gpu: 8, owner: owner + 1, client, parent: client, object: device, class: 0x80, ..EMPTY }));
         assert_eq!(find(client, device).map(|m| (m.gpu, m.owner)), Some((8, owner + 1)));
         assert_eq!(retired_devices_holding(client, device).next().map(|m| (m.gpu, m.owner)), Some((7, owner)));
@@ -9820,7 +9831,7 @@ mod tests {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let mut node = Node::new();
                 assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
-                mark_retiring(find(client, device).unwrap());
+                mark_retiring(&mut node.gpu_nice, find(client, device).unwrap());
                 assert!(add(Mirror { gpu: 8, owner: owner + 1, client, parent: client, object: device, class: 0x80, ..EMPTY }));
                 let _ = node.classes.insert_gsp_placeholder(client, device, client, 0x80);
                 assert!(node.classes.find(client, device).is_some());
@@ -9847,6 +9858,12 @@ mod tests {
         }
     }
 
+    /// Schedules channel group `group` of `client` on `gpu`, with channel 9 in it.
+    fn schedule_group(node: &mut Node, gpu: u32, client: u32, group: u32) {
+        node.gpu_nice.register_tsg(6, 7, 1000, b"worker", false, 0, gpu, client, group, 0, nv_rs_core::rmapi::channel::ENGINE_GR0).unwrap();
+        node.gpu_nice.attach_channel(client, group, 9, false).unwrap();
+    }
+
     /// The live mirrors of `objects`, as `(gpu, owner)`.
     fn live_owners(client: u32, objects: &[u32]) -> std::vec::Vec<Option<(u32, u64)>> {
         objects.iter().map(|&object| find(client, object).map(|m| (m.gpu, m.owner))).collect()
@@ -9854,7 +9871,7 @@ mod tests {
 
     /// Another file's client reuses every handle of a retired tree, on another GPU and on the same one. A retry GSP-RM
     /// times out, a second device of the reusing file retiring, and the retry GSP-RM confirms each touch only the tree
-    /// they belong to.
+    /// they belong to, in its mirrors and in its scheduling.
     #[test]
     fn a_retired_tree_keeps_its_identity_whatever_reuses_its_handles() {
         use nv_rs_core::gpu::gsp_rpc::func;
@@ -9869,9 +9886,12 @@ mod tests {
                     let mut node = Node::new();
                     clear_client_mirrors(client);
                     add_device_tree(gpu, owner, client, handles);
-                    mark_retiring(find(client, 3).unwrap());
+                    schedule_group(&mut node, gpu, client, 5);
+                    mark_retiring(&mut node.gpu_nice, find(client, 3).unwrap());
+                    assert_eq!(node.gpu_nice.tsg_for_channel(client, 9), None);
                     let old = retired_devices_holding(client, 5).next().unwrap();
                     add_device_tree(reuse_gpu, other, client, handles);
+                    schedule_group(&mut node, reuse_gpu, client, 5);
                     let _ = node.classes.insert_gsp_placeholder(client, 3, client, 0x80);
                     let reused = [Some((reuse_gpu, other)); 3];
 
@@ -9879,17 +9899,18 @@ mod tests {
                     assert_eq!(retired_devices_holding(client, 5).collect::<std::vec::Vec<_>>().len(), 1);
                     assert_eq!(retired_devices_holding(client, 5).next().map(|m| m.retired), Some(old.retired));
                     assert_eq!(live_owners(client, &handles), reused);
-                    mark_retiring(old);
+                    mark_retiring(&mut node.gpu_nice, old);
                     assert_eq!(live_owners(client, &handles), reused);
 
                     add_device_tree(reuse_gpu, other, client, [6, 7, 8]);
-                    mark_retiring(find(client, 6).unwrap());
+                    mark_retiring(&mut node.gpu_nice, find(client, 6).unwrap());
                     assert_eq!(live_owners(client, &handles), reused);
                     assert!(retired_devices_holding(client, 8).all(|m| m.object == 6 && m.gpu == reuse_gpu));
 
                     assert_eq!(retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 4)), Some(0));
                     assert!(retired_devices_holding(client, 5).next().is_none());
                     assert_eq!(live_owners(client, &handles), reused);
+                    assert_eq!(node.gpu_nice.tsg_for_channel(client, 9), Some((reuse_gpu, 5)));
                     assert!(retired_devices_holding(client, 8).next().is_some_and(|m| m.object == 6));
                     clear_client_mirrors(client);
                 });
@@ -9910,9 +9931,9 @@ mod tests {
                 let mut node = Node::new();
                 clear_client_mirrors(client);
                 add_device_tree(gpu, owner, client, [3, 4, 5]);
-                mark_retiring(find(client, 3).unwrap());
+                mark_retiring(&mut node.gpu_nice, find(client, 3).unwrap());
                 add_device_tree(8, owner + 1, client, [6, 4, 5]);
-                mark_retiring(find(client, 6).unwrap());
+                mark_retiring(&mut node.gpu_nice, find(client, 6).unwrap());
 
                 sync_gpu(&mut node, gpu);
                 assert!(retired_devices_holding(client, 5).all(|m| m.object == 6));
@@ -9953,7 +9974,8 @@ mod tests {
             assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
         }
         assert_eq!(subdevice_of(client, gpu), Some(4));
-        mark_retiring(find(client, 3).unwrap());
+        let mut node = Node::new();
+        mark_retiring(&mut node.gpu_nice, find(client, 3).unwrap());
         assert_eq!(subdevice_of(client, gpu), Some(6));
         assert!(live_mirrors().all(|m| m.object != 3 && m.object != 4));
         drop_client(gpu, client);
