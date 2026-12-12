@@ -1315,17 +1315,17 @@ impl VgpuSession {
     ) -> Result<(), i32> {
         let val = val & mask;
         let merge = |prev| (prev & !mask) | val;
+        if let Some(shadow) = self.forwarded_shadow(offset) {
+            let prev = match mask {
+                u32::MAX => *shadow,
+                _ => backend.hw_bar0_read32(offset)?.unwrap_or(*shadow),
+            };
+            let next = merge(prev);
+            backend.hw_bar0_write32(offset, next)?;
+            *shadow = next;
+            return Ok(());
+        }
         match offset {
-            bar0_reg::VF_BAR1_BLOCK => {
-                let next = merge(self.bar1_block);
-                backend.hw_bar0_write32(offset, next)?;
-                self.bar1_block = next;
-            }
-            bar0_reg::VF_BAR2_BLOCK => {
-                let next = merge(self.bar2_block);
-                backend.hw_bar0_write32(offset, next)?;
-                self.bar2_block = next;
-            }
             bar0_reg::VF_L2_SYSMEM_INVALIDATE
             | bar0_reg::VF_L2_PEERMEM_INVALIDATE
             | bar0_reg::VF_MMU_INVALIDATE => {
@@ -1415,19 +1415,20 @@ impl VgpuSession {
                     self.mmu_fault_size[1] = merge(self.mmu_fault_size[1]);
                 }
             }
-            bar0_reg::VF_MMU_INVALIDATE_PDB => {
-                let next = merge(self.mmu_invalidate_pdb);
-                backend.hw_bar0_write32(offset, next)?;
-                self.mmu_invalidate_pdb = next;
-            }
-            bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => {
-                let next = merge(self.mmu_invalidate_upper_pdb);
-                backend.hw_bar0_write32(offset, next)?;
-                self.mmu_invalidate_upper_pdb = next;
-            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The shadow of a register whose writes go through to the VF's hardware register.
+    fn forwarded_shadow(&mut self, offset: u64) -> Option<&mut u32> {
+        match offset {
+            bar0_reg::VF_BAR1_BLOCK => Some(&mut self.bar1_block),
+            bar0_reg::VF_BAR2_BLOCK => Some(&mut self.bar2_block),
+            bar0_reg::VF_MMU_INVALIDATE_PDB => Some(&mut self.mmu_invalidate_pdb),
+            bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => Some(&mut self.mmu_invalidate_upper_pdb),
+            _ => None,
+        }
     }
 
     /// Services `NV_VIRTUAL_FUNCTION_PRIV_DOORBELL` (`0x2200`) writes.
@@ -3384,6 +3385,7 @@ pub struct MockVgpuHostBackend {
     pub last_hw_doorbell_val: u32,
     pub hw_read_error: i32,
     pub hw_write_error: i32,
+    pub hw_invalidate_pdb: u32,
     pub sysinfo_ext_count: u32,
 }
 
@@ -3425,6 +3427,7 @@ impl MockVgpuHostBackend {
             last_hw_doorbell_val: 0,
             hw_read_error: 0,
             hw_write_error: 0,
+            hw_invalidate_pdb: 0,
             sysinfo_ext_count: 0,
         }
     }
@@ -3512,6 +3515,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             bar0_reg::VF_USERMODE_TIME_1 => Some(0x0000_00ab),
             bar0_reg::VF_USERMODE_ERR_CONT => Some(0x0000_0001),
             bar0_reg::VF_USERMODE_DOORBELL => Some(self.last_hw_doorbell_val),
+            bar0_reg::VF_MMU_INVALIDATE_PDB => Some(self.hw_invalidate_pdb),
             _ => None,
         })
     }
@@ -3520,9 +3524,13 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         if self.hw_write_error != 0 {
             return Err(self.hw_write_error);
         }
-        if offset == bar0_reg::VF_USERMODE_DOORBELL {
-            self.hw_doorbell_writes = self.hw_doorbell_writes.saturating_add(1);
-            self.last_hw_doorbell_val = val;
+        match offset {
+            bar0_reg::VF_USERMODE_DOORBELL => {
+                self.hw_doorbell_writes = self.hw_doorbell_writes.saturating_add(1);
+                self.last_hw_doorbell_val = val;
+            }
+            bar0_reg::VF_MMU_INVALIDATE_PDB => self.hw_invalidate_pdb = val,
+            _ => {}
         }
         Ok(())
     }
@@ -3754,6 +3762,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(session.scratch[0], 0x1234_56cd);
+    }
+
+    #[test]
+    fn narrow_write_to_a_forwarded_register_keeps_the_hardware_bytes_it_does_not_address() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(0);
+        backend.hw_invalidate_pdb = 0x1234_5678;
+        session
+            .bar0_write32_masked(
+                bar0_reg::VF_MMU_INVALIDATE_PDB,
+                0xab00,
+                0xff00,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(backend.hw_invalidate_pdb, 0x1234_ab78);
+        assert_eq!(session.mmu_invalidate_pdb, 0x1234_ab78);
+        assert_eq!(
+            session.bar0_read32_with_backend(bar0_reg::VF_MMU_INVALIDATE_PDB, &mut backend),
+            Ok(0x1234_ab78)
+        );
     }
 
     #[test]
