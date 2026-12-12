@@ -436,11 +436,18 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
+int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+bool fixture_mmio_active(void);
+
+// Interrupt-safe BAR0 accesses reach the programmed MMIO model like process-context ones.
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
     struct pramin_fixture *fixture = pci;
     if (!fixture)
         abort();
+    if (fixture_mmio_active())
+        return nv_rs_pci_read32(pci, offset, value);
     if (fixture->memory && offset == 0x1700) {
         *value = fixture->window;
         return 0;
@@ -465,10 +472,12 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     return 0;
 }
-// The GSP queue fixture only rings the command doorbell.
+// Outside the MMIO model, the GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     struct pramin_fixture *fixture = pci;
+    if (fixture && fixture_mmio_active())
+        return nv_rs_pci_write32(pci, offset, value);
     if (!fixture) {
         if (offset != 0x110c00 || value)
             abort();
