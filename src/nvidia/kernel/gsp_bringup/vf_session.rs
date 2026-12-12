@@ -1,9 +1,9 @@
 //! The per-VF GSP-RM session: VMMU provisioning, guest RM escapes, channel setup and doorbells
 //! for SR-IOV VFs of a GA10x PF.
 //!
-//! Nothing calls it in production at this layer. The VFIO-PCI mediator (#1281) wires VF attach,
-//! dispatch and detach to it. Until then no VF session exists, and every entry point fails
-//! closed: escapes return `None` or `INVALID_STATE`, and doorbells `EIO`.
+//! The VFIO-PCI mediator reaches it through `vgpu_ffi`: VF attach provisions the VMMU, guest escapes
+//! and static blobs are forwarded here, doorbells are submitted here, and detach unprovisions. A GFID
+//! without a provisioned VMMU slot has no session, and its escapes and doorbells fail closed.
 
 use super::{nv_rs_os_busy_us, GspPciHost, NodeLockGuard};
 use crate::{
