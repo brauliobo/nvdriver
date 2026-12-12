@@ -221,6 +221,17 @@ impl VfVmmuSlot {
         Some(spa)
     }
 
+    /// The VF's TLB is tagged by the PDB address its instance blocks hold, a GPA, as when the guest writes
+    /// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` itself. `0` invalidates every PDB of the GFID.
+    fn invalidate_pdb(self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
+        const ALL_PDB: u32 = 1 << 1;
+        match (reg_val & ALL_PDB != 0 || pdb_gpa == 0, self.spa(pdb_gpa, 1)) {
+            (true, _) => Ok(0),
+            (false, Some(_)) => Ok(pdb_gpa),
+            (false, None) => Err(status::INVALID_ADDRESS),
+        }
+    }
+
     fn channel_backing(self, gpa: u64, bytes: u64, block_bytes: u64) -> Option<VfChannelBacking> {
         if bytes < block_bytes || !gpa.is_multiple_of(block_bytes) {
             return None;
@@ -2398,12 +2409,9 @@ pub(crate) fn vf_invalidate_tlb_gsp(
     if gpu.vf.pending_pde_copies[gfid].active() {
         return Some(status::INVALID_STATE);
     }
-    let pdb = if reg_val & 2 != 0 || pdb_gpa == 0 {
-        0
-    } else if let Some(spa) = slot.spa(pdb_gpa, 1) {
-        spa
-    } else {
-        return Some(status::INVALID_ADDRESS);
+    let pdb = match slot.invalidate_pdb(pdb_gpa, reg_val) {
+        Ok(pdb) => pdb,
+        Err(st) => return Some(st),
     };
     let st = vf_tlb_invalidate(&gpu.mem, gfid, pdb);
     trace(gpu, 67, pdb_gpa as u32, reg_val);
@@ -5673,6 +5681,16 @@ mod tests {
                 assert!(gpu.vf.pending_pde_copies[gfid].active());
             });
         });
+    }
+
+    #[test]
+    fn a_vf_tlb_invalidate_targets_the_guest_pdb_address() {
+        let slot = ready_slot();
+        assert_ne!(slot.base, 0);
+        assert_eq!(slot.invalidate_pdb(0x1000, 0x8001_0005), Ok(0x1000));
+        assert_eq!(slot.invalidate_pdb(0x1000, 0x8001_0007), Ok(0));
+        assert_eq!(slot.invalidate_pdb(0, 0x8001_0005), Ok(0));
+        assert_eq!(slot.invalidate_pdb(slot.bytes, 0x8001_0005), Err(status::INVALID_ADDRESS));
     }
 
     #[test]
