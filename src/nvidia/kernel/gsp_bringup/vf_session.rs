@@ -5001,6 +5001,153 @@ mod tests {
         }
     }
 
+    /// Drives random sequences over four channels of two VFs sharing one runlist: FREEs the firmware confirms or
+    /// refuses, holds whose channel RAM confirms them or keeps them unconfirmed, and new work of either VF. After every
+    /// step:
+    /// 1. a FREE reaches the firmware and returns its status whatever any hold is, and a confirmed FREE releases its
+    ///    channel;
+    /// 2. the runlist is never submitted while a live channel on it keeps an unconfirmed hold, so no FREE or new work
+    ///    publishes a runlist that would schedule a stale USERD;
+    /// 3. new work is refused exactly while the runlist stays pending;
+    /// 4. once no live channel keeps a hold its channel RAM cannot confirm, new work submits the runlist.
+    #[test]
+    fn a_shared_runlist_is_submitted_only_with_every_live_hold_confirmed_under_any_free_and_hold_sequence() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_program(offset: u64, value: u32);
+            fn fixture_mmio_writes(offset: u64) -> u32;
+        }
+        #[derive(Clone, Copy)]
+        enum Step {
+            Free(usize, bool),
+            Chram(usize, u32),
+            Work(Gfid),
+        }
+        const GPU: u32 = 7;
+        const PRI: u32 = 0x2000;
+        const CHRAM: u32 = 0x4000;
+        const STEPS: usize = 24;
+        const OWNERS: [(Gfid, u32, u32); 4] = [(G1, 1, 3), (G1, 1, 5), (G2, 4, 3), (G2, 4, 5)];
+        let holds = [
+            UserdHold::Open,
+            UserdHold::Disabled,
+            UserdHold::Unconfirmed { written: false },
+            UserdHold::Unconfirmed { written: true },
+        ];
+        let confirmed = (func::FREE, 0, &[0u8; 16][..]);
+        let refused = (func::FREE, status::STATE_IN_USE.0, &[][..]);
+        let submits = || unsafe { fixture_mmio_writes(u64::from(PRI + 0x88)) };
+        let (mut refused_work, mut submitted_after_hold) = (0, 0);
+        let pci = unsafe { fixture_pci_create() };
+        for seed in 1..=300u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            let mut live = [true; 4];
+            let mut steps = [Step::Work(G1); STEPS];
+            let mut replies = [confirmed; STEPS];
+            let mut frees = 0;
+            for step in &mut steps {
+                let k = below(4) as usize;
+                *step = match below(4) {
+                    0 if live[k] && frees < 6 => {
+                        let ok = below(2) == 0;
+                        live[k] &= !ok;
+                        replies[frees] = if ok { confirmed } else { refused };
+                        frees += 1;
+                        Step::Free(k, ok)
+                    }
+                    1 | 2 => Step::Chram(k, [0, CHRAM_ENABLE][below(2) as usize]),
+                    _ => Step::Work(OWNERS[k].0),
+                };
+            }
+            let initial = [0; 4].map(|_| (holds[below(4) as usize], [0, CHRAM_ENABLE][below(2) as usize]));
+            unsafe {
+                fixture_mmio_enable();
+                fixture_mmio_program(u64::from(PRI + 0x80), 0x1000);
+            }
+            crate::ga10x_gsp::with_test_rpc_replies(&replies[..frees], |gsp| {
+                ga10x::with_test_control_gpu(GPU, gsp, || {
+                    let gpu = ga10x::get(GPU).unwrap();
+                    gpu.pci = pci;
+                    gpu.mem.regs = crate::ga10x_gsp::Regs(pci);
+                    let mut index = [(0, 0); 4];
+                    let mut chram = [0; 4];
+                    for (k, &(gfid, handle, object)) in OWNERS.iter().enumerate() {
+                        let (client_index, channel_index) =
+                            (VfSession::client_partition(gfid).start, VfChannels::partition(gfid).start + k % 2);
+                        index[k] = (client_index, channel_index);
+                        gpu.vf.slots[gfid] = ready_slot();
+                        let client = gpu.vf.clients[client_index];
+                        gpu.vf.clients[client_index] = VfClient { gfid, handle, device: 2, ..client };
+                        let (hold, value) = initial[k];
+                        let ch = VfChannel { gfid, client: handle, handle: object, ..gpu.vf.channels[channel_index] };
+                        let ch = VfChannel { parent: 2, runlist: 2, chid: k as u32 + 1, userd_hold: hold, ..ch };
+                        gpu.vf.channels.0[channel_index] = ch;
+                        chram[k] = value;
+                        unsafe { fixture_mmio_program(u64::from(CHRAM + (k as u32 + 1) * 4), value) };
+                    }
+                    gpu.vf.runlists[2] = VfRunlist { pri: PRI, chram: CHRAM, pending: true, ..gpu.vf.runlists[2] };
+                    let mut sent = 0;
+                    for step in steps {
+                        let before = submits();
+                        match step {
+                            Step::Free(k, ok) => {
+                                let (client_index, channel_index) = index[k];
+                                let (_, handle, object) = OWNERS[k];
+                                let st = free_vf_object(gpu, client_index, 2, object);
+                                let word = |off| crate::ga10x_gsp::test_sent_payload_word(gpu.test_gsp(), sent, off);
+                                assert_eq!([0, 4, 8].map(word), [handle, 2, object], "seed {seed}");
+                                sent += 1;
+                                assert_eq!(st, if ok { NvStatus::OK } else { status::STATE_IN_USE }, "seed {seed}");
+                                assert_eq!(gpu.vf.channels[channel_index].client, if ok { 0 } else { handle });
+                            }
+                            Step::Chram(k, value) => {
+                                chram[k] = value;
+                                unsafe { fixture_mmio_program(u64::from(CHRAM + (k as u32 + 1) * 4), value) };
+                            }
+                            Step::Work(gfid) => {
+                                let stuck = (0..4).any(|k| {
+                                    let ch = gpu.vf.channels[index[k].1];
+                                    let held = matches!(ch.userd_hold, UserdHold::Unconfirmed { .. });
+                                    ch.client != 0 && held && chram[k] != 0
+                                });
+                                let result = ready_vf_runlist(gpu, gfid, 2);
+                                let pending = gpu.vf.runlists[2].pending;
+                                assert_eq!(result.is_err(), pending, "seed {seed}");
+                                if pending {
+                                    assert_eq!(result, Err(status::INVALID_STATE), "seed {seed}");
+                                    refused_work += 1;
+                                }
+                                assert!(stuck || !pending, "seed {seed}: no hold left, yet the runlist stays pending");
+                            }
+                        }
+                        let unconfirmed = (0..4).any(|k| {
+                            let ch = gpu.vf.channels[index[k].1];
+                            ch.client != 0 && matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
+                        });
+                        if submits() != before {
+                            assert!(!unconfirmed, "seed {seed}: submitted beside an unconfirmed hold");
+                            let held = initial.iter().any(|h| matches!(h.0, UserdHold::Unconfirmed { .. }));
+                            submitted_after_hold += u32::from(held);
+                        }
+                    }
+                    assert_eq!(sent as usize, frees);
+                });
+            });
+            unsafe { fixture_mmio_disable() };
+        }
+        assert!(refused_work > 0 && submitted_after_hold > 0);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
     #[test]
     fn an_unconfirmed_channel_hold_leaves_the_runlist_unpatched_and_the_publication_pending() {
         const GPU: u32 = 7;
