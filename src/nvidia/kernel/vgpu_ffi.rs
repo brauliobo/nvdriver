@@ -539,11 +539,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     let session_ptr = raw.cast::<VgpuSession>();
     // `nv_rs_vgpu_kvzalloc` returns zero-initialized storage; initialize fields in-place
     // so neither a 4 KiB stack temporary nor a GOT `memset` relocation is emitted.
-    let profile = VgpuStaticProfile::ga106_vgpu(
-        requested.vram_bytes,
-        (requested.boot42 != 0).then_some(requested.boot42),
-    )
-    .with_bar1_size(requested.bar1_bytes);
+    let boot42 = (requested.boot42 != 0).then_some(requested.boot42);
+    let session = unsafe { &mut *session_ptr };
+    session.init_in_place(gfid.get(), requested.vram_bytes, boot42, requested.bar1_bytes);
     unsafe {
         lease.write(VgpuLease {
             reservation: VfReservation::new(),
@@ -562,7 +560,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     if let Err(err) = crate::gsp_bringup::provision_vf_vmmu(
         pf_gpu_id,
         gfid,
-        profile.vram_bytes,
+        session.profile.vram_bytes,
         requested.plugin_heap_bytes,
         reservation,
     ) {
@@ -576,10 +574,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         }
         return err;
     }
-    unsafe {
-        (&mut *session_ptr).init_in_place(gfid.get(), profile);
-        lease_out.write(lease.cast());
-    }
+    unsafe { lease_out.write(lease.cast()) };
     0
 }
 
@@ -851,7 +846,7 @@ mod tests {
     /// A lease as attach builds it, for a VF whose PF reservation the test does not provision.
     fn lease(gfid: Gfid, cb_ctx: *mut c_void) -> *mut c_void {
         let session = unsafe { nv_rs_vgpu_kvzalloc(mem::size_of::<VgpuSession>()) }.cast::<VgpuSession>();
-        unsafe { (&mut *session).init_in_place(gfid.get(), VgpuStaticProfile::ga106_vgpu(256 << 20, None)) };
+        unsafe { (&mut *session).init_in_place(gfid.get(), 256 << 20, None, 0) };
         let lease = unsafe { nv_rs_vgpu_kvzalloc(mem::size_of::<VgpuLease>()) }.cast::<VgpuLease>();
         let mediator = VgpuLeaseSession {
             blobs_ready: false,
