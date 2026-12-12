@@ -27,7 +27,8 @@ use nv_rs_core::{
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{gpu::is_gpfifo_class, status},
     vgpu_mediator::{
-        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB, CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
+        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB, CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+        CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
 };
@@ -399,6 +400,11 @@ impl core::ops::IndexMut<usize> for VfChannels {
 }
 
 impl VfChannel {
+    /// The doorbell value the guest writes for this channel: its runlist and the ChID inside the VF's own window.
+    fn work_submit_token(&self) -> u32 {
+        (self.runlist & 0x7f) << 16 | self.guest_chid & VF_DOORBELL_CHID_MASK
+    }
+
     fn check_live(self, objects: &ga10x_objects::Objects) -> Result<(), NvStatus> {
         if self.lifetime != RmObjectLifetime::Live || objects.vf_tsg_free_pending(self.client, self.parent) {
             return Err(status::INVALID_STATE);
@@ -1049,6 +1055,12 @@ impl VfParams<'_> {
         self.field(off, 8).map(|b| rd64(b, 0))
     }
 
+    fn put_u32(&mut self, off: usize, value: u32) -> Result<(), NvStatus> {
+        self.field(off, 4)?;
+        wr32(self.0, off, value);
+        Ok(())
+    }
+
     fn put_u64(&mut self, off: usize, value: u64) -> Result<(), NvStatus> {
         self.field(off, 8)?;
         wr64(self.0, off, value);
@@ -1561,7 +1573,10 @@ fn forward_vf_control(
         return forward_vf_copy_server_reserved_pdes(gpu, i, slot, object, p);
     }
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
-        return NvStatus::NOT_SUPPORTED;
+        return check_vf_zombie_subctx_pdb(slot, p).err().unwrap_or(NvStatus::OK);
+    }
+    if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && let Some(ch) = channel {
+        return p.put_u32(0, ch.work_submit_token()).err().unwrap_or(NvStatus::OK);
     }
     let named = if cmd == FIFO_UPDATE_CHANNEL_INFO {
         match p.u32(0).and_then(|client| Ok((client, p.u32(4)?))) {
@@ -1802,16 +1817,27 @@ fn translate_fbmem(
     bytes: u64,
     framebuffer: bool,
 ) -> Result<(), NvStatus> {
-    if bytes == 0 {
+    if bytes == 0 || !framebuffer {
         return Ok(());
-    }
-    if !framebuffer {
-        return Err(NvStatus::NOT_SUPPORTED);
     }
     let spa = slot
         .spa(p.u64(off)?, bytes)
         .ok_or(status::INVALID_ADDRESS)?;
     p.put_u64(off, spa)
+}
+
+/// A stock guest's FIFO state load fails unless its zombie subcontext PDB is accepted; the guest builds its own
+/// instance blocks, so a PDB in the VF's framebuffer only has to lie inside it.
+fn check_vf_zombie_subctx_pdb(slot: VfVmmuSlot, p: &VfParams) -> Result<(), NvStatus> {
+    const ADDR_FBMEM: u32 = 2;
+    let (base, bytes, aperture) = (p.u64(0)?, p.u64(8)?, p.u32(0x10)?);
+    if bytes == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if aperture == ADDR_FBMEM {
+        slot.spa(base, bytes).ok_or(status::INVALID_ADDRESS)?;
+    }
+    Ok(())
 }
 
 fn translate_reserved_pdes(slot: VfVmmuSlot, block: &mut [u8]) -> Result<(), NvStatus> {
@@ -4127,30 +4153,60 @@ mod tests {
     }
 
     #[test]
-    fn context_and_pde_controls_require_framebuffer_backing() {
+    fn a_vf_work_submit_token_names_the_channel_the_doorbell_looks_up() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        vf.slots[G1] = ready_slot();
+        vf.clients[0] = VfClient { gfid: G1, handle: 1, ..vf.clients[0] };
+        let ch = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: PF_CHIDS + 5, guest_chid: 5, ..vf.channels[0] };
+        vf.channels[0] = ch;
+        assert_eq!(ch.work_submit_token(), 0x2_0005);
+        assert_eq!(vf.channel_for_token(G1, ch.work_submit_token()).map(|c| c.handle), Some(3));
+        let mut p = [0u8; 4];
+        assert_eq!(VfParams(&mut p).put_u32(0, ch.work_submit_token()), Ok(()));
+        assert_eq!(rd32(&p, 0), 0x2_0005);
+        assert_eq!(VfParams(&mut p[..3]).put_u32(0, 1), Err(status::INVALID_PARAM_STRUCT));
+    }
+
+    #[test]
+    fn a_zombie_subcontext_pdb_is_accepted_inside_the_vf_framebuffer() {
+        let slot = ready_slot();
+        let mut p = [0u8; 24];
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Err(NvStatus::INVALID_ARGUMENT));
+        wr64(&mut p, 8, 0x1000);
+        wr32(&mut p, 0x10, 1);
+        wr64(&mut p, 0, 0x8_0000_0000);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Ok(()));
+        wr32(&mut p, 0x10, 2);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Err(status::INVALID_ADDRESS));
+        wr64(&mut p, 0, 0x1000);
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p)), Ok(()));
+        assert_eq!(check_vf_zombie_subctx_pdb(slot, &VfParams(&mut p[..16])), Err(status::INVALID_PARAM_STRUCT));
+    }
+
+    #[test]
+    fn context_and_pde_controls_translate_framebuffer_and_pass_system_memory_through() {
         let slot = ready_slot();
         let mut init = [0; 0x38];
         wr32(&mut init, 0x20, 1);
+        wr64(&mut init, 0x18, 0x1234_5000);
         wr64(&mut init, 0x30, 0x1000);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), Ok(()));
+        assert_eq!(rd64(&init, 0x18), 0x1234_5000);
         wr32(&mut init, 0x20, 4);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
-            Ok(())
-        );
+        wr64(&mut init, 0x18, 0);
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)), Ok(()));
         assert_eq!(rd64(&init, 0x18), slot.base);
 
         let mut promote = [0; 0x30 + 2 * 32];
         wr32(&mut promote, 0x28, 2);
+        wr64(&mut promote, 0x30, 0x1000);
+        wr64(&mut promote, 0x30 + 16, 0x1000);
+        wr64(&mut promote, 0x30 + 32, 0x5678_9000);
         wr64(&mut promote, 0x30 + 32 + 16, 0x1000);
         wr32(&mut promote, 0x30 + 32 + 24, 2);
-        assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), Ok(()));
+        assert_eq!((rd64(&promote, 0x30), rd64(&promote, 0x30 + 32)), (slot.base + 0x1000, 0x5678_9000));
+        wr64(&mut promote, 0x30, 0x1000);
         assert_eq!(
             translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote[..0x50])),
             Err(status::INVALID_PARAM_STRUCT)
@@ -4158,18 +4214,14 @@ mod tests {
 
         let mut pdes = [0; COPY_PDES_BYTES];
         wr32(&mut pdes, 0x20, 1);
+        wr64(&mut pdes, 0x28, 0x9abc_d000);
         wr64(&mut pdes, 0x30, 0x1000);
         wr32(&mut pdes, 0x38, 2);
-        assert_eq!(
-            translate_reserved_pdes(slot, &mut pdes),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes), Ok(()));
+        assert_eq!(rd64(&pdes, 0x28), 0x9abc_d000);
         wr32(&mut pdes, 0x38, 1);
         wr64(&mut pdes, 0x28, slot.bytes);
-        assert_eq!(
-            translate_reserved_pdes(slot, &mut pdes),
-            Err(status::INVALID_ADDRESS)
-        );
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes), Err(status::INVALID_ADDRESS));
         wr64(&mut pdes, 0x28, 0x1000);
         assert_eq!(translate_reserved_pdes(slot, &mut pdes), Ok(()));
         assert_eq!(rd64(&pdes, 0x28), slot.base + 0x1000);
