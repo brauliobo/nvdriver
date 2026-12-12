@@ -809,17 +809,18 @@ fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
 
 /// Slot index of a live mirrored object (not a client root, not retiring) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    slot_of(client, object).filter(|&idx| !mirrors()[idx].retiring)
+    slot_of(client, object, false)
 }
 
-/// Slot index of a mirrored object (not a client root), retiring or not.
-fn slot_of(client: u32, object: u32) -> Option<usize> {
+/// Slot index of a mirrored object (not a client root) that is retiring or live. A client handle the server gave to
+/// another file can name a live mirror and an earlier client's retiring one at once.
+fn slot_of(client: u32, object: u32, retiring: bool) -> Option<usize> {
     let t = mirrors();
     let mut cur = mirror_bucket_heads()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
+        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT && m.retiring == retiring {
             return Some(idx);
         }
         cur = m.next;
@@ -972,7 +973,7 @@ fn depth_below(client: u32, object: u32, e: &Mirror) -> Option<usize> {
         if parent == object {
             return Some(depth);
         }
-        parent = mirrors()[slot_of(client, parent)?].parent;
+        parent = mirrors()[slot_of(client, parent, e.retiring)?].parent;
     }
     None
 }
@@ -6048,7 +6049,7 @@ fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10
 
 /// Device `m`'s FREE reached GSP-RM without a confirmed answer: it and every mirror below it become retiring.
 fn mark_retiring(m: Mirror) {
-    let Some(device) = slot_of(m.client, m.object) else { return };
+    let Some(device) = slot_of(m.client, m.object, false) else { return };
     table()[device].retiring = true;
     loop {
         let mut changed = false;
@@ -6059,7 +6060,7 @@ fn mark_retiring(m: Mirror) {
                 && e.gpu == m.gpu
                 && e.client == m.client
                 && e.class != CLASS_ROOT
-                && slot_of(m.client, e.parent).is_some_and(|p| table()[p].retiring)
+                && slot_of(m.client, e.parent, true).is_some()
             {
                 table()[i].retiring = true;
                 changed = true;
@@ -6079,7 +6080,7 @@ fn owned_retiring_device(owner: u64, client: u32, object: u32) -> Option<Mirror>
 }
 
 fn retiring_device(client: u32, object: u32) -> Option<Mirror> {
-    let mut m = table()[slot_of(client, object)?];
+    let mut m = table()[slot_of(client, object, true)?];
     for _ in 0..mirror_hi() {
         if !m.retiring {
             return None;
@@ -6087,7 +6088,7 @@ fn retiring_device(client: u32, object: u32) -> Option<Mirror> {
         if m.is_device() {
             return Some(m);
         }
-        m = table()[slot_of(client, m.parent)?];
+        m = table()[slot_of(client, m.parent, true)?];
     }
     None
 }
@@ -9275,6 +9276,10 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held(client: u32, object: u32) -> Option<usize> {
+        slot_of(client, object, false).or(slot_of(client, object, true))
+    }
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
@@ -9544,7 +9549,7 @@ mod tests {
                 assert_eq!(pre(&mut node, &mut NoEngine, owner + 1, true, 0x29, &mut free, &mut [], &mut []), None);
                 assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut free, &mut [], &mut []), Some(0));
                 assert_eq!(rd(&free, 12), status::OK.0);
-                assert!(slot_of(client, device).is_none() && slot_of(client, subdevice).is_none());
+                assert!(held(client, device).is_none() && held(client, subdevice).is_none());
                 drop_client(gpu, client);
             });
         });
@@ -9578,7 +9583,7 @@ mod tests {
                 assert!(retiring_device(client, subdevice).is_some());
                 assert_eq!(alloc(&mut node), Some(0));
                 assert_eq!(find(client, subdevice).map(|m| m.parent), Some(new_device));
-                assert!(slot_of(client, device).is_none());
+                assert!(held(client, device).is_none());
                 drop_client(gpu, client);
             });
         });
@@ -9616,13 +9621,13 @@ mod tests {
                 assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, device, true), Some(Err(crate::ga10x_gsp::EIO)));
 
                 free_client(&mut node.gpu_nice, client);
-                assert!(find_root(gpu, client).is_none() && slot_of(client, other).is_none());
+                assert!(find_root(gpu, client).is_none() && held(client, other).is_none());
                 assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
                 assert_eq!(owned_retiring_device(owner, client, subdevice).map(|m| m.object), Some(device));
                 assert!(owned_retiring_device(owner + 1, client, device).is_none());
 
                 sync_gpu(&mut node, gpu);
-                assert!(slot_of(client, device).is_none() && slot_of(client, subdevice).is_none());
+                assert!(held(client, device).is_none() && held(client, subdevice).is_none());
             });
         });
     }
@@ -9653,7 +9658,7 @@ mod tests {
 
                 // Only device 3's FREE is confirmed: device 5 and its subdevice keep their retirement records.
                 sync_gpu(&mut node, gpu);
-                assert!(slot_of(client, 3).is_none() && slot_of(client, 4).is_none());
+                assert!(held(client, 3).is_none() && held(client, 4).is_none());
                 assert_eq!(retiring_device(client, 6).map(|m| m.object), Some(5));
                 drop_client(gpu, client);
             });
@@ -9688,7 +9693,7 @@ mod tests {
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(status::TIMEOUT.0));
                 assert!(retiring_device(client, subdevice).is_some());
                 assert_eq!(post_dup_object(&mut node, &mut NoOs, &top, owner), Some(0));
-                assert!(slot_of(client, device).is_none());
+                assert!(held(client, device).is_none());
                 assert_eq!(find(client, subdevice).map(|m| m.class), Some(0x3e));
                 drop_client(gpu, client);
             });
@@ -9736,6 +9741,25 @@ mod tests {
     }
 
     #[test]
+    fn a_live_mirror_under_a_reassigned_handle_leaves_the_earlier_retirement_visible() {
+        let _mirrors = crate::gsp_bringup::test_quarantine_lock();
+        let (owner, client, device) = (1, 0xc1d0_0033, 3);
+        drop_client(7, client);
+        drop_client(8, client);
+        assert!(add(Mirror { gpu: 7, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+        mark_retiring(find(client, device).unwrap());
+        assert!(add(Mirror { gpu: 8, owner: owner + 1, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+        assert_eq!(find(client, device).map(|m| (m.gpu, m.owner)), Some((8, owner + 1)));
+        assert_eq!(retiring_device(client, device).map(|m| (m.gpu, m.owner)), Some((7, owner)));
+        assert!(owned_retiring_device(owner + 1, client, device).is_none());
+        for i in 0..mirror_hi() {
+            if table()[i].client == client {
+                clear_mirror_slot(i);
+            }
+        }
+    }
+
+    #[test]
     fn mirror_lookups_read_the_table_without_a_mutable_borrow() {
         use core::sync::atomic::Ordering::Relaxed;
         let _mirrors = crate::gsp_bringup::test_quarantine_lock();
@@ -9749,7 +9773,7 @@ mod tests {
         let channel = find(client, 5).unwrap();
         assert_eq!(depth_below(client, 3, &channel), Some(2));
         assert_eq!(depth_below(client, 7, &channel), None);
-        assert!(slot_of(client, 4).is_some() && find_slot(client, 3).is_some());
+        assert!(held(client, 4).is_some() && find_slot(client, 3).is_some());
         assert!(find_root(gpu, client).is_some());
         assert_eq!(TABLE_MUT_BORROWS.load(Relaxed), before);
         drop_client(gpu, client);
@@ -9795,7 +9819,7 @@ mod tests {
                 sync_gpu(&mut node, gpu);
                 assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
                 sync_gpu(&mut node, gpu);
-                assert!(slot_of(client, device).is_none() && slot_of(client, subdevice).is_none());
+                assert!(held(client, device).is_none() && held(client, subdevice).is_none());
                 drop_client(gpu, client);
             });
         });
