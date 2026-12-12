@@ -122,6 +122,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+    error = nv_rs_pci_drain_retained(pdev);
+    if (error) {
+        dev_err(&pdev->dev, "retained DMA of an earlier binding did not drain (%d); probe refused\n", error);
+        return error;
+    }
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);
@@ -269,6 +274,13 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
                 "SR-IOV is uninitialized on this device (is_physfn=0); "
                 "verify hardware support and follow the approved SR-IOV bring-up procedure before enabling VFs\n");
         return -ENODEV;
+    }
+
+    if (!IS_ENABLED(CONFIG_PCI_PF_STUB)) {
+        dev_err(&pdev->dev,
+                "VFs left behind by an unbound PF can only be disabled through pci-pf-stub, which this kernel "
+                "lacks; refusing to enable VFs\n");
+        return -EOPNOTSUPP;
     }
 
     max_vfs = nv_rs_sriov_effective_limit(pdev);

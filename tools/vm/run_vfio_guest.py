@@ -1731,6 +1731,7 @@ def main() -> int:
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     vmlinuz = guest_vmlinuz(os.uname().release)
+    stock_version = MEDIATED_STOCK_VERSION if args.mediated_vf else None
     if args.mediated_vf:
         bdf = bdfs[0]
         if bound_driver(bdf) != "nvidia_rs_vfio_pci" or not (Path("/sys/bus/pci/devices") / bdf / "physfn").is_symlink():
@@ -1739,11 +1740,10 @@ def main() -> int:
             require_own_iommu_group(bdf)
         except RuntimeError as error:
             ap.error(str(error))
-    else:
-        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
-    stock_version = MEDIATED_STOCK_VERSION if args.mediated_vf else None
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
                     stock_version)
+    if not args.mediated_vf:
+        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
     qemu_cmd = build_qemu_cmd(
         bdfs,

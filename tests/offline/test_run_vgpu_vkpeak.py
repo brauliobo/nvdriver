@@ -429,6 +429,8 @@ VGPU_VKPEAK_GPU_DONE
         orig_exists, orig_resolve = Path.exists, Path.resolve
 
         def _exists(p: Path) -> bool:
+            if str(p) == f"{dev}/driver":
+                return False
             return str(p) in (f"{dev}/physfn/driver", "/sys/bus/pci/drivers/vfio-pci/bind") or orig_exists(p)
 
         def _resolve(p: Path, strict: bool = False) -> Path:
@@ -441,7 +443,7 @@ VGPU_VKPEAK_GPU_DONE
         ), mock.patch.object(harness, "_sysfs_write_privileged") as write, mock.patch.object(
             Path, "exists", _exists
         ), mock.patch.object(Path, "resolve", _resolve):
-            with self.assertRaisesRegex(RuntimeError, "nvidia_rs_vfio_pci"):
+            with self.assertRaisesRegex(RuntimeError, "VF of an nvidia_rs PF.*refusing a generic vfio-pci bind"):
                 harness.ensure_vfio_bound("0000:01:00.4", allow_bind=True)
         write.assert_not_called()
 

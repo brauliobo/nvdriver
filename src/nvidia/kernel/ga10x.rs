@@ -3141,6 +3141,8 @@ pub(crate) enum PfRecoveryRefusal {
     Verification,
     /// The reset verified and released the VF reservation; this cleanup is still pending.
     Cleanup(PfCleanup),
+    /// The VFs' reset is confirmed (AER, or the PF's disconnect) and no PF reset ran; this cleanup is still pending.
+    VfCleanup(PfCleanup),
 }
 
 /// The cleanup a verified PF reset is still waiting for, in the order it runs.
@@ -3166,6 +3168,10 @@ impl PfRecoveryRefusal {
             }
             Self::Cleanup(PfCleanup::RemovedEngine) => {
                 b"PF reset verified and the GSP-RM DMA reclaimed; the removed PCI engine is not retired yet\0"
+            }
+            Self::VfCleanup(PfCleanup::GspDma) => b"VF reset confirmed; the retained GSP-RM DMA is not abandoned yet\0",
+            Self::VfCleanup(PfCleanup::RemovedEngine) => {
+                b"VF reset confirmed and the GSP-RM DMA abandoned; the removed PCI engine is not retired yet\0"
             }
         }
     }
@@ -3314,16 +3320,22 @@ fn reset_reserved_pf(
 
 fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     s.reclaim_after_pf_reset(|gpu| pf.reclaim(gpu));
-    refuse_pending_cleanup(s, gpu_id, pf)
+    refuse_pending_cleanup(s, gpu_id, pf, PfRecoveryRefusal::Cleanup)
 }
 
 /// After a confirmed VF reset the GPU is abandoned rather than reclaimed: its PF was not reset.
 fn release_after_vf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     s.retire_disconnected(s.gpu.load(Ordering::Relaxed), |pci| pf.disconnected(pci));
-    refuse_pending_cleanup(s, gpu_id, pf)
+    refuse_pending_cleanup(s, gpu_id, pf, PfRecoveryRefusal::VfCleanup)
 }
 
-fn refuse_pending_cleanup(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
+/// The cleanup still pending after the confirmed reset, as `refusal` reports it.
+fn refuse_pending_cleanup(
+    s: &Slot,
+    gpu_id: u32,
+    pf: &mut impl PfRecovery,
+    refusal: fn(PfCleanup) -> PfRecoveryRefusal,
+) -> Result<(), PfRecoveryRefusal> {
     let pending = if !s.gpu.load(Ordering::Relaxed).is_null() {
         PfCleanup::GspDma
     } else if !s.end_after_reset(gpu_id, |id| pf.quiesced(id)) {
@@ -3331,7 +3343,7 @@ fn refuse_pending_cleanup(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Re
     } else {
         return Ok(());
     };
-    let refusal = PfRecoveryRefusal::Cleanup(pending);
+    let refusal = refusal(pending);
     ga10x_gsp::error(ptr::null_mut(), refusal.message(), u64::from(gpu_id), 0, 0, 0);
     Err(refusal)
 }
@@ -3883,8 +3895,11 @@ mod tests {
         pf.drained = false;
         assert_eq!(
             recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf),
-            Err(PfRecoveryRefusal::Cleanup(PfCleanup::RemovedEngine))
+            Err(PfRecoveryRefusal::VfCleanup(PfCleanup::RemovedEngine))
         );
+        for pending in [PfCleanup::GspDma, PfCleanup::RemovedEngine] {
+            assert!(PfRecoveryRefusal::VfCleanup(pending).message().starts_with(b"VF reset confirmed"));
+        }
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
         assert_eq!((slot.state.load(Ordering::Acquire), pf.resets), (QUARANTINED, 0));
 
