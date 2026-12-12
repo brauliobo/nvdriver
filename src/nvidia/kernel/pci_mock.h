@@ -94,7 +94,7 @@ unsigned int master_clears;
 u16 device_status;
 int num_vf, flr_error, sriov_ctrl_read_error;
 bool vf_enable;
-bool is_physfn, is_virtfn;
+bool is_physfn, is_virtfn, sriov_cap_unreadable;
 struct pci_dev *physfn;
 int vfs_assigned;
 unsigned int sriov_disables;
@@ -236,7 +236,7 @@ static int pci_save_state(struct pci_dev *p)
 static int pci_find_ext_capability(struct pci_dev *p, int cap)
 {
     assert(cap == PCI_EXT_CAP_ID_SRIOV);
-    return p->is_physfn ? NV_RS_MOCK_SRIOV_CAP : 0;
+    return p->is_physfn && !p->sriov_cap_unreadable ? NV_RS_MOCK_SRIOV_CAP : 0;
 }
 #define PCI_ANY_ID (~0u)
 /* The devices pci_get_device() walks, NULL-terminated. */
