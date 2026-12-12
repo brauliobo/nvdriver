@@ -1988,34 +1988,72 @@ void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
     mutex_unlock(&p->pramin);
 }
 
-int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+static int nv_rs_pci_pramin_select(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 bytes)
 {
-    int error = 0;
-    u32 i;
-
 #ifndef NV_RS_PCI_HOST_FIXTURE
     lockdep_assert_held(&p->pramin);
+    lockdep_assert_held(&p->access);
 #endif
-    mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
-        error = -ENODEV;
-    else if (p->suspend_dma_revoked)
-        error = -EIO;
-    else if (selector > p->length || p->length - selector < 4 ||
-             offset > p->length || (u64)count * 4 > p->length - offset)
-        error = -ERANGE;
-    else {
+        return -ENODEV;
+    if (p->suspend_dma_revoked || pci_channel_offline(p->pdev))
+        return -EIO;
+    if (selector > p->length || p->length - selector < 4 ||
+        offset > p->length || bytes > p->length - offset)
+        return -ERANGE;
+    if (readl(p->bar0 + selector) != window) {
+        writel(window, p->bar0 + selector);
+        if (readl(p->bar0 + selector) != window)
+            return -EIO;
+    }
+    return 0;
+}
+
+static int nv_rs_pci_pramin_write(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset,
+                                  const u32 *words, u32 count)
+{
+    int error;
+    u32 i;
+
+    mutex_lock(&p->access);
+    error = nv_rs_pci_pramin_select(p, selector, window, offset, (u64)count * 4);
+    if (!error) {
         char __iomem *dst = p->bar0 + offset;
-        if (readl(p->bar0 + selector) != window) {
-            writel(window, p->bar0 + selector);
-            if (readl(p->bar0 + selector) != window)
-                error = -EIO;
-        }
-        for (i = 0; !error && i < count; i++)
-            writel(0, dst + 4 * i);
+
+        for (i = 0; i < count; i++)
+            writel(words ? words[i] : 0, dst + 4 * i);
     }
     mutex_unlock(&p->access);
     return error;
+}
+
+int nv_rs_pci_pramin_read64(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 *value)
+{
+    int error;
+
+    mutex_lock(&p->access);
+    error = nv_rs_pci_pramin_select(p, selector, window, offset, 8);
+    if (!error) {
+        char __iomem *src = p->bar0 + offset;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+
+        *value = (u64)lo | (u64)hi << 32;
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+{
+    return nv_rs_pci_pramin_write(p, selector, window, offset, NULL, count);
+}
+
+int nv_rs_pci_pramin_write64(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u64 value)
+{
+    const u32 words[] = { (u32)value, (u32)(value >> 32) };
+
+    return nv_rs_pci_pramin_write(p, selector, window, offset, words, sizeof(words) / sizeof(words[0]));
 }
 
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)

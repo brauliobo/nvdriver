@@ -320,15 +320,13 @@ pub(crate) struct Regs(pub *mut c_void);
 
 impl Regs {
     pub fn rd(&self, a: u32) -> u32 {
-        let mut v = u32::MAX;
-        unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
-        v
+        self.rd_checked(a).unwrap_or(u32::MAX)
     }
 
     pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
-        let mut v = 0;
-        let status = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
-        if status == 0 { Ok(v) } else { Err(status) }
+        let mut value = 0;
+        let status = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut value) };
+        if status == 0 { Ok(value) } else { Err(status) }
     }
 
     pub fn wr(&self, a: u32, v: u32) {

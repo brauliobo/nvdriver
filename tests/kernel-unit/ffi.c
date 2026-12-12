@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -274,15 +275,146 @@ UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_disconnected, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_channel_online, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_lock, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_unlock, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_pramin_zero, void *, u32, u32, u32, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
+struct pramin_fixture {
+    u64 pde;
+    int write_error;
+    u32 writes;
+    u32 read_error_at;
+    u32 reads;
+    bool retirement_tree;
+    bool big_pt;
+    bool flush_stuck;
+    bool invalidate_error;
+    u32 invalidate_count;
+    /* Plain framebuffer memory: when set, PRAMIN reads and writes land here. */
+    u64 *memory;
+    u64 memory_bytes;
+    u32 window;
+    /* One channel RAM entry (NV_CHRAM_CHANNEL) at chram_reg when it is set: ENABLE is bit 1. */
+    u32 chram_reg;
+    u32 chram_state;
+    u32 chram_writes;
+    /* Memory-mode writes that report success but do not land. */
+    bool drop_writes;
+    /* One runlist's submitted base and length registers at runlist_pri + 0x80..0x88 when it is set. */
+    u32 runlist_pri;
+    u32 runlist_submit[3];
+};
+
+static u64 *pramin_word(struct pramin_fixture *fixture, u32 window, u32 offset, u32 words)
+{
+    u64 addr = ((u64)window << 16) + offset - 0x700000;
+    if (offset < 0x700000 || (addr & 7) || addr + (u64)words * 4 > fixture->memory_bytes)
+        abort();
+    return &fixture->memory[addr / 8];
+}
+
+void nv_rs_pci_pramin_lock(void *pci)
+{
+    if (!pci)
+        abort();
+}
+
+void nv_rs_pci_pramin_unlock(void *pci)
+{
+    if (!pci)
+        abort();
+}
+
+int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64 *value)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture || selector != 0x1700)
+        abort();
+    if (fixture->reads++ == fixture->read_error_at)
+        return -EIO;
+    if (fixture->memory) {
+        *value = *pramin_word(fixture, window, offset, 2);
+        return 0;
+    }
+    if (fixture->retirement_tree) {
+        if (window == 0x1003 && offset == 0x700000)
+            *value = fixture->big_pt ? (0x10001000 >> 4) | 4 : 0;
+        else if (window >= 0x1000 && window <= 0x1003 &&
+                 offset == (window == 0x1003 ? 0x700008 : 0x700000))
+            *value = ((u64)(window + 1) << 12) | 4;
+        else
+            abort();
+    } else if (window == 0x1000 && offset == 0x700098) {
+        /* NV_RAMIN_SC_PDB_VALID of an instance block at base - 0x200: no subcontext */
+        *value = 0;
+    } else {
+        if (window != 0x1000 || offset != 0x700000)
+            abort();
+        *value = fixture->pde;
+    }
+    return 0;
+}
+
+int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u64 value)
+{
+    struct pramin_fixture *fixture = pci;
+    if (fixture && selector == 0x1700 && fixture->memory) {
+        if (fixture->write_error)
+            return fixture->write_error;
+        if (!fixture->drop_writes)
+            *pramin_word(fixture, window, offset, 2) = value;
+        fixture->writes++;
+        return 0;
+    }
+    if (!fixture || selector != 0x1700 || window != 0x1000 || offset != 0x700000)
+        abort();
+    if (fixture->write_error)
+        return fixture->write_error;
+    fixture->pde = value;
+    fixture->writes++;
+    return 0;
+}
+int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
+{
+    struct pramin_fixture *fixture = pci;
+    if (fixture && selector == 0x1700 && fixture->memory) {
+        if (fixture->write_error)
+            return fixture->write_error;
+        memset(pramin_word(fixture, window, offset, count), 0, (size_t)count * 4);
+        fixture->writes++;
+        return 0;
+    }
+    if (!fixture || !fixture->retirement_tree || selector != 0x1700 ||
+        window != 0x1004 || offset != 0x700000 || count != (fixture->big_pt ? 32 : 2))
+        abort();
+    if (fixture->write_error)
+        return fixture->write_error;
+    fixture->pde = 0;
+    fixture->writes++;
+    return 0;
+}
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    struct pramin_fixture *fixture = pci;
+    u32 *words;
+    if (!fixture || !fixture->memory || offset > 0xffffffffu)
+        abort();
+    words = (u32 *)pramin_word(fixture, fixture->window, (u32)offset, count);
+    for (u32 i = 0; i < count; i++)
+        words[i] = value;
+    fixture->writes++;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
+int nv_rs_ga10x_bar0_write_vram_ptes(void *pci, u64 offset, u64 phys, u64 step, u64 flags, u32 count)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture || !fixture->big_pt || offset != 0x701000 ||
+        phys != 0x2000000 || step != 0x10000 || flags != 1 || count != 1)
+        abort();
+    fixture->pde = (phys >> 4) | flags;
+    fixture->writes++;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
@@ -304,13 +436,68 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture)
+        abort();
+    if (fixture->memory && offset == 0x1700) {
+        *value = fixture->window;
+        return 0;
+    }
+    if (fixture->chram_reg && offset == fixture->chram_reg) {
+        *value = fixture->chram_state;
+        return 0;
+    }
+    if (fixture->runlist_pri && offset >= fixture->runlist_pri + 0x80u && offset <= fixture->runlist_pri + 0x88u &&
+        !(offset & 3)) {
+        *value = fixture->runlist_submit[(offset - fixture->runlist_pri - 0x80u) / 4];
+        return 0;
+    }
+    switch (offset) {
+    case 0x70000: *value = fixture->flush_stuck ? 1 : 0; break;
+    case 0xb830b0: *value = 0; break;
+    case 0x1700: *value = 0x1000; break;
+    case 0x100cbc: *value = 0; break;
+    case 0x700000: *value = (u32)fixture->pde; break;
+    case 0x700004: *value = (u32)(fixture->pde >> 32); break;
+    default: abort();
+    }
+    return 0;
+}
 // The GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci || offset != 0x110c00 || value)
-        abort();
-    return 0;
+    struct pramin_fixture *fixture = pci;
+    if (!fixture) {
+        if (offset != 0x110c00 || value)
+            abort();
+        return 0;
+    }
+    if (fixture->memory && offset == 0x1700) {
+        fixture->window = value;
+        return 0;
+    }
+    if (fixture->chram_reg && offset == fixture->chram_reg) {
+        if (value != 2 && value != 3)
+            abort();
+        fixture->chram_state = value == 2 ? 2 : 0;
+        fixture->chram_writes++;
+        return 0;
+    }
+    switch (offset) {
+    case 0x70000: return value == 1 ? 0 : -EINVAL;
+    case 0x100cb8:
+    case 0x100cbc:
+    case 0x100cec:
+    case 0x100e68:
+    case 0xb830a0:
+    case 0xb830a4: return 0;
+    case 0xb830b0:
+        fixture->invalidate_count++;
+        return fixture->invalidate_error ? -EIO : 0;
+    default: abort();
+    }
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
