@@ -901,7 +901,8 @@ mod tests {
                 crate::gsp_bringup::hold_vf_control_publication_for_test(GPU, gfid, Some((0xc1d0_0001, 0xcaf0_0030)));
                 let short_free = request(vgpu_func::FREE, 13, 2);
                 let replied = ring(lease, &guest, MSG, &short_free[..RPC_HEADER + 13], Some(2), doorbell_handle::VF_RPC_MESSAGE);
-                assert_ne!(replied, 2);
+                assert_eq!(replied, 2, "a refused FREE is a definite failure that waits for no publication");
+                assert_ne!(read_guest_u32(&guest, MSG + 16), rpc_result::SUCCESS);
                 let nop = request(vgpu_func::NOP, 0, 3);
                 let replied = ring(lease, &guest, MSG, &nop[..RPC_HEADER], Some(3), doorbell_handle::VF_RPC_MESSAGE);
                 assert_ne!(replied, 3, "a NOP dispatched while the PF still holds the publication");
