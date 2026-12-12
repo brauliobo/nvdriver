@@ -6141,24 +6141,17 @@ fn owned_retired_device(owner: u64, client: u32, object: u32) -> Option<Mirror> 
     retired_devices_holding(client, object).find(|m| m.owner == owner)
 }
 
-/// GSP-RM's FREE of device `m`, whose native object is gone. Confirmed, or answered with the device (or its client)
-/// already gone after an unconfirmed attempt, its tree goes with its kernel-side state. A first attempt without a
-/// confirmed answer retires it with its saved identity, and a retry without one leaves its retired tree as it is; a
-/// first attempt GSP-RM refused drops its mirrors and keeps the kernel-side state GSP-RM may still use.
+/// GSP-RM's FREE of device `m`, whose native object is gone. Every answer ends the device's tree, as stock
+/// `clientFreeResource` frees the resource whatever its FREE RPC returned: answered gone (freed, or not found, as after
+/// an unconfirmed attempt), the tree goes with its kernel-side state; refused, its mirrors go and the kernel-side state
+/// GSP-RM may still use stays. Only a FREE without a definite answer retires the tree with its saved identity, for a
+/// retry. Returns GSP-RM's answer, as stock does.
 fn free_device(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) -> Result<u32, i32> {
     let r = g.rm_free_confirmed(m.client, m.parent, m.object).map_err(|(error, _)| error);
-    let retry = m.retired.is_some();
-    trace(b"free device (client, object, retry, status)\0", m.client, m.object, retry as u32, err(r));
-    let invalid_client = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
-    let gone = |st| matches!(st, ST_INVALID_OBJECT_HANDLE | objs::ST_OBJECT_NOT_FOUND) || st == invalid_client;
-    if r == Ok(0) || (retry && r.is_ok_and(gone)) {
+    trace(b"free device (client, object, retry, status)\0", m.client, m.object, m.retired.is_some() as u32, err(r));
+    if r.is_ok_and(gone_from_gsp_rm) {
         release_freed(gpu_nice, g, m);
-        return Ok(0);
-    }
-    if retry {
-        return r;
-    }
-    if leaves_retired(r) {
+    } else if leaves_retired(r) {
         mark_retiring(gpu_nice, Some(g), m);
     } else {
         drop_tree(gpu_nice, Some(g), false, m);
@@ -6166,13 +6159,22 @@ fn free_device(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xG
     r
 }
 
-/// The FREE of retired device `m` again, with its saved identity. Returns the status.
+/// A FREE answer that leaves the object absent from GSP-RM: freed now, or already gone with its parent or client.
+fn gone_from_gsp_rm(st: u32) -> bool {
+    [0, ST_INVALID_OBJECT_HANDLE, objs::ST_OBJECT_NOT_FOUND, nv_rs_core::rmapi::status::INVALID_CLIENT.0].contains(&st)
+}
+
+/// The FREE of retired device `m` again, with its saved identity. Returns 0 once its tree is gone from GSP-RM, else
+/// the status.
 fn retry_device_free(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, m: Mirror) -> u32 {
     let Some(g) = ga10x::get(m.gpu) else {
         drop_tree(gpu_nice, None, false, m);
         return 0;
     };
-    status(free_device(gpu_nice, g, m))
+    match free_device(gpu_nice, g, m) {
+        Ok(st) if gone_from_gsp_rm(st) => 0,
+        r => status(r),
+    }
 }
 
 /// The FREE of each retired device `next` names, with its saved identity, until one stays unconfirmed. Returns that
@@ -7767,7 +7769,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
     for i in 0..mirror_hi() {
         let m = table()[i];
         if m.is_device_of(gpu) && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none()) {
-            released |= free_device(&mut node.gpu_nice, g, m) == Ok(0);
+            released |= free_device(&mut node.gpu_nice, g, m).is_ok_and(gone_from_gsp_rm);
         }
     }
     released
@@ -9930,25 +9932,65 @@ mod tests {
         }
     }
 
-    /// A retry GSP-RM answers with the device not found finds it already gone, as any FREE does: its tree goes.
+    /// Stock `clientFreeResource` frees the resource whatever its FREE RPC answered. A device GSP-RM no longer has
+    /// goes at its first FREE with its kernel-side state, one GSP-RM refused goes without it, and only one without a
+    /// definite answer stays, retired.
     #[test]
-    fn a_retried_device_free_answered_not_found_releases_its_tree() {
+    fn a_first_device_free_ends_its_tree_on_any_definite_answer() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_0039);
+        for (answer, kernel_side_left, retired) in
+            [(objs::ST_OBJECT_NOT_FOUND, 0, false), (ST_INVALID_STATE, 1, false), (ST_TIMEOUT, 1, true)]
+        {
+            let replies = [(func::FREE, answer, &[][..])];
+            crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    add_device_tree(gpu, owner, client, [3, 4, 5]);
+                    ga10x::get(gpu).unwrap().objs.test_seed_chan(0, client, 4, 5, 8);
+
+                    assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, 3, true), Some(Ok(answer)));
+                    assert!(find(client, 3).is_none() && find(client, 5).is_none());
+                    assert_eq!(retired_devices_holding(client, 5).next().is_some(), retired);
+                    assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_chan(client, 5), kernel_side_left);
+                    clear_client_mirrors(client);
+                });
+            });
+        }
+    }
+
+    /// A retry ends the retired tree on any definite answer, as a first FREE does: answered gone, it reports the tree
+    /// freed. Only a retry without a definite answer leaves the tree retired.
+    #[test]
+    fn a_retried_device_free_ends_its_tree_on_any_definite_answer() {
         use nv_rs_core::gpu::gsp_rpc::func;
 
         let (gpu, owner, client) = (7, 1, 0xc1d0_0037);
-        let replies = [(func::FREE, objs::ST_OBJECT_NOT_FOUND, &[][..])];
-        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
-            ga10x::with_test_control_gpu(gpu, gsp, || {
-                let mut node = Node::new();
-                clear_client_mirrors(client);
-                add_device_tree(gpu, owner, client, [3, 4, 5]);
-                mark_retiring(&mut node.gpu_nice, None, find(client, 3).unwrap());
+        for (answer, reported, retired) in [
+            (objs::ST_OBJECT_NOT_FOUND, 0, false),
+            (ST_INVALID_OBJECT_HANDLE, 0, false),
+            (ST_INVALID_STATE, ST_INVALID_STATE, false),
+            (ST_TIMEOUT, ST_TIMEOUT, true),
+        ] {
+            let replies = [(func::FREE, answer, &[][..])];
+            crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    add_device_tree(gpu, owner, client, [3, 4, 5]);
+                    mark_retiring(&mut node.gpu_nice, None, find(client, 3).unwrap());
 
-                assert_eq!(retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 5)), Some(0));
-                assert!(retired_devices_holding(client, 5).next().is_none());
-                assert_eq!(mirrors()[..mirror_hi()].iter().filter(|m| m.used && m.client == client).count(), 0);
+                    let st = retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 5));
+                    assert_eq!(st, Some(reported));
+                    assert_eq!(retired_devices_holding(client, 5).next().is_some(), retired);
+                    let left = mirrors()[..mirror_hi()].iter().filter(|m| m.used && m.client == client).count();
+                    assert_eq!(left, if retired { 3 } else { 0 });
+                    clear_client_mirrors(client);
+                });
             });
-        });
+        }
     }
 
     /// A retiring subdevice's native object is gone, so its compute-mode reservation goes with its retirement and not
