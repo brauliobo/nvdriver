@@ -484,6 +484,18 @@ zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `
 
 ---
 
+## Maintainers
+
+- **Eric Hartford (QuixiAI)** — founder
+- **Chris Or**
+- **Joshua Dorst**
+- **Mike Biggerstaff**
+- **Alexandre N**
+- **LIghtJUNction**
+- **Dino Vitale**
+
+---
+
 ## Credits & Acknowledgments
 
 - **[arikamidotnet](https://github.com/arikamidotnet)** & **[FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)** (MIT): Live GV100 / Tesla V100 HBM2 memory-clock unlock (`0x98BC98` multicast HBMPLL coefficient programming, `PMC_BOOT_0` canary, PRI-ring write-only safety window, 16-partition lock + readback verification, and 36-bit hardware DRAM cycle-counter metering), along with the upstream research it credits (`cmpunlocker`, `170tune`, `CMP100-210`).
