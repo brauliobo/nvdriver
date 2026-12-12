@@ -5996,8 +5996,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
-    #[inline(never)]
     /// Undoes a failed fd import: frees the imported resource from both tables.
     fn free_imported(&mut self, caller: &Caller, obj: super::server::ObjectRef) {
         let mut bound = Bound {
@@ -6010,6 +6008,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
     }
 
+    /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
+    #[inline(never)]
     fn import_slot(
         &mut self,
         caller: &Caller,
