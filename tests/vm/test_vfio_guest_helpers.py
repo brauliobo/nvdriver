@@ -211,7 +211,7 @@ class TestVfioGuestHelpers(unittest.TestCase):
 
 
 class StockKmodSelectionTests(unittest.TestCase):
-    def select(self, versions: dict, required: str | None):
+    def select(self, versions: dict, series: str | None):
         with tempfile.TemporaryDirectory() as td:
             kbase, root = Path(td) / "mods", Path(td) / "repo"
             for path in versions:
@@ -220,52 +220,49 @@ class StockKmodSelectionTests(unittest.TestCase):
                 full.write_bytes(b"ko")
             version = lambda path: versions[str(Path(path).relative_to(td))]
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "kmod_version", side_effect=version):
-                picked = vfio.host_stock_kmods(kbase, required)
+                picked = vfio.host_stock_kmods(kbase, series)
             return picked and [src.relative_to(td).as_posix() for _, src in picked]
 
-    def test_a_mediated_guest_skips_host_dkms_modules_of_another_version(self) -> None:
-        versions = {f"mods/updates/dkms/{n}": "620.1" for n in vfio.STOCK_MODULES}
-        versions |= {f"repo/target/stock-580-kmods/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
-        self.assertIsNone(self.select(versions, "580.178.04"))
+    def test_a_mediated_guest_skips_host_dkms_modules_of_another_series(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
+        versions |= {f"repo/target/stock-620-kmods/{n}": "620.85.02" for n in vfio.STOCK_MODULES}
+        self.assertIsNone(self.select(versions, "620"))
         self.assertEqual(self.select(versions, None), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
 
-    def test_a_mediated_guest_without_a_matching_module_is_refused(self) -> None:
-        versions = {f"repo/target/stock-580-kmods/{n}": "620.1" for n in vfio.STOCK_MODULES}
+    def test_a_mediated_guest_without_a_module_of_its_series_is_refused(self) -> None:
+        versions = {f"repo/target/stock-620-kmods/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
         with self.assertRaises(RuntimeError):
-            self.select(versions, "580.178.04")
+            self.select(versions, "620")
 
-    def test_matching_host_dkms_modules_are_staged(self) -> None:
-        versions = {f"mods/updates/dkms/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
-        self.assertEqual(self.select(versions, "580.178.04"), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
+    def test_host_dkms_modules_of_the_series_are_staged(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "620.85.02" for n in vfio.STOCK_MODULES}
+        self.assertEqual(self.select(versions, "620"), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
 
 
 class GuestUserspaceTests(unittest.TestCase):
-    def package(self, td: str, version: str) -> Path:
-        package = Path(td) / "pkg"
-        package.mkdir()
-        (package / ".manifest").write_text(f"NVIDIA Accelerated Graphics Driver\n{version}\n")
-        for stem, _ in vfio.GUEST_USERSPACE_LIBS:
-            (package / f"{stem}.{version}").write_bytes(b"so")
-        (package / "nvidia-smi").write_bytes(b"elf")
-        return package
+    def ldconfig(self, td: str, versions: dict[str, str]) -> str:
+        lines = ["2 libs found in cache `/etc/ld.so.cache'"]
+        for soname, version in versions.items():
+            real = Path(td) / soname.replace(".1", f".{version}")
+            real.write_bytes(b"so")
+            (Path(td) / soname).symlink_to(real.name)
+            lines.append(f"\t{soname} (libc6) => /usr/lib32/{soname}")
+            lines.append(f"\t{soname} (libc6,x86-64) => {Path(td) / soname}")
+        return "\n".join(lines)
 
-    def test_matching_userspace_is_staged_with_its_sonames(self) -> None:
+    def test_userspace_of_the_module_release_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            dest = Path(td) / "nvuser"
-            vfio.stage_guest_userspace(self.package(td, "580.178.04"), dest, "580.178.04")
-            self.assertEqual(os.readlink(dest / "lib/libcuda.so.1"), "libcuda.so.580.178.04")
-            self.assertEqual((dest / "lib/libnvidia-ml.so.1").read_bytes(), b"so")
-            self.assertTrue((dest / "bin/nvidia-smi").is_file())
+            vfio.require_matching_userspace("620.85.02", self.ldconfig(td, dict.fromkeys(vfio.GUEST_USERSPACE_SONAMES, "620.85.02")))
 
-    def test_userspace_of_another_version_is_refused(self) -> None:
+    def test_userspace_of_another_release_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            with self.assertRaisesRegex(RuntimeError, "does not match"):
-                vfio.stage_guest_userspace(self.package(td, "620.85.02"), Path(td) / "nvuser", "580.178.04")
-            self.assertFalse((Path(td) / "nvuser").exists())
+            ldconfig = self.ldconfig(td, {"libcuda.so.1": "620.85.02", "libnvidia-ml.so.1": "620.73.04"})
+            with self.assertRaisesRegex(RuntimeError, "libnvidia-ml.so.1 is 620.73.04"):
+                vfio.require_matching_userspace("620.85.02", ldconfig)
 
-    def test_a_missing_package_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(RuntimeError, "no extracted NVIDIA package"):
-            vfio.stage_guest_userspace(Path(td) / "absent", Path(td) / "nvuser", "580.178.04")
+    def test_missing_userspace_is_refused(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no libcuda.so.1"):
+            vfio.require_matching_userspace("620.85.02", "0 libs found in cache")
 
 
 class GuestVmlinuzTests(unittest.TestCase):
