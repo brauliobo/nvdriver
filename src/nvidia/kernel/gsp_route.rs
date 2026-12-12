@@ -7691,13 +7691,14 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
 }
 
 /// nvdriver destroyed objects of `gpu` on its own (the last device-file close: `gpu_release_with`): their GSP-RM
-/// mirrors go too, so a client reopening the GPU can use the same handles again.
+/// mirrors go too, so a client reopening the GPU can use the same handles again. A retiring device's native object is
+/// already gone, so a native object under a reassigned handle never holds back its retry.
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
     let Some(g) = ga10x::get(gpu) else { return };
     for i in 0..mirror_hi() {
         let m = table()[i];
-        if m.is_device_of(gpu) && node.classes.find(m.client, m.object).is_none() {
+        if m.is_device_of(gpu) && (m.retiring || node.classes.find(m.client, m.object).is_none()) {
             let _ = free_device(&mut node.gpu_nice, g, m);
         }
     }
@@ -9757,6 +9758,29 @@ mod tests {
                 clear_mirror_slot(i);
             }
         }
+    }
+
+    #[test]
+    fn the_last_close_retries_a_retirement_whose_handle_another_file_reallocated() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let (gpu, owner, client, device) = (7, 1, 0xc1d0_0034, 3);
+        let replies = [(func::FREE, 0, &[0; 16][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+                mark_retiring(find(client, device).unwrap());
+                assert!(add(Mirror { gpu: 8, owner: owner + 1, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+                let _ = node.classes.insert_gsp_placeholder(client, device, client, 0x80);
+                assert!(node.classes.find(client, device).is_some());
+
+                sync_gpu(&mut node, gpu);
+                assert!(retiring_device(client, device).is_none());
+                assert_eq!(find(client, device).map(|m| (m.gpu, m.owner)), Some((8, owner + 1)));
+                drop_client(8, client);
+            });
+        });
     }
 
     #[test]
