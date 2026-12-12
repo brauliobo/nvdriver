@@ -2791,14 +2791,14 @@ impl VgpuSession {
                 if payload.len() < 8 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                let guest_major = rd_u32(payload, 0);
-                let guest_minor = rd_u32(payload, 4);
-                self.negotiated_vgx_major = guest_major.min(VGX_MAJOR_VERSION_NUMBER_620);
-                self.negotiated_vgx_minor = if guest_major <= VGX_MAJOR_VERSION_NUMBER_620 {
-                    guest_minor
-                } else {
-                    VGX_MINOR_VERSION_NUMBER_620
-                };
+                if (rd_u32(payload, 0), rd_u32(payload, 4))
+                    < (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+                {
+                    rpc.rpc_result_private = rpc_result::NOT_SUPPORTED;
+                    return rpc_result::NOT_SUPPORTED;
+                }
+                self.negotiated_vgx_major = VGX_MAJOR_VERSION_NUMBER_620;
+                self.negotiated_vgx_minor = VGX_MINOR_VERSION_NUMBER_620;
                 wr_u32(payload, 0, self.negotiated_vgx_major);
                 wr_u32(payload, 4, self.negotiated_vgx_minor);
                 let st = backend.set_guest_system_info(
@@ -4139,16 +4139,13 @@ mod tests {
             .unwrap();
 
         // 2. SET_GUEST_SYSTEM_INFO
-        let mut sysinfo = [0u8; 16];
-        wr_u32(&mut sysinfo, 0, 0x30);
-        wr_u32(&mut sysinfo, 4, 0x0c);
         let (h, _) = send_vrpc(
             &mut session,
             &mut backend,
             2,
             1,
             vgpu_func::SET_GUEST_SYSTEM_INFO,
-            &sysinfo,
+            &guest_system_info(0x30, 0x0c),
         );
         assert_eq!(h.rpc_result, rpc_result::SUCCESS);
 
@@ -4374,6 +4371,68 @@ mod tests {
                 backend,
             )
             .unwrap();
+    }
+
+    fn guest_system_info(major: u32, minor: u32) -> [u8; 16] {
+        let mut sysinfo = [0u8; 16];
+        wr_u32(&mut sysinfo, 0, major);
+        wr_u32(&mut sysinfo, 4, minor);
+        sysinfo
+    }
+
+    #[test]
+    fn an_older_guest_vgx_version_is_refused_with_its_own_version_left_in_the_reply() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(1 << 30, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        for (seq, (major, minor)) in [(0x2b, 0x13), (0x30, 0x0b)].into_iter().enumerate() {
+            let (reply, out) = send_vrpc(
+                &mut session,
+                &mut backend,
+                2 + seq as u32,
+                1 + seq as u32,
+                vgpu_func::SET_GUEST_SYSTEM_INFO,
+                &guest_system_info(major, minor),
+            );
+            assert_eq!(
+                (reply.rpc_result, reply.rpc_result_private),
+                (rpc_result::NOT_SUPPORTED, rpc_result::NOT_SUPPORTED)
+            );
+            assert_eq!(
+                (
+                    rd_u32(&out, RPC_HEADER_BYTES),
+                    rd_u32(&out, RPC_HEADER_BYTES + 4)
+                ),
+                (major, minor)
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_guest_vgx_version_is_answered_with_the_620_version() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(1 << 30, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let (reply, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            2,
+            1,
+            vgpu_func::SET_GUEST_SYSTEM_INFO,
+            &guest_system_info(0x31, 0x02),
+        );
+        assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(
+            (
+                rd_u32(&out, RPC_HEADER_BYTES),
+                rd_u32(&out, RPC_HEADER_BYTES + 4)
+            ),
+            (0x30, 0x0c)
+        );
+        assert_eq!(
+            (session.negotiated_vgx_major, session.negotiated_vgx_minor),
+            (0x30, 0x0c)
+        );
     }
 
     #[test]
@@ -6103,7 +6162,7 @@ mod tests {
             20,
             1,
             vgpu_func::SET_GUEST_SYSTEM_INFO,
-            &[0; 16],
+            &guest_system_info(VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620),
         );
         assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
         assert!(session.setup_complete);
