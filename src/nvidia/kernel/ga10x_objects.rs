@@ -1752,6 +1752,25 @@ pub(crate) struct GoldenTemps {
     mthd_size: u64,
 }
 
+/// The RM status of putting GSP-RM's golden context in place (`golden`) before a client's first GR context, PF or VF:
+/// 0 once it is, also when only the cleanup of its attempt is pending.
+pub(crate) fn ensure_golden(g: &mut Ga10xGpu) -> u32 {
+    if g.golden_done && !g.golden_held.held {
+        return 0;
+    }
+    match golden(g) {
+        Ok(()) => 0,
+        Err(e) => {
+            ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
+            if e == ENOMEM {
+                ST_NO_MEMORY
+            } else {
+                ST_INVALID_STATE
+            }
+        }
+    }
+}
+
 /// The golden context. Before any client's GR context, NVIDIA's kernel side makes one GR channel of its own during
 /// init: an internal client with device, subdevice and a kernel-managed VA space, a channel under the device (engine
 /// GR0, no subcontexts, privileged, internalFlags 0x16, hPhysChannelGroup naming its internal group), PROMOTE_CTX of
@@ -2157,16 +2176,9 @@ pub(crate) fn gr_object_alloc(
     } else {
         g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?
     };
-    // Ok also when the golden context is in place and only the cleanup of its attempt is pending
-    if !g.golden_done || g.golden_held.held {
-        if let Err(e) = golden(g) {
-            ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
-            return Ok(if e == ENOMEM {
-                ST_NO_MEMORY
-            } else {
-                ST_INVALID_STATE
-            });
-        }
+    let st = ensure_golden(g);
+    if st != 0 {
+        return Ok(st);
     }
     g.objs.tsg[t].context.retry_promotion(&mut g.mem)?;
     if !g.objs.tsg[t].ctx_promoted {

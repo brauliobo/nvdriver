@@ -1811,6 +1811,10 @@ fn forward_vf_control(
         if let Err(st) = translate_context_control(slot, cmd, &mut VfParams(q)) {
             return st;
         }
+        let golden = ga10x_objects::ensure_golden(gpu);
+        if golden != 0 {
+            return NvStatus(golden);
+        }
         rm_status(gpu.rm_control(client, object, cmd, q))
     } else {
         let reply = gpu.rm_control_with_outcome(client, object, cmd, p.bytes());
@@ -4803,7 +4807,9 @@ mod tests {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
-                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.golden_done = true;
                 let mut root = top(&[(0, ROOT), (4, 0), (8, ROOT), (12, 0x41)]);
                 assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
 
@@ -4826,6 +4832,50 @@ mod tests {
             });
             assert_eq!((sent(gsp, 0, 0), sent(gsp, 1, 0)), (fw, fw));
             assert_eq!((sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 4), sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 0x0c)), (fw, fw));
+        });
+    }
+
+    #[test]
+    fn a_vf_context_control_reaches_firmware_only_after_the_golden_context() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0002;
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 120];
+        let mut ce_method_buffer = [0; RM_CONTROL_HEADER_BYTES + 4];
+        wr32(&mut ce_method_buffer, 0x10, 4);
+        wr32(&mut ce_method_buffer, RM_CONTROL_HEADER_BYTES, 0x1000);
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0, &ce_method_buffer[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                for cmd in [CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_GPU_INITIALIZE_CTX] {
+                    let mut control = [0; 0x30];
+                    for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, cmd)] {
+                        wr32(&mut control, off, value);
+                    }
+                    let mut params = [0; 0x38];
+                    assert_eq!(
+                        forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params),
+                        Some(VfEscapeOutcome::Complete(status::NO_MEMORY))
+                    );
+                }
+                assert!(!ga10x::get(GPU).unwrap().golden_done);
+            });
         });
     }
 
