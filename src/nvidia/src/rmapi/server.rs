@@ -263,6 +263,10 @@ struct Resource {
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
+    /// `RsResourceRef::depth` (+0x120): the parent's depth plus one, the client being depth 0.
+    depth: u32,
+    /// This resource's step of the `clientUpdatePendingFreeList` walk being run.
+    walk: PendingVisit,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -275,27 +279,30 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
-    /// The path of the `clientUpdatePendingFreeList` walk being run.
-    walk: DynVec<PendingVisit, A>,
 }
 
-/// One level of the `clientUpdatePendingFreeList` walk: the resource, whether its children are
-/// done, and the last child or dependant visited.
+/// `RS_MAX_RESOURCE_DEPTH` (resserv.h:161): `_clientAllocResourceHelper` (`_nv012312rm`
+/// @0xb00ced) refuses a resource whose depth is above it with `NV_ERR_ILLEGAL_ACTION`.
+pub const MAX_RESOURCE_DEPTH: u32 = 6;
+
+/// One resource's step of the `clientUpdatePendingFreeList` walk: the slot it was reached from
+/// (`None` for the target), whether its children are done, and the last child or dependant
+/// visited. Kept in the resource itself, so the walk needs neither stack nor allocation.
 #[derive(Clone, Copy)]
 struct PendingVisit {
-    slot: usize,
+    on_path: bool,
+    from: Option<usize>,
     dependants: bool,
     after: Option<(u32, u32)>,
 }
 
 impl PendingVisit {
-    const fn new(slot: usize) -> Self {
-        Self {
-            slot,
-            dependants: false,
-            after: None,
-        }
-    }
+    const IDLE: Self = Self {
+        on_path: false,
+        from: None,
+        dependants: false,
+        after: None,
+    };
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -704,7 +711,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
-            walk: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -939,6 +945,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
@@ -995,6 +1003,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, res);
         Ok(res.object())
@@ -1106,17 +1116,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
 
+    /// Records `res` in `slot`. A zero `depth` becomes the parent's depth plus one.
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+        if res.depth == 0 {
+            res.depth = self.child_depth(res.client, res.parent);
+        }
         res.instance_id = self.next_instance_id;
         self.next_instance_id += 1;
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
         self.inc_parent_children(res.client, res.parent);
+    }
+
+    /// The depth of a new resource under `parent`: the client is depth 0.
+    fn child_depth(&self, client: u32, parent: u32) -> u32 {
+        let parent_depth = self
+            .resource_slot(client, parent)
+            .and_then(|slot| self.resources[slot])
+            .map_or(0, |resource| resource.depth);
+        parent_depth + 1
+    }
+
+    /// Whether `(client, handle)` is deeper than [`MAX_RESOURCE_DEPTH`]: the check
+    /// `_clientAllocResourceHelper` makes after the (copy) constructor, which then frees the
+    /// resource and fails with `NV_ERR_ILLEGAL_ACTION`.
+    pub fn exceeds_max_depth(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|resource| resource.depth > MAX_RESOURCE_DEPTH)
     }
 
     fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
@@ -1430,6 +1464,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -1523,9 +1559,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         shared_all: false,
                         shared_pid: 0,
                         child_count: 0,
+                        // The resource under construction is still depth 0 (rs_client.c:1042).
+                        depth: if *parent == resource.handle { 1 } else { 0 },
+                        walk: PendingVisit::IDLE,
                     },
                 );
             }
+        }
+        if self.exceeds_max_depth(resource.client, resource.handle) {
+            self.free_object(resource.client, resource.handle, objects);
+            return status::ILLEGAL_ACTION;
         }
         status::OK
     }
@@ -1584,6 +1627,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 shared_all: false,
                 shared_pid: 0,
                 child_count: 0,
+                depth: 0,
+                walk: PendingVisit::IDLE,
             },
         );
         status::OK
@@ -1686,9 +1731,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.move_to_front(slot);
         }
     }
-    /// The next child (then, once the children are done, the next live dependant) of `visit`.
-    fn next_pending<O: Objects>(&self, visit: &PendingVisit, objects: &O) -> Option<usize> {
-        let resource = self.resources[visit.slot].expect("walked slots are live");
+    /// The next child (then, once the children are done, the next live dependant) of the
+    /// resource in `slot` in its walk step.
+    fn next_pending<O: Objects>(&self, slot: usize, objects: &O) -> Option<usize> {
+        let resource = self.resources[slot].expect("walked slots are live");
+        let visit = resource.walk;
         if visit.dependants {
             let object = resource.object();
             objects
@@ -1700,41 +1747,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             None
         }
     }
+    fn set_walk(&mut self, slot: usize, walk: PendingVisit) {
+        if let Some(resource) = self.resources[slot].as_mut() {
+            resource.walk = walk;
+        }
+    }
     /// `clientUpdatePendingFreeList(target, move)` (`_nv019571rm`): prepends `slot` (or moves it
     /// to the front when `move_to_front`), then recurses on its children in `(internal_class,
-    /// handle)` order and its live dependants in `(internal_class, handle)` order. Stock recurses
-    /// with no depth limit; the recursion runs on `self.walk` so any depth fits the kernel stack.
-    /// A path never repeats a slot, so it is no longer than the slot count; a longer one is a cycle.
+    /// handle)` order and its live dependants in `(internal_class, handle)` order, with no depth
+    /// limit. Each resource on the path keeps its own step, so the walk uses no stack or memory.
+    /// A dependant already on the path closes a cycle, where stock would recurse forever.
     fn update_pending<O: Objects>(&mut self, slot: usize, move_to_front: bool, objects: &O) {
         if self.resources[slot].is_none() {
             return;
         }
         self.list_pending(slot, move_to_front);
-        self.walk.clear();
-        if !self.walk.try_push(PendingVisit::new(slot)) {
-            return;
-        }
-        while let Some(&visit) = self.walk.as_slice().last() {
-            let top = self.walk.len() - 1;
-            match self.next_pending(&visit, objects) {
+        self.set_walk(
+            slot,
+            PendingVisit {
+                on_path: true,
+                ..PendingVisit::IDLE
+            },
+        );
+        let mut current = slot;
+        loop {
+            let visit = self.resources[current].expect("walked slots are live").walk;
+            match self.next_pending(current, objects) {
                 Some(next) => {
                     let resource = self.resources[next].expect("slot is live");
-                    self.walk[top].after = Some((resource.internal_class, resource.handle));
-                    if self.walk.len() < self.resources.len()
-                        && self.walk.try_push(PendingVisit::new(next))
-                    {
-                        self.list_pending(next, true);
+                    let after = Some((resource.internal_class, resource.handle));
+                    self.set_walk(current, PendingVisit { after, ..visit });
+                    if resource.walk.on_path {
+                        continue;
                     }
+                    self.list_pending(next, true);
+                    let from = Some(current);
+                    self.set_walk(
+                        next,
+                        PendingVisit {
+                            on_path: true,
+                            from,
+                            ..PendingVisit::IDLE
+                        },
+                    );
+                    current = next;
                 }
                 None if !visit.dependants => {
-                    self.walk[top] = PendingVisit {
+                    let walk = PendingVisit {
                         dependants: true,
                         after: None,
                         ..visit
-                    }
+                    };
+                    self.set_walk(current, walk);
                 }
                 None => {
-                    self.walk.pop();
+                    self.set_walk(current, PendingVisit::IDLE);
+                    match visit.from {
+                        Some(from) => current = from,
+                        None => return,
+                    }
                 }
             }
         }
@@ -1793,7 +1864,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..self.resources.len() {
+        loop {
             let Some(res) = current else {
                 return false;
             };
@@ -1810,7 +1881,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .resource_slot(res.client, res.parent)
                 .and_then(|parent_slot| self.resources[parent_slot]);
         }
-        false
     }
 
     /// `NV_ESC_RM_FREE`. The `hObjectParent` field of NVOS00 is not passed on by the
@@ -2305,6 +2375,8 @@ mod dependant_order_tests {
                 shared_all: false,
                 shared_pid: 0,
                 child_count: 0,
+                depth: 1,
+                walk: PendingVisit::IDLE,
             };
             if i % 17 == 0 {
                 continue;

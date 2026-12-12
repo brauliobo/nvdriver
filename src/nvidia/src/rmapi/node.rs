@@ -1259,6 +1259,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        if self.server.exceeds_max_depth(obj.client, obj.handle) {
+            rollback(self);
+            return status::ILLEGAL_ACTION;
+        }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
         status::OK
@@ -5994,6 +5998,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
     #[inline(never)]
+    /// Undoes a failed fd import: frees the imported resource from both tables.
+    fn free_imported(&mut self, caller: &Caller, obj: super::server::ObjectRef) {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut NoOs,
+            engine: &mut NoEngine,
+            nested: &mut [],
+        };
+        let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+    }
+
     fn import_slot(
         &mut self,
         caller: &Caller,
@@ -6041,16 +6057,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.parent = obj.parent;
         dup_entry.resource_locks = [0; 3];
         if self.classes.insert_entry(dup_entry).is_err() {
-            let mut no_os = NoOs;
-            let mut no_eng = NoEngine;
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                os: &mut no_os,
-                engine: &mut no_eng,
-                nested: &mut [],
-            };
-            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            self.free_imported(caller, obj);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
@@ -6073,16 +6080,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 duped: true,
             };
             if self.classes.memory.insert(mem).is_err() {
-                let mut no_os = NoOs;
-                let mut no_eng = NoEngine;
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os: &mut no_os,
-                    engine: &mut no_eng,
-                    nested: &mut [],
-                };
-                let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                self.free_imported(caller, obj);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
@@ -6093,16 +6091,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => status::OK,
         };
         if st != status::OK {
-            let mut no_os = NoOs;
-            let mut no_eng = NoEngine;
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                os: &mut no_os,
-                engine: &mut no_eng,
-                nested: &mut [],
-            };
-            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            self.free_imported(caller, obj);
             return Err(st);
         }
         if let Some(ref sem_ref) = exp.sem_surf {
@@ -6110,18 +6099,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .classes
                 .insert_sem_surf_copy_for(obj.client, obj.handle, sem_ref);
             if st != status::OK {
-                let mut no_os = NoOs;
-                let mut no_eng = NoEngine;
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os: &mut no_os,
-                    engine: &mut no_eng,
-                    nested: &mut [],
-                };
-                let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                self.free_imported(caller, obj);
                 return Err(st);
             }
+        }
+        if self.server.exceeds_max_depth(obj.client, obj.handle) {
+            self.free_imported(caller, obj);
+            return Err(status::ILLEGAL_ACTION);
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         Ok(obj_type)

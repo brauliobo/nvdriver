@@ -9737,7 +9737,8 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     );
     let nested_entry = node.classes.find(cl, nested).unwrap();
     assert_eq!((nested_entry.parent, nested_entry.gpu_id), (alias, gpu_b));
-    let chain = 0x4d00u32..0x4d20;
+    // `sub_a` is depth 2 and `nested` depth 4: the chain fills depths 5 and 6.
+    let chain = 0x4d00u32..0x4d02;
     for handle in chain.clone() {
         let parent = if handle == chain.start {
             nested
@@ -9761,6 +9762,26 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
             0
         );
     }
+    let too_deep = chain.end;
+    let mut dup = [0u8; 28];
+    for (i, value) in [cl, too_deep - 1, too_deep, cl, surface]
+        .into_iter()
+        .enumerate()
+    {
+        dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let st = run_escape(
+        &mut node,
+        &mut os,
+        &mut eng,
+        who,
+        escape::RM_DUP_OBJECT,
+        &mut dup,
+        &mut [],
+    );
+    assert_eq!(st, status::ILLEGAL_ACTION.0);
+    assert!(node.classes.find(cl, too_deep).is_none());
+    assert!(node.server.resource_meta(cl, too_deep).is_none());
     let mut top = [0u8; 32];
     top[0..4].copy_from_slice(&cl.to_le_bytes());
     top[4..8].copy_from_slice(&alias.to_le_bytes());
@@ -11831,7 +11852,7 @@ fn two_blocked_first_page_backings_both_initialize_writable_suffixes() {
 }
 
 #[test]
-fn gpu_teardown_frees_a_chain_deeper_than_16_levels_from_both_tables() {
+fn resources_stop_at_stock_max_depth_and_gpu_teardown_frees_the_deepest_from_both_tables() {
     let gpu = 0x111fu32;
     let mut node = Box::new(Node::new());
     node.gpus.add(ga106(0, gpu)).unwrap();
@@ -11842,26 +11863,46 @@ fn gpu_teardown_frees_a_chain_deeper_than_16_levels_from_both_tables() {
     let client = root(&mut node, &who);
     let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
     let size = crate::resources::parameter_size(0x2, true).unwrap() as usize;
-    let mut parent = subdevice;
-    for handle in 0x0200..0x0214u32 {
-        let mut params = std::vec![0u8; size];
-        let st = alloc_with(
-            &mut node,
-            &mut os,
-            &mut eng,
-            who,
-            client,
-            parent,
-            handle,
-            0x2,
-            &mut params,
-        );
-        assert_eq!(st, 0, "{handle:#x} under {parent:#x}");
-        parent = handle;
+    let ctxdma =
+        |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, parent: u32, handle: u32| {
+            let mut params = std::vec![0u8; size];
+            alloc_with(node, os, eng, who, client, parent, handle, 0x2, &mut params)
+        };
+    // The client is depth 0, the device 1 and the subdevice 2: context DMAs fill depths 3 to 6.
+    let mut deepest = subdevice;
+    for handle in 0x0203..=0x0206u32 {
+        assert_eq!(ctxdma(&mut node, &mut os, &mut eng, deepest, handle), 0);
+        deepest = handle;
     }
+    assert_eq!(
+        ctxdma(&mut node, &mut os, &mut eng, deepest, 0x0207),
+        status::ILLEGAL_ACTION.0
+    );
+    assert!(node.classes.find(client, 0x0207).is_none());
+    assert!(node.server.resource_meta(client, 0x0207).is_none());
+    let mut dup = [0u8; 28];
+    for (i, value) in [client, deepest, 0x0208, client, 0x0203]
+        .into_iter()
+        .enumerate()
+    {
+        dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let st = run_escape(
+        &mut node,
+        &mut os,
+        &mut eng,
+        who,
+        escape::RM_DUP_OBJECT,
+        &mut dup,
+        &mut [],
+    );
+    assert_eq!(st, status::ILLEGAL_ACTION.0);
+    assert!(node.classes.find(client, 0x0208).is_none());
+    assert!(node.server.resource_meta(client, 0x0208).is_none());
+
     assert_eq!(node.detach_full(&mut os, &mut eng, gpu), 1);
-    assert!(node.classes.find(client, parent).is_none());
-    assert!(node.server.resource_meta(client, parent).is_none());
+    assert!(node.classes.find(client, deepest).is_none());
+    assert!(node.server.resource_meta(client, deepest).is_none());
     let mut control = [0; 40];
     let st = ctrl_with_flags(
         &mut node,
@@ -11869,24 +11910,12 @@ fn gpu_teardown_frees_a_chain_deeper_than_16_levels_from_both_tables() {
         &mut eng,
         who,
         client,
-        parent,
+        deepest,
         0x0002_0101,
         0,
         &mut control,
     );
     assert_eq!(st, status::OBJECT_NOT_FOUND.0);
     let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
-    let mut params = std::vec![0u8; size];
-    let st = alloc_with(
-        &mut node,
-        &mut os,
-        &mut eng,
-        who,
-        client,
-        subdevice,
-        parent,
-        0x2,
-        &mut params,
-    );
-    assert_eq!(st, 0);
+    assert_eq!(ctxdma(&mut node, &mut os, &mut eng, subdevice, deepest), 0);
 }
