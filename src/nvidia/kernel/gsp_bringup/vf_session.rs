@@ -27,7 +27,7 @@ use nv_rs_core::{
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{gpu::is_gpfifo_class, status},
     vgpu_mediator::{
-        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
+        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB, CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
         CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
@@ -396,6 +396,11 @@ impl core::ops::IndexMut<usize> for VfChannels {
 }
 
 impl VfChannel {
+    /// The doorbell value the guest writes for this channel: its runlist and the ChID inside the VF's own window.
+    fn work_submit_token(&self) -> u32 {
+        (self.runlist & 0x7f) << 16 | self.guest_chid & VF_DOORBELL_CHID_MASK
+    }
+
     fn check_live(self, objects: &ga10x_objects::Objects) -> Result<(), NvStatus> {
         if self.lifetime != RmObjectLifetime::Live || objects.vf_tsg_free_pending(self.client, self.parent) {
             return Err(status::INVALID_STATE);
@@ -1016,6 +1021,12 @@ impl VfParams<'_> {
         self.field(off, 8).map(|b| rd64(b, 0))
     }
 
+    fn put_u32(&mut self, off: usize, value: u32) -> Result<(), NvStatus> {
+        self.field(off, 4)?;
+        wr32(self.0, off, value);
+        Ok(())
+    }
+
     fn put_u64(&mut self, off: usize, value: u64) -> Result<(), NvStatus> {
         self.field(off, 8)?;
         wr64(self.0, off, value);
@@ -1529,6 +1540,9 @@ fn forward_vf_control(
     }
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return check_vf_zombie_subctx_pdb(slot, p).err().unwrap_or(NvStatus::OK);
+    }
+    if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && let Some(ch) = channel {
+        return p.put_u32(0, ch.work_submit_token()).err().unwrap_or(NvStatus::OK);
     }
     let named = if cmd == FIFO_UPDATE_CHANNEL_INFO {
         match p.u32(0).and_then(|client| Ok((client, p.u32(4)?))) {
@@ -4046,6 +4060,21 @@ mod tests {
         assert!(vf.channel_for_token(G1, 1).is_none());
         assert_eq!(vf.active_client(G1, 1), Err(status::INVALID_STATE));
         assert_eq!(vf.confirm_free(0, 2, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
+    }
+
+    #[test]
+    fn a_vf_work_submit_token_names_the_channel_the_doorbell_looks_up() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        vf.slots[G1] = ready_slot();
+        vf.clients[0] = VfClient { gfid: G1, handle: 1, ..vf.clients[0] };
+        let ch = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: PF_CHIDS + 5, guest_chid: 5, ..vf.channels[0] };
+        vf.channels[0] = ch;
+        assert_eq!(ch.work_submit_token(), 0x2_0005);
+        assert_eq!(vf.channel_for_token(G1, ch.work_submit_token()).map(|c| c.handle), Some(3));
+        let mut p = [0u8; 4];
+        assert_eq!(VfParams(&mut p).put_u32(0, ch.work_submit_token()), Ok(()));
+        assert_eq!(rd32(&p, 0), 0x2_0005);
+        assert_eq!(VfParams(&mut p[..3]).put_u32(0, 1), Err(status::INVALID_PARAM_STRUCT));
     }
 
     #[test]
