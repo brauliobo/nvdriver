@@ -11864,6 +11864,22 @@ fn two_blocked_first_page_backings_both_initialize_writable_suffixes() {
     }
     assert_eq!(os.read_u64(a, offset(0)), 17);
     assert_eq!(os.read_u64(b, offset(0)), 17);
+
+    for _ in 0..12 {
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+    }
+    for slot in 0..per_page {
+        assert_eq!(
+            os.read_u64(a, offset(slot)),
+            u64::MAX,
+            "backing A first-page slot {slot}"
+        );
+        assert_eq!(
+            os.read_u64(b, offset(slot)),
+            u64::MAX,
+            "backing B first-page slot {slot}"
+        );
+    }
 }
 
 #[test]
