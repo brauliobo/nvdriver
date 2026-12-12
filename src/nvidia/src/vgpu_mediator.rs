@@ -47,6 +47,9 @@ pub const NV_VGPU_GSP_CAPS_MCTP_EVENTS_SUPPORTED: u32 = 1 << 2;
 pub const VGX_MAJOR_VERSION_NUMBER_620: u32 = 0x30;
 pub const VGX_MINOR_VERSION_NUMBER_620: u32 = 0x0c;
 
+/// `NV01_EVENT_CLIENT_RM` (`nvos.h:445`): the event is notified to RM, not to a user client.
+pub const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
+
 /// `NV2080_CTRL_GR_INFO_INDEX_SM_VERSION` (`ctrl0080gr.h:114`).
 pub const GR_INFO_INDEX_SM_VERSION: u32 = 0x0c;
 /// `NV2080_CTRL_GR_INFO_SM_VERSION_8_6` (`ctrl2080gr.h:318`).
@@ -2957,6 +2960,31 @@ impl VgpuSession {
                 }
             }
 
+            vgpu_func::ALLOC_EVENT => {
+                // `rpc_alloc_event_v03_00` (`g_rpc-structures.h:268-277`): +0x00 hClient,
+                // +0x04 hParentClient, +0x08 hChannel, +0x0c hObject, +0x10 hEvent, +0x14 hClass,
+                // +0x18 notifyIndex. Allocated as `NV_RM_RPC_ALLOC_EVENT` does on a firmware client
+                // (`rpc.h:340-351`): `NV0005_ALLOC_PARAMETERS` with the RM-client notify bit, no data.
+                if payload.len() < 0x1c {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let mut event = [0u8; 24];
+                wr_u32(&mut event, 0x00, rd_u32(payload, 0x04));
+                wr_u32(&mut event, 0x08, rd_u32(payload, 0x14));
+                wr_u32(
+                    &mut event,
+                    0x0c,
+                    rd_u32(payload, 0x18) | NV01_EVENT_CLIENT_RM,
+                );
+                backend.rm_alloc(
+                    rd_u32(payload, 0x00),
+                    rd_u32(payload, 0x0c),
+                    rd_u32(payload, 0x10),
+                    rd_u32(payload, 0x14),
+                    &mut event,
+                )
+            }
+
             vgpu_func::GSP_RM_ALLOC => {
                 // `rpc_gsp_rm_alloc_v03_00` (`g_rpc-structures.h:1526`):
                 // +0x00 hClient, +0x04 hParent, +0x08 hObject, +0x0c hClass,
@@ -3328,7 +3356,6 @@ impl VgpuSession {
             vgpu_func::ALLOC_VIDMEM
             | vgpu_func::ALLOC_VIRTMEM
             | vgpu_func::ALLOC_CTX_DMA
-            | vgpu_func::ALLOC_EVENT
             | vgpu_func::DMA_CONTROL
             | vgpu_func::DMA_FILL_PTE_MEM
             | vgpu_func::UPDATE_PDE_2
@@ -3413,6 +3440,8 @@ pub struct MockVgpuHostBackend {
     pub alloc_count: u32,
     pub last_alloc_host_class: u32,
     pub last_alloc_params_len: usize,
+    pub last_alloc_handles: (u32, u32, u32),
+    pub last_alloc_params_head: [u8; 24],
     pub last_alloc_vas_va_base: u64,
     pub last_alloc_dev_va_mode: u32,
     pub alloc_mem_count: u32,
@@ -3461,6 +3490,8 @@ impl MockVgpuHostBackend {
             alloc_count: 0,
             last_alloc_host_class: 0,
             last_alloc_params_len: 0,
+            last_alloc_handles: (0, 0, 0),
+            last_alloc_params_head: [0; 24],
             last_alloc_vas_va_base: 0,
             last_alloc_dev_va_mode: 0,
             alloc_mem_count: 0,
@@ -3616,15 +3647,19 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
     fn rm_alloc(
         &mut self,
-        _client: u32,
-        _parent: u32,
-        _object: u32,
+        client: u32,
+        parent: u32,
+        object: u32,
         host_class: u32,
         params: &mut [u8],
     ) -> u32 {
         self.alloc_count += 1;
         self.last_alloc_host_class = host_class;
         self.last_alloc_params_len = params.len();
+        self.last_alloc_handles = (client, parent, object);
+        let head = params.len().min(24);
+        self.last_alloc_params_head = [0; 24];
+        self.last_alloc_params_head[..head].copy_from_slice(&params[..head]);
         if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
             self.last_alloc_vas_va_base = rd_u64(params, 0x28);
         } else if host_class == rm_class::NV01_DEVICE_0 && params.len() >= 56 {
@@ -4466,6 +4501,45 @@ mod tests {
         setup_test_session(&mut a, &mut a_mem);
         assert_eq!(a.profile.vram_bytes, 1024 * mib);
         assert_eq!(b.profile.vram_bytes, 4096 * mib);
+    }
+
+    #[test]
+    fn alloc_event_is_allocated_as_an_rm_notified_event_of_the_guest_object() {
+        let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
+        let mut session = VgpuSession::new(1, profile);
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let mut event = [0u8; 0x1c];
+        wr_u32(&mut event, 0x00, 0xc1d0_0001);
+        wr_u32(&mut event, 0x04, 0xc1d0_0002);
+        wr_u32(&mut event, 0x08, 0xcafe_0001);
+        wr_u32(&mut event, 0x0c, 0x2080_0001);
+        wr_u32(&mut event, 0x10, 0x0079_0001);
+        wr_u32(&mut event, 0x14, 0x7e);
+        wr_u32(&mut event, 0x18, 0x13);
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            2,
+            1,
+            vgpu_func::ALLOC_EVENT,
+            &event,
+        );
+
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_alloc_host_class, 0x7e);
+        assert_eq!(
+            backend.last_alloc_handles,
+            (0xc1d0_0001, 0x2080_0001, 0x0079_0001)
+        );
+        let p = &backend.last_alloc_params_head;
+        assert_eq!(backend.last_alloc_params_len, 24);
+        assert_eq!(rd_u32(p, 0x00), 0xc1d0_0002);
+        assert_eq!(rd_u32(p, 0x04), 0);
+        assert_eq!(rd_u32(p, 0x08), 0x7e);
+        assert_eq!(rd_u32(p, 0x0c), 0x13 | NV01_EVENT_CLIENT_RM);
+        assert_eq!(rd_u64(p, 0x10), 0);
     }
 
     #[test]
