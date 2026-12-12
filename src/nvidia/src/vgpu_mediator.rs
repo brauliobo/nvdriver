@@ -959,8 +959,9 @@ struct OwedReply {
     age: u64,
 }
 
-/// Where an owed reply's bytes live: the dispatched reply and an executed FREE keep their whole frame, an error
-/// reply is its header alone.
+/// Where an owed reply's bytes live: a dispatched reply and an executed FREE keep their whole frame, an error reply is
+/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, so its reply goes
+/// at once whatever publication is still pending, which keeps fencing the next request's admission.
 #[derive(Clone, Copy)]
 enum ReplyBody {
     Saved(usize),
@@ -969,6 +970,15 @@ enum ReplyBody {
 }
 
 impl ReplyBody {
+    /// The reply to a request the dispatcher ran in `frame`.
+    const fn dispatched(function: u32, frame: usize) -> Self {
+        if function == vgpu_func::FREE {
+            Self::Free(frame)
+        } else {
+            Self::Saved(frame)
+        }
+    }
+
     const fn frame(&self) -> Option<usize> {
         match *self {
             Self::Saved(frame) | Self::Free(frame) => Some(frame),
@@ -2589,7 +2599,7 @@ impl VgpuSession {
             };
             return self.record_and_publish(
                 reply,
-                ReplyBody::Saved(self.staging),
+                ReplyBody::dispatched(primary_hdr.function, self.staging),
                 backend,
                 msg_ap,
                 msg_gpa,
@@ -2769,7 +2779,7 @@ impl VgpuSession {
         };
         self.record_and_publish(
             reply,
-            ReplyBody::Saved(self.staging),
+            ReplyBody::dispatched(rpc.function, self.staging),
             backend,
             msg_ap,
             msg_gpa,
@@ -5647,6 +5657,40 @@ mod tests {
 
         assert_eq!(
             ring(&mut session, &mut backend, Some(&arch_info_control(2)), 28),
+            Err(-5)
+        );
+        assert_eq!(backend.control_count, 1);
+    }
+
+    #[test]
+    fn a_dispatched_free_is_answered_while_an_unrelated_publication_stays_pending() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        backend.control_status = rpc_result::INVALID_STATE;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
+            Ok(())
+        );
+        assert!(backend.control_publication_pending() && !session.has_pending_rpc_reply());
+
+        let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut free[RPC_HEADER_BYTES..], 0, 7);
+        assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Ok(()));
+        let (id, reply) = answered(&mut backend);
+        assert_eq!(
+            (id, reply.function, reply.rpc_result),
+            (28, vgpu_func::FREE, rpc_result::SUCCESS)
+        );
+        assert_eq!(backend.free_count, 1);
+        assert!(backend.control_publication_pending() && !session.has_pending_rpc_reply());
+
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(3)), 29),
             Err(-5)
         );
         assert_eq!(backend.control_count, 1);
