@@ -2628,13 +2628,6 @@ fn populate_vgpu_intr_tables_from_kernel(
             (max_static_vec << 16) | safe_gin,
         );
     } else {
-        let _ = query_pf_ctrl_into(
-            gpu,
-            client,
-            subdev,
-            0x2080_170d,
-            &mut sd[0x1580..0x1580 + 0x804],
-        );
         let abi = firmware_abi(gpu);
         for (cmd, out) in [(0x2080_170e, 0xbca0..0xbca0 + 0x208), (0x2080_170f, 0x12648..0x12648 + 0x40)] {
             let _ = query_static_layout(firmware_param_size(abi, cmd), StaticLayout::Prefix, &mut sd[out], |reply| {
@@ -3979,6 +3972,27 @@ mod tests {
             });
             assert_eq!((sent(gsp, 0, 0), sent(gsp, 1, 0)), (fw, fw));
             assert_eq!((sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 4), sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 0x0c)), (fw, fw));
+        });
+    }
+
+    #[test]
+    fn the_interrupt_table_fallback_keeps_the_vf_notifier_engines_with_invalid_vectors() {
+        const GPU: u32 = 7;
+        let refused = [(func::GSP_RM_CONTROL, NvStatus::NOT_SUPPORTED.0, &[][..]); 3];
+        crate::ga10x_gsp::with_test_rpc_replies(&refused, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let mut sd = [0; 0x12648 + 0x40];
+                wr32(&mut sd, 0x1580, 2);
+                for (k, (engine, tag)) in [(1, 0x10), (0x14, 0x11)].into_iter().enumerate() {
+                    wr32(&mut sd, 0x1584 + k * 8, engine);
+                    wr32(&mut sd, 0x1588 + k * 8, tag);
+                }
+                populate_vgpu_intr_tables_from_kernel(ga10x::get(GPU).unwrap(), 1, 2, &mut sd, 2);
+                assert_eq!(rd32(&sd, 0x1580), 2);
+                for (k, engine) in [1, 0x14].into_iter().enumerate() {
+                    assert_eq!((rd32(&sd, 0x1584 + k * 8), rd32(&sd, 0x1588 + k * 8)), (engine, u32::MAX));
+                }
+            });
         });
     }
 
