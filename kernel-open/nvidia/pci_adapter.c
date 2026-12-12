@@ -1325,14 +1325,15 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     return error;
 }
 
-/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. */
+/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. A PF the
+ * kernel enumerated with SR-IOV still has the capability, so not finding it means its config reads failed. */
 static int nv_rs_pci_vf_enable_clear(struct pci_dev *pdev)
 {
     int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
     u16 ctrl;
 
     if (!pos)
-        return 0;
+        return pdev->is_physfn ? -EIO : 0;
     if (pci_read_config_word(pdev, pos + PCI_SRIOV_CTRL, &ctrl) || ctrl == U16_MAX)
         return -EIO;
     return ctrl & PCI_SRIOV_CTRL_VFE ? -EBUSY : 0;

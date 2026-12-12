@@ -300,6 +300,8 @@ int main(void){
      CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENODEV&&p.flrs==0&&p.master);
      nv_rs_pci_mark_removed(lease);
      p.is_physfn=true;p.vf_enable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);
+     p.sriov_cap_unreadable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
+     p.sriov_cap_unreadable=false;
      p.vf_enable=false;p.sriov_ctrl_read_error=-EIO;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
      p.sriov_ctrl_read_error=0;
      p.save_corrupts_command=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0&&!p.master);
