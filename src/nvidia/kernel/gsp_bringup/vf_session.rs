@@ -2571,11 +2571,13 @@ fn alloc_vf_channel(
             rd32(guest, src + 16),
             rd32(guest, src + 20),
         );
-        if bytes == 0 || (i >= 4 && aperture != 2) {
-            continue;
-        }
-        if aperture != 2 {
-            return Err(NvStatus::NOT_SUPPORTED);
+        match channel_desc_placement(i, bytes, aperture)? {
+            ChannelDescPlacement::Skip => continue,
+            ChannelDescPlacement::Virtual => {
+                write_channel_memdesc(p, dst, gpa, bytes, aperture, cache);
+                continue;
+            }
+            ChannelDescPlacement::Framebuffer => {}
         }
         let spa = match i {
             0 | 1 => {
@@ -2656,6 +2658,29 @@ fn alloc_vf_channel(
     }
     trace(gpu, 87, NvStatus::OK.0, chid);
     Ok(guest_chid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelDescPlacement {
+    Skip,
+    Framebuffer,
+    Virtual,
+}
+
+/// Where a guest channel descriptor (instance, USERD, RAMFC, method buffer, error notifiers, in
+/// `NV_CHANNEL_ALLOC_PARAMS` order) lives. A full SR-IOV guest names its method buffer by its BAR2
+/// VA (`kernel_channel.c` `_kchannelSendChannelAllocRpc`), which passes to GSP-RM unchanged.
+fn channel_desc_placement(index: usize, bytes: u64, aperture: u32) -> Result<ChannelDescPlacement, NvStatus> {
+    const ADDR_FBMEM: u32 = 2;
+    const ADDR_VIRTUAL: u32 = 4;
+    const MTHDBUF: usize = 3;
+    match (index, aperture) {
+        _ if bytes == 0 => Ok(ChannelDescPlacement::Skip),
+        (_, ADDR_FBMEM) => Ok(ChannelDescPlacement::Framebuffer),
+        (MTHDBUF, ADDR_VIRTUAL) => Ok(ChannelDescPlacement::Virtual),
+        (4.., _) => Ok(ChannelDescPlacement::Skip),
+        _ => Err(NvStatus::NOT_SUPPORTED),
+    }
 }
 
 fn write_channel_memdesc(
@@ -3838,6 +3863,21 @@ mod tests {
             ready: true,
             ..VfVmmuSlot::empty(geometry)
         }
+    }
+
+    #[test]
+    fn a_full_sriov_method_buffer_passes_by_its_bar2_va_and_other_non_fb_descriptors_do_not() {
+        use ChannelDescPlacement::*;
+        assert_eq!(channel_desc_placement(3, 0x1000, 4), Ok(Virtual));
+        assert_eq!(channel_desc_placement(3, 0x1000, 2), Ok(Framebuffer));
+        assert_eq!(channel_desc_placement(3, 0, 4), Ok(Skip));
+        for i in 0..3 {
+            assert_eq!(channel_desc_placement(i, 0x1000, 4), Err(NvStatus::NOT_SUPPORTED));
+            assert_eq!(channel_desc_placement(i, 0x1000, 1), Err(NvStatus::NOT_SUPPORTED));
+        }
+        assert_eq!(channel_desc_placement(3, 0x1000, 1), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(channel_desc_placement(4, 0x1000, 1), Ok(Skip));
+        assert_eq!(channel_desc_placement(5, 0x1000, 2), Ok(Framebuffer));
     }
 
     #[test]
