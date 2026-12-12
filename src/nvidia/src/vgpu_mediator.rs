@@ -1070,8 +1070,9 @@ impl RpcReplies {
 }
 
 /// The session's request frames. Each owed reply that keeps its frame (the saved reply, and each FREE executed behind
-/// it) holds its own, and a request is read only into a frame no owed reply holds: with none spare, a new request
-/// waits (`-16`) until the guest has one of those replies, while a retry of any of them is still answered.
+/// it) holds its own, as a partly read continuation does, and a request is read only into a frame none of them holds,
+/// its continuation records into the continuation's: with none spare, a new request waits (`-16`) until the guest has
+/// one of those replies or completes the continuation, while a retry of any of them is still answered.
 const RPC_FRAMES: usize = 3;
 
 /// The replies owed at once: the saved reply, a recorded FREE, and error replies to the requests refused after them.
@@ -1182,9 +1183,10 @@ pub struct VgpuSession {
     /// Request frames (128 KiB max each) kept in the session struct so stack frames stay far below
     /// `tools/check_kernel_module.py`'s 1,024-byte kernel limit: requests are read into and dispatched from
     /// `frames[staging]`, and an owed reply that holds a frame keeps it until the guest has that reply or it is
-    /// superseded.
+    /// superseded, as a partly read continuation keeps `frames[large_rpc_frame]`.
     frames: [[u8; VGPU_MAX_RPC_FRAME_BYTES]; RPC_FRAMES],
     staging: usize,
+    large_rpc_frame: usize,
 }
 
 impl VgpuSession {
@@ -1283,6 +1285,7 @@ impl VgpuSession {
             large_rpc_next_seq: 0,
             frames: [[0u8; VGPU_MAX_RPC_FRAME_BYTES]; RPC_FRAMES],
             staging: 0,
+            large_rpc_frame: 0,
         }
     }
 
@@ -2378,17 +2381,27 @@ impl VgpuSession {
     }
 
     /// Before any other request is read, the saved reply's control publication must complete at the PF; until it
-    /// does, the request is refused unread. The request is then read into a frame no owed reply holds, so each
-    /// stays intact for a retry of its own request until the new one is admitted or answered.
+    /// does, the request is refused unread. A continuation record is then read into the partly read continuation's
+    /// frame, and any other request into a frame neither an owed reply nor that continuation holds, so each stays
+    /// intact (for a retry of its own request, or for the continuation's next record) until the new request is
+    /// admitted or answered.
     fn stage_beside_owed_replies<B: VgpuHostBackend>(
         &mut self,
         backend: &mut B,
+        continuing: bool,
     ) -> Result<(), i32> {
         if self.replies.saved().is_some() && backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
-        if self.replies.holds(self.staging) {
-            self.staging = self.replies.spare_frames().next().ok_or(-16)?;
+        let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
+        if let (true, Some(frame)) = (continuing, continuation) {
+            self.staging = frame;
+        } else if self.replies.holds(self.staging) || continuation == Some(self.staging) {
+            self.staging = self
+                .replies
+                .spare_frames()
+                .find(|&f| Some(f) != continuation)
+                .ok_or(-16)?;
         }
         Ok(())
     }
@@ -2396,7 +2409,7 @@ impl VgpuSession {
     /// Admits a fully validated request for dispatch. Any control publication still pending at the PF completes
     /// first, except for a FREE, which the PF admits while publication is pending and which retires that
     /// publication. Only that publication or the PF's confirmed FREE clears the PF-owned latch. An admitted request
-    /// supersedes every owed reply.
+    /// supersedes every owed reply and any partly read continuation.
     fn admit_request<B: VgpuHostBackend>(
         &mut self,
         function: u32,
@@ -2408,6 +2421,7 @@ impl VgpuSession {
         if self.replies.clear() {
             self.had_abandoned_rpc_reply = true;
         }
+        self.large_rpc_active = false;
         Ok(())
     }
 
@@ -2473,7 +2487,9 @@ impl VgpuSession {
                 backend,
             );
         }
-        self.stage_beside_owed_replies(backend)?;
+        let continuing = RpcHeader::decode(&hdr_bytes)
+            .is_ok_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
+        self.stage_beside_owed_replies(backend, continuing)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -2576,7 +2592,6 @@ impl VgpuSession {
                 return Ok(());
             }
 
-            self.large_rpc_active = false;
             let mut primary_hdr = self.large_rpc_hdr;
             let payload_len = self.large_rpc_received.saturating_sub(RPC_HEADER_BYTES);
             let status = self.dispatch_vrpc(&mut primary_hdr, payload_len, backend);
@@ -2626,7 +2641,6 @@ impl VgpuSession {
                 rpc_result::RPC_INVALID_MESSAGE_FORMAT,
             );
         }
-        self.large_rpc_active = false;
         if frame_len > RPC_HEADER_BYTES {
             Self::read_buf_at(
                 msg_ap,
@@ -2739,6 +2753,7 @@ impl VgpuSession {
                     };
                     if total <= max_allowed {
                         self.large_rpc_active = true;
+                        self.large_rpc_frame = self.staging;
                         self.large_rpc_hdr = rpc;
                         self.large_rpc_expected = total;
                         self.large_rpc_received = frame_len;
@@ -5748,6 +5763,26 @@ mod tests {
         frame
     }
 
+    /// An `RM_API_CONTROL` or `GSP_RM_ALLOC` whose outer length is valid but whose embedded `paramsSize` asks for more
+    /// than the message buffer: it is refused only once its parameters are read.
+    fn bounded_oversized(function: u32, seq: u32) -> [u8; RPC_HEADER_BYTES + 0x20] {
+        let mut frame = [0u8; RPC_HEADER_BYTES + 0x20];
+        RpcHeader::request(function, 0x20, seq, 1)
+            .encode(&mut frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        let params_size = if function == vgpu_func::RM_API_CONTROL {
+            0x18
+        } else {
+            0x14
+        };
+        wr_u32(
+            &mut frame[RPC_HEADER_BYTES..],
+            params_size,
+            VGPU_MAX_RPC_FRAME_BYTES as u32,
+        );
+        frame
+    }
+
     fn answered(backend: &mut MockVgpuHostBackend) -> (u32, RpcHeader) {
         let id = rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0);
         (
@@ -5956,57 +5991,68 @@ mod tests {
         );
     }
 
-    fn continuation(session: &VgpuSession) -> (bool, usize, usize, u32) {
+    /// The partly read continuation: its progress and the bytes read so far.
+    fn continuation(session: &VgpuSession) -> (bool, usize, usize, u32, u64) {
+        let read = &session.frames[session.large_rpc_frame][..session.large_rpc_received];
+        let digest = read.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
         (
             session.large_rpc_active,
             session.large_rpc_expected,
             session.large_rpc_received,
             session.large_rpc_next_seq,
+            if session.large_rpc_active { digest } else { 0 },
         )
     }
 
+    /// A request refused with an error reply the full queue cannot keep (`-16`) leaves a partly read continuation and
+    /// its bytes for the remaining record, whether its header fails to decode or its embedded `paramsSize` exceeds the
+    /// message buffer once its parameters are read.
     #[test]
     fn an_error_reply_the_full_queue_refuses_leaves_a_partly_read_continuation_to_complete() {
-        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
-        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
-        setup_test_session(&mut session, &mut backend);
-        backend.fail_write_gpa = Some(RESP_GPA);
-        for id in 20..20 + RPC_OWED_REPLIES as u32 {
-            assert_eq!(
-                ring(
-                    &mut session,
-                    &mut backend,
-                    Some(&[0xee; RPC_HEADER_BYTES]),
-                    id
-                ),
-                Err(-14)
-            );
-        }
-        backend.fail_write_gpa = None;
-        let (first, rest) = alloc_memory_fragments(10);
-        assert_eq!(ring(&mut session, &mut backend, Some(&first), 30), Ok(()));
-        let partly_read = continuation(&session);
-        assert!(partly_read.0);
+        let refused: [&[u8]; 3] = [
+            &[0xee; RPC_HEADER_BYTES],
+            &bounded_oversized(vgpu_func::RM_API_CONTROL, 11),
+            &bounded_oversized(vgpu_func::GSP_RM_ALLOC, 11),
+        ];
+        for request in refused {
+            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+            setup_test_session(&mut session, &mut backend);
+            backend.fail_write_gpa = Some(RESP_GPA);
+            for id in 20..20 + RPC_OWED_REPLIES as u32 {
+                assert_eq!(
+                    ring(
+                        &mut session,
+                        &mut backend,
+                        Some(&[0xee; RPC_HEADER_BYTES]),
+                        id
+                    ),
+                    Err(-14)
+                );
+            }
+            backend.fail_write_gpa = None;
+            let (first, rest) = alloc_memory_fragments(10);
+            assert_eq!(ring(&mut session, &mut backend, Some(&first), 30), Ok(()));
+            let partly_read = continuation(&session);
+            assert!(partly_read.0);
 
-        assert_eq!(
-            ring(
-                &mut session,
-                &mut backend,
-                Some(&[0xee; RPC_HEADER_BYTES]),
-                31
-            ),
-            Err(-16)
-        );
-        assert_eq!(continuation(&session), partly_read);
-        // The guest has the oldest error reply, which frees its entry for the continuation's reply.
-        assert_eq!(ring(&mut session, &mut backend, None, 20), Ok(()));
-        assert_eq!(answered(&mut backend).0, 20);
-        assert_eq!(ring(&mut session, &mut backend, Some(&rest), 32), Ok(()));
-        assert_eq!(
-            (backend.alloc_mem_count, backend.last_alloc_mem_ptes),
-            (1, PTES)
-        );
-        assert_eq!(answered(&mut backend).0, 32);
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(request), 31),
+                Err(-16)
+            );
+            assert_eq!(continuation(&session), partly_read);
+            // The guest has the oldest error reply, which frees its entry for the continuation's reply.
+            assert_eq!(ring(&mut session, &mut backend, None, 20), Ok(()));
+            assert_eq!(answered(&mut backend).0, 20);
+            assert_eq!(ring(&mut session, &mut backend, Some(&rest), 32), Ok(()));
+            assert_eq!(
+                (backend.alloc_mem_count, backend.last_alloc_mem_ptes),
+                (1, PTES)
+            );
+            assert_eq!(answered(&mut backend).0, 32);
+        }
     }
 
     struct Xorshift(u64);
@@ -6052,9 +6098,14 @@ mod tests {
         let (first, rest) = alloc_memory_fragments(10);
         let invalid = [0xee; RPC_HEADER_BYTES];
         let oversized_control = oversized(vgpu_func::GSP_RM_CONTROL, 5);
+        let bounded = [
+            bounded_oversized(vgpu_func::RM_API_CONTROL, 6),
+            bounded_oversized(vgpu_func::GSP_RM_ALLOC, 6),
+        ];
         let frees = [free_of(0, 2), free_of(7, 2)];
         let mut ran_free_on_last_frame = false;
         let mut refused_beside_continuation = false;
+        let mut bounded_refused_beside_continuation = false;
         for seed in 1..=1000u64 {
             let mut rng = Xorshift(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
@@ -6074,7 +6125,7 @@ mod tests {
                 let before_dispatched = dispatched(&backend);
                 session.had_abandoned_rpc_reply = false;
                 let owed_ids = before.iter().flatten().map(|o| o.0);
-                let op = rng.below(7);
+                let op = rng.below(8);
                 let retry = (op == 6)
                     .then(|| owed_ids.clone().nth(rng.below(4) as usize))
                     .flatten();
@@ -6089,6 +6140,7 @@ mod tests {
                     3 => Some(&oversized_control),
                     4 => Some(&first),
                     5 => Some(&rest),
+                    7 => Some(&bounded[rng.below(2) as usize]),
                     _ => None,
                 };
                 let free_may_run = op == 1
@@ -6117,7 +6169,7 @@ mod tests {
                         "seed {seed}: frame {f} kept twice"
                     );
                     assert!(
-                        !(session.large_rpc_active && f == session.staging),
+                        !(session.large_rpc_active && f == session.large_rpc_frame),
                         "seed {seed}"
                     );
                 }
@@ -6143,6 +6195,7 @@ mod tests {
                     assert_eq!(continuation(&session), before_continuation, "seed {seed}");
                     assert!(!acknowledged, "seed {seed}");
                     refused_beside_continuation |= before_continuation.0;
+                    bounded_refused_beside_continuation |= before_continuation.0 && op == 7;
                 }
                 for gone in before
                     .iter()
@@ -6175,8 +6228,12 @@ mod tests {
             }
         }
         assert_eq!(
-            (ran_free_on_last_frame, refused_beside_continuation),
-            (true, true)
+            (
+                ran_free_on_last_frame,
+                refused_beside_continuation,
+                bounded_refused_beside_continuation
+            ),
+            (true, true, true)
         );
     }
 
