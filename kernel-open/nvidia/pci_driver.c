@@ -271,6 +271,13 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
         return -ENODEV;
     }
 
+    if (!IS_ENABLED(CONFIG_PCI_PF_STUB)) {
+        dev_err(&pdev->dev,
+                "VFs left behind by an unbound PF can only be disabled through pci-pf-stub, which this kernel "
+                "lacks; refusing to enable VFs\n");
+        return -EOPNOTSUPP;
+    }
+
     max_vfs = nv_rs_sriov_effective_limit(pdev);
     if (max_vfs < 0) {
         dev_err(&pdev->dev,
