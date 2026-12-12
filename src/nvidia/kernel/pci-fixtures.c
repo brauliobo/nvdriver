@@ -118,6 +118,10 @@ int main(void){
  CHECK(!nv_rs_pci_write32(lease, 0x84, 2));
  CHECK(!nv_rs_pci_write32(lease, 0x88, 3));
  nv_rs_pci_pramin_lock(lease);
+ mmio_ignored_write = (char *)mmio + 0x40;
+ CHECK(nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2) == -EIO);
+ CHECK(!nv_rs_pci_read32(lease, 0x80, &v) && v == 1);
+ mmio_ignored_write = NULL;
  CHECK(!nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2));
  nv_rs_pci_pramin_unlock(lease);
  CHECK(!nv_rs_pci_read32(lease, 0x40, &v) && v == 3);
@@ -287,7 +291,7 @@ int main(void){
  p.error_state = pci_channel_io_perm_failure;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
- /* Same-PF re-probe: FLR only a removed binding's PF, only with its VFs disabled, Bus Master kept off. */
+ /* Same-PF re-probe: FLR only a removed binding's PF, only once its SR-IOV control reads VF Enable clear, Bus Master kept off. */
  {
      u32 boot0=0,v=0;
      p=initial();p.pcie=true;
@@ -295,7 +299,9 @@ int main(void){
      CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
      CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENODEV&&p.flrs==0&&p.master);
      nv_rs_pci_mark_removed(lease);
-     p.num_vf=1;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);p.num_vf=0;
+     p.is_physfn=true;p.vf_enable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);
+     p.vf_enable=false;p.sriov_ctrl_read_error=-EIO;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
+     p.sriov_ctrl_read_error=0;
      p.save_corrupts_command=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0&&!p.master);
      p.save_corrupts_command=false;
      p.flr_error=-ENOTTY;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENOTTY&&p.flrs==1);
@@ -311,24 +317,19 @@ int main(void){
      p.error_state=pci_channel_io_perm_failure;CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
      nv_rs_pci_put(lease);clean(&p);mmio[0]=0;
  }
- /* SR-IOV of a PF left without a driver: disabled only while no VF is assigned or bound, deciding under the PF's
-  * device lock (tried, never waited for), touching no VF lock or state, and never holding the PF lock to disable. */
+ /* sriov_numvfs=0 disables SR-IOV under the PF's device lock only while no VF is assigned or bound, touching no VF. */
  {
      struct pci_dev pf=initial(),vf0=initial(),vf1=initial(),other_pf=initial(),other_vf=initial();
-     pf.driver=NULL;pf.is_physfn=true;pf.num_vf=2;other_pf.is_physfn=true;
+     pf.is_physfn=true;pf.num_vf=2;other_pf.is_physfn=true;pf.dev.locked=true;
      vf0.is_virtfn=vf1.is_virtfn=other_vf.is_virtfn=true;vf0.physfn=vf1.physfn=&pf;other_vf.physfn=&other_pf;
      pci_devices[0]=&other_pf;pci_devices[1]=&other_vf;pci_devices[2]=&pf;pci_devices[3]=&vf0;pci_devices[4]=&vf1;
-     other_vf.dev.driver=&other;
-     pf.dev.locked=true;CHECK(nv_rs_pci_disable_unheld_sriov(&pf)==-EAGAIN&&pf.sriov_disables==0&&pf.num_vf==2);
-     pf.dev.locked=false;pf.vfs_assigned=1;
-     CHECK(nv_rs_pci_disable_unheld_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&!pf.dev.locked);pf.vfs_assigned=0;
+     other_vf.dev.driver=&other;pf.vfs_assigned=1;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&pf.num_vf==2);pf.vfs_assigned=0;
      vf1.dev.driver=&other;
-     CHECK(nv_rs_pci_disable_unheld_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&!pf.dev.locked);
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&pf.num_vf==2);
      CHECK(vf0.references==1&&vf1.references==1&&!vf0.dev.locked&&!vf1.dev.locked&&vf1.dev.driver==&other);
-     vf1.dev.driver=NULL;pf.driver=&own;
-     CHECK(!nv_rs_pci_disable_unheld_sriov(&pf)&&pf.sriov_disables==0&&pf.num_vf==2);pf.driver=NULL;
-     CHECK(!nv_rs_pci_disable_unheld_sriov(&pf)&&pf.sriov_disables==1&&pf.num_vf==0&&!pf.dev.locked);
-     CHECK(!nv_rs_pci_disable_unheld_sriov(&pf)&&pf.sriov_disables==1);
+     vf1.dev.driver=NULL;
+     CHECK(!nv_rs_pci_disable_sriov(&pf)&&pf.sriov_disables==1&&pf.num_vf==0&&pf.dev.locked);
      CHECK(vf0.references==1&&vf1.references==1&&other_vf.references==1&&allocations==0);
      pci_devices[0]=NULL;
  }

@@ -1465,7 +1465,7 @@ pub(crate) fn pre(
         if accepted
             && caller_owns_client
             && node.classes.find(client, object).is_none()
-            && let Some(device) = retiring_device(client, object).filter(|m| m.object == object)
+            && let Some(device) = owned_retiring_device(owner, client, object).filter(|m| m.object == object)
         {
             wr(top, 12, retry_device_free(&mut node.gpu_nice, device));
             return Some(0);
@@ -1513,20 +1513,6 @@ pub(crate) fn pre(
                 object,
                 &mut FailedGpus::default(),
             );
-        }
-        return None;
-    }
-    if escape == 0x2b && top.len() >= 0x20 {
-        let (client, object) = (rd(top, 0), rd(top, 8));
-        if accepted_escape(escape, top, control_node)
-            && owns_client(node, owner, client)
-            && let Some(device) = retiring_device(client, object)
-        {
-            let st = retry_device_free(&mut node.gpu_nice, device);
-            if st != 0 {
-                wr(top, if top.len() >= 0x30 { 40 } else { 28 }, st);
-                return Some(0);
-            }
         }
         return None;
     }
@@ -5450,7 +5436,7 @@ fn post_alloc(
     params: &mut [u8],
     owner: u64,
 ) -> Option<u32> {
-    if let Some(device) = retiring_device(client, object) {
+    if let Some(device) = owned_retiring_device(owner, client, object) {
         let st = retry_device_free(&mut node.gpu_nice, device);
         if st != 0 {
             return Some(st);
@@ -6086,6 +6072,12 @@ fn mark_retiring(m: Mirror) {
 }
 
 /// The retiring device that `object` of `client` is, or is below.
+/// The retiring device above `object` when `owner`'s file allocated it: a client handle the server reassigned to
+/// another file names a different client, which must not retry the retired one's FREE.
+fn owned_retiring_device(owner: u64, client: u32, object: u32) -> Option<Mirror> {
+    retiring_device(client, object).filter(|m| m.owner == owner)
+}
+
 fn retiring_device(client: u32, object: u32) -> Option<Mirror> {
     let mut m = table()[slot_of(client, object)?];
     for _ in 0..mirror_hi() {
@@ -9515,7 +9507,6 @@ mod tests {
         let (gpu, owner, client, device, subdevice) = (7, 1, 2, 3, 4);
         let replies = [
             (func::FREE, 0, &[][..]),
-            (func::FREE, status::TIMEOUT.0, &[][..]),
             (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
         ];
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
@@ -9538,8 +9529,11 @@ mod tests {
                 for (off, value) in [(0, client), (4, device), (8, subdevice), (12, 0x2080)] {
                     wr(&mut alloc, off, value);
                 }
-                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x2b, &mut alloc, &mut [], &mut []), Some(0));
-                assert_eq!(rd(&alloc, 40), status::TIMEOUT.0);
+                // An ALLOC below the retiring device is validated natively first: its parent is gone, as in stock.
+                assert_eq!(pre(&mut node, &mut NoEngine, owner, true, 0x2b, &mut alloc, &mut [], &mut []), None);
+                wr(&mut alloc, 40, status::OBJECT_NOT_FOUND.0);
+                post(&mut node, &mut nv_rs_core::rmapi::memory::NoOs, &mut NoEngine, 0x2b, &mut alloc, &mut [], owner, 0);
+                assert_eq!(rd(&alloc, 40), status::OBJECT_NOT_FOUND.0);
                 assert!(retiring_device(client, device).is_some());
 
                 wr(&mut free, 12, 0);
@@ -9624,6 +9618,8 @@ mod tests {
                 free_client(&mut node.gpu_nice, client);
                 assert!(find_root(gpu, client).is_none() && slot_of(client, other).is_none());
                 assert_eq!(retiring_device(client, subdevice).map(|m| m.object), Some(device));
+                assert_eq!(owned_retiring_device(owner, client, subdevice).map(|m| m.object), Some(device));
+                assert!(owned_retiring_device(owner + 1, client, device).is_none());
 
                 sync_gpu(&mut node, gpu);
                 assert!(slot_of(client, device).is_none() && slot_of(client, subdevice).is_none());

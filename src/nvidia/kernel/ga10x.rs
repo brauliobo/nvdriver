@@ -3056,8 +3056,9 @@ fn retry_retained_dma_with(gpu_id: u32, pf: &mut impl PfRecovery) -> bool {
                 continue;
             }
             s.retire_disconnected(ptr, |pci| pf.disconnected(pci));
-            drained &= s.gpu.load(Ordering::Relaxed).is_null();
-            s.end_after_reset(gpu_id, |id| pf.quiesced(id));
+            let vfs_reset = s.reset.load(Ordering::Relaxed) == RESET_VFS;
+            let retired = s.gpu.load(Ordering::Relaxed).is_null();
+            drained &= retired && (s.end_after_reset(gpu_id, |id| pf.quiesced(id)) || !vfs_reset);
         }
     }
     drained
@@ -3861,7 +3862,7 @@ mod tests {
 
         pf.disconnected = true;
         pf.drained = false;
-        assert!(retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
+        assert!(!retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
         assert!(RESERVATION.released_for_test());
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
         assert_eq!((slot.state.load(Ordering::Acquire), slot.reset.load(Ordering::Relaxed)), (QUARANTINED, RESET_VFS));
