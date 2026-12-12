@@ -7749,16 +7749,18 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
 /// The last device-file close of `gpu` (`gpu_release_with`): the mirrors of the objects nvdriver destroyed on its own
 /// go, so a client reopening the GPU can use the same handles again, and every retired tree of the GPU gets its FREE
 /// retried. A retired device's native object is already gone, so a native object under a reused handle never holds
-/// back its retry.
+/// back its retry. Returns whether a device tree GSP-RM confirmed freed went with its kernel-side state.
 #[inline(never)]
-pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
-    let Some(g) = ga10x::get(gpu) else { return };
+pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
+    let Some(g) = ga10x::get(gpu) else { return false };
+    let mut released = false;
     for i in 0..mirror_hi() {
         let m = table()[i];
         if m.is_device_of(gpu) && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none()) {
-            let _ = free_device(&mut node.gpu_nice, g, m);
+            released |= free_device(&mut node.gpu_nice, g, m) == Ok(0);
         }
     }
+    released
 }
 
 // ---- RM events (GA10x and GV100) ----
