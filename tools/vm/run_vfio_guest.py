@@ -480,6 +480,10 @@ def validate_nvidia_gpu_device(
 
 MEDIATED_STOCK_VERSION = "580.178.04"
 STOCK_MODULES = ("nvidia.ko", "nvidia-uvm.ko")
+MEDIATED_USERSPACE = ROOT / "target/stock-580-userspace"
+GUEST_USERSPACE_LIBS = (("libcuda.so", "libcuda.so.1"), ("libnvidia-ml.so", "libnvidia-ml.so.1"),
+                        ("libnvidia-ptxjitcompiler.so", "libnvidia-ptxjitcompiler.so.1"),
+                        ("libnvidia-nvvm.so", "libnvidia-nvvm.so.4"), ("libnvidia-gpucomp.so", None))
 
 
 def kmod_version(path: Path) -> str:
@@ -498,6 +502,30 @@ def host_stock_kmods(kbase: Path, required: str | None) -> list[Tuple[str, Path]
     if required is not None and not all(path.exists() and kmod_version(path) == required for path in local):
         raise RuntimeError(f"no stock {required} nvidia.ko/nvidia-uvm.ko in updates/dkms or target/stock-580-kmods")
     return None
+
+
+def package_version(package: Path) -> str:
+    """The driver version of an extracted NVIDIA-Linux package, from the second line of its manifest."""
+    manifest = package / ".manifest"
+    if not manifest.is_file():
+        raise RuntimeError(f"no extracted NVIDIA package at {package}")
+    return manifest.read_text().splitlines()[1].strip()
+
+
+def stage_guest_userspace(package: Path, dest: Path, modules_version: str) -> None:
+    """Stages the package's CUDA and NVML userspace for a guest whose kernel modules are `modules_version`."""
+    version = package_version(package)
+    if version != modules_version:
+        raise RuntimeError(f"guest userspace {version} at {package} does not match guest kernel modules {modules_version}")
+    if dest.exists():
+        shutil.rmtree(dest)
+    (dest / "lib").mkdir(parents=True)
+    (dest / "bin").mkdir()
+    for stem, soname in GUEST_USERSPACE_LIBS:
+        shutil.copy2(package / f"{stem}.{version}", dest / "lib")
+        if soname:
+            (dest / "lib" / soname).symlink_to(f"{stem}.{version}")
+    shutil.copy2(package / "nvidia-smi", dest / "bin")
 
 
 def guest_driver(mediated_vf: bool, requested: str | None) -> str:
@@ -823,9 +851,15 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
+    guest_bin, guest_lib = "", ""
     if driver == "stock":
         stock_paths = host_stock_kmods(kbase, stock_version)
         stock_dir = "/repo/target/stock-580-kmods"
+        if stock_version is not None:
+            userspace = out_dir / "nvuser"
+            stage_guest_userspace(MEDIATED_USERSPACE, userspace, stock_version)
+            guest_userspace = Path("/repo") / userspace.relative_to(ROOT)
+            guest_bin, guest_lib = f"{guest_userspace}/bin:", f"{guest_userspace}/lib:"
         if stock_paths:
             for name, (kind, src) in zip(STOCK_MODULES, stock_paths, strict=True):
                 stage_host_kmod(kind, src, fs / "kmods" / name)
@@ -920,8 +954,8 @@ echo "NV_RS_VFIO_BOOT_OK"
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
-export PATH="/bin:/usr/bin:/usr/sbin"
-export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
+export PATH="{guest_bin}/bin:/usr/bin:/usr/sbin"
+export LD_LIBRARY_PATH="{guest_lib}/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
 echo "NV_RS_VFIO_PCI_DEVICES:"
 ls -la /sys/bus/pci/devices/

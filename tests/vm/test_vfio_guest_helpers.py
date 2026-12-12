@@ -239,6 +239,35 @@ class StockKmodSelectionTests(unittest.TestCase):
         self.assertEqual(self.select(versions, "580.178.04"), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
 
 
+class GuestUserspaceTests(unittest.TestCase):
+    def package(self, td: str, version: str) -> Path:
+        package = Path(td) / "pkg"
+        package.mkdir()
+        (package / ".manifest").write_text(f"NVIDIA Accelerated Graphics Driver\n{version}\n")
+        for stem, _ in vfio.GUEST_USERSPACE_LIBS:
+            (package / f"{stem}.{version}").write_bytes(b"so")
+        (package / "nvidia-smi").write_bytes(b"elf")
+        return package
+
+    def test_matching_userspace_is_staged_with_its_sonames(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "nvuser"
+            vfio.stage_guest_userspace(self.package(td, "580.178.04"), dest, "580.178.04")
+            self.assertEqual(os.readlink(dest / "lib/libcuda.so.1"), "libcuda.so.580.178.04")
+            self.assertEqual((dest / "lib/libnvidia-ml.so.1").read_bytes(), b"so")
+            self.assertTrue((dest / "bin/nvidia-smi").is_file())
+
+    def test_userspace_of_another_version_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                vfio.stage_guest_userspace(self.package(td, "620.85.02"), Path(td) / "nvuser", "580.178.04")
+            self.assertFalse((Path(td) / "nvuser").exists())
+
+    def test_a_missing_package_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(RuntimeError, "no extracted NVIDIA package"):
+            vfio.stage_guest_userspace(Path(td) / "absent", Path(td) / "nvuser", "580.178.04")
+
+
 class GuestVmlinuzTests(unittest.TestCase):
     def test_overlapping_stagings_each_publish_the_image(self) -> None:
         with tempfile.TemporaryDirectory() as td:
