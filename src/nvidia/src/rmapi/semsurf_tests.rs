@@ -9825,14 +9825,11 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     assert_eq!(os.atomic_pins.iter().filter(|&&t| t == tok).count(), 1);
 
     // Stock `rmapiDelPendingDevices` frees GPU A's device subtree, which holds the duplicate.
-    node.classes
-        .remove_gpu_except(gpu_a, |_| false, &mut os, &mut eng);
-    assert!(node.classes.find(cl, alias).is_none());
-    assert!(node.classes.find(cl, nested).is_none());
-    assert!(chain
-        .into_iter()
-        .all(|handle| node.classes.find(cl, handle).is_none()));
-    assert!(node.classes.find(cl, sub_a).is_none());
+    assert_eq!(node.detach_full(&mut os, &mut eng, gpu_a), 1);
+    for handle in [sub_a, alias, nested].into_iter().chain(chain) {
+        assert!(node.classes.find(cl, handle).is_none());
+        assert!(node.server.resource_meta(cl, handle).is_none());
+    }
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.atomic_unpins.iter().filter(|&&t| t == tok).count(), 1);
     assert_eq!(node.classes.find(cl, surface).unwrap().gpu_id, gpu_b);
