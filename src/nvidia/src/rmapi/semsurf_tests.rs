@@ -11918,7 +11918,12 @@ fn resources_stop_at_stock_max_depth_and_gpu_teardown_frees_the_deepest_from_bot
     assert!(node.classes.find(client, 0x0208).is_none());
     assert!(node.server.resource_meta(client, 0x0208).is_none());
 
-    assert_eq!(node.detach_full(&mut os, &mut eng, gpu), 1);
+    let detached = crate::rmapi::slab::without_growth(|| node.detach_full(&mut os, &mut eng, gpu));
+    assert_eq!(detached, 1);
+    for handle in [subdevice, 0x0203, 0x0204, 0x0205, deepest] {
+        assert!(node.classes.find(client, handle).is_none());
+        assert!(node.server.resource_meta(client, handle).is_none());
+    }
     assert!(node.classes.find(client, deepest).is_none());
     assert!(node.server.resource_meta(client, deepest).is_none());
     let mut control = [0; 40];

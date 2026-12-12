@@ -106,6 +106,26 @@ impl RmAlloc for NoAlloc {
 pub struct HostAlloc;
 
 #[cfg(test)]
+std::thread_local! {
+    static GROWTH_FROZEN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every [`HostAlloc`] table on this thread unable to grow.
+#[cfg(test)]
+pub fn without_growth<R>(f: impl FnOnce() -> R) -> R {
+    GROWTH_FROZEN.set(true);
+    let result = f();
+    GROWTH_FROZEN.set(false);
+    result
+}
+
+#[cfg(test)]
+fn host_reserve<T>(vec: &mut std::vec::Vec<T>, additional: usize) -> bool {
+    vec.capacity() - vec.len() >= additional
+        || (!GROWTH_FROZEN.get() && vec.try_reserve(additional).is_ok())
+}
+
+#[cfg(test)]
 impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     const EMPTY: Self = Self::new();
     #[inline]
@@ -118,7 +138,7 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     }
     #[inline]
     fn push_none(&mut self) -> Option<usize> {
-        self.try_reserve(1).ok()?;
+        host_reserve(self, 1).then_some(())?;
         let idx = self.len();
         self.push(None);
         Some(idx)
@@ -147,7 +167,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn try_push(&mut self, value: T) -> bool {
-        if self.try_reserve(1).is_err() {
+        if !host_reserve(self, 1) {
             return false;
         }
         self.push(value);
@@ -159,10 +179,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn reserve_total(&mut self, min_cap: usize) -> bool {
-        if self.capacity() >= min_cap {
-            return true;
-        }
-        self.try_reserve(min_cap - self.len()).is_ok()
+        self.capacity() >= min_cap || host_reserve(self, min_cap - self.len())
     }
 }
 
