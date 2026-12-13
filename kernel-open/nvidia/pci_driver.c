@@ -132,7 +132,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);
         if (pdev->is_physfn && pci_num_vf(pdev) > 0)
-            dev_err(&pdev->dev, "%d SR-IOV VF(s) still enabled: bind pci-pf-stub, write 0 to sriov_numvfs, then retry\n",
+            dev_err(&pdev->dev,
+                    "%d SR-IOV VF(s) still enabled: set driver_override=pci-pf-stub (or add a dynamic ID), "
+                    "bind pci-pf-stub, write 0 to sriov_numvfs, clear driver_override, then retry\n",
                     pci_num_vf(pdev));
         return -EBUSY;
     }
