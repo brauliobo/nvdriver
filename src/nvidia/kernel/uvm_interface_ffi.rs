@@ -641,7 +641,7 @@ std::thread_local! {
         const { core::cell::Cell::new(0) };
 }
 
-fn schedule_retirement_retry(pending: bool) {
+pub(crate) fn schedule_retirement_retry(pending: bool) {
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
     if pending {
         schedule_backing_reclaim(true);
@@ -661,7 +661,9 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         let _guard = LockGuard::acquire();
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(crate::gsp_bringup::retry_access_bits_buf_frees());
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    let roots_pending = crate::gsp_route::retry_orphaned_roots();
+    schedule_retirement_retry(access_bits_pending || roots_pending);
     finish_retiring_parents();
 }
 
