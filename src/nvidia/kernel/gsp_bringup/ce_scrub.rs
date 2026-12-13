@@ -22,7 +22,7 @@ use nv_rs_core::gpu::gv100_ce_scrub::{self, AsyncScrubTracker, MAX_PUSH_DWORDS, 
 use nv_rs_core::le::idx;
 
 /// Internal RM client handle reserved for the GSP Copy Engine VRAM scrubber.
-pub(crate) const SCRUB_CE_CLIENT: u32 = nv_rs_core::rmapi::server::RESERVED_GSP_SCRUB_CE_CLIENT;
+pub(crate) const SCRUB_CE_CLIENT: u32 = 0x7e00_0001;
 
 const MAX_VRAM_FREE_BLOCKS: usize = 128;
 

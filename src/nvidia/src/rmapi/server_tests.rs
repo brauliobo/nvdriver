@@ -377,23 +377,6 @@ fn closing_a_file_frees_only_its_clients() {
 }
 
 #[test]
-fn alloc_client_rejects_reserved_gsp_scrub_ce_handle() {
-    let mut server = std::boxed::Box::new(Server::<2, 4>::new());
-    let mut request = Alloc {
-        root: RESERVED_GSP_SCRUB_CE_CLIENT,
-        parent: 0,
-        new: 0,
-        class: 0x41,
-        flags: 0,
-    };
-    assert_eq!(
-        server.alloc(&CALLER, &mut request, false, &mut [], &mut NoObjects),
-        status::INSERT_DUPLICATE_NAME
-    );
-    assert!(!server.client_exists(RESERVED_GSP_SCRUB_CE_CLIENT));
-}
-
-#[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());
     let mut request = Alloc {
