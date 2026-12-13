@@ -662,9 +662,9 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         reclaim_backings(iface_mut(), true);
     }
     let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    finish_retiring_parents();
     let roots_pending = crate::gsp_route::retry_orphaned_roots();
     schedule_retirement_retry(access_bits_pending || roots_pending);
-    finish_retiring_parents();
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
