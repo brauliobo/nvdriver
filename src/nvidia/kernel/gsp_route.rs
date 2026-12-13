@@ -269,6 +269,8 @@ struct Mirror {
     retired: Option<RetiredTree>,
     /// True once `close` gave up retrying a retired `CLASS_ROOT` mirror (analogous to `PendingRoot::orphaned`).
     root_orphaned: bool,
+    /// Number of deferred retry attempts made for this orphaned retired root.
+    root_deferred_retries: u8,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -315,6 +317,7 @@ const EMPTY: Mirror = Mirror {
     cuda_limit_desynced: false,
     retired: None,
     root_orphaned: false,
+    root_deferred_retries: 0,
     next: 0,
 };
 
@@ -1117,6 +1120,7 @@ fn drop_client_keeping_retiring(
             if keep_retired_root && e.class == CLASS_ROOT {
                 table()[i].retired = Some(RetiredTree::next(gpu));
                 table()[i].root_orphaned = false;
+                table()[i].root_deferred_retries = 0;
             } else {
                 clear_mirror_slot(i);
             }
@@ -1152,6 +1156,8 @@ struct PendingRoot {
     /// recorded from an ambiguous `ensure_client` ALLOC (where retired trees may belong to an
     /// earlier client).
     from_free: bool,
+    /// Number of deferred retry attempts made for this orphaned pending root.
+    deferred_retries: u8,
 }
 
 const EMPTY_PENDING_ROOT: PendingRoot = PendingRoot {
@@ -1161,6 +1167,7 @@ const EMPTY_PENDING_ROOT: PendingRoot = PendingRoot {
     owner: 0,
     orphaned: false,
     from_free: false,
+    deferred_retries: 0,
 };
 const MAX_PENDING_ROOTS_PER_GPU: usize = 64;
 const PENDING_ROOTS_CAP: usize = MAX_PENDING_ROOTS_PER_GPU * ga10x::MAX_GPUS;
@@ -1212,6 +1219,7 @@ fn record_pending_root(gpu: u32, client: u32, owner: u64, from_free: bool) -> bo
                     tbl[idx].owner = owner;
                     tbl[idx].orphaned = false;
                     tbl[idx].from_free = from_free;
+                    tbl[idx].deferred_retries = 0;
                     return true;
                 }
                 gpu_used += 1;
@@ -1228,6 +1236,7 @@ fn record_pending_root(gpu: u32, client: u32, owner: u64, from_free: bool) -> bo
             owner,
             orphaned: false,
             from_free,
+            deferred_retries: 0,
         };
         return true;
     }
@@ -1395,6 +1404,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         cuda_limit_desynced: false,
         retired: None,
         root_orphaned: false,
+        root_deferred_retries: 0,
         next: 0,
     };
     if add(root) {
@@ -4196,6 +4206,7 @@ fn post_dup_object(
         cuda_limit_desynced: false,
         retired: None,
         root_orphaned: false,
+        root_deferred_retries: 0,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5851,6 +5862,7 @@ fn post_alloc(
         cuda_limit_desynced: false,
         retired: None,
         root_orphaned: false,
+        root_deferred_retries: 0,
         next: 0,
     };
     match class {
@@ -8371,6 +8383,7 @@ pub(crate) fn test_seed_client_root_and_action(
         cuda_limit_desynced: false,
         retired: None,
         root_orphaned: false,
+        root_deferred_retries: 0,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -8518,15 +8531,21 @@ fn clear_all_deferred_root_retries() {
     DEFERRED_ROOT_RETRY_ARMED.store(false, core::sync::atomic::Ordering::Release);
 }
 
-fn has_retryable_orphaned_root(gpu: u32) -> bool {
+fn has_deferred_retryable_orphaned_root(gpu: u32, only_untried: bool) -> bool {
     let Some(g) = ga10x::get(gpu) else {
         return false;
+    };
+    let max_retries = if only_untried {
+        1
+    } else {
+        DEFERRED_ROOT_RETRY_MAX
     };
     for idx in 0..PENDING_ROOTS_CAP {
         let pr = pending_roots()[idx];
         if pr.used
             && pr.orphaned
             && pr.gpu == gpu
+            && pr.deferred_retries < max_retries
             && (pr.from_free || !has_retired_trees_of(gpu, pr.client))
             && !g.vf.owns_client_handle(pr.client)
         {
@@ -8540,6 +8559,7 @@ fn has_retryable_orphaned_root(gpu: u32) -> bool {
             && rr.retired.is_some()
             && rr.root_orphaned
             && rr.gpu == gpu
+            && rr.root_deferred_retries < max_retries
             && !g.vf.owns_client_handle(rr.client)
         {
             return true;
@@ -8548,19 +8568,32 @@ fn has_retryable_orphaned_root(gpu: u32) -> bool {
     false
 }
 
+fn has_retryable_orphaned_root(gpu: u32) -> bool {
+    has_deferred_retryable_orphaned_root(gpu, false)
+}
+
 #[inline(never)]
 fn sweep_orphaned_roots(
     g: &mut Ga10xGpu,
     gpu: u32,
     mut gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>,
-    mut cursor: Option<&mut usize>,
+    deferred: Option<(&mut usize, bool)>,
 ) -> (bool, bool) {
     let hi = mirror_hi();
     let total = PENDING_ROOTS_CAP + hi;
     if total == 0 {
         return (false, false);
     }
-    let start = cursor.as_deref().copied().map_or(0, |c| c % total);
+    let start = deferred
+        .as_ref()
+        .map_or(0, |(c, _)| if **c >= total { 0 } else { **c });
+    let max_retries = deferred.as_ref().map(|(_, only_untried)| {
+        if *only_untried {
+            1
+        } else {
+            DEFERRED_ROOT_RETRY_MAX
+        }
+    });
     let mut released = false;
     let mut stopped = false;
     let mut next_cursor = start;
@@ -8572,6 +8605,7 @@ fn sweep_orphaned_roots(
             if pr.used
                 && pr.orphaned
                 && pr.gpu == gpu
+                && max_retries.is_none_or(|limit| pr.deferred_retries < limit)
                 && (pr.from_free || !has_retired_trees_of(gpu, pr.client))
                 && !g.vf.owns_client_handle(pr.client)
             {
@@ -8587,10 +8621,16 @@ fn sweep_orphaned_roots(
                         clear_pending_root(idx);
                     }
                     released = true;
-                } else if is_root_free_timeout(r) {
-                    stopped = true;
-                    next_cursor = (pos + 1) % total;
-                    break;
+                } else {
+                    if max_retries.is_some() {
+                        pending_roots()[idx].deferred_retries =
+                            pr.deferred_retries.saturating_add(1);
+                    }
+                    if is_root_free_timeout(r) {
+                        stopped = true;
+                        next_cursor = (pos + 1) % total;
+                        break;
+                    }
                 }
             }
         } else {
@@ -8601,6 +8641,7 @@ fn sweep_orphaned_roots(
                 && rr.retired.is_some()
                 && rr.root_orphaned
                 && rr.gpu == gpu
+                && max_retries.is_none_or(|limit| rr.root_deferred_retries < limit)
                 && !g.vf.owns_client_handle(rr.client)
             {
                 let r = g.rm_free(rr.client, 0, rr.client);
@@ -8611,16 +8652,22 @@ fn sweep_orphaned_roots(
                         gn.remove_client_scoped(rr.client, Some(&[gpu]));
                     }
                     released = true;
-                } else if is_root_free_timeout(r) {
-                    stopped = true;
-                    next_cursor = (pos + 1) % total;
-                    break;
+                } else {
+                    if max_retries.is_some() {
+                        table()[i].root_deferred_retries =
+                            rr.root_deferred_retries.saturating_add(1);
+                    }
+                    if is_root_free_timeout(r) {
+                        stopped = true;
+                        next_cursor = (pos + 1) % total;
+                        break;
+                    }
                 }
             }
         }
         next_cursor = (pos + 1) % total;
     }
-    if let Some(c) = cursor.as_deref_mut() {
+    if let Some((c, _)) = deferred {
         *c = next_cursor;
     }
     (released, stopped)
@@ -8640,7 +8687,8 @@ fn retry_orphaned_roots_locked(
             continue;
         }
         let gpu = slots[idx].gpu;
-        if slots[idx].remaining == 0 || !has_retryable_orphaned_root(gpu) {
+        let only_untried = slots[idx].remaining == 0;
+        if !has_deferred_retryable_orphaned_root(gpu, only_untried) {
             slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
             continue;
         }
@@ -8648,13 +8696,18 @@ fn retry_orphaned_roots_locked(
             slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
             continue;
         };
-        slots[idx].remaining -= 1;
+        slots[idx].remaining = slots[idx].remaining.saturating_sub(1);
         let mut root_cursor = slots[idx].cursor;
-        let (released, _stopped) =
-            sweep_orphaned_roots(g, gpu, gpu_nice.as_deref_mut(), Some(&mut root_cursor));
+        let (released, _stopped) = sweep_orphaned_roots(
+            g,
+            gpu,
+            gpu_nice.as_deref_mut(),
+            Some((&mut root_cursor, only_untried)),
+        );
         slots[idx].cursor = root_cursor;
         released_any |= released;
-        if !has_retryable_orphaned_root(gpu) || slots[idx].remaining == 0 {
+        let next_only_untried = slots[idx].remaining == 0;
+        if !has_deferred_retryable_orphaned_root(gpu, next_only_untried) {
             slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
         }
         // Sweep at most one armed GPU per lock acquisition so a slow/unresponsive GPU
@@ -10170,6 +10223,7 @@ pub(crate) fn modeset_gsp_register_mem(
             cuda_limit_desynced: false,
             retired: None,
             root_orphaned: false,
+            root_deferred_retries: 0,
             next: 0,
         },
     )
@@ -13627,6 +13681,150 @@ mod tests {
 
         clear_pending_roots_gpu(gpu_a);
         clear_pending_roots_gpu(gpu_b);
+        clear_all_deferred_root_retries();
+    }
+
+    #[test]
+    fn deferred_retry_wraps_to_slot_zero_when_mirror_hi_shrinks() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 45);
+        let client_slot0 = 0xc1d0_00d1;
+        let client_slot1 = 0xc1d0_00d2;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+
+        // Seed slot 0 (healthy) and slot 1 (wedged).
+        assert!(record_pending_root(gpu, client_slot0, owner, false));
+        assert!(record_pending_root(gpu, client_slot1, owner, false));
+        let idx0 = find_pending_root(gpu, client_slot0).unwrap();
+        let idx1 = find_pending_root(gpu, client_slot1).unwrap();
+        assert_eq!(idx0, 0);
+        assert_eq!(idx1, 1);
+        pending_roots()[idx0].orphaned = true;
+        pending_roots()[idx1].orphaned = true;
+        assert!(arm_deferred_root_retry(gpu));
+
+        // Simulate a saved cursor that was valid before `mirror_hi()` shrank and whose
+        // `cursor % total` would land on slot 1 instead of wrapping to slot 0.
+        let total = PENDING_ROOTS_CAP + mirror_hi();
+        let out_of_range_cursor = total + 1;
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let slot = slots.iter_mut().find(|s| s.used && s.gpu == gpu).unwrap();
+            slot.cursor = out_of_range_cursor;
+        }
+
+        // With wrap-to-zero, the pass visits slot 0 first (succeeds and frees client_slot0),
+        // then hits slot 1 (times out and stops). With modulo, it would start at slot 1,
+        // time out immediately, and leave client_slot0 pending.
+        let replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                assert!(find_pending_root(gpu, client_slot0).is_none());
+                assert!(find_pending_root(gpu, client_slot1).is_some());
+            });
+        });
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+    }
+
+    #[test]
+    fn deferred_retry_gives_every_eligible_root_first_attempt_before_disarm() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 46);
+        let freed = [0u8; 24];
+        let wedged_count = usize::from(DEFERRED_ROOT_RETRY_MAX);
+        let healthy_client = 0xc1d0_00f0;
+
+        // Part 1: 8 wedged roots ahead of a 9th healthy root. Every eligible root must get
+        // a first deferred FREE attempt before the GPU disarms.
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        for i in 0..wedged_count {
+            let client = 0xc1d0_00e0 + i as u32;
+            assert!(record_pending_root(gpu, client, owner, false));
+            pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
+        }
+        assert!(record_pending_root(gpu, healthy_client, owner, false));
+        pending_roots()[find_pending_root(gpu, healthy_client).unwrap()].orphaned = true;
+        assert!(arm_deferred_root_retry(gpu));
+
+        let one_timeout = [(func::FREE, status::TIMEOUT.0, &[][..])];
+        let mut node = Node::new();
+        // First 8 passes each time out on one of the 8 wedged roots; GPU must stay armed
+        // even after pass 8 because the 9th root has not received a first deferred attempt yet.
+        for _ in 0..wedged_count {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                });
+            });
+        }
+        assert!(find_pending_root(gpu, healthy_client).is_some());
+
+        // Pass 9 starts at the 9th root, frees it, skips the already-tried 8 wedged roots,
+        // and disarms the GPU.
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                assert!(find_pending_root(gpu, healthy_client).is_none());
+            });
+        });
+
+        // Extra tick issues no RPC and returns false; the 8 wedged roots remain for `sync_gpu`.
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        for i in 0..wedged_count {
+            assert!(find_pending_root(gpu, 0xc1d0_00e0 + i as u32).is_some());
+        }
+
+        // Part 2: all 9 roots time out -> bounded at exactly 9 passes (one first-round attempt
+        // for the 9th root), then disarms immediately without retrying the first 8 again.
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        for i in 0..=wedged_count {
+            let client = 0xc1d0_0100 + i as u32;
+            assert!(record_pending_root(gpu, client, owner, false));
+            pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
+        }
+        assert!(arm_deferred_root_retry(gpu));
+        for pass in 0..=wedged_count {
+            let want_more = pass < wedged_count;
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert_eq!(
+                        retry_orphaned_roots_locked(Some(&mut node.gpu_nice)),
+                        want_more
+                    );
+                });
+            });
+        }
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+
+        clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
     }
 }
