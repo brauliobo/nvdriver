@@ -93,6 +93,12 @@ pub const CTRL_CMD_KGR_GET_CTX_BUFFER_PTES: u32 = 0x2080_0a28;
 pub const CTRL_CMD_FB_GET_FS_INFO: u32 = 0x2080_1346;
 /// `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`0x20803801`).
 pub const CTRL_CMD_GRMGR_GET_GR_FS_INFO: u32 = 0x2080_3801;
+/// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (`0x00801813`).
+pub const CTRL_CMD_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
+
+/// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (`0x00801814`).
+pub const CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
+
 /// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x20802a02`).
 pub const CTRL_CMD_CE_GET_CE_PCE_MASK: u32 = 0x2080_2a02;
 /// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE` (`0x90960103`).
@@ -254,6 +260,7 @@ pub mod vgpu_func {
     pub const GET_CONSOLIDATED_GR_STATIC_INFO: u32 = 156;
     pub const REGISTER_VIRTUAL_EVENT_BUFFER: u32 = 169;
     pub const CTRL_EVENT_BUFFER_UPDATE_GET: u32 = 170;
+    pub const CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS: u32 = 175;
     pub const CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 186;
     pub const CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX: u32 = 187;
     pub const CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK: u32 = 189;
@@ -1126,7 +1133,7 @@ const fn min_payload_bytes(function: u32) -> usize {
         | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => 8,
         vgpu_func::INVALIDATE_TLB => 12,
         vgpu_func::CTRL_GPFIFO_SCHEDULE => 0x0d,
-        vgpu_func::ALLOC_SHARE_DEVICE => 0x10,
+        vgpu_func::ALLOC_SHARE_DEVICE | vgpu_func::UNSET_PAGE_DIRECTORY => 0x10,
         vgpu_func::FREE => FREE_PARAMS_BYTES,
         vgpu_func::ALLOC_OBJECT | vgpu_func::UPDATE_BAR_PDE => 24,
         vgpu_func::DUP_OBJECT | vgpu_func::ALLOC_EVENT => 28,
@@ -1134,8 +1141,10 @@ const fn min_payload_bytes(function: u32) -> usize {
         vgpu_func::ALLOC_SUBDEVICE => 36,
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
+        vgpu_func::SET_PAGE_DIRECTORY => 0x30,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
         vgpu_func::ALLOC_MEMORY => 0x3c,
+        vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => 8 + 0x54,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
@@ -2902,6 +2911,16 @@ impl VgpuSession {
                         wr_u64(wire, 0x18, rd_u64(&sdk_vas, 0x28));
                     }
                     st
+                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && param_len == 12 {
+                    // Repack `param_KEPLER_CHANNEL_GROUP_A` (12 B: hObjectError, hVASpace, engineType;
+                    // `rpc.c:2852-2861`) -> SDK `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (32 B on R620;
+                    // `vf_alloc_params_for_firmware` truncates the zeroed tail to 20 B on R580).
+                    let wire = &payload[24..24 + 12];
+                    let mut sdk_tsg = [0u8; 32];
+                    wr_u32(&mut sdk_tsg, 0x00, rd_u32(wire, 0x00)); // hObjectError
+                    wr_u32(&mut sdk_tsg, 0x08, rd_u32(wire, 0x04)); // hVASpace
+                    wr_u32(&mut sdk_tsg, 0x0c, rd_u32(wire, 0x08)); // engineType
+                    backend.rm_alloc(h_client, h_parent, h_object, host_class, &mut sdk_tsg)
                 } else {
                     backend.rm_alloc(
                         h_client,
@@ -3304,6 +3323,56 @@ impl VgpuSession {
                 )
             }
 
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => {
+                // `rpc_ctrl_internal_promote_fault_method_buffers_v1E_07`:
+                // +0x00 hClient, +0x04 hObject, +0x08 NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS
+                // (`methodBufferMemdesc[2]` 64 B, `bar2Addr[2]` 16 B, `numValidEntries` at +0x50).
+                // The host (`ga10x_objects::tsg_alloc`) already allocates and promotes host-DMA-accessible
+                // fault method buffers to GSP-RM when `KEPLER_CHANNEL_GROUP_A` (`0xa06c`) is created.
+                if payload.len() < 8 + 0x54 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let num_entries = rd_u32(payload, 8 + 0x50);
+                if num_entries > 2 {
+                    return rpc_result::INVALID_ARGUMENT;
+                }
+                rpc_result::SUCCESS
+            }
+
+            vgpu_func::SET_PAGE_DIRECTORY => {
+                // `rpc_set_page_directory_v1E_05` (`g_rpc-structures.h:458-464`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 pasid, +0x0c pad[4],
+                // +0x10 NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS (32 B).
+                if payload.len() < 0x30 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                backend.rm_control(
+                    h_client,
+                    h_device,
+                    CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                    &mut payload[0x10..0x30],
+                )
+            }
+
+            vgpu_func::UNSET_PAGE_DIRECTORY => {
+                // `rpc_unset_page_directory_v1E_05` (`g_rpc-structures.h:468-473`):
+                // +0x00 hClient, +0x04 hDevice,
+                // +0x08 NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS (8 B).
+                if payload.len() < 0x10 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                backend.rm_control(
+                    h_client,
+                    h_device,
+                    CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                    &mut payload[0x08..0x10],
+                )
+            }
+
             vgpu_func::LOG => rpc_result::SUCCESS,
 
             vgpu_func::ALLOC_VIDMEM
@@ -3312,8 +3381,6 @@ impl VgpuSession {
             | vgpu_func::DMA_CONTROL
             | vgpu_func::DMA_FILL_PTE_MEM
             | vgpu_func::UPDATE_PDE_2
-            | vgpu_func::SET_PAGE_DIRECTORY
-            | vgpu_func::UNSET_PAGE_DIRECTORY
             | vgpu_func::UPDATE_GPU_PDES
             | vgpu_func::REGISTER_VIRTUAL_EVENT_BUFFER
             | vgpu_func::CTRL_EVENT_BUFFER_UPDATE_GET
@@ -4439,6 +4506,60 @@ mod tests {
         assert_eq!(backend.last_alloc_params_len, 56);
         assert_eq!(backend.last_alloc_vas_va_base, 0x0000_0001_0000_0000);
 
+        // 3b. ALLOC_OBJECT (9) for KEPLER_CHANNEL_GROUP_A: 12B wire struct repacked to 32B SDK struct.
+        let mut tsg_obj = [0u8; 24 + 12];
+        wr_u32(&mut tsg_obj, 0x00, 0xc1d0_0001);
+        wr_u32(&mut tsg_obj, 0x04, 0x0080_0001);
+        wr_u32(&mut tsg_obj, 0x08, 0xa06c_0001);
+        wr_u32(&mut tsg_obj, 0x0c, rm_class::KEPLER_CHANNEL_GROUP_A);
+        wr_u32(&mut tsg_obj, 0x10, 12);
+        wr_u32(&mut tsg_obj, 24 + 0x00, 0x0000_0011); // hObjectError
+        wr_u32(&mut tsg_obj, 24 + 0x04, 0x90f1_0001); // hVASpace
+        wr_u32(&mut tsg_obj, 24 + 0x08, 0x0000_0001); // engineType (GR0)
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            40,
+            30,
+            vgpu_func::ALLOC_OBJECT,
+            &tsg_obj,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(
+            backend.last_alloc_host_class,
+            rm_class::KEPLER_CHANNEL_GROUP_A
+        );
+        assert_eq!(backend.last_alloc_params_len, 32);
+        assert_eq!(rd_u32(&backend.last_alloc_params_head, 0x00), 0x0000_0011);
+        assert_eq!(rd_u32(&backend.last_alloc_params_head, 0x04), 0);
+        assert_eq!(rd_u32(&backend.last_alloc_params_head, 0x08), 0x90f1_0001);
+        assert_eq!(rd_u32(&backend.last_alloc_params_head, 0x0c), 0x0000_0001);
+
+        // 3c. CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS (175) after TSG alloc.
+        let mut promote_mthd = [0u8; 8 + 0x58];
+        wr_u32(&mut promote_mthd, 0x00, 0xc1d0_0001);
+        wr_u32(&mut promote_mthd, 0x04, 0xa06c_0001);
+        wr_u32(&mut promote_mthd, 8 + 0x50, 2); // numValidEntries = 2
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            41,
+            31,
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            &promote_mthd,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        wr_u32(&mut promote_mthd, 8 + 0x50, 3); // invalid numValidEntries
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            42,
+            32,
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            &promote_mthd,
+        );
+        assert_eq!(h.rpc_result, rpc_result::INVALID_ARGUMENT);
+
         // 4. RM_API_CONTROL (204): fixed rpc.length = 72, real params at payload+0x20 (> 8 bytes!).
         let mut frame = [0u8; 256];
         let hdr = RpcHeader::request(vgpu_func::RM_API_CONTROL, 40, 4, 1);
@@ -4962,13 +5083,49 @@ mod tests {
         assert_eq!(h.rpc_result, rpc_result::SUCCESS);
         assert_eq!(backend.last_sched_params, [1, 0, 0]);
 
-        // 3. Unimplemented state-changing RPCs & default static-data stubs return NOT_SUPPORTED.
+        // 3. SET_PAGE_DIRECTORY / UNSET_PAGE_DIRECTORY forward to 0x0080_1813 / 0x0080_1814.
+        let mut set_pd = [0u8; 0x30];
+        wr_u32(&mut set_pd, 0x00, 0xc1e0_0001);
+        wr_u32(&mut set_pd, 0x04, 0x0080_0001);
+        wr_u64(&mut set_pd, 0x10, 0x0001_2000);
+        wr_u32(&mut set_pd, 0x18, 4);
+        wr_u32(&mut set_pd, 0x1c, 0);
+        wr_u32(&mut set_pd, 0x20, 0x90f1_0001);
         let (h, _) = send_vrpc(
             &mut session,
             &mut backend,
             4,
             3,
             vgpu_func::SET_PAGE_DIRECTORY,
+            &set_pd,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
+        assert_eq!(backend.last_control_params_len, 32);
+
+        let mut unset_pd = [0u8; 0x10];
+        wr_u32(&mut unset_pd, 0x00, 0xc1e0_0001);
+        wr_u32(&mut unset_pd, 0x04, 0x0080_0001);
+        wr_u32(&mut unset_pd, 0x08, 0x90f1_0001);
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            40,
+            39,
+            vgpu_func::UNSET_PAGE_DIRECTORY,
+            &unset_pd,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+        assert_eq!(backend.last_control_params_len, 8);
+
+        // Unimplemented state-changing RPCs & default static-data stubs return NOT_SUPPORTED.
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            41,
+            40,
+            vgpu_func::UPDATE_PDE_2,
             &[0u8; 16],
         );
         assert_eq!(h.rpc_result, rpc_result::NOT_SUPPORTED);
