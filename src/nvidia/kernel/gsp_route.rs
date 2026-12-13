@@ -7535,6 +7535,13 @@ fn free_client(
                 // does not overwrite the first status this call reports.
                 status = err(r);
             }
+        } else if ga10x::is_ending(gpu) {
+            // Teardown owns `ENDING` for this GPU and is still waiting for external callback
+            // references to drain before stopping GSP-RM or publishing quarantine. Keep the root
+            // mirror so per-client cleanup ownership is not dropped prematurely.
+            if status == 0 {
+                status = ST_BUSY_RETRY;
+            }
         } else {
             // No live GSP-RM session for this GPU, so nothing can be freed any more; drop the stale
             // mirror instead of retrying forever, and report that as a failure: "no session" is not
@@ -7792,6 +7799,31 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         for _ in 0..CLOSE_FREE_TRIES {
             #[cfg(test)]
             run_test_close_hook(c, false);
+            let mut waited_ending = false;
+            loop {
+                let (authorized, nauth) = authorized_gpus(c, owner);
+                let Some(&ending_gpu) = authorized[..nauth]
+                    .iter()
+                    .find(|&&gpu| ga10x::is_ending(gpu))
+                else {
+                    break;
+                };
+                if ga10x::wait_ending_complete(ending_gpu) {
+                    waited_ending = true;
+                } else {
+                    break;
+                }
+            }
+            if waited_ending {
+                // `wait_ending_complete` briefly dropped `nv_rs_rmapi_node_lock` while waiting
+                // for teardown to confirm stop or publish quarantine; re-invalidate the hardirq
+                // snapshot and check whether teardown's `forget_gpu` already cleared this root.
+                invalidate_fast_nonstall_table();
+                if find_owned_root_any(c, owner).is_none() {
+                    status = 0;
+                    break;
+                }
+            }
             status = free_client(gpu_nice, c, owner);
             // Stop retrying once the free succeeds or no owned root mirror remains (e.g. a stale
             // mirror with no live GSP-RM session was already dropped by `free_client`).
@@ -10731,5 +10763,45 @@ mod tests {
         assert_eq!(chan_res, Some(ST_NO_MEMORY));
         assert_eq!(share_cnt, 0);
         assert_eq!(chan_cnt, 0);
+    }
+
+    #[test]
+    fn free_client_and_close_preserve_root_mirror_while_gpu_is_ending() {
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let owner = 0xdead_beef_0007u64;
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        ga10x::with_test_ending_slot(gpu, |slot_state| {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent: client,
+                object: client,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+
+            // While the GPU is in `ENDING`, `free_client` must not drop the root mirror.
+            assert_eq!(free_client(&mut gpu_nice, client, owner), ST_BUSY_RETRY);
+            assert!(find_owned_root_any(client, owner).is_some());
+
+            // `close` waits for `ENDING` to publish a terminal state before dropping cleanup
+            // ownership. Release `ENDING` from a background thread after confirming `close` is
+            // blocked waiting.
+            let close_done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let close_done_bg = std::sync::Arc::clone(&close_done);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!close_done_bg.load(core::sync::atomic::Ordering::Acquire));
+                slot_state.store(0, core::sync::atomic::Ordering::Release);
+            });
+
+            close(&mut gpu_nice, owner);
+            close_done.store(true, core::sync::atomic::Ordering::Release);
+            releaser.join().unwrap();
+            assert!(find_owned_root_any(client, owner).is_none());
+        });
     }
 }

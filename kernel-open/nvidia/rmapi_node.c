@@ -9438,13 +9438,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
 #endif
         mutex_unlock(&nv_rs_rmapi_lock);
+        if (wake_mapper)
+            nv_rs_mapper_schedule(true);
+        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
 #ifndef NV_RS_PCI_TEST_EDU
         if (kcb_mask)
             nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
 #endif
-        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
-        if (wake_mapper)
-            nv_rs_mapper_schedule(true);
     }
     if (build_major && result)
         goto out;

@@ -564,9 +564,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
             );
         }
     }
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.ev.dispatch_kernel_cbs();
-    }
+    crate::ga10x::dispatch_pending_kcb_for_gpu(pm.gpu_id);
 }
 
 struct EventsTopBus<'a> {

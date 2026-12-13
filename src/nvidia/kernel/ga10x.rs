@@ -100,7 +100,41 @@ const EMPTY: Slot = Slot {
     dispatch_refs: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+struct DispatchRefGuard(&'static Slot);
+
+impl Drop for DispatchRefGuard {
+    fn drop(&mut self) {
+        self.0.dispatch_refs.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Slot {
+    fn try_pin_active_dispatch(&'static self, gpu_id: u32) -> Option<DispatchRefGuard> {
+        if self.state.load(Ordering::Acquire) != ACTIVE
+            || self.gpu_id.load(Ordering::Relaxed) != gpu_id
+        {
+            return None;
+        }
+        if self
+            .dispatch_refs
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .is_err()
+        {
+            return None;
+        }
+        let guard = DispatchRefGuard(self);
+        // Re-check `state` and `gpu_id` with SeqCst ordering after incrementing `dispatch_refs`
+        // so teardown (which moves `ACTIVE -> ENDING` with SeqCst before loading `dispatch_refs`
+        // with SeqCst) cannot observe 0 while a new modeset dispatch starts, and a recycled slot
+        // belonging to another GPU is never dispatched.
+        if self.state.load(Ordering::SeqCst) != ACTIVE
+            || self.gpu_id.load(Ordering::Acquire) != gpu_id
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
@@ -111,7 +145,7 @@ impl Slot {
         if !p.is_null() {
             unsafe { (&*p).ev.cancel_pending_kcbs() };
         }
-        if self.dispatch_refs.load(Ordering::Acquire) == 0 {
+        if self.dispatch_refs.load(Ordering::SeqCst) == 0 {
             return;
         }
         // Release `nv_rs_rmapi_lock` before waiting for an external KCB dispatcher to drop its
@@ -120,7 +154,7 @@ impl Slot {
         // `self.state` is already `ENDING`, so no new `dispatch_refs` can be acquired while
         // unlocked.
         unlock();
-        while self.dispatch_refs.load(Ordering::Acquire) != 0 {
+        while self.dispatch_refs.load(Ordering::SeqCst) != 0 {
             #[cfg(not(any(test, feature = "host")))]
             ga10x_gsp::sleep_us(50);
             #[cfg(any(test, feature = "host"))]
@@ -2445,14 +2479,31 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     }
 }
 
-/// Acquires a per-slot lifetime reference on the first active GA10x GPU at or after `start_slot`
-/// that currently has pending `0x78`/`0x7e` kernel callbacks. Returns a single-bit mask
-/// (`1u32 << slot`) or `0` if no such slot exists. The acquired bit MUST be released by calling
-/// [`dispatch_pending_kcb_slots`].
-///
-/// Acquiring one slot at a time avoids pinning unrelated GPU slots while an earlier GPU's
-/// callbacks are executing, so teardown on another GPU never spins behind unrelated callbacks.
-///
+/// Returns whether `gpu_id` currently has a GA10x slot in `ENDING` (teardown is waiting for
+/// external callback references to drain before confirming stop or publishing quarantine).
+pub(crate) fn is_ending(gpu_id: u32) -> bool {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ENDING && s.gpu_id.load(Ordering::Acquire) == gpu_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// Waits for any `ENDING` GA10x slot belonging to `gpu_id` to finish teardown and publish its
+/// terminal state. Returns `true` if a wait occurred (temporarily dropping and re-acquiring
+/// `nv_rs_rmapi_node_lock`). Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn wait_ending_complete(gpu_id: u32) -> bool {
+    let mut waited = false;
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) == gpu_id && s.state.load(Ordering::Acquire) == ENDING {
+            s.wait_ending_complete(true);
+            waited = true;
+        }
+    }
+    waited
+}
+
 /// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
 /// pending. Caller must hold `nv_rs_rmapi_lock`.
 pub(crate) fn has_pending_kcb_slots() -> bool {
@@ -2468,6 +2519,14 @@ pub(crate) fn has_pending_kcb_slots() -> bool {
     false
 }
 
+/// Acquires a per-slot lifetime reference on the first active GA10x GPU at or after `start_slot`
+/// that currently has pending `0x78`/`0x7e` kernel callbacks. Returns a single-bit mask
+/// (`1u32 << slot`) or `0` if no such slot exists. The acquired bit MUST be released by calling
+/// [`dispatch_pending_kcb_slots`].
+///
+/// Acquiring one slot at a time avoids pinning unrelated GPU slots while an earlier GPU's
+/// callbacks are executing, so teardown on another GPU never spins behind unrelated callbacks.
+///
 /// Caller must hold `nv_rs_rmapi_lock`.
 pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
     let start = start_slot as usize;
@@ -2498,22 +2557,31 @@ pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
 ///
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 pub(crate) fn dispatch_pending_kcb_slots(mask: u32) {
-    struct RefGuard(&'static Slot);
-    impl Drop for RefGuard {
-        fn drop(&mut self) {
-            self.0.dispatch_refs.fetch_sub(1, Ordering::Release);
-        }
-    }
-
     for (i, s) in SLOTS.iter().enumerate() {
         if (mask & (1u32 << i)) == 0 {
             continue;
         }
-        let _guard = RefGuard(s);
+        let _guard = DispatchRefGuard(s);
         let p = s.gpu.load(Ordering::Acquire);
         if !p.is_null() {
             unsafe { (&*p).ev.dispatch_kernel_cbs() };
         }
+    }
+}
+
+/// Dispatches pending `0x78`/`0x7e` kernel callbacks for `gpu_id` outside `nv_rs_rmapi_lock`,
+/// acquiring a `dispatch_refs` pin (and re-checking `ACTIVE` after the increment) so concurrent
+/// teardown waits for callbacks to finish before freeing `Ga10xGpu`.
+pub(crate) fn dispatch_pending_kcb_for_gpu(gpu_id: u32) {
+    for s in SLOTS.iter() {
+        let Some(_guard) = s.try_pin_active_dispatch(gpu_id) else {
+            continue;
+        };
+        let p = s.gpu.load(Ordering::Acquire);
+        if !p.is_null() {
+            unsafe { (&*p).ev.dispatch_kernel_cbs() };
+        }
+        return;
     }
 }
 
@@ -2893,7 +2961,7 @@ fn end_with_restore(
                 break;
             }
             if s.state
-                .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
                 s.wait_dispatch_refs_drain(holds_node_lock);
@@ -3002,7 +3070,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                 break;
             }
             if s.state
-                .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
                 s.wait_dispatch_refs_drain(true);
@@ -3147,6 +3215,27 @@ fn rm_control_reply(
         fw::copy(params, &reply[RM_CONTROL_HEADER_BYTES..][..len]);
     }
     Ok((status, copied_back))
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_ending_slot<T>(gpu_id: u32, run: impl FnOnce(&'static AtomicU32) -> T) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    struct EndingSlot(&'static Slot);
+    impl Drop for EndingSlot {
+        fn drop(&mut self) {
+            self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            self.0.gpu_id.store(0, Ordering::Relaxed);
+            self.0.dispatch_refs.store(0, Ordering::Relaxed);
+            self.0.state.store(FREE, Ordering::Release);
+        }
+    }
+    let slot = &SLOTS[0];
+    assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+    let _ending = EndingSlot(slot);
+    slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Release);
+    slot.state.store(ENDING, Ordering::Release);
+    run(&slot.state)
 }
 
 #[cfg(test)]
@@ -3579,5 +3668,64 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_modeset_dispatch_pins_dispatch_refs_and_blocks_teardown() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+
+        let gpu_id = 0x0008_0000u32;
+        let slot = &SLOTS[0];
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        // Pinning an ACTIVE slot holds `dispatch_refs == 1` and blocks teardown until dropped.
+        let pin = slot
+            .try_pin_active_dispatch(gpu_id)
+            .expect("ACTIVE slot must pin");
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+
+        // Concurrent teardown moves the slot to ENDING and must block until `pin` drops.
+        assert!(slot
+            .state
+            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok());
+        // While ENDING, new modeset dispatches must fail without leaking `dispatch_refs`.
+        assert!(slot.try_pin_active_dispatch(gpu_id).is_none());
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+
+        let drained = std::sync::Arc::new(AtomicBool::new(false));
+        let drained_bg = std::sync::Arc::clone(&drained);
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            SLOTS[0].wait_dispatch_refs_drain_with(
+                move || {
+                    let _ = unlock_tx.send(());
+                },
+                || {},
+            );
+            drained_bg.store(true, Ordering::Release);
+        });
+        unlock_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("teardown waiter did not block on modeset dispatch_refs pin");
+        assert!(!drained.load(Ordering::Acquire));
+
+        drop(pin);
+        waiter.join().unwrap();
+        assert!(drained.load(Ordering::Acquire));
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // Wrong gpu_id or ENDING state leaves `dispatch_refs == 0`.
+        slot.state.store(ACTIVE, Ordering::Release);
+        assert!(slot.try_pin_active_dispatch(gpu_id + 1).is_none());
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // `dispatch_pending_kcb_for_gpu` acquires and releases `dispatch_refs` cleanly.
+        dispatch_pending_kcb_for_gpu(gpu_id);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        reset_slots_for_test();
     }
 }
