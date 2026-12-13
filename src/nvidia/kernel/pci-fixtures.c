@@ -349,7 +349,15 @@ int main(void){
      CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&pf.num_vf==2);
      CHECK(vf0.references==1&&vf1.references==1&&!vf0.dev.locked&&!vf1.dev.locked&&vf1.dev.driver==&other);
      vf1.dev.driver=NULL;
-     CHECK(!nv_rs_pci_disable_sriov(&pf)&&pf.sriov_disables==1&&pf.num_vf==0&&pf.dev.locked);
+     /* Hardware VF Enable readback must confirm disable succeeded while the PF still owns the device. */
+     pf.vf_enable=true;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==1&&pf.num_vf==0&&pf.dev.locked);
+     pf.vf_enable=false;pf.sriov_ctrl_read_error=-EIO;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EIO&&pf.sriov_disables==2&&pf.dev.locked);
+     pf.sriov_ctrl_read_error=0;pf.sriov_cap_unreadable=true;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EIO&&pf.sriov_disables==3&&pf.dev.locked);
+     pf.sriov_cap_unreadable=false;
+     CHECK(!nv_rs_pci_disable_sriov(&pf)&&pf.sriov_disables==4&&pf.num_vf==0&&pf.dev.locked);
      CHECK(vf0.references==1&&vf1.references==1&&other_vf.references==1&&allocations==0);
      pci_devices[0]=NULL;
  }

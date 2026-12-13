@@ -265,7 +265,9 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
     if (num_vfs == 0) {
         error = nv_rs_pci_disable_sriov(pdev);
         if (error)
-            dev_warn(&pdev->dev, "cannot disable SR-IOV while a VF is assigned or bound to a driver\n");
+            dev_warn(&pdev->dev,
+                     "SR-IOV disable failed (%d); verify no VF is assigned/bound and hardware VF Enable cleared\n",
+                     error);
         return error;
     }
 

@@ -1439,7 +1439,7 @@ int nv_rs_pci_disable_sriov(struct pci_dev *pdev)
     if (pci_vfs_assigned(pdev) || nv_rs_pci_vf_bound(pdev))
         return -EBUSY;
     pci_disable_sriov(pdev);
-    return 0;
+    return nv_rs_pci_vf_enable_clear(pdev);
 }
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
