@@ -718,6 +718,9 @@ impl ChannelPreemptState {
 #[derive(Clone, Copy)]
 struct ChannelEntry {
     active: bool,
+    /// GPU the parent TSG was created on.  A channel handle is meaningless without it: the numeric
+    /// client can belong to another session on another GPU.
+    gpu: u32,
     client: u32,
     tsg_handle: u32,
     channel_handle: u32,
@@ -733,6 +736,7 @@ impl ChannelEntry {
     const fn empty() -> Self {
         Self {
             active: false,
+            gpu: 0,
             client: 0,
             tsg_handle: 0,
             channel_handle: 0,
@@ -1445,6 +1449,7 @@ impl GpuNiceTable {
     fn record_channel_membership(
         &mut self,
         client: u32,
+        gpu: u32,
         tsg_handle: u32,
         channel_handle: u32,
         has_gr_object: bool,
@@ -1456,6 +1461,7 @@ impl GpuNiceTable {
                 && self.channels[i].client == client
                 && self.channels[i].channel_handle == channel_handle
             {
+                self.channels[i].gpu = gpu;
                 self.channels[i].tsg_handle = tsg_handle;
                 if has_gr_object {
                     self.channels[i].has_gr_object = true;
@@ -1470,6 +1476,7 @@ impl GpuNiceTable {
         if let Some(slot) = free_slot {
             self.channels[slot] = ChannelEntry {
                 active: true,
+                gpu,
                 client,
                 tsg_handle,
                 channel_handle,
@@ -1551,6 +1558,7 @@ impl GpuNiceTable {
             {
                 if !self.record_channel_membership(
                     client,
+                    self.tsgs[i].gpu_id,
                     tsg_handle,
                     channel_handle,
                     has_gr_object,
@@ -2188,14 +2196,29 @@ impl GpuNiceTable {
     }
 
     /// Removes all TSGs and channels belonging to `client`.
+    ///
+    /// Kept for the callers that have no GPU authorization to narrow by; the free path uses
+    /// [`Self::remove_client_scoped`] instead.
     pub fn remove_client(&mut self, client: u32) {
+        self.remove_client_scoped(client, None);
+    }
+
+    /// Removes the TSGs and channels of `client` that belong to one of `authorized`.
+    ///
+    /// A client handle is a per-file name, not an identity: after a refused firmware free the same
+    /// number can already belong to another session on another GPU, whose records must survive the
+    /// retry.  `None` keeps the historical behaviour and matches every GPU that tracks the number.
+    pub fn remove_client_scoped(&mut self, client: u32, authorized: Option<&[u32]>) {
         if client == 0 {
             return;
         }
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
-            if self.tsgs[i].active && self.tsgs[i].client == client {
+            if self.tsgs[i].active
+                && self.tsgs[i].client == client
+                && Self::gpu_is_authorized(authorized, self.tsgs[i].gpu_id)
+            {
                 self.tsgs[i] = TsgEntry::empty();
                 changed = true;
             }
@@ -2203,13 +2226,23 @@ impl GpuNiceTable {
         }
         let mut c = 0usize;
         while c < MAX_TRACKED_CHANNELS {
-            if self.channels[c].active && self.channels[c].client == client {
+            if self.channels[c].active
+                && self.channels[c].client == client
+                && Self::gpu_is_authorized(authorized, self.channels[c].gpu)
+            {
                 self.channels[c] = ChannelEntry::empty();
             }
             c += 1;
         }
         if changed {
             self.recompute_pid_tsg_counts();
+        }
+    }
+
+    fn gpu_is_authorized(authorized: Option<&[u32]>, gpu: u32) -> bool {
+        match authorized {
+            None => true,
+            Some(list) => list.contains(&gpu),
         }
     }
 
@@ -3537,6 +3570,34 @@ mod tests {
         tbl.remove_gpu(1);
         assert_eq!(tbl.active_tsg_count(), 0);
         assert_eq!(tbl.active_pid_count(), 0);
+    }
+
+    #[test]
+    fn scoped_client_cleanup_leaves_the_other_gpu_alone() {
+        // A's firmware free on GPU0 was refused and is retried later.  B has meanwhile reused the
+        // same numeric client handle on GPU1 and registered a TSG there, so the retry may only
+        // clear the records of the GPUs it was authorized for.
+        const CLIENT: u32 = 0xc1d0_0001;
+        let mut tbl = GpuNiceTable::new();
+        assert!(tbl
+            .register_tsg(4242, 1000, 1000, b"blender", false, 0, 1, CLIENT, 0x100, 7, 0)
+            .is_some());
+        assert!(tbl.attach_channel(CLIENT, 0x100, 0x200, false).is_some());
+        assert_eq!(tbl.active_tsg_count(), 1);
+
+        // A's retry was authorized on GPU0 only: B's TSG and channel must stay.
+        tbl.remove_client_scoped(CLIENT, Some(&[0]));
+        assert_eq!(tbl.active_tsg_count(), 1);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), Some((1, 0x100)));
+
+        // B keeps taking part in the policy sync the host asked for.
+        tbl.mark_tsg_needs_sync(CLIENT, 0x100);
+        assert!(tbl.pop_next_sync().is_some());
+
+        // The authorization is what narrowed the cleanup: the same call on GPU1 clears them.
+        tbl.remove_client_scoped(CLIENT, Some(&[1]));
+        assert_eq!(tbl.active_tsg_count(), 0);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), None);
     }
 
     #[test]

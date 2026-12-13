@@ -434,6 +434,22 @@ Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DS
 zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
 (Linux HMM/SVM gap).
 
+### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` GSP-RM & `C57D`/`C57E` Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md)
+
+Single card, bare metal (PCIe Gen3 x8), on a stacked Turing integration branch (`fc485e85`: `master` plus open PRs
+`#1204`, `#1205`, `#1227`, `#1230`, `#1232`, `#1233`, `#1241`, `#1309`, Turing display `#1421`, CE scrubber draft
+`#932`/local, and local D3 desktop WSI work — not bare `master` alone), compared against the same physical card on
+installed Stock `550.163.01`. Matches or beats Stock on **`20/25` (`80.0%`)** paired compute, CUDA API, VMM, and
+production metrics (`8,606.7 GFLOP/s` FP32 FMA `+35.6%`, `61.3–62.8 tok/s` warm `Ollama qwen3:8b`, `301–317 fps` 4K
+HDR10 `tonemap_cuda -> h264_nvenc`, active `COPY2` `0xc5b5` CE scrubber with `0` leaked words across 2× `7.65 GiB`
+`SIGKILL` tests). Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`C57D`/`C57E`) drives `DP-4` across Head 0
+and Head 1 (`1080p@120Hz`, `1440p@100Hz`), `64x64`/`256x256` HW cursor, dynamic VRR toggle, `CTM`/`GAMMA`/`DEGAMMA`,
+isolated `Xorg :2`, bit-exact Vulkan 1.4.312 3D + `vkcube` X11 WSI, and OpenGL 4.6.0 / EGL 1.5 GBM 3D + PRIME exports
+with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nvidia_rs`; `cuCtxCreate` reuse
+(`77.35` vs `62.89 ms`) and kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`) trail stock; fresh
+1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
+allocation is `89.5 µs` vs `162 µs` stock).
+
 ---
 
 ## Documentation

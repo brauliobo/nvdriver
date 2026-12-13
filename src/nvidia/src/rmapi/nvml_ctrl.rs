@@ -1889,6 +1889,117 @@ pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut
     pmgr_pwr_policy_limit_arb_input_set_for_limits(GV100_PWR_LIMITS, limit_mw_slot, params)
 }
 
+/// Wire size of `0x2080e0af` (`_nv058436rm`, `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`):
+/// 8-byte header (`numLimits`, `flags`) + 256 × 316-byte (`0x13c`) limit entries.
+pub const PERF_LIMITS_SET_STATUS_V2_SIZE: usize = 80_904;
+const PERF_LIMITS_SET_STATUS_V2_MAX_LIMITS: u32 = 0xff;
+pub const PERF_LIMIT_ENTRY_STRIDE: usize = 0x13c;
+/// `NV2080_CTRL_PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`nvidia-smi -lgc` / `-rgc`, 580.178.04).
+pub const PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX: u32 = 0x76;
+/// `NV2080_CTRL_PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN` (`nvidia-smi -lgc` / `-rgc`, 580.178.04).
+pub const PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN: u32 = 0x79;
+pub const PERF_LIMIT_INPUT_TYPE_DISABLED: u32 = 0;
+pub const PERF_LIMIT_INPUT_TYPE_PSTATE: u32 = 1;
+pub const PERF_LIMIT_INPUT_TYPE_FREQ: u32 = 2;
+pub const PERF_LIMIT_INPUT_TYPE_VPSTATE: u32 = 3;
+pub const PERF_LIMIT_INPUT_TYPE_VOLTAGE: u32 = 4;
+pub const PERF_LIMIT_INPUT_TYPE_VPSTATE_IDX: u32 = 5;
+pub const PERF_LIMIT_INPUT_TYPE_FREQ_TUPLE: u32 = 6;
+/// `NV2080_CTRL_CLK_DOMAIN_GPC2CLK` bitmask used in `input.data.freq.clkDomain`.
+pub const CLK_DOMAIN_GPC2CLK: u32 = 0x1;
+
+/// `0x2080e0af` `_nv058436rm` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 bytes):
+/// parses `numLimits` (`0..=255`) and `0x13c`-byte limit records derived from 580.178.04
+/// `nv-kernel.o_binary` (`0x86f220..0x86f731`) and live `nvidia-smi -lgc` / `-rgc` captures.
+///
+/// Updates `locked` atomically only if every recognized entry in the batch validates and the
+/// resulting `(min_khz, max_khz)` pair is ordered (`min <= max`). Unrecognized `limitId`
+/// entries are skipped without error, matching `_nv058436rm` (`0x86f2d4 -> 0x86f448`).
+#[inline(never)]
+pub fn perf_limits_set_status_v2(
+    locked: &mut crate::gpu::gv100_p0_boost::LockedGpcRange,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < PERF_LIMITS_SET_STATUS_V2_SIZE {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let num_limits = get(params, 0);
+    if num_limits > PERF_LIMITS_SET_STATUS_V2_MAX_LIMITS {
+        return status::INVALID_ARGUMENT;
+    }
+    if num_limits == 0 {
+        return status::OK;
+    }
+    let mut next = *locked;
+    let mut i = 0usize;
+    while i < num_limits as usize {
+        let off = 8 + i * PERF_LIMIT_ENTRY_STRIDE;
+        let limit_id = get(params, off);
+        let input_type = get(params, off + 4);
+        let is_min = match limit_id {
+            PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN => true,
+            PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX => false,
+            _ => {
+                // `_nv058436rm` skips unrecognized limit IDs (`_nv014896rm != 0 -> 0x86f448`).
+                i += 1;
+                continue;
+            }
+        };
+        match input_type {
+            PERF_LIMIT_INPUT_TYPE_DISABLED => {
+                if is_min {
+                    next.min_khz = None;
+                } else {
+                    next.max_khz = None;
+                }
+            }
+            PERF_LIMIT_INPUT_TYPE_FREQ => {
+                let freq_khz = get(params, off + 0x0c);
+                let clk_domain = get(params, off + 0x10);
+                if clk_domain != CLK_DOMAIN_GPC2CLK {
+                    return status::INVALID_ARGUMENT;
+                }
+                if is_min {
+                    next.min_khz = Some(freq_khz);
+                } else {
+                    next.max_khz = Some(freq_khz);
+                }
+            }
+            PERF_LIMIT_INPUT_TYPE_PSTATE => {
+                // `_nv058436rm` rejects `point > 4` at `0x86f4fc -> 0x86f658`.
+                if get(params, off + 0x10) > 4 {
+                    return status::INVALID_ARGUMENT;
+                }
+                return status::NOT_SUPPORTED;
+            }
+            PERF_LIMIT_INPUT_TYPE_VPSTATE
+            | PERF_LIMIT_INPUT_TYPE_VOLTAGE
+            | PERF_LIMIT_INPUT_TYPE_VPSTATE_IDX
+            | PERF_LIMIT_INPUT_TYPE_FREQ_TUPLE => {
+                return status::NOT_SUPPORTED;
+            }
+            _ => return status::INVALID_ARGUMENT,
+        }
+        i += 1;
+    }
+    if let Some(max_khz) = next.max_khz {
+        // Active P0 operation cannot drop below `MIN_SAFE_GPC_NDIV` (555 MHz); reject ceilings
+        // that cannot be enforced under load rather than acknowledging an unenforceable ceiling.
+        if max_khz
+            < crate::gpu::gv100_p0_boost::ndiv_to_khz(crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    if let (Some(min_khz), Some(max_khz)) = (next.min_khz, next.max_khz) {
+        if min_khz > max_khz {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    *locked = next;
+    status::OK
+}
+
 #[inline(never)]
 fn resolved_limit_mw(limit_mw: u32, default_mw: u32) -> u32 {
     if limit_mw == 0 {
