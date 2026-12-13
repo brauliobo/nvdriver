@@ -12195,15 +12195,36 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        self.scrub_video_memory_for_kind(gpu, offset, bytes, 0, runlists)
+    }
+
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        let clear_cbc = nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind);
         #[cfg(not(nv_rs_edu_guest))]
-        match crate::gsp_route::zero_video(gpu, offset, bytes) {
-            Some(true) => return status::OK,
-            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
-            None => {}
+        if !clear_cbc {
+            match crate::gsp_route::zero_video(gpu, offset, bytes) {
+                Some(true) => return status::OK,
+                Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                None => {}
+            }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_active_session(gpu) {
-            return crate::gsp_bringup::scrub_video_memory(gpu, offset, bytes);
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_scrub_provider_locked(gpu, clear_cbc)
+        {
+            return crate::gsp_bringup::scrub_video_memory_for_kind_locked(
+                gpu, offset, bytes, clear_cbc,
+            );
+        }
+        if clear_cbc {
+            return status::NOT_SUPPORTED;
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
@@ -12211,10 +12232,15 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
+    /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
+    /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.
     fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
         #[cfg(not(nv_rs_edu_guest))]
-        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_active_session(gpu) {
-            crate::gsp_bringup::async_scrub_video_memory(gpu, offset, bytes);
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_async_scrub_ready_locked(gpu)
+        {
+            crate::gsp_bringup::async_scrub_video_memory_locked(gpu, offset, bytes);
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = (gpu, offset, bytes);

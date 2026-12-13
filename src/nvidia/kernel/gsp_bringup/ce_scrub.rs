@@ -5,12 +5,15 @@
 //! scrubber channel (`SCRUB_CE_CLIENT`) that clears both DRAM and CBC compression metadata via
 //! `KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`) PTEs and `LAUNCH_DMA(DISABLE_PLC=1)`.
 
-use super::{DmaBuffer, GSP_SESSIONS};
+#[cfg(not(nv_rs_edu_guest))]
+use super::GSP_SESSIONS;
+use super::DmaBuffer;
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-use super::{GspPciHost, GspQueueDma, GspWorkspace, LiveGspSession, NodeLockGuard};
+use super::{GspPciHost, GspQueueDma, GspWorkspace, LiveGspSession};
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 use crate::dma::LinuxDma;
 use crate::kernel_vec::KernelVec;
+#[cfg(not(nv_rs_edu_guest))]
 use core::ptr;
 use nv_rs_abi::NvStatus;
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -272,34 +275,101 @@ impl GspBar1CeScrubState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GspCeScrubOutcome {
     Done,
+    /// Non-blocking enqueue saw the next PB slot still in flight; caller leaves remaining
+    /// bytes uncredited without waiting or retiring the channel.
+    Busy,
     Fallback,
     RetirePending,
 }
 
-/// Length in bytes of the active 1:1 BAR1 identity window for `gpu_id` (or `0` when absent).
+/// Returns `(bar1_identity_base, bar1_identity_len)` for `gpu_id`'s active GSP session
+/// (or `(0, 0)` when absent or uninitialized).
+///
+/// Caller must already hold `nv_rs_rmapi_lock` (matching `KernelOs` / `rmapi_node` lock
+/// ownership). Matches `gpu_id` strictly — `gpu_id == 0` is a valid GPU ID, not a wildcard.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn bar1_identity_len(gpu_id: u32) -> u64 {
-    #[cfg(not(test))]
-    let _guard = NodeLockGuard::acquire();
+pub(crate) fn bar1_identity_window_locked(gpu_id: u32) -> (u64, u64) {
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
         .iter()
-        .find(|s| s.is_active() && (gpu_id == 0 || s.gpu_id == gpu_id))
+        .find(|s| s.is_active() && s.gpu_id == gpu_id)
     else {
-        return 0;
+        return (0, 0);
     };
-    session
-        .ce_scrub
-        .bar1_identity_end
-        .saturating_sub(session.ce_scrub.bar1_identity_base)
+    let base = session.ce_scrub.bar1_identity_base;
+    let len = session.ce_scrub.bar1_identity_end.saturating_sub(base);
+    if base == 0 || len == 0 {
+        (0, 0)
+    } else {
+        (base, len)
+    }
+}
+
+/// Returns `true` when `gpu_id`'s active GSP session has a usable scrub provider for the
+/// requested mode (`clear_cbc`), or has `retire_pending` set so callers fail closed until
+/// the CE client retirement completes.
+///
+/// Caller must already hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn has_scrub_provider_locked(gpu_id: u32, clear_cbc: bool) -> bool {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let Some(session) = pool
+        .sessions
+        .iter()
+        .find(|s| s.is_active() && s.gpu_id == gpu_id)
+    else {
+        return false;
+    };
+    if session.ce_scrub.scrub_ce.retire_pending {
+        return true;
+    }
+    if session.pci.is_null() {
+        return false;
+    }
+    if session.ce_scrub.scrub_ce.active && !session.workspace.is_null() {
+        return true;
+    }
+    let has_scratch = session.ce_scrub.bar1_scratch_va != 0
+        && session.ce_scrub.bar1_scratch_pde0_entry != 0
+        && session.ce_scrub.bar1_pde3 != 0;
+    if clear_cbc {
+        return session.family.uses_gsp_rm() && has_scratch;
+    }
+    let has_identity = session.ce_scrub.bar1_identity_base != 0
+        && session.ce_scrub.bar1_identity_end > session.ce_scrub.bar1_identity_base;
+    has_identity || has_scratch
+}
+
+/// Returns `true` when `gpu_id`'s active GSP session has an operational CE scrubber channel
+/// ready to accept non-blocking background scrubs.
+///
+/// Caller must already hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn has_async_scrub_ready_locked(gpu_id: u32) -> bool {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let Some(session) = pool
+        .sessions
+        .iter()
+        .find(|s| s.is_active() && s.gpu_id == gpu_id)
+    else {
+        return false;
+    };
+    !session.pci.is_null()
+        && !session.workspace.is_null()
+        && session.ce_scrub.scrub_ce.active
+        && !session.ce_scrub.scrub_ce.retire_pending
 }
 
 /// Reads an existing BAR1 PDE entry or allocates, zeroes, and installs a new page table page.
 ///
-/// Frees the newly allocated page immediately if zeroing fails (before any PDE write), records
-/// it in `pending_rollback_page` if the PDE write fails and rollback succeeds (so it is freed
-/// only after a bus + TLB flush), and retains it permanently if rollback itself fails.
+/// Reuses valid VRAM PDEs (`(existing & 0x7) == 0x2`), refuses to overwrite populated
+/// system-memory PDEs, large-page PTEs, all-ones reads, or non-zero invalid entries, and
+/// reserves a `pending_table_frees` journal slot before mutating the parent PDE so a rolled-back
+/// page can never be lost to OOM if the subsequent bus/TLB flush fails.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bar1_read_or_alloc_with<C, R, Z, W>(
@@ -318,21 +388,33 @@ where
     W: FnMut(&mut C, u64, u64) -> Result<(), NvStatus>,
 {
     let existing = read64(ctx, entry_addr).ok()?;
-    if (existing & 0x6) == 2 {
-        Some(((existing >> 8) & 0x0fff_ffff) << 12)
-    } else {
-        let page = state.alloc_vram(bytes, 0x1000)?;
-        if zero_page(ctx, page, bytes).is_err() {
-            state.free_vram(page, bytes);
-            return None;
-        }
-        if write64(ctx, entry_addr, ((page >> 12) << 8) | 2).is_err() {
-            if write64(ctx, entry_addr, existing).is_ok() {
-                *pending_rollback_page = Some((page, bytes));
+    if (existing as u32) == u32::MAX || ((existing >> 32) as u32) == u32::MAX {
+        return None;
+    }
+    // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
+    match existing & 0x7 {
+        0x2 => Some(((existing >> 8) & 0x0fff_ffff) << 12),
+        0x0 if existing == 0 => {
+            // Reserve a rollback-journal slot before writing the parent PDE so a subsequent
+            // bus/TLB flush failure cannot lose the detached page due to allocation failure.
+            if !state.pending_table_frees.reserve_one() {
+                return None;
             }
-            return None;
+            let page = state.alloc_vram(bytes, 0x1000)?;
+            if zero_page(ctx, page, bytes).is_err() {
+                state.free_vram(page, bytes);
+                return None;
+            }
+            if write64(ctx, entry_addr, ((page >> 12) << 8) | 2).is_err() {
+                if write64(ctx, entry_addr, existing).is_ok() {
+                    *pending_rollback_page = Some((page, bytes));
+                }
+                return None;
+            }
+            Some(page)
         }
-        Some(page)
+        // Refuse to overwrite system-aperture PDEs, large-page PTEs, or non-zero invalid entries.
+        _ => None,
     }
 }
 
@@ -837,55 +919,75 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
     target_seq: u32,
     timeout_us: u32,
 ) -> GspCeScrubOutcome {
-    let Some(sem0) = io.read_sem() else {
-        return GspCeScrubOutcome::Fallback;
-    };
-    if gv100_ce_scrub::scrub_seq_reached(sem0, target_seq) {
-        return GspCeScrubOutcome::Done;
-    }
-    for _ in 0..64u32 {
-        let Some(sem) = io.read_sem() else {
-            return GspCeScrubOutcome::Fallback;
-        };
-        if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) {
+    let mut read_failed = false;
+    match io.read_sem() {
+        Some(sem0) if gv100_ce_scrub::scrub_seq_reached(sem0, target_seq) => {
             return GspCeScrubOutcome::Done;
         }
-        core::hint::spin_loop();
+        Some(_) => {}
+        None => read_failed = true,
     }
-    let fast_us = timeout_us.min(4_000);
-    for _ in 0..fast_us {
-        io.busy_us(1);
-        let Some(sem) = io.read_sem() else {
-            return GspCeScrubOutcome::Fallback;
-        };
-        if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) {
-            return GspCeScrubOutcome::Done;
+    if !read_failed {
+        for _ in 0..64u32 {
+            match io.read_sem() {
+                Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
+                    return GspCeScrubOutcome::Done;
+                }
+                Some(_) => core::hint::spin_loop(),
+                None => {
+                    read_failed = true;
+                    break;
+                }
+            }
         }
     }
-    let start_ns = io.read_ptimer_ns();
-    let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
-    let mut prev_ns = start_ns;
-    let safety_ticks = timeout_us.div_ceil(100).max(100).saturating_mul(2);
-    for _ in 0..safety_ticks {
-        io.schedule_tick();
-        let Some(sem) = io.read_sem() else {
-            return GspCeScrubOutcome::Fallback;
-        };
-        if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) {
-            return GspCeScrubOutcome::Done;
+    if !read_failed {
+        let fast_us = timeout_us.min(4_000);
+        for _ in 0..fast_us {
+            io.busy_us(1);
+            match io.read_sem() {
+                Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
+                    return GspCeScrubOutcome::Done;
+                }
+                Some(_) => {}
+                None => {
+                    read_failed = true;
+                    break;
+                }
+            }
         }
-        let now_ns = io.read_ptimer_ns();
-        if now_ns.wrapping_sub(start_ns) >= timeout_ns {
-            break;
-        }
-        if now_ns.wrapping_sub(prev_ns) < 100_000 {
-            io.busy_us(100);
-        }
-        prev_ns = io.read_ptimer_ns();
     }
-    // Fail-closed: stop and retire the scrubber channel before allowing CPU fallback or reuse
-    // so a delayed GPU clear cannot erase subsequently granted VRAM.
-    io.log_error(0xdead_0001, target_seq);
+    if !read_failed {
+        let start_ns = io.read_ptimer_ns();
+        let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
+        let mut prev_ns = start_ns;
+        let safety_ticks = timeout_us.div_ceil(100).max(100).saturating_mul(2);
+        for _ in 0..safety_ticks {
+            io.schedule_tick();
+            match io.read_sem() {
+                Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
+                    return GspCeScrubOutcome::Done;
+                }
+                Some(_) => {}
+                None => {
+                    read_failed = true;
+                    break;
+                }
+            }
+            let now_ns = io.read_ptimer_ns();
+            if now_ns.wrapping_sub(start_ns) >= timeout_ns {
+                break;
+            }
+            if now_ns.wrapping_sub(prev_ns) < 100_000 {
+                io.busy_us(100);
+            }
+            prev_ns = io.read_ptimer_ns();
+        }
+    }
+    // Fail-closed: whether the wait timed out or semaphore reads failed, stop and retire the
+    // scrubber channel before allowing CPU fallback or reuse so a delayed GPU clear cannot
+    // erase subsequently granted VRAM.
+    io.log_error(if read_failed { 0xdead_0003 } else { 0xdead_0001 }, target_seq);
     if io.retire_client(state, ws) {
         GspCeScrubOutcome::Fallback
     } else {
@@ -894,13 +996,14 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
 }
 
 #[inline(never)]
-pub(crate) fn gsp_ce_scrub_enqueue_with<I: ScrubCeIo>(
+fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
     state: &mut GspBar1CeScrubState,
     ws: &mut GspCeScrubWorkspace,
     io: &mut I,
     dwords: usize,
     seq: u32,
     timeout_us: u32,
+    wait_on_busy: bool,
 ) -> GspCeScrubOutcome {
     if dwords == 0 || dwords * 4 > SCRUB_PB_SLOT_BYTES as usize || dwords * 4 > ws.page_tmp.len() {
         return GspCeScrubOutcome::Fallback;
@@ -909,9 +1012,24 @@ pub(crate) fn gsp_ce_scrub_enqueue_with<I: ScrubCeIo>(
     let slot = (gp_put % SCRUB_PB_SLOTS) as usize;
     let prev_slot_seq = state.scrub_ce.pb_slot_seq[slot];
     if prev_slot_seq != 0 {
-        match gsp_ce_scrub_wait_with(state, ws, io, prev_slot_seq, timeout_us) {
-            GspCeScrubOutcome::Done => {}
-            other => return other,
+        if wait_on_busy {
+            match gsp_ce_scrub_wait_with(state, ws, io, prev_slot_seq, timeout_us) {
+                GspCeScrubOutcome::Done => {}
+                other => return other,
+            }
+        } else {
+            match io.read_sem() {
+                Some(done_seq) if gv100_ce_scrub::scrub_seq_reached(done_seq, prev_slot_seq) => {}
+                Some(_) => return GspCeScrubOutcome::Busy,
+                None => {
+                    io.log_error(0xdead_0003, prev_slot_seq);
+                    return if io.retire_client(state, ws) {
+                        GspCeScrubOutcome::Fallback
+                    } else {
+                        GspCeScrubOutcome::RetirePending
+                    };
+                }
+            }
         }
     }
     let pb_off = SCRUB_PB_OFF + (slot as u64) * SCRUB_PB_SLOT_BYTES;
@@ -948,6 +1066,29 @@ pub(crate) fn gsp_ce_scrub_enqueue_with<I: ScrubCeIo>(
     } else {
         GspCeScrubOutcome::RetirePending
     }
+}
+
+#[inline(never)]
+pub(crate) fn gsp_ce_scrub_enqueue_with<I: ScrubCeIo>(
+    state: &mut GspBar1CeScrubState,
+    ws: &mut GspCeScrubWorkspace,
+    io: &mut I,
+    dwords: usize,
+    seq: u32,
+    timeout_us: u32,
+) -> GspCeScrubOutcome {
+    gsp_ce_scrub_enqueue_inner(state, ws, io, dwords, seq, timeout_us, true)
+}
+
+#[inline(never)]
+pub(crate) fn gsp_ce_scrub_try_enqueue_with<I: ScrubCeIo>(
+    state: &mut GspBar1CeScrubState,
+    ws: &mut GspCeScrubWorkspace,
+    io: &mut I,
+    dwords: usize,
+    seq: u32,
+) -> GspCeScrubOutcome {
+    gsp_ce_scrub_enqueue_inner(state, ws, io, dwords, seq, 0, false)
 }
 
 #[inline(never)]
@@ -991,14 +1132,22 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
     }
     // Fast path: if this VRAM extent was already queued for background CE scrub-on-free,
     // wait only for its completion semaphore (0 us if the GPU already finished it).
-    if let Some(done_seq) = io.read_sem() {
-        match ws.async_scrubs.take_covering(offset, bytes, done_seq) {
-            Some(ScrubCoverage::Completed) => return GspCeScrubOutcome::Done,
-            Some(ScrubCoverage::Pending(target_seq)) => {
-                return gsp_ce_scrub_wait_with(state, ws, io, target_seq, 2_000_000);
-            }
-            None => {}
+    // If the semaphore cannot be read, fail closed and retire the channel before allowing
+    // CPU/BAR1 fallback so any in-flight async clear cannot race with reallocation.
+    let Some(done_seq) = io.read_sem() else {
+        io.log_error(0xdead_0003, state.scrub_ce.seq);
+        return if io.retire_client(state, ws) {
+            GspCeScrubOutcome::Fallback
+        } else {
+            GspCeScrubOutcome::RetirePending
+        };
+    };
+    match ws.async_scrubs.take_covering(offset, bytes, done_seq) {
+        Some(ScrubCoverage::Completed) => return GspCeScrubOutcome::Done,
+        Some(ScrubCoverage::Pending(target_seq)) => {
+            return gsp_ce_scrub_wait_with(state, ws, io, target_seq, 2_000_000);
         }
+        None => {}
     }
     ws.async_scrubs.remove_range(offset, bytes);
     let mut cur = offset;
@@ -1047,6 +1196,7 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
     }
     let mut cur = offset;
     let mut rem = bytes;
+    let mut covered_total = 0u64;
     let mut final_seq = 0u32;
     while rem > 0 {
         let seq = state.scrub_ce.seq.wrapping_add(1).max(1);
@@ -1058,23 +1208,31 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
             true,
             &mut ws.scrub_pb,
         ) else {
-            return;
+            break;
         };
         if dwords == 0 || covered == 0 {
             break;
         }
-        if gsp_ce_scrub_enqueue_with(state, ws, io, dwords, seq, 2_000_000)
-            != GspCeScrubOutcome::Done
-        {
-            return;
+        match gsp_ce_scrub_try_enqueue_with(state, ws, io, dwords, seq) {
+            GspCeScrubOutcome::Done => {}
+            GspCeScrubOutcome::Busy => break,
+            GspCeScrubOutcome::Fallback | GspCeScrubOutcome::RetirePending => return,
         }
         final_seq = seq;
         cur = cur.wrapping_add(covered);
+        covered_total = covered_total.wrapping_add(covered);
         rem -= covered;
     }
-    if final_seq != 0 {
-        let done_seq = io.read_sem().unwrap_or(0);
-        ws.async_scrubs.insert(offset, bytes, final_seq, done_seq);
+    if final_seq != 0 && covered_total != 0 {
+        if let Some(done_seq) = io.read_sem() {
+            ws.async_scrubs
+                .insert(offset, covered_total, final_seq, done_seq);
+        } else {
+            // Work was already rung to hardware but completion cannot be read; fail closed
+            // and retire the channel instead of passing a fabricated `0` done_seq.
+            io.log_error(0xdead_0003, final_seq);
+            let _ = io.retire_client(state, ws);
+        }
     }
 }
 
@@ -1209,7 +1367,7 @@ impl LiveScrubCeIo<'_> {
 impl ScrubCeIo for LiveScrubCeIo<'_> {
     fn read_sem(&mut self) -> Option<u32> {
         let (dma, ctrl) = self.dma_and_ctrl()?;
-        Some(ctrl.read_u32(dma, SCRUB_SEM_OFF))
+        ctrl.read_u32(dma, SCRUB_SEM_OFF)
     }
 
     fn read_ptimer_ns(&mut self) -> u64 {
@@ -1340,9 +1498,12 @@ pub(crate) fn scrub_ce_memset_zero_gsp(
 
 /// Enqueues a non-blocking hardware CE scrub when a user VRAM extent is freed so the next
 /// allocation reusing that range only fences on completion instead of stalling synchronously.
+///
+/// Caller must already hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn async_scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) {
-    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+pub(crate) fn async_scrub_video_memory_locked(gpu_id: u32, offset: u64, bytes: u64) {
+    #[cfg(not(test))]
     {
         if bytes < 0x1000 || ((offset | bytes) & 3) != 0 {
             return;
@@ -1350,7 +1511,6 @@ pub(crate) fn async_scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) {
         let Some(end) = offset.checked_add(bytes) else {
             return;
         };
-        let _guard = NodeLockGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let Some(session) = pool.by_gpu_mut(gpu_id) else {
             return;
@@ -1371,7 +1531,7 @@ pub(crate) fn async_scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) {
         let ce_ws = unsafe { &mut (*ws_ptr).ce_scrub };
         async_scrub_enqueue_with(state, ce_ws, &mut io, offset, bytes);
     }
-    #[cfg(any(nv_rs_edu_guest, test))]
+    #[cfg(test)]
     {
         let _ = (gpu_id, offset, bytes);
     }
@@ -1380,13 +1540,11 @@ pub(crate) fn async_scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) {
 /// Synchronously zeroes `[offset, offset + bytes)` of VRAM on an active GSP session,
 /// preferring the hardware CE scrubber (or its async scrub-on-free fence) and falling back
 /// to BAR1 identity WC zero / BAR1 scratch VA WC zero (with kind `0x09` when `clear_cbc`).
+///
+/// Caller must already hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn scrub_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStatus {
-    scrub_video_memory_for_kind(gpu_id, offset, bytes, false)
-}
-
-#[inline(never)]
-pub(crate) fn scrub_video_memory_for_kind(
+pub(crate) fn scrub_video_memory_for_kind_locked(
     gpu_id: u32,
     offset: u64,
     bytes: u64,
@@ -1398,14 +1556,13 @@ pub(crate) fn scrub_video_memory_for_kind(
     if ((offset | bytes) & 3) != 0 || offset.checked_add(bytes).is_none() {
         return NvStatus::INVALID_ARGUMENT;
     }
-    #[cfg(any(nv_rs_edu_guest, test))]
+    #[cfg(test)]
     {
         let _ = (gpu_id, clear_cbc);
         NvStatus::OK
     }
-    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    #[cfg(not(test))]
     {
-        let _guard = NodeLockGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let Some(session) = pool.by_gpu_mut(gpu_id) else {
             return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -1416,7 +1573,7 @@ pub(crate) fn scrub_video_memory_for_kind(
         match scrub_ce_memset_zero_gsp(session, offset, bytes) {
             GspCeScrubOutcome::Done => return NvStatus::OK,
             GspCeScrubOutcome::RetirePending => return NvStatus(0x65),
-            GspCeScrubOutcome::Fallback => {}
+            GspCeScrubOutcome::Fallback | GspCeScrubOutcome::Busy => {}
         }
         let pci = session.pci;
         let id_base = session.ce_scrub.bar1_identity_base;
@@ -1551,6 +1708,8 @@ mod tests {
         fail_ring: bool,
         retire_status: NvStatus,
         retire_calls: usize,
+        busy_us_calls: usize,
+        schedule_tick_calls: usize,
     }
 
     impl MockScrubIo {
@@ -1569,6 +1728,8 @@ mod tests {
                 fail_ring: false,
                 retire_status: NvStatus::OK,
                 retire_calls: 0,
+                busy_us_calls: 0,
+                schedule_tick_calls: 0,
             }
         }
     }
@@ -1585,12 +1746,15 @@ mod tests {
         }
 
         fn busy_us(&mut self, us: u32) {
+            self.busy_us_calls += 1;
             self.ptimer_ns = self
                 .ptimer_ns
                 .wrapping_add(u64::from(us).saturating_mul(1_000));
         }
 
-        fn schedule_tick(&mut self) {}
+        fn schedule_tick(&mut self) {
+            self.schedule_tick_calls += 1;
+        }
 
         fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()> {
             if self.fail_pb {
@@ -1770,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn bar1_identity_len_reports_active_session_window() {
+    fn bar1_identity_window_locked_requires_exact_gpu_id_and_returns_base_and_len() {
         let _lock = super::super::test_quarantine_lock();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let prev_active = pool.sessions[0].active.load(Ordering::Acquire);
@@ -1783,14 +1947,167 @@ mod tests {
         pool.sessions[0].ce_scrub.bar1_identity_end = 0x6000_0000;
         pool.sessions[0].active.store(1, Ordering::Release);
 
-        assert_eq!(bar1_identity_len(0x0042_0000), 0x2000_0000);
-        assert_eq!(bar1_identity_len(0), 0x2000_0000);
-        assert_eq!(bar1_identity_len(0x0099_0000), 0);
+        assert_eq!(
+            bar1_identity_window_locked(0x0042_0000),
+            (0x4000_0000, 0x2000_0000)
+        );
+        // GPU ID 0 is a valid GPU ID, NOT a wildcard.
+        assert_eq!(bar1_identity_window_locked(0), (0, 0));
+        assert_eq!(bar1_identity_window_locked(0x0099_0000), (0, 0));
+
+        // Exact match on GPU ID 0 works when a session actually owns GPU ID 0.
+        pool.sessions[0].gpu_id = 0;
+        assert_eq!(bar1_identity_window_locked(0), (0x4000_0000, 0x2000_0000));
 
         pool.sessions[0].active.store(prev_active, Ordering::Release);
         pool.sessions[0].gpu_id = prev_gpu;
         pool.sessions[0].ce_scrub.bar1_identity_base = prev_base;
         pool.sessions[0].ce_scrub.bar1_identity_end = prev_end;
+    }
+
+    #[test]
+    fn has_scrub_provider_and_async_ready_gate_uninitialized_sessions() {
+        let _lock = super::super::test_quarantine_lock();
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        let prev_active = pool.sessions[0].active.load(Ordering::Acquire);
+        let prev_gpu = pool.sessions[0].gpu_id;
+        let prev_pci = pool.sessions[0].pci;
+        let prev_ws = pool.sessions[0].workspace;
+        let prev_family = pool.sessions[0].family;
+        let prev_base = pool.sessions[0].ce_scrub.bar1_identity_base;
+        let prev_end = pool.sessions[0].ce_scrub.bar1_identity_end;
+        let prev_scratch_va = pool.sessions[0].ce_scrub.bar1_scratch_va;
+        let prev_scratch_pde0 = pool.sessions[0].ce_scrub.bar1_scratch_pde0_entry;
+        let prev_pde3 = pool.sessions[0].ce_scrub.bar1_pde3;
+        let prev_ce_active = pool.sessions[0].ce_scrub.scrub_ce.active;
+        let prev_retire = pool.sessions[0].ce_scrub.scrub_ce.retire_pending;
+
+        let mut dummy_pci = 0u8;
+        let mut dummy_ws = 0u8;
+        pool.sessions[0].gpu_id = 0x0055_0000;
+        pool.sessions[0].pci = (&mut dummy_pci as *mut u8).cast();
+        pool.sessions[0].workspace = (&mut dummy_ws as *mut u8).cast();
+        pool.sessions[0].family = nv_rs_core::gpu::chip_arch::ArchFamily::Ampere;
+        pool.sessions[0].ce_scrub.bar1_identity_base = 0;
+        pool.sessions[0].ce_scrub.bar1_identity_end = 0;
+        pool.sessions[0].ce_scrub.bar1_scratch_va = 0;
+        pool.sessions[0].ce_scrub.bar1_scratch_pde0_entry = 0;
+        pool.sessions[0].ce_scrub.bar1_pde3 = 0;
+        pool.sessions[0].ce_scrub.scrub_ce.active = false;
+        pool.sessions[0].ce_scrub.scrub_ce.retire_pending = false;
+        pool.sessions[0].active.store(1, Ordering::Release);
+
+        // Freshly installed session with no BAR1/CE setup must not claim scrub readiness.
+        assert!(!has_scrub_provider_locked(0x0055_0000, false));
+        assert!(!has_scrub_provider_locked(0x0055_0000, true));
+        assert!(!has_async_scrub_ready_locked(0x0055_0000));
+
+        // BAR1 identity window alone covers uncompressed scrubs, not CBC-clearing scrubs.
+        pool.sessions[0].ce_scrub.bar1_identity_base = 0x4000_0000;
+        pool.sessions[0].ce_scrub.bar1_identity_end = 0x6000_0000;
+        assert!(has_scrub_provider_locked(0x0055_0000, false));
+        assert!(!has_scrub_provider_locked(0x0055_0000, true));
+        assert!(!has_async_scrub_ready_locked(0x0055_0000));
+
+        // Turing+ BAR1 scratch window covers both uncompressed and CBC-clearing scrubs.
+        pool.sessions[0].ce_scrub.bar1_scratch_va = 0x6000_0000;
+        pool.sessions[0].ce_scrub.bar1_scratch_pde0_entry = 0x10_0000;
+        pool.sessions[0].ce_scrub.bar1_pde3 = 0x20_0000;
+        assert!(has_scrub_provider_locked(0x0055_0000, true));
+
+        // Active CE channel enables async scrub readiness as well.
+        pool.sessions[0].ce_scrub.scrub_ce.active = true;
+        assert!(has_async_scrub_ready_locked(0x0055_0000));
+
+        // Pending retirement blocks async enqueue while keeping sync fail-closed routing active.
+        pool.sessions[0].ce_scrub.scrub_ce.active = false;
+        pool.sessions[0].ce_scrub.scrub_ce.retire_pending = true;
+        pool.sessions[0].ce_scrub.bar1_identity_base = 0;
+        pool.sessions[0].ce_scrub.bar1_identity_end = 0;
+        pool.sessions[0].ce_scrub.bar1_scratch_va = 0;
+        assert!(has_scrub_provider_locked(0x0055_0000, false));
+        assert!(has_scrub_provider_locked(0x0055_0000, true));
+        assert!(!has_async_scrub_ready_locked(0x0055_0000));
+
+        pool.sessions[0].active.store(prev_active, Ordering::Release);
+        pool.sessions[0].gpu_id = prev_gpu;
+        pool.sessions[0].pci = prev_pci;
+        pool.sessions[0].workspace = prev_ws;
+        pool.sessions[0].family = prev_family;
+        pool.sessions[0].ce_scrub.bar1_identity_base = prev_base;
+        pool.sessions[0].ce_scrub.bar1_identity_end = prev_end;
+        pool.sessions[0].ce_scrub.bar1_scratch_va = prev_scratch_va;
+        pool.sessions[0].ce_scrub.bar1_scratch_pde0_entry = prev_scratch_pde0;
+        pool.sessions[0].ce_scrub.bar1_pde3 = prev_pde3;
+        pool.sessions[0].ce_scrub.scrub_ce.active = prev_ce_active;
+        pool.sessions[0].ce_scrub.scrub_ce.retire_pending = prev_retire;
+    }
+
+    #[test]
+    fn bar1_read_or_alloc_refuses_unsupported_pde_and_reserves_rollback_capacity() {
+        let mut s = GspBar1CeScrubState::empty();
+        s.vram_floor = 0x10_0000;
+        s.vram_cursor = 0x11_0000;
+        let mut pending = None;
+        let mut dummy = ();
+
+        // Existing valid VRAM PDE (low 3 bits == 0x2) is reused without allocating or writing.
+        let vram_pde = (0x0001_2345u64 << 8) | 0x2;
+        assert_eq!(
+            bar1_read_or_alloc_with(
+                &mut s,
+                &mut dummy,
+                0x20_0000,
+                0x1000,
+                &mut pending,
+                |_, _| Ok(vram_pde),
+                |_, _, _| panic!("must not zero when reusing VRAM PDE"),
+                |_, _, _| panic!("must not write when reusing VRAM PDE"),
+            ),
+            Some(0x0001_2345u64 << 12)
+        );
+
+        // System-memory PDEs (bits 2:1 = 2 or 3 -> low 3 bits 0x4 / 0x6), large-page PTEs
+        // (bit 0 = 1 -> 0x1 / 0x3 / 0x5 / 0x7), non-zero invalid entries, and all-ones reads
+        // must all be rejected without modifying the parent entry.
+        for bad_entry in [
+            (0x0001_2345u64 << 8) | 0x4,
+            (0x0001_2345u64 << 8) | 0x6,
+            (0x0001_2345u64 << 8) | 0x1,
+            (0x0001_2345u64 << 8) | 0x3,
+            0x100u64,
+            0x0000_0000_ffff_ffffu64,
+            0xffff_ffff_0000_0000u64,
+        ] {
+            let res = bar1_read_or_alloc_with(
+                &mut s,
+                &mut dummy,
+                0x20_0000,
+                0x1000,
+                &mut pending,
+                |_, _| Ok(bad_entry),
+                |_, _, _| panic!("must not zero for unsupported PDE {bad_entry:#x}"),
+                |_, _, _| panic!("must not overwrite unsupported PDE {bad_entry:#x}"),
+            );
+            assert_eq!(res, None, "expected rejection for entry {bad_entry:#x}");
+            assert!(pending.is_none());
+        }
+
+        // Empty entry (0) reserves rollback-journal capacity before mutating the parent PDE.
+        assert_eq!(s.pending_table_frees.len(), 0);
+        let page = bar1_read_or_alloc_with(
+            &mut s,
+            &mut dummy,
+            0x20_0000,
+            0x1000,
+            &mut pending,
+            |_, _| Ok(0),
+            |_, _, _| Ok(()),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(page, Some(0x10_f000));
+        // Capacity was pre-reserved before the PDE write.
+        assert!(s.pending_table_frees.reserve_one());
     }
 
     #[test]
@@ -1919,5 +2236,76 @@ mod tests {
         let out = scrub_ce_memset_zero_with(&mut state, &mut ws, &mut io, 0x20_0000, 0x1_0000);
         assert_eq!(out, GspCeScrubOutcome::Done);
         assert_eq!(io.doorbell_rings.len(), 1);
+    }
+
+    #[test]
+    fn sem_read_failure_near_wrap_retires_fail_closed_and_never_reports_completion() {
+        // 1. Wait near u32 sequence wrap (0xffff_fffe) with `read_sem() == None` must NOT treat
+        //    the failure as `0` (which would satisfy `scrub_seq_reached(0, 0xffff_fffe)`) and
+        //    must retire the client before permitting fallback.
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = 0x1000_0000;
+        let mut ws = new_ws();
+        let mut io = MockScrubIo::new();
+        io.sem = None;
+        io.retire_status = NvStatus(0x65);
+
+        let out = gsp_ce_scrub_wait_with(&mut state, &mut ws, &mut io, 0xffff_fffe, 100);
+        assert_eq!(out, GspCeScrubOutcome::RetirePending);
+        assert_eq!(io.retire_calls, 1);
+        assert!(state.scrub_ce.retire_pending);
+        assert!(!state.scrub_ce.active);
+        assert_eq!(io.errors, std::vec![(0xdead_0003, 0xffff_fffe)]);
+
+        // 2. Async enqueue whose post-ring `read_sem()` fails must NOT insert coverage with a
+        //    fabricated `0` done_seq, and must retire fail-closed.
+        let mut state2 = GspBar1CeScrubState::empty();
+        state2.scrub_ce.active = true;
+        state2.scrub_ce.client = SCRUB_CE_CLIENT;
+        state2.scrub_ce.vram_limit = 0x1000_0000;
+        state2.scrub_ce.seq = 0xffff_fffd;
+        let mut ws2 = new_ws();
+        let mut io2 = MockScrubIo::new();
+        io2.sem = None;
+        io2.retire_status = NvStatus(0x65);
+
+        async_scrub_enqueue_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x1_0000);
+        assert_eq!(io2.doorbell_rings.len(), 1);
+        assert!(ws2.async_scrubs.is_empty());
+        assert_eq!(io2.retire_calls, 1);
+        assert!(state2.scrub_ce.retire_pending);
+        assert!(!state2.scrub_ce.active);
+    }
+
+    #[test]
+    fn async_scrub_enqueue_is_nonblocking_when_pb_slot_is_busy() {
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = 0x1000_0000;
+        let mut ws = new_ws();
+        let mut io = MockScrubIo::new();
+        io.sem = Some(0); // Nothing completed yet.
+
+        // Fill all 16 PB slots with non-blocking async enqueues.
+        for i in 0..16u64 {
+            async_scrub_enqueue_with(&mut state, &mut ws, &mut io, (i + 1) * 0x20_0000, 0x1_0000);
+        }
+        assert_eq!(io.doorbell_rings.len(), 16);
+        assert_eq!(io.busy_us_calls, 0);
+        assert_eq!(io.schedule_tick_calls, 0);
+
+        // Next enqueue wraps to slot 0 (`prev_slot_seq == 1`), which is still busy:
+        // must return immediately without waiting, without retiring, and without crediting
+        // the unsubmitted extent in `async_scrubs`.
+        async_scrub_enqueue_with(&mut state, &mut ws, &mut io, 0x220_0000, 0x1_0000);
+        assert_eq!(io.doorbell_rings.len(), 16);
+        assert_eq!(io.busy_us_calls, 0);
+        assert_eq!(io.schedule_tick_calls, 0);
+        assert_eq!(io.retire_calls, 0);
+        assert!(state.scrub_ce.active);
+        assert_eq!(ws.async_scrubs.take_covering(0x220_0000, 0x1_0000, 16), None);
     }
 }

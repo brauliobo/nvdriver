@@ -18,8 +18,13 @@
 //! - `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`)
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
+#[cfg_attr(nv_rs_edu_guest, path = "gsp_bringup/ce_scrub.rs")]
 mod ce_scrub;
-pub(crate) use ce_scrub::{async_scrub_video_memory, bar1_identity_len, scrub_video_memory};
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) use ce_scrub::{
+    async_scrub_video_memory_locked, bar1_identity_window_locked, has_async_scrub_ready_locked,
+    has_scrub_provider_locked, scrub_video_memory_for_kind_locked,
+};
 
 use crate::{
     dma::LinuxDma,
@@ -480,8 +485,8 @@ impl DmaBuffer {
     }
 
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    fn read_u32(&self, dma: &LinuxDma, offset: u64) -> u32 {
-        unsafe { dma.read_shared_word(&self.backing, &self.mapping, offset) }.unwrap_or(0)
+    fn read_u32(&self, dma: &LinuxDma, offset: u64) -> Option<u32> {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, offset) }.ok()
     }
 
     fn release(self, dma: &mut LinuxDma) {
@@ -1776,6 +1781,11 @@ struct LiveGspSession {
     #[cfg(not(nv_rs_edu_guest))]
     access_bits_pending_free: u32,
     /// BAR1 identity window, page-table VRAM allocator, and GSP CE VRAM scrubber state.
+    ///
+    /// Session install leaves both BAR1 windows empty and `scrub_ce.active == false` until
+    /// the follow-up GSP channel/VRAM bring-up stage provisions the BAR1 mapping and
+    /// `SCRUB_CE_CLIENT`; readiness predicates gate dispatch so uninitialized sessions are
+    /// never treated as active scrubbers.
     ce_scrub: ce_scrub::GspBar1CeScrubState,
 }
 

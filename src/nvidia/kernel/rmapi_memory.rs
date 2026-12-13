@@ -208,8 +208,12 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
-        let gsp_bar1_len = crate::gsp_bringup::bar1_identity_len(gpu);
-        if gsp_bar1_len != 0
+        let bar1_base = super::bar1_identity_base(gpu);
+        let id_bytes = super::bar1_identity_bytes(gpu);
+        let (gsp_bar1_base, gsp_bar1_len) = crate::gsp_bringup::bar1_identity_window_locked(gpu);
+        if gsp_bar1_base != 0
+            && bar1_base == gsp_bar1_base
+            && id_bytes == gsp_bar1_len
             && offset
                 .checked_add(length)
                 .is_none_or(|end| end > gsp_bar1_len)
@@ -221,12 +225,13 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
         // is reserved) and ends at `base + identity_bytes` (on 256 MiB BAR1 boards, the
         // top 2 MiB of the PCI BAR is sparse). Check `[offset, offset + length)` against
         // `identity_bytes` when a runtime-managed identity window is active; guest/legacy/
-        // GSP paths have `identity_bytes == 0` and keep their existing checks unchanged.
+        // uninitialized GSP paths have `identity_bytes == 0` and keep their existing checks
+        // unchanged.
         let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
             offset,
             length,
-            super::bar1_identity_base(gpu),
-            super::bar1_identity_bytes(gpu),
+            bar1_base,
+            id_bytes,
         )
         .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
@@ -538,12 +543,14 @@ impl OsMemory for KernelOs {
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let gsp_bar1_len = crate::gsp_bringup::bar1_identity_len(gpu);
-        #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
         #[cfg(not(nv_rs_edu_guest))]
         {
             let id_bytes = super::bar1_identity_bytes(gpu);
+            let (gsp_bar1_base, gsp_bar1_len) =
+                crate::gsp_bringup::bar1_identity_window_locked(gpu);
+            let use_gsp_window =
+                gsp_bar1_base != 0 && bar1_base == gsp_bar1_base && id_bytes == gsp_bar1_len;
             let doorbell = crate::gsp_route::bar1_doorbell(gpu);
             for ext in extents {
                 if ext.last < ext.base {
@@ -552,7 +559,7 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
-                if gsp_bar1_len != 0
+                if use_gsp_window
                     && ext
                         .base
                         .checked_add(seg_len)
