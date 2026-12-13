@@ -22,7 +22,7 @@ use nv_rs_core::gpu::gv100_ce_scrub::{self, AsyncScrubTracker, MAX_PUSH_DWORDS, 
 use nv_rs_core::le::idx;
 
 /// Internal RM client handle reserved for the GSP Copy Engine VRAM scrubber.
-pub(crate) const SCRUB_CE_CLIENT: u32 = 0x7e00_0001;
+pub(crate) const SCRUB_CE_CLIENT: u32 = nv_rs_core::rmapi::server::RESERVED_GSP_SCRUB_CE_CLIENT;
 
 const MAX_VRAM_FREE_BLOCKS: usize = 128;
 
@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn nv_rs_gsp_log(pci: *mut core::ffi::c_void, stage: u32, a: u32, b: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
 /// Maps usable client VRAM 1:1 in a dedicated `0x90f1` VA space using 2 MiB huge-page PTEs
@@ -69,6 +70,8 @@ pub(super) struct GspScrubCe {
     pub(super) client: u32,
     pub(super) vas_pde3: u64,
     pub(super) ctrl_dma: Option<DmaBuffer>,
+    /// Unrecorded instance-block VRAM page retained until GSP-RM confirms client retirement.
+    pub(super) pending_free_inst: u64,
     pub(super) vram_limit: u64,
     pub(super) work_submit_token: u32,
     pub(super) doorbell_bar0: u32,
@@ -85,6 +88,7 @@ impl GspScrubCe {
             client: 0,
             vas_pde3: 0,
             ctrl_dma: None,
+            pending_free_inst: 0,
             vram_limit: 0,
             work_submit_token: 0,
             doorbell_bar0: 0,
@@ -242,6 +246,16 @@ impl GspBar1CeScrubState {
     }
 
     #[inline(never)]
+    pub(crate) fn clear_bar1_window(&mut self) {
+        self.bar1_identity_base = core::hint::black_box(0);
+        self.bar1_identity_end = core::hint::black_box(0);
+        self.bar1_pde3 = core::hint::black_box(0);
+        self.bar1_scratch_va = core::hint::black_box(0);
+        self.bar1_scratch_pde0_entry = core::hint::black_box(0);
+        self.bar1_scratch_slots = core::hint::black_box(0);
+    }
+
+    #[inline(never)]
     pub(crate) fn reset(&mut self) {
         self.vram_floor = core::hint::black_box(0);
         self.vram_cursor = core::hint::black_box(0);
@@ -252,16 +266,12 @@ impl GspBar1CeScrubState {
             idx += 1;
         }
         self.pending_table_frees.clear_and_free();
-        self.bar1_identity_base = core::hint::black_box(0);
-        self.bar1_identity_end = core::hint::black_box(0);
-        self.bar1_pde3 = core::hint::black_box(0);
-        self.bar1_scratch_va = core::hint::black_box(0);
-        self.bar1_scratch_pde0_entry = core::hint::black_box(0);
-        self.bar1_scratch_slots = core::hint::black_box(0);
+        self.clear_bar1_window();
         self.scrub_ce.active = core::hint::black_box(false);
         self.scrub_ce.retire_pending = core::hint::black_box(false);
         self.scrub_ce.client = core::hint::black_box(0);
         self.scrub_ce.vas_pde3 = core::hint::black_box(0);
+        self.scrub_ce.pending_free_inst = core::hint::black_box(0);
         self.scrub_ce.vram_limit = core::hint::black_box(0);
         self.scrub_ce.work_submit_token = core::hint::black_box(0);
         self.scrub_ce.doorbell_bar0 = core::hint::black_box(0);
@@ -278,6 +288,9 @@ pub(crate) enum GspCeScrubOutcome {
     /// Non-blocking enqueue saw the next PB slot still in flight; caller leaves remaining
     /// bytes uncredited without waiting or retiring the channel.
     Busy,
+    /// Enqueue failed before publishing `GP_PUT` / ringing the doorbell; the channel
+    /// remains active and any earlier submitted prefix is still live on the GPU.
+    PrePublishFallback,
     Fallback,
     RetirePending,
 }
@@ -430,6 +443,7 @@ pub(crate) fn finish_bar1_identity_setup(
     id_end: u64,
     scratch_va: u64,
     scratch_pde0_entry: u64,
+    scratch_slots: u64,
     complete: bool,
     bus_ok: bool,
     tlb_ok: bool,
@@ -446,9 +460,15 @@ pub(crate) fn finish_bar1_identity_setup(
             state.bar1_pde3 = pde3;
             state.bar1_scratch_va = scratch_va;
             state.bar1_scratch_pde0_entry = scratch_pde0_entry;
+            state.bar1_scratch_slots = if scratch_va != 0 { scratch_slots } else { 0 };
+        } else {
+            state.clear_bar1_window();
         }
-    } else if let Some((page, bytes)) = pending_rollback_page {
-        let _ = state.pending_table_frees.push((pde3, page, bytes));
+    } else {
+        state.clear_bar1_window();
+        if let Some((page, bytes)) = pending_rollback_page {
+            let _ = state.pending_table_frees.push((pde3, page, bytes));
+        }
     }
 }
 
@@ -708,6 +728,9 @@ pub(crate) fn setup_bar1_identity_gsp(
         id_end
     };
     let mut scratch_pde0_entry = 0u64;
+    // Stop advertising any previously published BAR1 window before modifying PTEs so a
+    // partial rebuild can never leave stale addresses paired with a new slot count.
+    session.ce_scrub.clear_bar1_window();
     let mut dir_va = id_base & !((1u64 << 29) - 1);
     while dir_va < map_end {
         let i3 = (dir_va >> 47) & 0x3;
@@ -788,14 +811,12 @@ pub(crate) fn setup_bar1_identity_gsp(
         id_end,
         scratch_va,
         scratch_pde0_entry,
+        scratch_slots,
         complete,
         bus_ok,
         tlb_ok,
         pending_rollback_page,
     );
-    if session.ce_scrub.bar1_scratch_va != 0 {
-        session.ce_scrub.bar1_scratch_slots = scratch_slots;
-    }
     unsafe {
         nv_rs_gsp_log(
             session.pci,
@@ -835,7 +856,15 @@ where
         if unrecorded_inst != 0 {
             state.free_vram(unrecorded_inst, 0x1000);
         }
+        let pending_inst = state.scrub_ce.pending_free_inst;
+        state.scrub_ce.pending_free_inst = 0;
+        if pending_inst != 0 && pending_inst != unrecorded_inst {
+            state.free_vram(pending_inst, 0x1000);
+        }
         if let Some(buf) = ctrl_dma {
+            release_dma(buf);
+        }
+        if let Some(buf) = state.scrub_ce.ctrl_dma.take() {
             release_dma(buf);
         }
         state.scrub_ce.active = false;
@@ -848,6 +877,9 @@ where
         state.scrub_ce.client = SCRUB_CE_CLIENT;
         if let Some(buf) = ctrl_dma {
             state.scrub_ce.ctrl_dma = Some(buf);
+        }
+        if unrecorded_inst != 0 {
+            state.scrub_ce.pending_free_inst = unrecorded_inst;
         }
     }
     retired
@@ -873,6 +905,11 @@ where
     async_scrubs.clear();
     let sc_client = state.scrub_ce.client;
     if sc_client == 0 {
+        let pending_inst = state.scrub_ce.pending_free_inst;
+        state.scrub_ce.pending_free_inst = 0;
+        if pending_inst != 0 {
+            state.free_vram(pending_inst, 0x1000);
+        }
         state.scrub_ce.retire_pending = false;
         return true;
     }
@@ -881,6 +918,11 @@ where
     if retired {
         if let Some(buf) = state.scrub_ce.ctrl_dma.take() {
             release_dma(buf);
+        }
+        let pending_inst = state.scrub_ce.pending_free_inst;
+        state.scrub_ce.pending_free_inst = 0;
+        if pending_inst != 0 {
+            state.free_vram(pending_inst, 0x1000);
         }
         state.scrub_ce.client = 0;
         state.scrub_ce.vas_pde3 = 0;
@@ -892,10 +934,30 @@ where
     }
 }
 
+/// Immediately disables scrubber submissions, clears async scrub tracking, and records
+/// deferred retirement without issuing a synchronous GSP `FREE` RPC.
+///
+/// Used on the non-blocking background scrub-on-free path so backing release never stalls
+/// waiting on a firmware reply; subsequent synchronous scrubs or session teardown must
+/// confirm retirement before permitting CPU/BAR1 fallback or reuse.
+#[inline(never)]
+pub(crate) fn defer_retire_scrub_ce(
+    state: &mut GspBar1CeScrubState,
+    async_scrubs: &mut AsyncScrubTracker,
+) {
+    state.scrub_ce.active = false;
+    state.scrub_ce.reset_pb_slots();
+    async_scrubs.clear();
+    if state.scrub_ce.client != 0 {
+        state.scrub_ce.retire_pending = true;
+    }
+}
+
 /// Hardware interface for testable GSP CE scrubber semaphore waits and GPFIFO submits.
 pub(crate) trait ScrubCeIo {
     fn read_sem(&mut self) -> Option<u32>;
     fn read_ptimer_ns(&mut self) -> u64;
+    fn host_monotonic_ns(&mut self) -> u64;
     fn busy_us(&mut self, us: u32);
     fn schedule_tick(&mut self);
     fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()>;
@@ -941,6 +1003,12 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
             }
         }
     }
+    let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
+    let host_start_ns = if !read_failed {
+        io.host_monotonic_ns()
+    } else {
+        0
+    };
     if !read_failed {
         let fast_us = timeout_us.min(4_000);
         for _ in 0..fast_us {
@@ -955,11 +1023,13 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
                     break;
                 }
             }
+            if io.host_monotonic_ns().wrapping_sub(host_start_ns) >= timeout_ns {
+                break;
+            }
         }
     }
-    if !read_failed {
+    if !read_failed && io.host_monotonic_ns().wrapping_sub(host_start_ns) < timeout_ns {
         let start_ns = io.read_ptimer_ns();
-        let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
         let mut prev_ns = start_ns;
         let safety_ticks = timeout_us.div_ceil(100).max(100).saturating_mul(2);
         for _ in 0..safety_ticks {
@@ -973,6 +1043,9 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
                     read_failed = true;
                     break;
                 }
+            }
+            if io.host_monotonic_ns().wrapping_sub(host_start_ns) >= timeout_ns {
+                break;
             }
             let now_ns = io.read_ptimer_ns();
             if now_ns.wrapping_sub(start_ns) >= timeout_ns {
@@ -1006,7 +1079,7 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
     wait_on_busy: bool,
 ) -> GspCeScrubOutcome {
     if dwords == 0 || dwords * 4 > SCRUB_PB_SLOT_BYTES as usize || dwords * 4 > ws.page_tmp.len() {
-        return GspCeScrubOutcome::Fallback;
+        return GspCeScrubOutcome::PrePublishFallback;
     }
     let gp_put = state.scrub_ce.gp_put % SCRUB_GPFIFO_ENTRIES;
     let slot = (gp_put % SCRUB_PB_SLOTS) as usize;
@@ -1023,11 +1096,8 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
                 Some(_) => return GspCeScrubOutcome::Busy,
                 None => {
                     io.log_error(0xdead_0003, prev_slot_seq);
-                    return if io.retire_client(state, ws) {
-                        GspCeScrubOutcome::Fallback
-                    } else {
-                        GspCeScrubOutcome::RetirePending
-                    };
+                    defer_retire_scrub_ce(state, &mut ws.async_scrubs);
+                    return GspCeScrubOutcome::RetirePending;
                 }
             }
         }
@@ -1038,7 +1108,7 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
         idx::put_u32(&mut ws.page_tmp, i * 4, ws.scrub_pb[i]);
     }
     if io.write_pb(pb_off, &ws.page_tmp[..dwords * 4]).is_err() {
-        return GspCeScrubOutcome::Fallback;
+        return GspCeScrubOutcome::PrePublishFallback;
     }
     let gp = gv100_ce_scrub::encode_gpfifo_entry_user(pb_va, dwords as u32);
     let mut gp_bytes = [0u8; 8];
@@ -1046,7 +1116,7 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
     idx::put_u32(&mut gp_bytes, 4, gp[1]);
     let gp_off = SCRUB_GPFIFO_OFF + u64::from(gp_put) * 8;
     if io.write_gpfifo_and_flush(gp_off, &gp_bytes).is_err() {
-        return GspCeScrubOutcome::Fallback;
+        return GspCeScrubOutcome::PrePublishFallback;
     }
     let next_put = (gp_put + 1) % SCRUB_GPFIFO_ENTRIES;
     let doorbell_bar0 = state.scrub_ce.doorbell_bar0;
@@ -1061,6 +1131,10 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
         return GspCeScrubOutcome::Done;
     }
     io.log_error(0xdead_0002, seq);
+    if !wait_on_busy {
+        defer_retire_scrub_ce(state, &mut ws.async_scrubs);
+        return GspCeScrubOutcome::RetirePending;
+    }
     if io.retire_client(state, ws) {
         GspCeScrubOutcome::Fallback
     } else {
@@ -1127,9 +1201,6 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
     let Some(end) = offset.checked_add(bytes) else {
         return GspCeScrubOutcome::Fallback;
     };
-    if end > state.scrub_ce.vram_limit {
-        return GspCeScrubOutcome::Fallback;
-    }
     // Fast path: if this VRAM extent was already queued for background CE scrub-on-free,
     // wait only for its completion semaphore (0 us if the GPU already finished it).
     // If the semaphore cannot be read, fail closed and retire the channel before allowing
@@ -1142,6 +1213,23 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
             GspCeScrubOutcome::RetirePending
         };
     };
+    if end > state.scrub_ce.vram_limit {
+        let overlap_pending = if offset < state.scrub_ce.vram_limit {
+            let overlap_len = state.scrub_ce.vram_limit - offset;
+            let seq = ws.async_scrubs.overlapping_pending_seq(offset, overlap_len, done_seq);
+            ws.async_scrubs.remove_range(offset, overlap_len);
+            seq
+        } else {
+            None
+        };
+        if let Some(pending_seq) = overlap_pending {
+            return match gsp_ce_scrub_wait_with(state, ws, io, pending_seq, 2_000_000) {
+                GspCeScrubOutcome::RetirePending => GspCeScrubOutcome::RetirePending,
+                _ => GspCeScrubOutcome::Fallback,
+            };
+        }
+        return GspCeScrubOutcome::Fallback;
+    }
     match ws.async_scrubs.take_covering(offset, bytes, done_seq) {
         Some(ScrubCoverage::Completed) => return GspCeScrubOutcome::Done,
         Some(ScrubCoverage::Pending(target_seq)) => {
@@ -1149,6 +1237,7 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
         }
         None => {}
     }
+    let overlap_pending = ws.async_scrubs.overlapping_pending_seq(offset, bytes, done_seq);
     ws.async_scrubs.remove_range(offset, bytes);
     let mut cur = offset;
     let mut rem = bytes;
@@ -1162,13 +1251,40 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
             true,
             &mut ws.scrub_pb,
         ) else {
+            if cur == offset {
+                if let Some(pending_seq) = overlap_pending {
+                    return match gsp_ce_scrub_wait_with(state, ws, io, pending_seq, 2_000_000) {
+                        GspCeScrubOutcome::RetirePending => GspCeScrubOutcome::RetirePending,
+                        _ => GspCeScrubOutcome::Fallback,
+                    };
+                }
+            }
             return GspCeScrubOutcome::Fallback;
         };
         if dwords == 0 || covered == 0 {
-            break;
+            if cur == offset {
+                if let Some(pending_seq) = overlap_pending {
+                    return match gsp_ce_scrub_wait_with(state, ws, io, pending_seq, 2_000_000) {
+                        GspCeScrubOutcome::RetirePending => GspCeScrubOutcome::RetirePending,
+                        _ => GspCeScrubOutcome::Fallback,
+                    };
+                }
+            }
+            return GspCeScrubOutcome::Fallback;
         }
         match gsp_ce_scrub_submit_with(state, ws, io, dwords, seq, 2_000_000) {
             GspCeScrubOutcome::Done => {}
+            GspCeScrubOutcome::PrePublishFallback => {
+                if cur == offset {
+                    if let Some(pending_seq) = overlap_pending {
+                        return match gsp_ce_scrub_wait_with(state, ws, io, pending_seq, 2_000_000) {
+                            GspCeScrubOutcome::RetirePending => GspCeScrubOutcome::RetirePending,
+                            _ => GspCeScrubOutcome::Fallback,
+                        };
+                    }
+                }
+                return GspCeScrubOutcome::Fallback;
+            }
             other => return other,
         }
         cur = cur.wrapping_add(covered);
@@ -1215,7 +1331,7 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
         }
         match gsp_ce_scrub_try_enqueue_with(state, ws, io, dwords, seq) {
             GspCeScrubOutcome::Done => {}
-            GspCeScrubOutcome::Busy => break,
+            GspCeScrubOutcome::Busy | GspCeScrubOutcome::PrePublishFallback => break,
             GspCeScrubOutcome::Fallback | GspCeScrubOutcome::RetirePending => return,
         }
         final_seq = seq;
@@ -1228,10 +1344,11 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
             ws.async_scrubs
                 .insert(offset, covered_total, final_seq, done_seq);
         } else {
-            // Work was already rung to hardware but completion cannot be read; fail closed
-            // and retire the channel instead of passing a fabricated `0` done_seq.
+            // Work was already rung to hardware but completion cannot be read; disable
+            // submissions and defer firmware retirement immediately so the background
+            // free path never stalls on a synchronous GSP FREE reply.
             io.log_error(0xdead_0003, final_seq);
-            let _ = io.retire_client(state, ws);
+            defer_retire_scrub_ce(state, &mut ws.async_scrubs);
         }
     }
 }
@@ -1377,6 +1494,10 @@ impl ScrubCeIo for LiveScrubCeIo<'_> {
             queue: None,
         };
         read_ptimer_ns(&mut host)
+    }
+
+    fn host_monotonic_ns(&mut self) -> u64 {
+        unsafe { nv_rs_os_cpu_clock(3) }
     }
 
     fn busy_us(&mut self, us: u32) {
@@ -1573,7 +1694,9 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
         match scrub_ce_memset_zero_gsp(session, offset, bytes) {
             GspCeScrubOutcome::Done => return NvStatus::OK,
             GspCeScrubOutcome::RetirePending => return NvStatus(0x65),
-            GspCeScrubOutcome::Fallback | GspCeScrubOutcome::Busy => {}
+            GspCeScrubOutcome::Fallback
+            | GspCeScrubOutcome::PrePublishFallback
+            | GspCeScrubOutcome::Busy => {}
         }
         let pci = session.pci;
         let id_base = session.ce_scrub.bar1_identity_base;
@@ -1696,16 +1819,21 @@ mod tests {
 
     struct MockScrubIo {
         sem: Option<u32>,
+        sem_after_schedule_ticks: Option<(usize, u32)>,
         auto_advance_sem_on_ring: bool,
         ptimer_ns: u64,
         ptimer_step_ns: u64,
+        host_ns: u64,
+        host_schedule_tick_ns: u64,
         pb_writes: std::vec::Vec<(u64, usize)>,
         gpfifo_writes: std::vec::Vec<(u64, [u8; 8])>,
         doorbell_rings: std::vec::Vec<(u32, u32, u32)>,
         errors: std::vec::Vec<(u32, u32)>,
         fail_pb: bool,
+        fail_pb_after: Option<usize>,
         fail_gpfifo: bool,
         fail_ring: bool,
+        fail_ring_after: Option<usize>,
         retire_status: NvStatus,
         retire_calls: usize,
         busy_us_calls: usize,
@@ -1716,16 +1844,21 @@ mod tests {
         fn new() -> Self {
             Self {
                 sem: Some(0),
+                sem_after_schedule_ticks: None,
                 auto_advance_sem_on_ring: false,
                 ptimer_ns: 0,
                 ptimer_step_ns: 1_000_000,
+                host_ns: 0,
+                host_schedule_tick_ns: 1_000_000,
                 pb_writes: std::vec::Vec::new(),
                 gpfifo_writes: std::vec::Vec::new(),
                 doorbell_rings: std::vec::Vec::new(),
                 errors: std::vec::Vec::new(),
                 fail_pb: false,
+                fail_pb_after: None,
                 fail_gpfifo: false,
                 fail_ring: false,
+                fail_ring_after: None,
                 retire_status: NvStatus::OK,
                 retire_calls: 0,
                 busy_us_calls: 0,
@@ -1745,19 +1878,29 @@ mod tests {
             now
         }
 
+        fn host_monotonic_ns(&mut self) -> u64 {
+            self.host_ns
+        }
+
         fn busy_us(&mut self, us: u32) {
             self.busy_us_calls += 1;
-            self.ptimer_ns = self
-                .ptimer_ns
-                .wrapping_add(u64::from(us).saturating_mul(1_000));
+            let delta = u64::from(us).saturating_mul(1_000);
+            self.ptimer_ns = self.ptimer_ns.wrapping_add(delta);
+            self.host_ns = self.host_ns.wrapping_add(delta);
         }
 
         fn schedule_tick(&mut self) {
             self.schedule_tick_calls += 1;
+            self.host_ns = self.host_ns.wrapping_add(self.host_schedule_tick_ns);
+            if let Some((at_tick, seq)) = self.sem_after_schedule_ticks {
+                if self.schedule_tick_calls >= at_tick {
+                    self.sem = Some(seq);
+                }
+            }
         }
 
         fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()> {
-            if self.fail_pb {
+            if self.fail_pb || self.fail_pb_after.is_some_and(|n| self.pb_writes.len() >= n) {
                 return Err(());
             }
             self.pb_writes.push((pb_off, bytes.len()));
@@ -1778,7 +1921,11 @@ mod tests {
             doorbell_bar0: u32,
             token: u32,
         ) -> Result<(), ()> {
-            if self.fail_ring {
+            if self.fail_ring
+                || self
+                    .fail_ring_after
+                    .is_some_and(|n| self.doorbell_rings.len() >= n)
+            {
                 return Err(());
             }
             self.doorbell_rings.push((next_put, doorbell_bar0, token));
@@ -1866,6 +2013,7 @@ mod tests {
             0x5000_0000,
             0,
             0,
+            0,
             false,
             false,
             false,
@@ -1898,6 +2046,7 @@ mod tests {
             0x30_0000,
             0x4000_0000,
             0x5000_0000,
+            0,
             0,
             0,
             false,
@@ -2095,6 +2244,7 @@ mod tests {
 
         // Empty entry (0) reserves rollback-journal capacity before mutating the parent PDE.
         assert_eq!(s.pending_table_frees.len(), 0);
+        assert_eq!(s.pending_table_frees.cap(), 0);
         let page = bar1_read_or_alloc_with(
             &mut s,
             &mut dummy,
@@ -2106,8 +2256,9 @@ mod tests {
             |_, _, _| Ok(()),
         );
         assert_eq!(page, Some(0x10_f000));
-        // Capacity was pre-reserved before the PDE write.
-        assert!(s.pending_table_frees.reserve_one());
+        // Inspect capacity directly without growing it: `bar1_read_or_alloc_with` must have
+        // already reserved at least one slot before writing the parent PDE.
+        assert!(s.pending_table_frees.cap() >= s.pending_table_frees.len() + 1);
     }
 
     #[test]
@@ -2198,14 +2349,18 @@ mod tests {
         assert!(!retired);
         assert!(state.scrub_ce.retire_pending);
         assert_eq!(state.scrub_ce.client, SCRUB_CE_CLIENT);
+        assert_eq!(state.scrub_ce.pending_free_inst, inst);
         assert_eq!(state.vram_cursor, 0x10_1000);
 
-        // Once GSP-RM free returns OK, `inst` is returned to VRAM allocator and state clears.
+        // Normal retirement retry (without passing `inst` a second time) reclaims the stored
+        // instance page once GSP-RM confirms `FREE`.
+        let mut async_scrubs = AsyncScrubTracker::new();
         let retired2 =
-            abort_scrub_ce_setup_with(&mut state, true, None, inst, |_| NvStatus::OK, |_| {});
+            stop_and_retire_scrub_ce_with(&mut state, &mut async_scrubs, |_| NvStatus::OK, |_| {});
         assert!(retired2);
         assert!(!state.scrub_ce.retire_pending);
         assert_eq!(state.scrub_ce.client, 0);
+        assert_eq!(state.scrub_ce.pending_free_inst, 0);
         assert_eq!(state.vram_cursor, 0x10_2000);
     }
 
@@ -2260,7 +2415,8 @@ mod tests {
         assert_eq!(io.errors, std::vec![(0xdead_0003, 0xffff_fffe)]);
 
         // 2. Async enqueue whose post-ring `read_sem()` fails must NOT insert coverage with a
-        //    fabricated `0` done_seq, and must retire fail-closed.
+        //    fabricated `0` done_seq, must NOT stall the free path on a synchronous GSP FREE RPC,
+        //    and must require confirmed retirement before any synchronous fallback or reuse.
         let mut state2 = GspBar1CeScrubState::empty();
         state2.scrub_ce.active = true;
         state2.scrub_ce.client = SCRUB_CE_CLIENT;
@@ -2274,9 +2430,25 @@ mod tests {
         async_scrub_enqueue_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x1_0000);
         assert_eq!(io2.doorbell_rings.len(), 1);
         assert!(ws2.async_scrubs.is_empty());
-        assert_eq!(io2.retire_calls, 1);
+        assert_eq!(io2.retire_calls, 0);
         assert!(state2.scrub_ce.retire_pending);
         assert!(!state2.scrub_ce.active);
+
+        // Next synchronous scrub attempts retirement; failed FREE blocks CPU fallback.
+        let sync_blocked =
+            scrub_ce_memset_zero_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x1_0000);
+        assert_eq!(sync_blocked, GspCeScrubOutcome::RetirePending);
+        assert_eq!(io2.retire_calls, 1);
+        assert!(state2.scrub_ce.retire_pending);
+
+        // Once GSP-RM confirms FREE, fallback is permitted and `retire_pending` clears.
+        io2.retire_status = NvStatus::OK;
+        let sync_ok =
+            scrub_ce_memset_zero_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x1_0000);
+        assert_eq!(sync_ok, GspCeScrubOutcome::Fallback);
+        assert_eq!(io2.retire_calls, 2);
+        assert!(!state2.scrub_ce.retire_pending);
+        assert_eq!(state2.scrub_ce.client, 0);
     }
 
     #[test]
@@ -2307,5 +2479,157 @@ mod tests {
         assert_eq!(io.retire_calls, 0);
         assert!(state.scrub_ce.active);
         assert_eq!(ws.async_scrubs.take_covering(0x220_0000, 0x1_0000, 16), None);
+    }
+
+    #[test]
+    fn finish_bar1_identity_setup_clears_old_window_on_partial_rebuild() {
+        let mut s = GspBar1CeScrubState::empty();
+        finish_bar1_identity_setup(
+            &mut s,
+            0x30_0000,
+            0x4000_0000,
+            0x5000_0000,
+            0x5000_0000,
+            0x31_0000,
+            4,
+            true,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(s.bar1_scratch_va, 0x5000_0000);
+        assert_eq!(s.bar1_scratch_pde0_entry, 0x31_0000);
+        assert_eq!(s.bar1_scratch_slots, 4);
+
+        // Partial second rebuild with a larger slot count must not retain the old addresses or
+        // pair them with the new slot count.
+        finish_bar1_identity_setup(
+            &mut s,
+            0x30_0000,
+            0x4000_0000,
+            0x5800_0000,
+            0x5800_0000,
+            0x32_0000,
+            16,
+            false,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(s.bar1_identity_base, 0);
+        assert_eq!(s.bar1_identity_end, 0);
+        assert_eq!(s.bar1_pde3, 0);
+        assert_eq!(s.bar1_scratch_va, 0);
+        assert_eq!(s.bar1_scratch_pde0_entry, 0);
+        assert_eq!(s.bar1_scratch_slots, 0);
+    }
+
+    #[test]
+    fn gsp_ce_scrub_wait_honors_host_monotonic_deadline_when_ptimer_stalls() {
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = 0x1000_0000;
+
+        let mut ws = new_ws();
+        let mut io = MockScrubIo::new();
+        io.sem = Some(0);
+        io.ptimer_step_ns = 0; // PTIMER frozen
+        io.host_schedule_tick_ns = 4_000_000; // 4 ms jiffy per schedule_tick
+        io.retire_status = NvStatus(0x65);
+
+        let out = gsp_ce_scrub_wait_with(&mut state, &mut ws, &mut io, 1, 2_000_000);
+        assert_eq!(out, GspCeScrubOutcome::RetirePending);
+        // 4 ms fast poll + ~499 x 4 ms schedule ticks = ~500 ticks, nowhere near 40,000.
+        assert!(io.schedule_tick_calls <= 505, "ticks={}", io.schedule_tick_calls);
+        assert_eq!(io.retire_calls, 1);
+        assert_eq!(io.errors, std::vec![(0xdead_0001, 1)]);
+        assert!(state.scrub_ce.retire_pending);
+    }
+
+    #[test]
+    fn sync_scrub_drains_overlapping_async_work_before_cpu_fallback() {
+        // 1. Overlapping async clear pending + replacement PB write fails pre-publication +
+        //    semaphore never advances + FREE fails -> must return RetirePending (no CPU fallback).
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = 0x1000_0000;
+        let mut ws = new_ws();
+        let mut io = MockScrubIo::new();
+        io.sem = Some(0);
+        async_scrub_enqueue_with(&mut state, &mut ws, &mut io, 0x20_0000, 0x2000);
+        assert_eq!(state.scrub_ce.seq, 1);
+
+        io.fail_pb = true;
+        io.host_schedule_tick_ns = 500_000_000;
+        io.retire_status = NvStatus(0x65);
+        let out = scrub_ce_memset_zero_with(&mut state, &mut ws, &mut io, 0x20_0000, 0x3000);
+        assert_eq!(out, GspCeScrubOutcome::RetirePending);
+        assert_eq!(io.retire_calls, 1);
+        assert!(state.scrub_ce.retire_pending);
+
+        // 2. Overlapping async clear completes during wait -> safe to return Fallback while
+        //    keeping the channel active.
+        let mut state2 = GspBar1CeScrubState::empty();
+        state2.scrub_ce.active = true;
+        state2.scrub_ce.client = SCRUB_CE_CLIENT;
+        state2.scrub_ce.vram_limit = 0x1000_0000;
+        let mut ws2 = new_ws();
+        let mut io2 = MockScrubIo::new();
+        io2.sem = Some(0);
+        async_scrub_enqueue_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x2000);
+
+        io2.fail_pb = true;
+        io2.sem_after_schedule_ticks = Some((1, 1));
+        let out2 = scrub_ce_memset_zero_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, 0x3000);
+        assert_eq!(out2, GspCeScrubOutcome::Fallback);
+        assert_eq!(io2.retire_calls, 0);
+        assert!(state2.scrub_ce.active);
+        assert_eq!(io2.schedule_tick_calls, 1);
+    }
+
+    #[test]
+    fn async_scrub_preserves_queued_prefix_on_pre_publish_failure_but_not_after_retire() {
+        let one_gib = nv_rs_core::gpu::gv100_ce_scrub::MAX_PUSH_BYTES;
+
+        // 1. Pre-publication PB write failure on the 2nd push preserves coverage of the 1st push.
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = one_gib + 0x100_0000;
+        let mut ws = new_ws();
+        let mut io = MockScrubIo::new();
+        io.sem = Some(0);
+        io.fail_pb_after = Some(1);
+
+        async_scrub_enqueue_with(&mut state, &mut ws, &mut io, 0x20_0000, one_gib + 0x1000);
+        assert_eq!(io.doorbell_rings.len(), 1);
+        assert!(state.scrub_ce.active);
+        assert_eq!(io.retire_calls, 0);
+        assert_eq!(
+            ws.async_scrubs.take_covering(0x20_0000, one_gib + 0x1000, 1),
+            None
+        );
+        assert_eq!(
+            ws.async_scrubs.take_covering(0x20_0000, one_gib, 1),
+            Some(ScrubCoverage::Completed)
+        );
+
+        // 2. Post-ring failure on the 2nd push defers retirement and must NOT restore coverage.
+        let mut state2 = GspBar1CeScrubState::empty();
+        state2.scrub_ce.active = true;
+        state2.scrub_ce.client = SCRUB_CE_CLIENT;
+        state2.scrub_ce.vram_limit = one_gib + 0x100_0000;
+        let mut ws2 = new_ws();
+        let mut io2 = MockScrubIo::new();
+        io2.sem = Some(0);
+        io2.fail_ring_after = Some(1);
+
+        async_scrub_enqueue_with(&mut state2, &mut ws2, &mut io2, 0x20_0000, one_gib + 0x1000);
+        assert!(!state2.scrub_ce.active);
+        assert!(state2.scrub_ce.retire_pending);
+        assert_eq!(io2.retire_calls, 0);
+        assert!(ws2.async_scrubs.is_empty());
     }
 }

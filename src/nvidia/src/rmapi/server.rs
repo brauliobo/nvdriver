@@ -21,6 +21,11 @@ use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
 pub const CLIENT_HANDLE_BASE: u32 = 0xc1d0_0000;
+/// Internal RM client handle reserved for the kernel GSP Copy Engine VRAM scrubber.
+///
+/// Rejected by [`Server::alloc_client`] and by GSP-RM escape forwarding so a userspace
+/// caller can never acquire or forge the scrubber's handle.
+pub const RESERVED_GSP_SCRUB_CE_CLIENT: u32 = 0x7e00_0001;
 pub const CLIENT_INDEX_MASK: u32 = 0x000f_ffff;
 pub const CLIENT_BUCKET_MASK: u32 = 0x3ff;
 pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
@@ -1242,7 +1247,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if request.root == RESERVED_GSP_SCRUB_CE_CLIENT || self.client_exists(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root

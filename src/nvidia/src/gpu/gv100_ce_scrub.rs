@@ -762,6 +762,48 @@ impl AsyncScrubTracker {
             Some(seq) => ScrubCoverage::Pending(seq),
         })
     }
+
+    /// Retires any completed fences against `done_seq` and returns the farthest-ahead pending
+    /// fence among all tracked extents that overlap `[base, base + len)`, if any.
+    ///
+    /// Used on the synchronous scrub fallback path when `[base, base + len)` is only partially
+    /// covered so callers wait for (or retire) any in-flight overlapping CE clear before
+    /// permitting CPU/BAR1 fallback.
+    #[inline(never)]
+    pub fn overlapping_pending_seq(&mut self, base: u64, len: u64, done_seq: u32) -> Option<u32> {
+        self.retire_completed(done_seq);
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut max_pending: Option<u32> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= base {
+                i += 1;
+                continue;
+            }
+            if e.base >= end {
+                break;
+            }
+            if let Some(seq) = e.pending_seq() {
+                max_pending = Some(match max_pending {
+                    None => seq,
+                    Some(m) => {
+                        if seq.wrapping_sub(done_seq) > m.wrapping_sub(done_seq) {
+                            seq
+                        } else {
+                            m
+                        }
+                    }
+                });
+            }
+            i += 1;
+        }
+        max_pending
+    }
 }
 
 impl Default for AsyncScrubTracker {
