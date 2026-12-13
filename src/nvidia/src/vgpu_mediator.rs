@@ -1493,7 +1493,7 @@ impl VgpuSession {
     ) -> Result<(), i32> {
         let val = val & mask;
         if mask != u32::MAX
-            && matches!(
+            && (matches!(
                 offset,
                 bar0_reg::VF_DOORBELL
                     | bar0_reg::VF_CPU_INTR_LEAF_TRIGGER
@@ -1501,7 +1501,10 @@ impl VgpuSession {
                     | bar0_reg::VF_MMU_INVALIDATE
                     | bar0_reg::VF_L2_SYSMEM_INVALIDATE
                     | bar0_reg::VF_L2_PEERMEM_INVALIDATE
-            )
+            ) || (matches!(
+                offset,
+                bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0 | bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1
+            ) && (val & (1 << 30)) != 0))
         {
             return Err(-22);
         }
@@ -8268,6 +8271,33 @@ mod tests {
             Ok(())
         );
         assert_eq!(session.stats.setup_handshakes, initial_setups + 1);
+
+        // Fault-buffer SIZE registers: narrow writes that set SET_DEFAULT (bit 30) are rejected,
+        // while narrow writes to ordinary fields and full-width SET_DEFAULT writes succeed.
+        for (idx, reg) in [
+            (0usize, bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0),
+            (1usize, bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1),
+        ] {
+            session.mmu_fault_size[idx] = 0x0000_0040;
+            // Narrow write setting bit 30 (SET_DEFAULT) -> rejected with -EINVAL (-22), state unchanged.
+            assert_eq!(
+                session.bar0_write32_masked(reg, 1 << 30, 0xff00_0000, &mut backend),
+                Err(-22)
+            );
+            assert_eq!(session.mmu_fault_size[idx], 0x0000_0040);
+            // Narrow write updating ordinary fields (no SET_DEFAULT) -> allowed.
+            assert_eq!(
+                session.bar0_write32_masked(reg, 0x0000_0055, 0x0000_00ff, &mut backend),
+                Ok(())
+            );
+            assert_eq!(session.mmu_fault_size[idx], 0x0000_0055);
+            // Full-width SET_DEFAULT write -> resets size field to default 0x80.
+            assert_eq!(
+                session.bar0_write32_masked(reg, (1 << 31) | (1 << 30), u32::MAX, &mut backend),
+                Ok(())
+            );
+            assert_eq!(session.mmu_fault_size[idx], (1 << 31) | 0x80);
+        }
     }
 
     #[test]
