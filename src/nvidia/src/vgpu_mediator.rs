@@ -1492,6 +1492,19 @@ impl VgpuSession {
         backend: &mut B,
     ) -> Result<(), i32> {
         let val = val & mask;
+        if mask != u32::MAX
+            && matches!(
+                offset,
+                bar0_reg::VF_DOORBELL
+                    | bar0_reg::VF_CPU_INTR_LEAF_TRIGGER
+                    | bar0_reg::VF_USERMODE_DOORBELL
+                    | bar0_reg::VF_MMU_INVALIDATE
+                    | bar0_reg::VF_L2_SYSMEM_INVALIDATE
+                    | bar0_reg::VF_L2_PEERMEM_INVALIDATE
+            )
+        {
+            return Err(-22);
+        }
         let merge = |prev| (prev & !mask) | val;
         if let Some(shadow) = self.forwarded_shadow(offset) {
             let prev = match mask {
@@ -1549,7 +1562,7 @@ impl VgpuSession {
                 let idx = ((o - bar0_reg::VF_MAILBOX_SCRATCH_BASE) / 4) as usize;
                 self.scratch[idx] = merge(self.scratch[idx]);
             }
-            bar0_reg::VF_DOORBELL if mask & 0xff != 0 => {
+            bar0_reg::VF_DOORBELL => {
                 self.handle_doorbell(val, backend)?;
             }
             bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => {
@@ -8190,29 +8203,48 @@ mod tests {
     }
 
     #[test]
-    fn narrow_doorbell_write_outside_token_byte_does_not_retire_active_session() {
+    fn narrow_writes_to_write_triggered_registers_are_rejected() {
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
         assert!(session.setup_complete);
         let initial_setups = session.stats.setup_handshakes;
+        let initial_irqs = session.stats.irqs_injected;
+        let initial_doorbell_writes = backend.hw_doorbell_writes;
+        backend.hw_write_error = -5;
 
-        // 1-byte zero write to VF_DOORBELL + 1 arrives aligned at VF_DOORBELL with mask 0xff00.
-        // Because the token low byte (mask & 0xff) is not addressed, it must not ring VF_RPC_SETUP
-        // or retire the active session.
-        assert_eq!(
-            session.bar0_write32_masked(bar0_reg::VF_DOORBELL, 0, 0x0000_ff00, &mut backend),
-            Ok(())
-        );
+        // Any sub-dword write to a write-triggered register must be rejected with -EINVAL (-22)
+        // before touching the backend or triggering side effects.
+        for (reg, val, mask) in [
+            (bar0_reg::VF_DOORBELL, 0, 0x0000_ff00),
+            (
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                0x0000_00ff,
+            ),
+            (bar0_reg::VF_CPU_INTR_LEAF_TRIGGER, 0x0000_0100, 0x0000_ff00),
+            (bar0_reg::VF_USERMODE_DOORBELL, 0x0000_0001, 0x0000_00ff),
+            (bar0_reg::VF_MMU_INVALIDATE, 0x0000_0001, 0x0000_ffff),
+            (bar0_reg::VF_L2_SYSMEM_INVALIDATE, 0x0000_0001, 0x0000_00ff),
+            (bar0_reg::VF_L2_PEERMEM_INVALIDATE, 0x0000_0001, 0x0000_00ff),
+        ] {
+            assert_eq!(
+                session.bar0_write32_masked(reg, val, mask, &mut backend),
+                Err(-22)
+            );
+        }
         assert!(session.setup_complete);
         assert_eq!(session.stats.setup_handshakes, initial_setups);
+        assert_eq!(session.stats.irqs_injected, initial_irqs);
+        assert_eq!(backend.hw_doorbell_writes, initial_doorbell_writes);
+        backend.hw_write_error = 0;
 
-        // A 1-byte write addressing the token low byte (mask 0x00ff) still rings the doorbell.
+        // Full 32-bit writes still succeed and trigger normally.
         assert_eq!(
             session.bar0_write32_masked(
                 bar0_reg::VF_DOORBELL,
                 doorbell_handle::VF_RPC_SETUP,
-                0x0000_00ff,
+                u32::MAX,
                 &mut backend,
             ),
             Ok(())
