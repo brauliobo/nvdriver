@@ -1792,10 +1792,20 @@ pub(crate) struct GoldenTemps {
 /// The RM status of putting GSP-RM's golden context in place (`golden`) before a client's first GR context, PF or VF:
 /// 0 once it is, also when only the cleanup of its attempt is pending.
 pub(crate) fn ensure_golden(g: &mut Ga10xGpu) -> u32 {
+    ensure_golden_inner(g, false)
+}
+
+/// VF context-control entry point: retries any held unpromoted golden cleanup before enforcing the
+/// vGPU-host `FECS_EVENT` policy and starting a new capture.
+pub(crate) fn ensure_golden_for_vf(g: &mut Ga10xGpu) -> u32 {
+    ensure_golden_inner(g, true)
+}
+
+fn ensure_golden_inner(g: &mut Ga10xGpu, for_vgpu_host: bool) -> u32 {
     if g.golden_done && !g.golden_held.held {
         return 0;
     }
-    match golden(g) {
+    match golden_inner(g, for_vgpu_host) {
         Ok(()) => 0,
         Err(e) => {
             ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
@@ -1824,6 +1834,11 @@ fn golden_retry_free_confirmed(reply: Result<u32, i32>) -> bool {
 /// (INJECTED_BUNDLE_ERROR through subcontext 0's empty PDB).
 #[inline(never)]
 fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
+    golden_inner(g, false)
+}
+
+#[inline(never)]
+fn golden_inner(g: &mut Ga10xGpu, for_vgpu_host: bool) -> Result<(), i32> {
     // an earlier attempt whose client free failed: that free again first. Until GSP-RM confirms it, nothing of that
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
@@ -1849,6 +1864,9 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
     if g.golden_done {
         return Ok(());
+    }
+    if (for_vgpu_host || g.vgpu_host()) && !g.prepare_fecs_event_for_vgpu_host() {
+        return Err(EINVAL);
     }
     let ctx = g.ctx_sizes();
     let main = g.mem.alloc(ctx[0], 0x1000);
