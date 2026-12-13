@@ -4762,7 +4762,7 @@ mod tests {
         wr_u32(&mut tsg_obj, 0x08, 0xa06c_0001);
         wr_u32(&mut tsg_obj, 0x0c, rm_class::KEPLER_CHANNEL_GROUP_A);
         wr_u32(&mut tsg_obj, 0x10, 12);
-        wr_u32(&mut tsg_obj, 24 + 0x00, 0x0000_0011); // hObjectError
+        wr_u32(&mut tsg_obj, 24, 0x0000_0011); // hObjectError
         wr_u32(&mut tsg_obj, 24 + 0x04, 0x90f1_0001); // hVASpace
         wr_u32(&mut tsg_obj, 24 + 0x08, 0x0000_0001); // engineType (GR0)
         let (h, _) = send_vrpc(
