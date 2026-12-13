@@ -27,6 +27,7 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
+        ga10x_gsp::{classify_booter_unload, BooterUnloadOutcome},
         gsp_boot::{
             calculate_wpr_heap_size, init_wpr_meta_tu102, program_libos_boot_args_addr, riscv_reg,
             verify_frts_wpr2, GspFirmwareChipFamily, GspFwWprMeta, Tu102WprInputs,
@@ -85,6 +86,8 @@ const REG_PDISP_VGA_WORKSPACE_BASE: u32 = 0x0062_5f04;
 const VBIOS_MAX_BYTES: usize = 0x10_0000;
 const R620_MAX_STATIC_INFO_BYTES: u32 = 48 * 1024;
 const SEC2_BL_IMG_MAX_BYTES: usize = 0x4000;
+const GSP_RPC_MAX_RX_PACKETS: u32 = 4096;
+const EBUSY: i32 = -16;
 
 static mut GSP_BOOT_FW_BUF: [u8; 256] = [0; 256];
 static mut GSP_BOOT_FW_LEN: usize = 0;
@@ -228,57 +231,54 @@ impl LoadedFirmware {
         Ok(Self { handle, data, size })
     }
 
+    pub(crate) fn request_gsp_with<T>(
+        abi: GspAbiVersion,
+        family: GspFirmwareChipFamily,
+        ver_hint: &[u8],
+        mut request: impl FnMut(&[u8]) -> Result<T, i32>,
+    ) -> Result<(T, Option<T>, GspAbiVersion, GspFwRelease), i32> {
+        let mut last = -95;
+        for release in gsp_image::releases_for_abi_with_hint(abi, ver_hint)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, release) else {
+                continue;
+            };
+            match request(name) {
+                Ok(fw) => {
+                    if abi == GspAbiVersion::R620 {
+                        let Some(uc_name) =
+                            gsp_image::ucodes_filename_cstr_for_release(family, release)
+                        else {
+                            continue;
+                        };
+                        match request(uc_name) {
+                            Ok(uc) => return Ok((fw, Some(uc), abi, release)),
+                            Err(err) => {
+                                last = err;
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok((fw, None, abi, release));
+                }
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
     pub(crate) unsafe fn request_gsp(
         pci: *mut c_void,
         family: GspFirmwareChipFamily,
     ) -> Result<(Self, Option<Self>, GspAbiVersion, GspFwRelease), i32> {
-        unsafe {
-            let preferred = gsp_abi();
-            let mut ver_buf = [0u8; 64];
-            let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
-            let mut last = -95;
-            for release in gsp_image::releases_for_abi_with_hint(preferred, &ver_buf[..ver_len])
-                .into_iter()
-                .flatten()
-            {
-                let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, release)
-                else {
-                    continue;
-                };
-                match Self::request_name(pci, name) {
-                    Ok(fw) => {
-                        if preferred == GspAbiVersion::R620 {
-                            let Some(uc_name) =
-                                gsp_image::ucodes_filename_cstr_for_release(family, release)
-                            else {
-                                continue;
-                            };
-                            match Self::request_name(pci, uc_name) {
-                                Ok(uc) => return Ok((fw, Some(uc), preferred, release)),
-                                Err(err) => {
-                                    last = err;
-                                    continue;
-                                }
-                            }
-                        }
-                        return Ok((fw, None, preferred, release));
-                    }
-                    Err(err) => last = err,
-                }
-            }
-            if preferred == GspAbiVersion::R620 {
-                for &release in gsp_image::releases_for_abi(GspAbiVersion::R580) {
-                    let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, release)
-                    else {
-                        continue;
-                    };
-                    if let Ok(fw) = Self::request_name(pci, name) {
-                        return Ok((fw, None, GspAbiVersion::R580, release));
-                    }
-                }
-            }
-            Err(last)
-        }
+        let abi = gsp_abi();
+        let mut ver_buf = [0u8; 64];
+        let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+        Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| unsafe {
+            Self::request_name(pci, name)
+        })
     }
 
     pub(crate) unsafe fn request_boot_pack(
@@ -937,7 +937,50 @@ pub(crate) fn clear_sysmem_flush_regs(io: &mut impl RegisterIo) -> bool {
     }
     let lo_ok = io.write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0).is_ok();
     let hi_ok = io.write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0).is_ok();
-    lo_ok && hi_ok
+    lo_ok
+        && hi_ok
+        && io.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR).is_ok_and(|v| v == 0)
+        && io
+            .read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI)
+            .is_ok_and(|v| v == 0)
+}
+
+/// Confirms SEC2 Booter Unload succeeded and actually tore down WPR2, matching split-RM's
+/// `classify_booter_unload` check and treating failed WPR2 reads (`u32::MAX` sentinel) as
+/// unconfirmed teardown.
+#[inline]
+pub(crate) fn booter_unload_confirmed(
+    sb_ok: bool,
+    ul_res: &Result<HsFalconOutcome, HsFalconExecError>,
+    io: &mut impl RegisterIo,
+) -> bool {
+    let wpr2_lo = io
+        .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO)
+        .unwrap_or(u32::MAX);
+    let wpr2_hi = io
+        .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
+        .unwrap_or(u32::MAX);
+    sb_ok
+        && wpr2_lo != u32::MAX
+        && matches!(
+            ul_res,
+            Ok(o) if classify_booter_unload(o.mailbox0, wpr2_lo, wpr2_hi)
+                == BooterUnloadOutcome::Clean
+        )
+}
+
+/// Acquires a DMA context preferring 47-bit addressing and falling back to a compatible 32-bit
+/// lease when the PCI device already holds a narrower lease (`-EBUSY`), matching split-RM without
+/// weakening the adapter's width check.
+#[inline]
+pub(crate) fn acquire_dma_with_fallback<T>(
+    mut acquire: impl FnMut(u32) -> Result<T, i32>,
+) -> Result<T, i32> {
+    match acquire(47) {
+        Ok(dma) => Ok(dma),
+        Err(EBUSY) => acquire(32),
+        Err(err) => Err(err),
+    }
 }
 
 /// Returns `true` only when every DMA containment condition is confirmed and firmware-visible
@@ -1074,7 +1117,7 @@ impl Ga102BootSession {
                             nv_rs_gsp_log(self.pci, 91, 0x8000_0000 | er.status().0, 0);
                         },
                     }
-                    booter_unload_ok = sb_ok && matches!(ul_res, Ok(o) if o.mailbox0 == 0);
+                    booter_unload_ok = booter_unload_confirmed(sb_ok, &ul_res, &mut host);
                 }
             }
         }
@@ -1189,10 +1232,13 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     };
 
     // Spin briefly before calling udelay (matching stock `kgspRecvPoll_IMPL`'s `osSpinLoop()`),
-    // keeping the full `polls * 10 us` wall-time budget for long boot/unload RPCs.
+    // keeping the full `polls * 10 us` wall-time budget for long boot/unload RPCs while also
+    // bounding total received packets so a continuous stream of async events cannot stall teardown.
+    let max_rx_packets = polls.clamp(32, GSP_RPC_MAX_RX_PACKETS);
     let mut empty_spin = 0u32;
     let mut delay_polls = 0u32;
-    while delay_polls < polls {
+    let mut rx_packets = 0u32;
+    while delay_polls < polls && rx_packets < max_rx_packets {
         let shared_mem = shared.as_mut_slice();
         match abi {
             GspAbiVersion::R620 => {
@@ -1201,6 +1247,7 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
                     .map_err(|e| (e, true))?;
                 match recv {
                     Some((nvdm_type, nvdm_len)) => {
+                        rx_packets += 1;
                         if nvdm_type == NVDM_TYPE_GMCAPI {
                             let gmc_slice = &scratch[MSG_620_NVDM_PAYLOAD_OFFSET
                                 ..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
@@ -1299,6 +1346,7 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
                     .map_err(|e| (e, true))?;
                 match recv {
                     Some((_seq, rpc, plen)) => {
+                        rx_packets += 1;
                         if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
                             let _ = execute_rpc_sequencer(
                                 host,
@@ -3225,7 +3273,9 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         ucodes_radix3,
     )?;
 
-    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.map_err(|e| e.0)?;
+    let mut dma = acquire_dma_with_fallback(|bits| {
+        unsafe { LinuxDma::from_owned_pci(pci, bits) }.map_err(|e| e.0)
+    })?;
     let mut bus_master = crate::pci::BootBusMaster::default();
     let boot_res: Result<(), i32> = (|| {
         unsafe { bus_master.enable(pci) }?;
@@ -3788,6 +3838,216 @@ mod tests {
         assert!(!can_release_diagnostic_dma(true, true, true, true, true));
         // Before any DMA exposure, suspend invalidation does not block release once mastering is off.
         assert!(can_release_diagnostic_dma(false, true, true, true, true));
+    }
+
+    #[test]
+    fn clear_sysmem_flush_regs_requires_zero_readback() {
+        struct StickyFlushHost {
+            regs: BTreeMap<u32, u32>,
+            ignore_writes_to: Option<u32>,
+            fail_reads_of: Option<u32>,
+        }
+        impl RegisterIo for StickyFlushHost {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_reads_of == Some(offset) {
+                    return Err(NvStatus(0x40));
+                }
+                Ok(self.regs.get(&offset).copied().unwrap_or(0))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.ignore_writes_to != Some(offset) {
+                    self.regs.insert(offset, value);
+                }
+                Ok(())
+            }
+        }
+
+        // Write to LO succeeds but register still reads back nonzero -> must return false.
+        let mut sticky_lo = StickyFlushHost {
+            regs: BTreeMap::from([
+                (0, 0x1720_00a1),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x12),
+            ]),
+            ignore_writes_to: Some(REG_PFB_NISO_FLUSH_SYSMEM_ADDR),
+            fail_reads_of: None,
+        };
+        assert!(!clear_sysmem_flush_regs(&mut sticky_lo));
+
+        // Write to HI succeeds but register still reads back nonzero -> must return false.
+        let mut sticky_hi = StickyFlushHost {
+            regs: BTreeMap::from([
+                (0, 0x1720_00a1),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x12),
+            ]),
+            ignore_writes_to: Some(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI),
+            fail_reads_of: None,
+        };
+        assert!(!clear_sysmem_flush_regs(&mut sticky_hi));
+
+        // Readback error on HI -> must return false.
+        let mut fail_read = StickyFlushHost {
+            regs: BTreeMap::from([
+                (0, 0x1720_00a1),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef),
+                (REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x12),
+            ]),
+            ignore_writes_to: None,
+            fail_reads_of: Some(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI),
+        };
+        assert!(!clear_sysmem_flush_regs(&mut fail_read));
+    }
+
+    #[test]
+    fn booter_unload_confirmed_requires_wpr2_cleared_and_clean_reads() {
+        let mut host = MockGspHost::new();
+        let ok_res = Ok(HsFalconOutcome {
+            mailbox0: 0,
+            mailbox1: 0,
+        });
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO, 0);
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI, 0);
+        assert!(booter_unload_confirmed(true, &ok_res, &mut host));
+        assert!(!booter_unload_confirmed(false, &ok_res, &mut host));
+
+        // Mailbox 0 == 0 but WPR2 still active -> unconfirmed.
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO, 0x3f3_5000);
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI, 0x3ff_ee00);
+        assert!(!booter_unload_confirmed(true, &ok_res, &mut host));
+
+        // All-ones sentinel on WPR2_LO or WPR2_HI -> unconfirmed.
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO, u32::MAX);
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI, 0);
+        assert!(!booter_unload_confirmed(true, &ok_res, &mut host));
+
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO, 0);
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI, u32::MAX);
+        assert!(!booter_unload_confirmed(true, &ok_res, &mut host));
+
+        // Nonzero mailbox0 -> unconfirmed even when WPR2 is cleared.
+        host.set_reg(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI, 0);
+        let err_mbox = Ok(HsFalconOutcome {
+            mailbox0: 0x88,
+            mailbox1: 0,
+        });
+        assert!(!booter_unload_confirmed(true, &err_mbox, &mut host));
+    }
+
+    #[test]
+    fn sysmem_rpc_call_tracked_times_out_under_continuous_async_events() {
+        let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = std::vec![0u8; GA102_SCRATCH_BYTES];
+        let mut nvdm_buf = std::vec![0u8; GA102_SCRATCH_BYTES];
+        let mut rx_out = std::vec![0u8; 256];
+        let mut host = MockGspHost::new();
+        let mut queue = SysmemGspQueue::new();
+        init_sysmem_statq_620(&mut shared_buf, &mut queue, &mut host);
+        let mut statq_head = 0u32;
+
+        // Pre-fill statq with 64 async events and no UNLOADING_GUEST_DRIVER reply.
+        for seq in 0..64u32 {
+            let mut ev = RpcHeader::request(event::FIRST_EVENT + 1, 0, seq, 0);
+            ev.rpc_result = 0;
+            push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &ev, &[]);
+        }
+
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let res = sysmem_rpc_call_tracked(
+            GspAbiVersion::R620,
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            func::UNLOADING_GUEST_DRIVER,
+            &[0u8; UNLOADING_GUEST_DRIVER_V1_BYTES],
+            &mut rx_out,
+            0,
+            1,
+        );
+        assert_eq!(res, Err((NvStatus(0x65), true)));
+    }
+
+    #[test]
+    fn acquire_dma_with_fallback_uses_32bit_on_ebusy_only() {
+        let mut seen = std::vec::Vec::new();
+        let ok47 = acquire_dma_with_fallback(|bits| {
+            seen.push(bits);
+            Ok(bits)
+        });
+        assert_eq!(ok47, Ok(47));
+        assert_eq!(seen, std::vec![47]);
+
+        seen.clear();
+        let fallback32 = acquire_dma_with_fallback(|bits| {
+            seen.push(bits);
+            if bits == 47 {
+                Err(EBUSY)
+            } else {
+                Ok(bits)
+            }
+        });
+        assert_eq!(fallback32, Ok(32));
+        assert_eq!(seen, std::vec![47, 32]);
+
+        seen.clear();
+        let non_ebusy = acquire_dma_with_fallback(|bits| {
+            seen.push(bits);
+            Err::<u32, i32>(-19)
+        });
+        assert_eq!(non_ebusy, Err(-19));
+        assert_eq!(seen, std::vec![47]);
+    }
+
+    #[test]
+    fn request_gsp_with_does_not_fall_back_from_r620_to_r580() {
+        // Only R580 images exist -> R620 request must fail rather than silently selecting R580.
+        let mut requested = std::vec::Vec::new();
+        let err = LoadedFirmware::request_gsp_with(
+            GspAbiVersion::R620,
+            GspFirmwareChipFamily::Ga10x,
+            b"",
+            |name| {
+                requested.push(name.to_vec());
+                if name.windows(3).any(|w| w == b"580") {
+                    Ok(name.to_vec())
+                } else {
+                    Err(-2)
+                }
+            },
+        );
+        assert_eq!(err, Err(-2));
+        assert!(
+            requested.iter().all(|n| !n.windows(3).any(|w| w == b"580")),
+            "R620 loader must not probe R580 candidates"
+        );
+
+        // R620 GSP image present without matching ucodes -> must still fail with R620 error.
+        let err_missing_uc = LoadedFirmware::request_gsp_with(
+            GspAbiVersion::R620,
+            GspFirmwareChipFamily::Ga10x,
+            b"",
+            |name| {
+                if name.windows(6).any(|w| w == b"ucodes") {
+                    Err(-2)
+                } else {
+                    Ok(name.to_vec())
+                }
+            },
+        );
+        assert_eq!(err_missing_uc, Err(-2));
+
+        // R620 GSP image + matching ucodes both present -> succeeds with R620 ABI.
+        let ok = LoadedFirmware::request_gsp_with(
+            GspAbiVersion::R620,
+            GspFirmwareChipFamily::Ga10x,
+            b"",
+            |name| Ok(name.to_vec()),
+        )
+        .expect("R620 pair must succeed");
+        assert_eq!(ok.2, GspAbiVersion::R620);
+        assert!(ok.1.is_some());
     }
 
     #[test]
