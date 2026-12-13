@@ -18975,7 +18975,10 @@ mod tests {
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     struct UvmFfiFixture {
         pool: *mut LiveEnginePool,
+        // Drop order is field order: release the engine-pool mutex before the quarantine lock
+        // (exact reverse of acquisition order, matching the VF fixture lock hierarchy).
         _lock: std::sync::MutexGuard<'static, ()>,
+        _quarantine: crate::gsp_bringup::TestQuarantineGuard,
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -18983,8 +18986,13 @@ mod tests {
         const GPU_ID: u32 = 42;
 
         fn new() -> Self {
+            let quarantine = crate::gsp_bringup::test_quarantine_lock();
             let lock = crate::rmapi_node::lock_test_engine_pool();
-            Self { pool: crate::rmapi_node::test_engine_pool(), _lock: lock }
+            Self {
+                pool: crate::rmapi_node::test_engine_pool(),
+                _lock: lock,
+                _quarantine: quarantine,
+            }
         }
 
         fn create_volta_channel_vas(&self, mock: &MockPraminGuard) -> u64 {
