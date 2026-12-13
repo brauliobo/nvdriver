@@ -106,14 +106,46 @@ impl Slot {
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
     }
 
-    fn wait_dispatch_refs_drain(&self) {
+    fn wait_dispatch_refs_drain_with(&self, unlock: impl FnOnce(), relock: impl FnOnce()) {
         let p = self.gpu.load(Ordering::Acquire);
         if !p.is_null() {
             unsafe { (&*p).ev.cancel_pending_kcbs() };
         }
+        if self.dispatch_refs.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // Release `nv_rs_rmapi_lock` before waiting for an external KCB dispatcher to drop its
+        // slot reference so PM/removal never stalls unrelated RMAPI users (or deadlocks if a
+        // callback re-enters RMAPI or was preempted before entering `dispatch_pending_kcb_slots`).
+        // `self.state` is already `ENDING`, so no new `dispatch_refs` can be acquired while
+        // unlocked.
+        unlock();
         while self.dispatch_refs.load(Ordering::Acquire) != 0 {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
             core::hint::spin_loop();
         }
+        relock();
+    }
+
+    fn wait_dispatch_refs_drain(&self, holds_node_lock: bool) {
+        self.wait_dispatch_refs_drain_with(
+            || {
+                #[cfg(not(any(test, feature = "host")))]
+                if holds_node_lock {
+                    unsafe { nv_rs_rmapi_node_unlock() };
+                }
+                #[cfg(any(test, feature = "host"))]
+                let _ = holds_node_lock;
+            },
+            || {
+                #[cfg(not(any(test, feature = "host")))]
+                if holds_node_lock {
+                    unsafe { nv_rs_rmapi_node_lock() };
+                }
+            },
+        );
     }
 
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
@@ -2783,6 +2815,7 @@ pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
     end_with_restore(
         gpu_id,
         removing,
+        true,
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
     )
 }
@@ -2790,6 +2823,7 @@ pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
 fn end_with_restore(
     gpu_id: u32,
     removing: bool,
+    holds_node_lock: bool,
     restore: impl Fn(*mut c_void, u32) -> bool,
 ) -> Result<(), i32> {
     let mut result = Ok(());
@@ -2801,7 +2835,7 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            s.wait_dispatch_refs_drain();
+            s.wait_dispatch_refs_drain(holds_node_lock);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
@@ -2901,7 +2935,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            s.wait_dispatch_refs_drain();
+            s.wait_dispatch_refs_drain(true);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
@@ -2967,7 +3001,12 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE {
-            let _ = end(s.gpu_id.load(Ordering::Relaxed), true);
+            let _ = end_with_restore(
+                s.gpu_id.load(Ordering::Relaxed),
+                true,
+                false,
+                ga10x_gsp::retry_ga100_hbm_baseline_restore,
+            );
         }
     }
 }
@@ -3266,7 +3305,7 @@ mod tests {
         slot.finish_teardown(token, 0, false, baseline);
 
         assert_eq!(
-            end_with_restore(gpu_id, false, |pci, value| {
+            end_with_restore(gpu_id, false, false, |pci, value| {
                 assert_eq!((pci as usize, value), (token, baseline));
                 false
             }),
@@ -3274,7 +3313,7 @@ mod tests {
         );
         assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
         assert_eq!(
-            end_with_restore(gpu_id, false, |pci, value| (pci as usize, value)
+            end_with_restore(gpu_id, false, false, |pci, value| (pci as usize, value)
                 == (token, baseline)),
             Ok(())
         );
@@ -3282,7 +3321,7 @@ mod tests {
 
         slot.finish_teardown(token, 0, false, baseline);
         assert_eq!(
-            end_with_restore(gpu_id, true, |pci, value| {
+            end_with_restore(gpu_id, true, false, |pci, value| {
                 assert_eq!(pci as usize, token);
                 assert_eq!(value, baseline);
                 false
@@ -3366,20 +3405,38 @@ mod tests {
         dispatch_pending_kcb_slots(1u32 << 0);
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
 
-        // Concurrent teardown waits for active dispatch_refs to reach 0 before proceeding.
+        // Concurrent teardown drops the node lock before waiting for active dispatch_refs to
+        // reach 0, then re-acquires it once the dispatcher drops its reference.
         slot.dispatch_refs.store(1, Ordering::Release);
+        let lock_held = std::sync::Arc::new(AtomicBool::new(true));
+        let lock_held_bg = std::sync::Arc::clone(&lock_held);
         let drained = std::sync::Arc::new(AtomicBool::new(false));
         let drained_bg = std::sync::Arc::clone(&drained);
         let waiter = std::thread::spawn(move || {
-            SLOTS[0].wait_dispatch_refs_drain();
+            let lock_for_unlock = std::sync::Arc::clone(&lock_held_bg);
+            let lock_for_relock = std::sync::Arc::clone(&lock_held_bg);
+            SLOTS[0].wait_dispatch_refs_drain_with(
+                move || lock_for_unlock.store(false, Ordering::Release),
+                move || lock_for_relock.store(true, Ordering::Release),
+            );
             drained_bg.store(true, Ordering::Release);
         });
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(!drained.load(Ordering::Acquire));
+        assert!(!lock_held.load(Ordering::Acquire));
         dispatch_pending_kcb_slots(1u32 << 0);
         waiter.join().unwrap();
         assert!(drained.load(Ordering::Acquire));
+        assert!(lock_held.load(Ordering::Acquire));
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // Fast path (dispatch_refs == 0) does not release/re-acquire the node lock.
+        let unlocked = AtomicBool::new(false);
+        SLOTS[0].wait_dispatch_refs_drain_with(
+            || unlocked.store(true, Ordering::Release),
+            || unlocked.store(true, Ordering::Release),
+        );
+        assert!(!unlocked.load(Ordering::Acquire));
 
         reset_slots_for_test();
     }

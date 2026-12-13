@@ -215,6 +215,21 @@ impl MemMapperQueue {
         pending_count: &mut u32,
         outcome: Result<bool, u32>,
     ) -> bool {
+        self.apply_op_outcome_with_budget(pool, pending_count, outcome, true)
+    }
+
+    /// Applies one `exec_mm_op` outcome to this queue. When `consume_retry_budget` is `false`
+    /// (probe triggered by a node-wide DMA-unmap wake before the scheduled retry deadline), a
+    /// `MAP` op that still returns `Ok(false)` (`BUSY_RETRY`) re-defers without spending one of
+    /// its [`MAX_BLOCKED_MAP_RETRIES`] scheduled attempts. Returns `true` to continue pumping.
+    #[inline]
+    pub fn apply_op_outcome_with_budget(
+        &mut self,
+        pool: &mut [MemMapperNode],
+        pending_count: &mut u32,
+        outcome: Result<bool, u32>,
+        consume_retry_budget: bool,
+    ) -> bool {
         match outcome {
             Ok(true) => {
                 let _ = self.pop(pool, pending_count);
@@ -222,10 +237,14 @@ impl MemMapperQueue {
             }
             Ok(false) => {
                 if self.peek(pool).is_some_and(|op| op.op_type == 1) {
-                    self.head_retries = self.head_retries.saturating_add(1);
-                    if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
-                        self.failed_status = status::INVALID_STATE.0;
-                        self.clear(pool, pending_count);
+                    if consume_retry_budget {
+                        self.head_retries = self.head_retries.saturating_add(1);
+                        if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
+                            self.failed_status = status::INVALID_STATE.0;
+                            self.clear(pool, pending_count);
+                        } else {
+                            self.retry_deferred = true;
+                        }
                     } else {
                         self.retry_deferred = true;
                     }
@@ -807,5 +826,53 @@ mod tests {
                 Err(status::OBJECT_NOT_FOUND.0)
             );
         }
+    }
+
+    #[test]
+    fn unmap_probe_redefers_without_consuming_retry_budget() {
+        let mut pool = [MemMapperNode::EMPTY; 4];
+        let mut pending = 0u32;
+        let mut q = MemMapperQueue::with_max_size(4);
+        assert!(q.push(
+            &mut pool,
+            &mut pending,
+            MemMapperNode {
+                op_type: 1,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        assert!(q.push(
+            &mut pool,
+            &mut pending,
+            MemMapperNode {
+                op_type: 4,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+
+        // >16 unrelated DMA-unmap probes returning BUSY_RETRY must neither spend head_retries
+        // nor abort the FIFO.
+        for _ in 0..32 {
+            q.retry_deferred = false;
+            assert!(!q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(false), false));
+            assert_eq!(q.head_retries, 0);
+            assert!(q.retry_deferred);
+            assert_eq!(q.failed_status, 0);
+            assert_eq!(q.q_len, 2);
+        }
+
+        // Scheduled backoff tick consumes budget normally.
+        q.retry_deferred = false;
+        assert!(!q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(false), true));
+        assert_eq!(q.head_retries, 1);
+        assert!(q.retry_deferred);
+        assert_eq!(q.failed_status, 0);
+
+        // Clearing the real blocker succeeds immediately on an unmap probe.
+        q.retry_deferred = false;
+        assert!(q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(true), false));
+        assert_eq!(q.head_retries, 0);
+        assert!(!q.retry_deferred);
+        assert_eq!(q.q_len, 1);
     }
 }

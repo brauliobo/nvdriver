@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_mapper_wake_now();
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -924,7 +925,14 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let wake_mapper = crate::gsp_route::take_mem_mapper_wake();
+        #[cfg(nv_rs_edu_guest)]
+        let wake_mapper = false;
         drop(_node_guard);
+        if wake_mapper {
+            nv_rs_rmapi_mapper_wake_now();
+        }
         if retire_client != 0
             && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
         {

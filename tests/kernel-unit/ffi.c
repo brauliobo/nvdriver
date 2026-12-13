@@ -301,6 +301,17 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
+static uint32_t g_mapper_wake_now_calls = 0;
+void nv_rs_rmapi_mapper_wake_now(void)
+{
+    g_mapper_wake_now_calls++;
+}
+uint32_t nv_rs_test_take_mapper_wake_now_calls(void)
+{
+    uint32_t n = g_mapper_wake_now_calls;
+    g_mapper_wake_now_calls = 0;
+    return n;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)

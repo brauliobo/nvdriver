@@ -4510,6 +4510,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         {
             set_live_pstate_low_power(gpu_id, false);
             let _ = crate::ga10x::end(gpu_id, true);
+            // `ga10x::end` may briefly drop `nv_rs_rmapi_node_lock` while waiting for an external
+            // KCB dispatcher to drop its slot ref; re-invalidate before mutating `node`.
+            crate::gsp_route::invalidate_fast_nonstall_table();
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -7560,17 +7563,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 }
 
 /// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
-/// completed. When `allow_deferred_retry` is `false` (rapid burst passes), mappers whose head
-/// `MAP` previously returned `BUSY_RETRY` remain deferred so another mapper's progress cannot
-/// exhaust their retry budget. Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
+/// completed. `retry_mode` controls deferred-MAP retry eligibility:
+/// - `0` (`MAPPER_RETRY_SKIP_DEFERRED`): rapid burst passes skip deferred mappers.
+/// - `1` (`MAPPER_RETRY_SCHEDULED`): scheduled backoff ticks retry deferred mappers and consume
+///   their retry budget on `BUSY_RETRY`.
+/// - `2` (`MAPPER_RETRY_UNMAP_PROBE`): node-wide DMA-unmap wakes probe deferred mappers without
+///   consuming `head_retries` if an unrelated MAP still returns `BUSY_RETRY`.
+/// Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(
-    node: *mut Node,
-    allow_deferred_retry: bool,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node, retry_mode: u32) -> u32 {
     unsafe {
         if !valid(node) {
             return 0;
@@ -7578,12 +7582,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(
         #[cfg(not(nv_rs_edu_guest))]
         {
             with_live_engines_locked(|engine| {
-                crate::gsp_route::drain_mem_mappers(&mut *node, engine, allow_deferred_retry)
+                crate::gsp_route::drain_mem_mappers(&mut *node, engine, retry_mode)
             })
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = allow_deferred_retry;
+            let _ = retry_mode;
             0
         }
     }
