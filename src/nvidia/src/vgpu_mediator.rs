@@ -1108,14 +1108,57 @@ const fn free_frame_valid(len: usize, msg_buf_bytes: usize) -> bool {
     frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= FREE_PARAMS_BYTES
 }
 
-/// A request frame the dispatcher admits: a FREE carries its whole parameters, so a short one is refused unadmitted
-/// like any malformed frame instead of superseding the owed replies before the dispatcher rejects it.
-const fn request_frame_valid(function: u32, len: usize, msg_buf_bytes: usize) -> bool {
-    if function == vgpu_func::FREE {
-        free_frame_valid(len, msg_buf_bytes)
-    } else {
-        frame_len_valid(len, msg_buf_bytes)
+/// Minimum payload bytes required by `dispatch_vrpc` for `function`.
+const fn min_payload_bytes(function: u32) -> usize {
+    match function {
+        vgpu_func::GET_BRAND_CAPS => 4,
+        vgpu_func::SET_GUEST_SYSTEM_INFO
+        | vgpu_func::GET_STATIC_DATA
+        | vgpu_func::GET_CONSOLIDATED_GR_STATIC_INFO
+        | vgpu_func::ALLOC_ROOT
+        | vgpu_func::CTRL_GPU_GET_INFO_V2
+        | vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN
+        | vgpu_func::CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX
+        | vgpu_func::CTRL_PREEMPT
+        | vgpu_func::CTRL_GPU_PROMOTE_CTX
+        | vgpu_func::CTRL_GPU_INITIALIZE_CTX
+        | vgpu_func::CTRL_GPU_EVICT_CTX
+        | vgpu_func::CTRL_FB_GET_INFO_V2
+        | vgpu_func::CTRL_GR_GET_CTX_BUFFER_INFO
+        | vgpu_func::CTRL_KGR_GET_CTX_BUFFER_PTES
+        | vgpu_func::CTRL_FB_GET_FS_INFO
+        | vgpu_func::CTRL_GRMGR_GET_GR_FS_INFO
+        | vgpu_func::CTRL_GET_CE_PCE_MASK
+        | vgpu_func::CTRL_GET_ZBC_CLEAR_TABLE
+        | vgpu_func::CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
+        | vgpu_func::CTRL_MC_SERVICE_INTERRUPTS
+        | vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES
+        | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
+        | vgpu_func::CTRL_STOP_CHANNEL
+        | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => 8,
+        vgpu_func::INVALIDATE_TLB => 12,
+        vgpu_func::CTRL_GPFIFO_SCHEDULE => 0x0d,
+        vgpu_func::ALLOC_SHARE_DEVICE => 0x10,
+        vgpu_func::FREE => FREE_PARAMS_BYTES,
+        vgpu_func::ALLOC_OBJECT | vgpu_func::UPDATE_BAR_PDE => 24,
+        vgpu_func::DUP_OBJECT => 28,
+        vgpu_func::GSP_RM_ALLOC | vgpu_func::RM_API_CONTROL => 0x20,
+        vgpu_func::ALLOC_SUBDEVICE => 36,
+        vgpu_func::GSP_RM_CONTROL => 0x28,
+        vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
+        vgpu_func::MAP_MEMORY_DMA => 0x38,
+        vgpu_func::ALLOC_MEMORY => 0x3c,
+        vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
+        vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
+        _ => 0,
     }
+}
+
+/// A request frame the dispatcher admits: its length is within bounds and carries at least the
+/// minimum payload required by `dispatch_vrpc`, so a short/malformed frame is refused unadmitted
+/// instead of superseding the owed replies before the dispatcher rejects it.
+const fn request_frame_valid(function: u32, len: usize, msg_buf_bytes: usize) -> bool {
+    frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= min_payload_bytes(function)
 }
 
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
@@ -5874,6 +5917,61 @@ mod tests {
         );
         assert!(!session.has_pending_rpc_reply());
         assert_eq!(backend.free_count, 1);
+    }
+
+    #[test]
+    fn short_non_free_payloads_are_refused_unadmitted_preserving_owed_replies() {
+        for (function, short_payload_len) in [
+            (vgpu_func::ALLOC_ROOT, 7usize),
+            (vgpu_func::SET_GUEST_SYSTEM_INFO, 7),
+            (vgpu_func::ALLOC_SHARE_DEVICE, 0x0f),
+            (vgpu_func::GSP_RM_CONTROL, 0x27),
+            (vgpu_func::RM_API_CONTROL, 0x1f),
+        ] {
+            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+            setup_test_session(&mut session, &mut backend);
+
+            // Request 27 executes, but its responseId acknowledgement fails so its reply stays owed.
+            backend.fail_write_gpa = Some(RESP_GPA);
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27),
+                Err(-14)
+            );
+            let calls_after_27 = backend.control_count;
+
+            // Request 28 has a valid header but a too-short payload, and its error ack also fails.
+            let mut short_frame = [0u8; RPC_HEADER_BYTES + 0x28];
+            let frame_len = RPC_HEADER_BYTES + short_payload_len;
+            RpcHeader::request(function, short_payload_len as u32, 2, 1)
+                .encode(&mut short_frame[..RPC_HEADER_BYTES])
+                .unwrap();
+            assert_eq!(
+                ring(
+                    &mut session,
+                    &mut backend,
+                    Some(&short_frame[..frame_len]),
+                    28
+                ),
+                Err(-14)
+            );
+            backend.fail_write_gpa = None;
+
+            // Reply 27 must still be queued and retrievable on retry without re-dispatching.
+            assert_eq!(ring(&mut session, &mut backend, None, 27), Ok(()));
+            let (id, reply) = answered(&mut backend);
+            assert_eq!((id, reply.rpc_result), (27, rpc_result::SUCCESS));
+            assert_eq!(backend.control_count, calls_after_27);
+
+            // Request 28's error reply is also retrievable.
+            assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
+            let (id, reply) = answered(&mut backend);
+            assert_eq!(
+                (id, reply.rpc_result),
+                (28, rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+            );
+            assert!(!session.has_pending_rpc_reply());
+        }
     }
 
     #[test]
