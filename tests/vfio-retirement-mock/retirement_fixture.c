@@ -64,33 +64,33 @@ int main(void)
 	INIT_DELAYED_WORK(&owner.work, nv_rs_vfio_retire_work);
 	mediator_attached = true;
 
-	/* PF retirement fails: the retry is queued and the retirement stays pending. */
+	/* PF retirement fails: DMA is still fenced immediately, retry is queued, and retirement stays pending. */
 	detach_fails = true;
 	mutex_lock(&lock);
 	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == -EBUSY);
 	mutex_unlock(&lock);
-	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && mediator_attached);
+	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && mediator_attached && fences == 1);
 
 	/* A synchronous close then finishes it, which cancels the queued retry. */
 	detach_fails = false;
 	mutex_lock(&lock);
 	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == 0);
 	mutex_unlock(&lock);
-	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && detaches == 1 && settles == 1);
+	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && detaches == 1 && settles == 1 && fences == 2);
 
 	/* A reopen attaches a new mediator; a worker already past the cancel then runs and does nothing. */
 	mediator_attached = true;
 	owner.work.fn(&owner.work.work);
-	CHECK(mediator_attached && detaches == 1 && settles == 1 && !owner.work.queued && !lock.held);
+	CHECK(mediator_attached && detaches == 1 && settles == 1 && fences == 2 && !owner.work.queued && !lock.held);
 
-	/* A retirement still pending is retried by the worker until it finishes. */
+	/* A retirement still pending is retried by the worker (re-fencing DMA on failed PF retirement) until it finishes. */
 	owner.action = NV_RS_VFIO_RETIRE_MEDIATOR;
 	detach_fails = true;
 	owner.work.fn(&owner.work.work);
-	CHECK(owner.work.queued && mediator_attached && detaches == 1);
+	CHECK(owner.work.queued && mediator_attached && detaches == 1 && fences == 3);
 	detach_fails = false;
 	owner.work.fn(&owner.work.work);
-	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE);
+	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE && fences == 4);
 
 	/* Type1 (no retained IOMMUFD binding) must still confirm hardware DMA containment before
 	 * settling or clearing the pending retirement action; otherwise retry stays queued. */
@@ -99,10 +99,10 @@ int main(void)
 	mutex_lock(&lock);
 	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == 0);
 	mutex_unlock(&lock);
-	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && settles == 2 && fences == 3);
+	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && settles == 2 && fences == 5);
 	fence_fails = false;
 	owner.work.fn(&owner.work.work);
-	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 3 && fences == 4);
+	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 3 && fences == 6);
 
 	/* SET_IRQS decodes as vfio_pci_set_irqs_ioctl() dispatches MSI and MSI-X: only a lone TRIGGER action acts. */
 	const u32 trigger = VFIO_IRQ_SET_ACTION_TRIGGER;
