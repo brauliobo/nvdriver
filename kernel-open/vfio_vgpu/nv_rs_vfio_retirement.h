@@ -93,9 +93,17 @@ static int nv_rs_vfio_retire_steps_locked(struct nv_rs_vfio_retirement *owner)
 {
 	int ret = nv_rs_vfio_retire_pf_locked(owner);
 
-	if (ret || !nv_rs_vfio_finish_retirement_locked(owner))
+	if (ret) {
+		/* Fence VF DMA even while PF firmware retirement is still pending so callers
+		 * that leave the physical IOAS attached (such as VFIO_DEVICE_RESET on an open
+		 * cdev) cannot leave hardware DMA live after discarding the mediator handle. */
+		nv_rs_vgpu_fence_vf_dma(owner->pdev);
 		nv_rs_vfio_queue_retirement_locked(owner);
-	return ret;
+		return ret;
+	}
+	if (!nv_rs_vfio_finish_retirement_locked(owner))
+		nv_rs_vfio_queue_retirement_locked(owner);
+	return 0;
 }
 
 /* Only a retirement still pending is retried: one that a close or unbind already
