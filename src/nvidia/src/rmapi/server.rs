@@ -2152,6 +2152,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
+        if request.cmd == crate::rmapi::gpu::CMD_PERF_LIMITS_SET_STATUS_V2
+            && !caller.admin
+            && !caller.is_kernel()
+        {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
         }
