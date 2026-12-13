@@ -6583,7 +6583,7 @@ mod build_versions {
     unsafe extern "C" {
         fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void;
         fn nv_rs_rmapi_tgid_alive(tgid: *mut c_void) -> bool;
-        fn put_pid(tgid: *mut c_void);
+        fn nv_rs_rmapi_put_tgid(tgid: *mut c_void);
     }
 
     #[derive(PartialEq, Eq)]
@@ -6591,7 +6591,7 @@ mod build_versions {
 
     impl Drop for TgidRef {
         fn drop(&mut self) {
-            unsafe { put_pid(self.0) };
+            unsafe { nv_rs_rmapi_put_tgid(self.0) };
         }
     }
 

@@ -262,6 +262,12 @@ struct pid *nv_rs_rmapi_current_tgid(bool retain)
     return retain ? get_pid(tgid) : tgid;
 }
 
+void nv_rs_rmapi_put_tgid(struct pid *tgid);
+void nv_rs_rmapi_put_tgid(struct pid *tgid)
+{
+    put_pid(tgid);
+}
+
 bool nv_rs_rmapi_tgid_alive(struct pid *tgid);
 bool nv_rs_rmapi_tgid_alive(struct pid *tgid)
 {

@@ -3058,6 +3058,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(gpu_info_v2(&mut ginfo), status::OK);
     assert_eq!(u32::from_le_bytes(ginfo[8..12].try_into().unwrap()), 1);
 
+    // GEMINI_BOARD (0x22) follows closed 580.178.04 `_nv030300rm` multiGpuBoards[].
+    assert!(is_multi_gpu_board(0x1789_10de, 0));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0x1160_10de));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0));
+    assert!(is_multi_gpu_board(0x13f2_10de, 0x115e_10de));
+    assert!(is_multi_gpu_board(0x25b6_10de, 0x14a9_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0x14aa_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0));
+    assert!(!is_multi_gpu_board(0x13bc_10de, 0x1140_10de));
+    assert!(!is_multi_gpu_board(0x1380_10de, 0));
+    assert!(!is_multi_gpu_board(0x15f8_10de, 0x118f_10de));
+
+    let gemini_via_subdevice = |boot0: u32, pci: u32, subsys: u32| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().pci_subsystem_id = subsys;
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        u32::from_le_bytes(params[8..12].try_into().unwrap())
+    };
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bd_10de, 0x1160_10de),
+        1
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bc_10de, 0x1140_10de),
+        0
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0x14a9_10de),
+        1
+    );
+    assert_eq!(gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0), 0);
+
     // 4. 0x20801303 FB_GET_INFO_V2 indices 0x1d (BAR1 avail) & 0x33 (CC protected)
     let mut fb = [0u8; 1028];
     fb[0..4].copy_from_slice(&2u32.to_le_bytes());
