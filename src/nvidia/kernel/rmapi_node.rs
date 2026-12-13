@@ -7560,12 +7560,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 }
 
 /// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
-/// completed. Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
+/// completed. When `allow_deferred_retry` is `false` (rapid burst passes), mappers whose head
+/// `MAP` previously returned `BUSY_RETRY` remain deferred so another mapper's progress cannot
+/// exhaust their retry budget. Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> u32 {
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(
+    node: *mut Node,
+    allow_deferred_retry: bool,
+) -> u32 {
     unsafe {
         if !valid(node) {
             return 0;
@@ -7573,11 +7578,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> u32 {
         #[cfg(not(nv_rs_edu_guest))]
         {
             with_live_engines_locked(|engine| {
-                crate::gsp_route::drain_mem_mappers(&mut *node, engine)
+                crate::gsp_route::drain_mem_mappers(&mut *node, engine, allow_deferred_retry)
             })
         }
         #[cfg(nv_rs_edu_guest)]
         {
+            let _ = allow_deferred_retry;
             0
         }
     }

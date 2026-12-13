@@ -113,6 +113,9 @@ pub struct MemMapperQueue {
     pub q_tail: u16,
     /// Number of consecutive `Ok(false)` deferrals observed for the current head `MAP` op.
     pub head_retries: u16,
+    /// Set when the head `MAP` op returned `Ok(false)` (`BUSY_RETRY`); skipped during rapid burst
+    /// drain passes so another mapper's progress cannot exhaust this mapper's retry budget.
+    pub retry_deferred: bool,
 }
 
 impl MemMapperQueue {
@@ -123,6 +126,7 @@ impl MemMapperQueue {
         q_head: 0,
         q_tail: 0,
         head_retries: 0,
+        retry_deferred: false,
     };
 
     pub const fn with_max_size(max_queue_size: u32) -> Self {
@@ -190,6 +194,7 @@ impl MemMapperQueue {
         }
         self.q_len = self.q_len.saturating_sub(1);
         self.head_retries = 0;
+        self.retry_deferred = false;
         pool[pi] = MemMapperNode::EMPTY;
         *pending_count = pending_count.saturating_sub(1);
         Some(n)
@@ -199,6 +204,7 @@ impl MemMapperQueue {
     pub fn clear(&mut self, pool: &mut [MemMapperNode], pending_count: &mut u32) {
         while self.pop(pool, pending_count).is_some() {}
         self.head_retries = 0;
+        self.retry_deferred = false;
     }
 
     /// Applies one `exec_mm_op` outcome to this queue. Returns `true` to continue pumping.
@@ -220,6 +226,8 @@ impl MemMapperQueue {
                     if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
                         self.failed_status = status::INVALID_STATE.0;
                         self.clear(pool, pending_count);
+                    } else {
+                        self.retry_deferred = true;
                     }
                 }
                 false

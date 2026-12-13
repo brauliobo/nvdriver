@@ -2368,14 +2368,21 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     }
 }
 
-/// Acquires a per-slot lifetime reference on every active GA10x GPU that currently has pending
-/// `0x78`/`0x7e` kernel callbacks. Returns a bitmask of acquired slot indices (`0..MAX_GPUS`).
-/// Every set bit MUST be released by calling [`dispatch_pending_kcb_slots`].
+/// Acquires a per-slot lifetime reference on the first active GA10x GPU at or after `start_slot`
+/// that currently has pending `0x78`/`0x7e` kernel callbacks. Returns a single-bit mask
+/// (`1u32 << slot`) or `0` if no such slot exists. The acquired bit MUST be released by calling
+/// [`dispatch_pending_kcb_slots`].
+///
+/// Acquiring one slot at a time avoids pinning unrelated GPU slots while an earlier GPU's
+/// callbacks are executing, so teardown on another GPU never spins behind unrelated callbacks.
 ///
 /// Caller must hold `nv_rs_rmapi_lock`.
-pub(crate) fn acquire_pending_kcb_slots() -> u32 {
-    let mut mask = 0u32;
-    for (i, s) in SLOTS.iter().enumerate() {
+pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
+    let start = start_slot as usize;
+    if start >= SLOTS.len() {
+        return 0;
+    }
+    for (i, s) in SLOTS.iter().enumerate().skip(start) {
         if s.state.load(Ordering::Acquire) != ACTIVE {
             continue;
         }
@@ -2388,14 +2395,14 @@ pub(crate) fn acquire_pending_kcb_slots() -> u32 {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
                 .is_ok()
         {
-            mask |= 1u32 << i;
+            return 1u32 << i;
         }
     }
-    mask
+    0
 }
 
 /// Dispatches pending `0x78`/`0x7e` kernel callbacks for every slot bit in `mask` and releases
-/// each slot's lifetime reference acquired by [`acquire_pending_kcb_slots`].
+/// each slot's lifetime reference acquired by [`acquire_pending_kcb_slot`].
 ///
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 pub(crate) fn dispatch_pending_kcb_slots(mask: u32) {
