@@ -20,6 +20,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -276,6 +277,140 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
         self.assertTrue(TRIAGE_MD.exists(), "docs/OPERATION_INVENTORY_TRIAGE.md missing")
         text = TRIAGE_MD.read_text()
         self.assertIn("## Open PR Mapping Table", text)
+
+
+class SemanticDiffTest(unittest.TestCase):
+    """`--semantic-diff` separates source-line drift from changes in what the ledger claims."""
+
+    def setUp(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ledger", ROOT / "tools/build_parity_ledger.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def guard(self, line: int, status: str = "PORTED") -> dict:
+        # The row shape audit_mmio_bus_loss_guards() emits, normalised as main() does.
+        return self.mod.normalize_entry({
+            "id": f"rmapi_engine.rs:L{line}", "domain": "mmio_bus_loss_guards", "status": status,
+            "stock_evidence": "nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+            "rust_location": f"src/nvidia/kernel/rmapi_engine.rs:L{line}",
+            "verification": "audit" if status == "PORTED" else None, "note": "loop",
+        })
+
+    def control(self, cmd: int, status: str = "PORTED") -> dict:
+        return self.mod.normalize_entry({
+            "id": f"0x{cmd:08x}", "domain": "rm_control_table_580", "status": status,
+            "rust_location": "rmapi/control_table.rs", "verification": "cargo test rmapi::",
+        })
+
+    def report(self, entries: list[dict]) -> dict:
+        totals = {k: sum(e["status"] == k for e in entries)
+                  for k in ("PORTED", "PARTIAL", "MISSING", "INTENTIONALLY_EXCLUDED")}
+        return {"reference_driver": "580.178.04", "summary": {"all": totals}, "totals": totals,
+                "entries": entries}
+
+    def test_inputs_that_are_not_ledger_reports_exit_2(self) -> None:
+        valid = self.report([self.guard(10)])
+        cases = {"empty object": {}, "top-level array": [], "null entry": dict(valid, entries=[None]),
+                 "entry without id": dict(valid, entries=[{"domain": "mmio_bus_loss_guards"}]),
+                 "list domain": dict(valid, entries=[{"domain": [], "id": "x"}]),
+                 "object domain": dict(valid, entries=[{"domain": {}, "id": "x"}])}
+        with tempfile.TemporaryDirectory() as tmp:
+            good = pathlib.Path(tmp) / "good.json"
+            good.write_text(json.dumps(valid))
+            for name, bad in cases.items():
+                with self.subTest(name):
+                    path = pathlib.Path(tmp) / "bad.json"
+                    path.write_text(json.dumps(bad))
+                    for old, new in ((path, good), (good, path)):
+                        self.assertEqual(self.mod.run_semantic_diff(old, new), 2)
+            self.assertEqual(self.mod.run_semantic_diff(good, good), 0)
+
+    def test_subsystem_owner_change_is_semantic(self) -> None:
+        old = dict(self.report([self.guard(10)]), subsystem_owners={"mmio_bus_loss_guards": "a"})
+        new = dict(old, subsystem_owners={"mmio_bus_loss_guards": "b"})
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual(list(result["summary_changed"]), ["subsystem_owners"])
+
+    def test_rows_of_a_resized_same_file_group_are_marked_ambiguous(self) -> None:
+        two = self.report([self.guard(10), self.guard(20)])
+        three = self.report([self.guard(10), self.guard(15), self.guard(20)])
+        added = self.mod.semantic_diff(two, three)["inventory_added"]
+        self.assertEqual(len(added), 1)
+        self.assertTrue(added[0]["ambiguous"])
+        removed = self.mod.semantic_diff(three, two)["inventory_removed"]
+        self.assertTrue(removed[0]["ambiguous"])
+        # A single row that is added or removed is not ambiguous.
+        single = self.mod.semantic_diff(self.report([]), self.report([self.guard(10)]))
+        self.assertNotIn("ambiguous", single["inventory_added"][0])
+
+    def test_semantic_diff_refuses_check_and_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            path.write_text(json.dumps(self.report([self.guard(10)])))
+            for flag in ("--check", "--strict"):
+                with self.subTest(flag):
+                    run = subprocess.run(
+                        [sys.executable, str(ROOT / "tools/build_parity_ledger.py"),
+                         "--semantic-diff", str(path), str(path), flag],
+                        capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("cannot be combined", run.stderr)
+
+    def test_moved_source_lines_are_location_drift_only(self) -> None:
+        old = self.report([self.control(0x20800101), self.guard(100), self.guard(250)])
+        new = self.report([self.control(0x20800101), self.guard(112), self.guard(262)])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "location_drift")
+        self.assertEqual(len(result["location_drift"]), 2)
+        for key in ("inventory_added", "inventory_removed", "verification_changed", "summary_changed"):
+            self.assertFalse(result[key], key)
+        self.assertEqual(self.mod.semantic_diff(old, old)["verdict"], "identical")
+
+    def test_added_and_removed_rows_are_inventory_changes(self) -> None:
+        old = self.report([self.control(0x20800101), self.guard(100)])
+        new = self.report([self.control(0x20800202), self.guard(140), self.guard(300)])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual([r["id"] for r in result["inventory_removed"]], ["0x20800101"])
+        self.assertEqual(sorted(r["id"] for r in result["inventory_added"]),
+                         ["0x20800202", "rmapi_engine.rs:L300"])
+        self.assertEqual(len(result["location_drift"]), 1)
+
+    def test_status_change_is_semantic_even_when_lines_moved(self) -> None:
+        old = self.report([self.guard(100), self.guard(250)])
+        new = self.report([self.guard(108), self.guard(258, status="MISSING")])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual(len(result["location_drift"]), 1)
+        (changed,) = result["verification_changed"]
+        self.assertEqual(changed["new_id"], "rmapi_engine.rs:L258")
+        for field in ("status", "verification", "port_status", "oracle_test"):
+            self.assertIn(field, changed["fields"])
+        self.assertIn("totals", result["summary_changed"])
+
+    def test_cli_needs_no_stock_inputs_and_exits_by_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            paths = {}
+            reports = {
+                "old": self.report([self.guard(100)]),
+                "moved": self.report([self.guard(130)]),
+                "missing": self.report([self.guard(130, status="MISSING")]),
+            }
+            for name, report in reports.items():
+                paths[name] = root / f"{name}.json"
+                paths[name].write_text(json.dumps(report))
+            env = dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(root / "absent"))
+            for new, code, verdict in (("moved", 0, "location_drift"), ("missing", 5, "semantic")):
+                result = subprocess.run(
+                    ["python3", str(ROOT / "tools/build_parity_ledger.py"), "--semantic-diff",
+                     str(paths["old"]), str(paths[new])],
+                    env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["verdict"], verdict)
 
 
 if __name__ == "__main__":
