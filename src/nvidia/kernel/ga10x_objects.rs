@@ -1758,7 +1758,7 @@ fn ensure_golden_inner(g: &mut Ga10xGpu, for_vgpu_host: bool) -> u32 {
     if g.golden_done && !g.golden_held.held {
         return 0;
     }
-    match golden_inner(g, for_vgpu_host) {
+    match golden(g, for_vgpu_host) {
         Ok(()) => 0,
         Err(e) => {
             ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
@@ -1786,12 +1786,7 @@ fn golden_retry_free_confirmed(reply: Result<u32, i32>) -> bool {
 /// VA space's tables and the temporary buffers. Without it the first client context GSP-RM builds faults
 /// (INJECTED_BUNDLE_ERROR through subcontext 0's empty PDB).
 #[inline(never)]
-fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
-    golden_inner(g, false)
-}
-
-#[inline(never)]
-fn golden_inner(g: &mut Ga10xGpu, for_vgpu_host: bool) -> Result<(), i32> {
+fn golden(g: &mut Ga10xGpu, for_vgpu_host: bool) -> Result<(), i32> {
     // an earlier attempt whose client free failed: that free again first. Until GSP-RM confirms it, nothing of that
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
@@ -1818,7 +1813,11 @@ fn golden_inner(g: &mut Ga10xGpu, for_vgpu_host: bool) -> Result<(), i32> {
     if g.golden_done {
         return Ok(());
     }
-    if (for_vgpu_host || g.vgpu_host()) && !g.prepare_fecs_event_for_vgpu_host() {
+    if for_vgpu_host {
+        if !g.prepare_fecs_event_for_vgpu_host() {
+            return Err(EINVAL);
+        }
+    } else if g.vgpu_host() && !g.fecs_event_allows_vgpu_host() {
         return Err(EINVAL);
     }
     let ctx = g.ctx_sizes();
@@ -3298,6 +3297,47 @@ mod tests {
                 g.golden_done = true;
                 assert_eq!(ensure_golden(g), 0);
                 assert!(!g.golden_held.held);
+            });
+        });
+    }
+
+    #[test]
+    fn ensure_golden_preserves_pf_fecs_backing_during_provisional_vf_reservation() {
+        use nv_rs_core::gpu::gsp_rpc::{func, RM_CONTROL_HEADER_BYTES};
+
+        static RESERVATION: crate::gsp_bringup::VfReservation =
+            crate::gsp_bringup::VfReservation::owned_for_test();
+        let mut ce_method_buffer = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        ce_method_buffer[0x10..0x14].copy_from_slice(&4u32.to_le_bytes());
+        ce_method_buffer[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + 4]
+            .copy_from_slice(&0x1000u32.to_le_bytes());
+        let replies = [(func::GSP_RM_CONTROL, 0, &ce_method_buffer[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(8, gsp, || {
+                let g = crate::ga10x::get(8).unwrap();
+                g.gr_global_pa[9] = 0x4000_0000;
+                g.gr_global_size[9] = 0x20000;
+                g.golden_done = false;
+                g.golden_held.held = false;
+                g.golden_fecs_promoted = false;
+                g.vf.reserve_for_test(
+                    nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(),
+                    &RESERVATION,
+                );
+                assert!(g.vgpu_host());
+                assert!(!g.golden_promotes_fecs_event());
+
+                // A PF GR allocation failing golden setup while a provisional VF reservation is
+                // active must not drop the PF's boot-time FECS_EVENT backing before provisioning
+                // commits.
+                assert_eq!(ensure_golden(g), ST_NO_MEMORY);
+                assert_eq!(g.gr_global_pa[9], 0x4000_0000);
+                assert_eq!(g.gr_global_size[9], 0x20000);
+
+                // The ready-VF context path (for_vgpu_host = true) does release it.
+                assert_eq!(ensure_golden_for_vf(g), ST_NO_MEMORY);
+                assert_eq!(g.gr_global_pa[9], 0);
+                assert_eq!(g.gr_global_size[9], 0);
             });
         });
     }
