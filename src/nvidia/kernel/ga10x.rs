@@ -3511,6 +3511,50 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
 }
 
 #[cfg(test)]
+pub(crate) fn with_two_test_control_gpus<T>(
+    gpu_a: u32,
+    gsp_a: &mut Ga10xGsp,
+    gpu_b: u32,
+    gsp_b: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let mut dev_a = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut dev_b = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut scratch_a = std::vec![0; SCRATCH_BYTES];
+    let mut scratch_b = std::vec![0; SCRATCH_BYTES];
+    let ga = dev_a.get();
+    ga.gpu_id = gpu_a;
+    ga.gsp = gsp_a;
+    ga.scratch = scratch_a.as_mut_ptr();
+    let gb = dev_b.get();
+    gb.gpu_id = gpu_b;
+    gb.gsp = gsp_b;
+    gb.scratch = scratch_b.as_mut_ptr();
+
+    struct ActiveSlot(&'static Slot);
+    impl Drop for ActiveSlot {
+        fn drop(&mut self) {
+            self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            self.0.state.store(FREE, Ordering::Release);
+        }
+    }
+    let slot_a = &SLOTS[0];
+    let slot_b = &SLOTS[1];
+    assert_eq!(slot_a.state.load(Ordering::Acquire), FREE);
+    assert_eq!(slot_b.state.load(Ordering::Acquire), FREE);
+    let _active_a = ActiveSlot(slot_a);
+    let _active_b = ActiveSlot(slot_b);
+    slot_a.gpu.store(ga, Ordering::Relaxed);
+    slot_a.gpu_id.store(gpu_a, Ordering::Relaxed);
+    slot_a.state.store(ACTIVE, Ordering::Release);
+    slot_b.gpu.store(gb, Ordering::Relaxed);
+    slot_b.gpu_id.store(gpu_b, Ordering::Relaxed);
+    slot_b.state.store(ACTIVE, Ordering::Release);
+    run()
+}
+
+#[cfg(test)]
 pub(crate) fn reset_slots_for_test() {
     for s in SLOTS.iter() {
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
