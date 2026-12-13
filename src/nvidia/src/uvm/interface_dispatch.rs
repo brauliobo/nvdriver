@@ -446,7 +446,9 @@ impl<S: PmaStorage> PmaRanges<S> {
         for batch in pages.chunks(capacity) {
             let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
             for (dst, &src) in ordered.iter_mut().zip(batch) {
-                *dst = src;
+                // `black_box` prevents LLVM loop-idiom from turning this `u64` copy loop into a
+                // `memcpy` call (which also emits an `R_X86_64_GOTPCREL` under retpoline).
+                *dst = core::hint::black_box(src);
             }
             if !ordered.is_sorted() {
                 heapsort_by_key(ordered, |&page| page);
