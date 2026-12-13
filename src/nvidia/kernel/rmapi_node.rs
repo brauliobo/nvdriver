@@ -3260,6 +3260,16 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Runs `f` under `nv_rs_rmapi_lock` with the live node's `GpuNiceTable` when initialized.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_locked_gpu_nice<R>(
+    f: impl FnOnce(Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) -> R,
+) -> R {
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let gpu_nice = unsafe { RMAPI_NODE_PTR.as_mut() }.map(|node| &mut node.gpu_nice);
+    f(gpu_nice)
+}
+
 /// The RM API lock precedes the node lock when both are needed.
 pub(crate) struct RmapiNodeLockGuard;
 

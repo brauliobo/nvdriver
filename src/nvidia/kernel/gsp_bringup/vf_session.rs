@@ -1119,6 +1119,10 @@ pub(crate) fn log_vgpu_gsp_trace(gpu_id: u32, stage: u32, a: u32, b: u32) {
     }
 }
 
+/// Upper bound on host client handle candidates tried when skipping PF-reserved or pending
+/// firmware roots during VF `ALLOC_ROOT`.
+const MAX_VF_CLIENT_CANDIDATES: usize = 128;
+
 /// The VF's root `guest` stands for a client generated in the PF namespace, so guests on
 /// different GFIDs can use the same handles and never name a PF client.
 fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize, NvStatus> {
@@ -1131,11 +1135,18 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     let i = VfSession::client_partition(gfid)
         .find(|&i| gpu.vf.clients[i].handle == 0)
         .ok_or(status::NO_MEMORY)?;
-    let client = unsafe { rmapi_node::reserve_vf_firmware_client() }?;
-    if client == gpu.mem.info.client || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client) {
-        unsafe { rmapi_node::release_vf_firmware_client(client) };
-        return Err(status::INVALID_CLIENT);
+    let mut client = None;
+    for _ in 0..MAX_VF_CLIENT_CANDIDATES {
+        let candidate = unsafe { rmapi_node::reserve_vf_firmware_client() }?;
+        if candidate != gpu.mem.info.client
+            && !crate::gsp_route::mirrored_client_exists(gpu.gpu_id, candidate)
+        {
+            client = Some(candidate);
+            break;
+        }
+        unsafe { rmapi_node::release_vf_firmware_client(candidate) };
     }
+    let client = client.ok_or(status::INSUFFICIENT_RESOURCES)?;
     let mut p = [0u8; 120];
     wr32(&mut p, 0, client);
     wr32(&mut p, 4, u32::MAX);
@@ -6434,6 +6445,56 @@ mod tests {
                 let i = ensure_vf_client(gpu, G1, 0x1234_0001).unwrap();
                 assert_eq!(gpu.vf.clients[i].handle, next);
                 assert!(!crate::gsp_route::test_holds_retired(next, 3));
+                gpu.vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
+    }
+
+    #[test]
+    fn ensure_vf_client_skips_pending_pf_root_and_exhausts_bounded_search() {
+        const GPU: u32 = 7;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                crate::gsp_route::test_clear_pending_roots_for_gpu(GPU);
+
+                let reserve = || unsafe { rmapi_node::reserve_vf_firmware_client() }.unwrap();
+                let (first, second) = (reserve(), reserve());
+                unsafe {
+                    rmapi_node::release_vf_firmware_client(first);
+                    rmapi_node::release_vf_firmware_client(second);
+                }
+                let step = second - first;
+                let blocked = second + step;
+                let expected = blocked + step;
+                assert!(crate::gsp_route::test_record_pending_root(GPU, blocked, 1, false));
+
+                let gpu = ga10x::get(GPU).unwrap();
+                let i = ensure_vf_client(gpu, G1, 0x1234_0001).unwrap();
+                assert_eq!(gpu.vf.clients[i].handle, expected);
+                assert!(crate::gsp_route::mirrored_client_exists(GPU, blocked));
+
+                // Now block every candidate in the bounded search window with retired roots;
+                // `ensure_vf_client` must return `INSUFFICIENT_RESOURCES` without sending an RPC.
+                let mut seeded = [0u32; MAX_VF_CLIENT_CANDIDATES];
+                let mut h = expected;
+                for slot in &mut seeded {
+                    h += step;
+                    *slot = h;
+                    assert!(crate::gsp_route::test_seed_retired_root(GPU, h, 1));
+                }
+                assert_eq!(
+                    ensure_vf_client(gpu, G1, 0x1234_0002),
+                    Err(status::INSUFFICIENT_RESOURCES)
+                );
+
+                for h in seeded {
+                    crate::gsp_route::test_clear_client_mirrors(h);
+                }
+                crate::gsp_route::test_clear_pending_roots_for_gpu(GPU);
                 gpu.vf.clients = unsafe { core::mem::zeroed() };
             });
         });
