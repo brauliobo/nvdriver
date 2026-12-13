@@ -8402,13 +8402,22 @@ mod tests {
         backend.fail_write_gpa = None;
         assert_eq!(ring(&mut session, &mut backend, None, 500), Ok(()));
         assert_eq!(backend.free_count, 1);
-        assert_eq!(answered(&mut backend).0, 500);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.sequence, resp.rpc_result),
+            (500, vgpu_func::FREE, 1, rpc_result::SUCCESS)
+        );
 
         assert_eq!(ring(&mut session, &mut backend, None, 501), Ok(()));
         let (ack_id, resp) = answered(&mut backend);
         assert_eq!(
-            (ack_id, resp.rpc_result),
-            (501, rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+            (ack_id, resp.function, resp.sequence, resp.rpc_result),
+            (
+                501,
+                vgpu_func::ALLOC_OBJECT,
+                2,
+                rpc_result::RPC_INVALID_MESSAGE_FORMAT
+            )
         );
         assert_eq!(backend.alloc_count, 0);
     }
