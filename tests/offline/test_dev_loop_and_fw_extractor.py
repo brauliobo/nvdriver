@@ -296,8 +296,8 @@ activation_verify_kmod_selection "$PWD"
                         restore_state="live", unbind_status=0, pci_unbind_status=0, replacement_claims=0,
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
-                        corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False,
-                        module_args=(), probe_binds=None, replace_after_post=False, saved_target="*",
+                        corrupt_installed_companion=False, quick_load=False,
+                        module_args=(), probe_binds="target", replace_after_post=False, saved_target="*",
                         second_gpu=False, bound_after=None, install_pending=False,
                         keeps_snapshot=False,
                         loaded_companions=None,
@@ -530,8 +530,7 @@ activation_verify_kmod_selection "$PWD"
                        'if [ "$TEST_OTHER_BINDING" = 1 ]; then mkdir "${1%/*}/0000:02:00.0"; fi; '
                        'if [ "$TEST_PIN_ON_UNBIND" = 1 ]; then '
                        'echo 2 > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"; fi;; '
-                       '*/bind) [ "$TEST_PCI_REBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_REBIND_STATUS"; '
-                       'ln -s "../../devices/$bdf" "${1%/*}/$bdf";; esac\n',
+                       '*/bind) exit 94;; esac\n',
                 "modprobe": 'test "$*" = -c\n',
                 "modinfo": 'case "$1" in\n'
                            '-n) for image in "$TEST_ROOT/old/$2.ko.xz" "$TEST_ROOT/old/$2.ko"; do '
@@ -582,7 +581,6 @@ activation_verify_kmod_selection "$PWD"
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_INTERRUPT=str(int(interrupt is not None)), TEST_MODERN_CORE=str(int(interrupt is not None)),
                        TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
-                       TEST_PCI_REBIND_STATUS=str(pci_rebind_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status), TEST_REPLACEMENT_CLAIMS=str(replacement_claims),
                        TEST_DISPLAY_STATUS=str(display_status or 0), TEST_DRM_STATUS=str(drm_status or 0),
@@ -657,7 +655,8 @@ activation_verify_kmod_selection "$PWD"
                 return proc, ""
             incomplete = (keeps_snapshot or (insmod_status and replacement_claims) or
                           (display_failure and display_failure[1] == 124) or bind_status or
-                          pci_rebind_status or start_status or verify_status or start_timeout or
+                          other_binding_during_unbind or (selected_bound and not fresh and not probe_binds) or
+                          start_status or verify_status or start_timeout or
                           restore_health_status or restore_state != "live" or display_status or drm_status or
                           replace_after_post or health_status or stop_status in (124, 137) or
                           (insmod_status and probe_binds == "all"))
@@ -698,7 +697,7 @@ activation_verify_kmod_selection "$PWD"
                 self.assertTrue(binding.is_dir())
                 self.assertTrue((root / "service-active").exists())
             if other_binding_during_unbind:
-                self.assertEqual(binding.is_dir(), pci_rebind_status == 0)
+                self.assertFalse(binding.is_dir())
                 self.assertTrue((binding.parent / "0000:02:00.0").is_dir())
             if retention_build == "unpinned" and insmod_status:
                 expected = original_retention_id
@@ -708,7 +707,9 @@ activation_verify_kmod_selection "$PWD"
                     expected = replacement_note.read_bytes()
                 self.assertEqual((loaded / "notes/.note.gnu.build-id").read_bytes(), expected)
             services = root / "services.log"
-            return proc, services.read_text() if services.exists() else ""
+            calls = services.read_text() if services.exists() else ""
+            self.assertNotIn("pci:bind", calls)
+            return proc, calls
 
     def test_quick_load_failure_preserves_prior_retention(self):
         for retention_build in ("unpinned", "matching", None):
@@ -892,28 +893,19 @@ activation_verify_kmod_selection "$PWD"
         self.assertIn("rmmod nvidia_rs", proc.stdout)
         self.assertNotIn("pci:", calls)
 
-    def test_restores_selected_binding_and_companions_after_core_removal_is_refused(self):
+    def test_refused_core_removal_does_not_explicitly_rebind_or_restart_persistence(self):
         proc, calls = self.exercise_reload("nvidia12", retention_build="matching",
                                            other_binding_during_unbind=True,
                                            display_status=0, drm_status=0, persisted=True,
-                                           loaded_companions=("nvidia_rs_modeset", "nvidia_rs_drm"))
+                                           loaded_companions=())
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual([line for line in calls.splitlines() if line.startswith("pci:")],
-                         ["pci:unbind 0000:01:00.0", "pci:bind 0000:01:00.0"])
-        modeset_args, = (line.split()[2:] for line in proc.stdout.splitlines()
-                         if line.startswith("insmod ") and "nvidia_rs_modeset.ko" in line)
-        self.assertCountEqual(modeset_args, ["virtual_display=Y", "virtual_heads=2", "max_alloc_mb=128"])
-        self.assertIn("nvidia_rs_drm.ko", proc.stdout)
-        self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12\n", proc.stdout)
-        self.assertEqual(calls.count("health:pre"), 2, calls)
-        self.assertEqual(calls.count("timeout:--kill-after=5s 30s start"), 1, calls)
-
-    def test_refused_core_removal_skips_persistence_when_pci_rebind_fails(self):
-        proc, calls = self.exercise_reload(retention_build="matching", persisted=True,
-                                           other_binding_during_unbind=True, pci_rebind_status=1)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                         ["pci:unbind 0000:01:00.0"])
         self.assertIn("failed to restore the binding", proc.stderr)
-        self.assertIn("pci:bind 0000:01:00.0", calls)
+        self.assertIn("rollback incomplete", proc.stderr)
+        self.assertNotIn("nvidia_rs_modeset.ko", proc.stdout)
+        self.assertNotIn("nvidia_rs_drm.ko", proc.stdout)
+        self.assertNotIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertNotIn("timeout:--kill-after=5s 30s start", calls)
         self.assertNotIn("start nvidia-persistenced", calls)
 
@@ -1084,20 +1076,22 @@ activation_verify_kmod_selection "$PWD"
 
     def test_failed_new_core_keeps_failure_after_restoring_matching_snapshot(self):
         proc, calls = self.exercise_reload("nvidia12", retention_build="matching", persisted=True,
-                                           display_status=0, drm_status=0, insmod_status=1)
+                                           display_status=0, drm_status=0, insmod_status=1,
+                                           bound_after=("0000:01:00.0",))
         self.assertEqual(proc.returncode, 1)
         self.assertIn("previous nvidia_rs core restored", proc.stderr)
         self.assertIn("--bind --only nvidia12", proc.stdout)
         self.assertIn("nvidia_rs_modeset.ko", proc.stdout)
         self.assertIn("nvidia_rs_drm.ko", proc.stdout)
-        self.assertIn("pci:bind ", calls)
+        self.assertNotIn("pci:bind", calls)
         self.assertIn("start nvidia-persistenced", calls)
         self.assertNotIn("health:post", calls)
 
     def test_reload_with_missing_selected_binding_does_not_restart_persistence(self):
-        proc, calls = self.exercise_reload(retention_build="matching", persisted=True, pci_rebind_status=1)
+        proc, calls = self.exercise_reload(retention_build="matching", persisted=True, probe_binds="")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("failed to restore the binding", proc.stderr)
+        self.assertNotIn("pci:bind", calls)
         self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):

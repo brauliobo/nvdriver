@@ -23015,3 +23015,407 @@ fn gm107_graphics_caps_match_stock() {
     );
     assert_eq!(params[0x28], 1);
 }
+
+#[test]
+fn semsurf_free_os_event_retires_queued_errors_before_descriptor_reuse() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::client::UserWrites;
+    use crate::rmapi::event::{ESC_ALLOC_OS_EVENT, ESC_FREE_OS_EVENT};
+    use crate::rmapi::gpu::FiredSemWaiter;
+    use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
+    use crate::rmapi::node::Call;
+    use crate::rmapi::server::Caller;
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct QueueOs {
+        next_tok: u64,
+        next_res: u64,
+        fail_reads: bool,
+        sem_buf: [u8; 4096],
+        reservations: std::vec::Vec<(u64, u64)>,
+        queued_errors: std::vec::Vec<(u64, u32, u64, NvStatus)>,
+    }
+
+    impl QueueOs {
+        fn pop_error(&mut self, file: u64) -> Option<(u32, NvStatus)> {
+            let idx = self.queued_errors.iter().position(|e| e.0 == file)?;
+            let (_, handle, _, st) = self.queued_errors.remove(idx);
+            Some((handle, st))
+        }
+    }
+
+    impl OsMemory for QueueOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if self.fail_reads {
+                return Err(status::INVALID_STATE);
+            }
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if self.fail_reads {
+                return Err(status::INVALID_STATE);
+            }
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            let off = offset as usize;
+            if off + bytes.len() <= self.sem_buf.len() {
+                self.sem_buf[off..off + bytes.len()].copy_from_slice(bytes);
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            }
+        }
+        fn reserve_semsurf_event(&mut self, file: u64) -> Result<u64, NvStatus> {
+            self.next_res += 1;
+            self.reservations.push((self.next_res, file));
+            Ok(self.next_res)
+        }
+        fn release_semsurf_event(&mut self, reservation: u64) {
+            let idx = self
+                .reservations
+                .iter()
+                .position(|&(r, _)| r == reservation)
+                .expect("reservation must exist");
+            self.reservations.remove(idx);
+        }
+        fn post_semsurf_error(
+            &mut self,
+            reservation: u64,
+            notify_handle: u32,
+            serial: u64,
+            st: NvStatus,
+        ) {
+            let idx = self
+                .reservations
+                .iter()
+                .position(|&(r, _)| r == reservation)
+                .expect("reservation must exist");
+            let (_, file) = self.reservations.remove(idx);
+            self.queued_errors.push((file, notify_handle, serial, st));
+        }
+        fn purge_semsurf_errors(&mut self, file: u64, serial: u64) {
+            self.queued_errors
+                .retain(|&(f, _, s, _)| !(f == file && s == serial));
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1))
+        .unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = QueueOs {
+        next_tok: 0,
+        next_res: 0,
+        fail_reads: false,
+        sem_buf: [0u8; 4096],
+        reservations: std::vec::Vec::new(),
+        queued_errors: std::vec::Vec::new(),
+    };
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+
+    let exec = |n: &mut Node,
+                o: &mut QueueOs,
+                e: &mut NoEngine,
+                who: Caller,
+                esc: u32,
+                top: &mut [u8],
+                p: &mut [u8],
+                w: &mut UserWrites| {
+        let call = Call {
+            caller: who,
+            escape: esc,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, top, p, &mut [], w), 0);
+    };
+
+    let user = caller(10, true, 1);
+    let uclient = root(&mut node, &user);
+    let alloc_obj = |n: &mut Node,
+                     o: &mut QueueOs,
+                     e: &mut NoEngine,
+                     c: Caller,
+                     cli: u32,
+                     par: u32,
+                     h: u32,
+                     cls: u32,
+                     p: &mut [u8],
+                     w: &mut UserWrites|
+     -> u32 {
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&cli.to_le_bytes());
+        top[4..8].copy_from_slice(&par.to_le_bytes());
+        top[8..12].copy_from_slice(&h.to_le_bytes());
+        top[12..16].copy_from_slice(&cls.to_le_bytes());
+        if !p.is_empty() {
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        exec(n, o, e, c, escape::RM_ALLOC, &mut top, p, w);
+        u32::from_le_bytes(top[40..44].try_into().unwrap())
+    };
+    let mut dev_p = device_block(uclient);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            uclient,
+            0x101,
+            CLASS_DEVICE,
+            &mut dev_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut sub_p = [0u8; 4];
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            0x101,
+            0x102,
+            CLASS_SUBDEVICE,
+            &mut sub_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut sys_p = [0u8; memory::PARAMS];
+    sys_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+    sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+    sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            0x101,
+            0x103,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut sem_p = [0u8; 16];
+    sem_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
+    sem_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            0x102,
+            0x104,
+            0x00da,
+            &mut sem_p,
+            &mut writes
+        ),
+        0
+    );
+
+    let event_io = |esc, fd: u32, n: &mut Node, o: &mut QueueOs| {
+        let mut top = [0u8; 16];
+        top[0..4].copy_from_slice(&uclient.to_le_bytes());
+        top[8..12].copy_from_slice(&fd.to_le_bytes());
+        exec(
+            n,
+            o,
+            &mut NoEngine,
+            user,
+            esc,
+            &mut top,
+            &mut [],
+            &mut UserWrites::default(),
+        );
+        assert_eq!(word(&top, 12), status::OK.0);
+    };
+    event_io(ESC_ALLOC_OS_EVENT, 17, &mut node, &mut os);
+    event_io(ESC_ALLOC_OS_EVENT, 18, &mut node, &mut os);
+
+    let rec = node
+        .classes
+        .find_semsurf(node.classes.find(uclient, 0x104).unwrap().instance)
+        .unwrap();
+    let make_waiter = |n: &Node, fd: u32, wait_val: u64| super::gpu::SemSurfWaiter {
+        semsurf_id: rec.id,
+        gpu: rec.gpu,
+        client: uclient,
+        handle: 0x104,
+        index: 0,
+        wait_val,
+        new_val: wait_val + 1,
+        notify_handle: u64::from(fd),
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: n
+            .classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|event| event.fd == fd)
+            .unwrap()
+            .serial,
+        event_reservation: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+
+    let w17 = make_waiter(&node, 17, 10);
+    let w18 = make_waiter(&node, 18, 10);
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, w17, &mut os),
+        status::OK
+    );
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, w18, &mut os),
+        status::OK
+    );
+
+    // Trigger permanent read failure so both waiters enqueue error notifications on user.owner.
+    os.fail_reads = true;
+    let mut fired = [FiredSemWaiter::default(); 4];
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        2
+    );
+    assert_eq!(os.queued_errors.len(), 2);
+
+    // Free descriptor 17 without draining the queue, then re-register descriptor 17 on the same file.
+    event_io(ESC_FREE_OS_EVENT, 17, &mut node, &mut os);
+    event_io(ESC_ALLOC_OS_EVENT, 17, &mut node, &mut os);
+
+    // The stale error for old descriptor 17 must have been retired; only descriptor 18 remains.
+    assert_eq!(os.pop_error(user.owner), Some((18, status::INVALID_STATE)));
+    assert_eq!(os.pop_error(user.owner), None);
+
+    // A new waiter on the re-registered descriptor 17 still receives its own error,
+    // and freeing the client retires that queued error too.
+    os.fail_reads = false;
+    let w17_new = make_waiter(&node, 17, 20);
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, w17_new, &mut os),
+        status::OK
+    );
+    os.fail_reads = true;
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        1
+    );
+    assert_eq!(os.queued_errors.len(), 1);
+
+    let mut free_top = [0u8; 16];
+    free_top[0..4].copy_from_slice(&uclient.to_le_bytes());
+    free_top[4..8].copy_from_slice(&uclient.to_le_bytes());
+    free_top[8..12].copy_from_slice(&uclient.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        user,
+        escape::RM_FREE,
+        &mut free_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(word(&free_top, 12), status::OK.0);
+    assert_eq!(os.pop_error(user.owner), None);
+}

@@ -5474,7 +5474,7 @@ impl SemSurfWaiter {
             self.release_event_reservation(os);
             os.post_os_event_file(event.file);
         } else if self.event_reservation != 0 {
-            os.post_semsurf_error(self.event_reservation, event.fd, completion);
+            os.post_semsurf_error(self.event_reservation, event.fd, event.serial, completion);
         }
         event.file
     }
@@ -5718,6 +5718,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub(crate) fn release_semsurf_event_reservations(
         &mut self,
+        file: u64,
         serial: u64,
         os: &mut dyn OsMemory,
     ) {
@@ -5728,6 +5729,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .filter(|w| w.os_record == serial)
         {
             waiter.clear_event_reservation(os);
+        }
+        if file != 0 && serial != 0 {
+            os.purge_semsurf_errors(file, serial);
         }
     }
 
@@ -5740,7 +5744,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for index in 0..self.events.os.len() {
             if let Some(event) = self.events.os[index].filter(&mut purge) {
                 let _ = self.events.os.clear_slot(index);
-                self.release_semsurf_event_reservations(event.serial, os);
+                self.release_semsurf_event_reservations(event.file, event.serial, os);
                 purged = true;
             }
         }

@@ -48,6 +48,10 @@ struct nv_rs_rmapi_file {
     for (struct list_head *node = (head)->next; \
          node != (head) && ((pos) = (void *)((char *)node - __builtin_offsetof(__typeof__(*(pos)), member))); \
          node = node->next)
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (struct list_head *_node = (head)->next, *_next = _node->next; \
+         (void)(n), _node != (head) && ((pos) = (void *)((char *)_node - __builtin_offsetof(__typeof__(*(pos)), member))); \
+         _node = _next, _next = _node->next)
 #define list_empty(head) ((head)->next == (head))
 #define list_first_entry_or_null(head, type, member) \
     (list_empty(head) ? NULL : (type *)((char *)(head)->next - __builtin_offsetof(type, member)))
@@ -100,7 +104,7 @@ int main(void)
             if (i == 3 && j == 127)
                 unused = reservation;
             else
-                nv_rs_rmapi_semsurf_event_post(reservation, j + 1, error);
+                nv_rs_rmapi_semsurf_event_post(reservation, j + 1, j + 100, error);
         }
         assert(!nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[i]));
         assert(!nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[4]));
@@ -110,7 +114,7 @@ int main(void)
     nv_rs_rmapi_semsurf_event_release(unused);
     unused = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[4]);
     assert(unused);
-    nv_rs_rmapi_semsurf_event_post(unused, 1, error);
+    nv_rs_rmapi_semsurf_event_post(unused, 1, 1000, error);
     nv_rs_rmapi_node_unlock();
     const unsigned expected_counts[] = {64, 128, 128, 127, 1, 64};
     for (unsigned i = 0; i < 6; ++i) {
@@ -126,6 +130,32 @@ int main(void)
     }
     assert(nv_rs_semsurf_events_outstanding == 0);
     assert(list_empty(&nv_rs_semsurf_event_credits));
+
+    /* Purging a freed OS-event registration retires its queued errors without touching
+     * queued errors for a different registration (even on the same numeric descriptor). */
+    assert(mutex_lock_interruptible(&nv_rs_rmapi_lock) == 0);
+    u64 stale = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[0]);
+    u64 other = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[0]);
+    assert(stale && other);
+    nv_rs_rmapi_semsurf_event_post(stale, 17, 1, error);
+    nv_rs_rmapi_semsurf_event_post(other, 18, 2, error);
+    nv_rs_rmapi_semsurf_event_purge((uintptr_t)&files[0], 1);
+    u64 reused = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[0]);
+    assert(reused);
+    nv_rs_rmapi_semsurf_event_post(reused, 17, 3, error + 1);
+    nv_rs_rmapi_node_unlock();
+
+    struct nv_rs_unix_event record = {0};
+    struct { u64 ptr; u32 more, status; } request = { .ptr = (uintptr_t)&record };
+    assert(nv_rs_rmapi_get_event_data(&files[0], (u8 *)&request, sizeof(request)) == 0);
+    assert(request.status == 0 && request.more == 1);
+    assert(record.handle == 18 && record.info32 == error);
+    assert(nv_rs_rmapi_get_event_data(&files[0], (u8 *)&request, sizeof(request)) == 0);
+    assert(request.status == 0 && request.more == 0);
+    assert(record.handle == 17 && record.info32 == error + 1);
+    assert(files[0].semsurf_event_refs == 1);
+    assert(nv_rs_semsurf_events_outstanding == 0);
+    assert(list_empty(&nv_rs_semsurf_event_credits));
 }
 """
 
@@ -134,7 +164,7 @@ if __name__ == "__main__":
     structures = source[source.index("struct nv_rs_unix_event {"):source.index("/* The opened file is the owner")]
     signatures = ("nv_rs_rmapi_context_put", "nv_rs_semsurf_event_free", "nv_rs_rmapi_get_event_data",
                   "nv_rs_rmapi_semsurf_event_reserve", "nv_rs_rmapi_semsurf_event_release",
-                  "nv_rs_rmapi_semsurf_event_post")
+                  "nv_rs_rmapi_semsurf_event_post", "nv_rs_rmapi_semsurf_event_purge")
     functions = [re.search(rf"(?m)^(?:static )?(?:void|int|u64) {name}\([^\n]*\)\n\{{[\s\S]*?\n\}}", source)[0]
                  for name in signatures]
     status = re.search(r"(?m)^#define NV_RS_STATUS_OBJECT_NOT_FOUND .*", source)[0]

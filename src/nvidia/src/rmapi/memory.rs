@@ -2397,7 +2397,15 @@ pub trait OsMemory {
         Ok(0)
     }
     fn release_semsurf_event(&mut self, _reservation: u64) {}
-    fn post_semsurf_error(&mut self, _reservation: u64, _notify_handle: u32, _status: NvStatus) {}
+    fn post_semsurf_error(
+        &mut self,
+        _reservation: u64,
+        _notify_handle: u32,
+        _serial: u64,
+        _status: NvStatus,
+    ) {
+    }
+    fn purge_semsurf_errors(&mut self, _file: u64, _serial: u64) {}
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

@@ -195,7 +195,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_semsurf_event_reserve(owner: u64) -> u64;
     fn nv_rs_rmapi_semsurf_event_release(reservation: u64);
-    fn nv_rs_rmapi_semsurf_event_post(reservation: u64, handle: u32, status: u32);
+    fn nv_rs_rmapi_semsurf_event_post(reservation: u64, handle: u32, serial: u64, status: u32);
+    fn nv_rs_rmapi_semsurf_event_purge(owner: u64, serial: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
 }
 
@@ -932,8 +933,13 @@ impl OsMemory for KernelOs {
     fn release_semsurf_event(&mut self, reservation: u64) {
         unsafe { nv_rs_rmapi_semsurf_event_release(reservation) };
     }
-    fn post_semsurf_error(&mut self, reservation: u64, handle: u32, error: NvStatus) {
-        unsafe { nv_rs_rmapi_semsurf_event_post(reservation, handle, error.0) };
+    fn post_semsurf_error(&mut self, reservation: u64, handle: u32, serial: u64, error: NvStatus) {
+        unsafe { nv_rs_rmapi_semsurf_event_post(reservation, handle, serial, error.0) };
+    }
+    fn purge_semsurf_errors(&mut self, file: u64, serial: u64) {
+        if file != 0 && serial != 0 {
+            unsafe { nv_rs_rmapi_semsurf_event_purge(file, serial) };
+        }
     }
 }
 

@@ -4452,8 +4452,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .free_os_event(caller.owner, caller.admin, top)
                 {
                     Ok(Some(event)) => {
-                        self.classes
-                            .release_semsurf_event_reservations(event.serial, os);
+                        self.classes.release_semsurf_event_reservations(
+                            event.file,
+                            event.serial,
+                            os,
+                        );
                         0
                     }
                     Ok(None) => 0,

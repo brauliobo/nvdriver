@@ -209,15 +209,8 @@ restore_companions() {
 
 restore_binding() {
     [ "$selected_bound" -ne 0 ] || return 0
-    local previous_binding=$driver/$original_bdf
     verify_reload_binding || return
-    if [ ! -e "$previous_binding" ]; then
-        if ! printf '%s\n' "$original_bdf" | sudo tee "$driver/bind" >/dev/null; then
-            echo "failed to restore the binding for $original_bdf" >&2
-            return 1
-        fi
-    fi
-    if ! activation_verify_binding "$original_bdf" "$previous_binding_identity" "$previous_binding"; then
+    if ! activation_require_bound_binding "$original_bdf" "$previous_binding_identity"; then
         echo "failed to restore the binding for $original_bdf" >&2
         return 1
     fi

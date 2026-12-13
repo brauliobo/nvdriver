@@ -649,6 +649,7 @@ static unsigned int nv_rs_semsurf_events_outstanding;
 
 struct nv_rs_semsurf_event {
     struct nv_rs_unix_event data;
+    u64 serial;
     struct list_head link;
     struct list_head credit;
     kuid_t uid;
@@ -10179,15 +10180,32 @@ void nv_rs_rmapi_semsurf_event_release(u64 reservation)
     nv_rs_semsurf_event_free((struct nv_rs_semsurf_event *)(unsigned long)reservation);
 }
 
-void nv_rs_rmapi_semsurf_event_post(u64 reservation, u32 handle, u32 status)
+void nv_rs_rmapi_semsurf_event_post(u64 reservation, u32 handle, u64 serial, u32 status)
 {
     struct nv_rs_semsurf_event *event = (struct nv_rs_semsurf_event *)(unsigned long)reservation;
     struct nv_rs_rmapi_file *context = event->context;
 
     lockdep_assert_held(&nv_rs_rmapi_lock);
     event->data = (struct nv_rs_unix_event){ .handle = handle, .info32 = status };
+    event->serial = serial;
     list_add_tail(&event->link, &context->semsurf_events);
     wake_up_interruptible(&context->wait);
+}
+
+void nv_rs_rmapi_semsurf_event_purge(u64 owner, u64 serial)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    struct nv_rs_semsurf_event *event, *next;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (!context || !serial)
+        return;
+    list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
+        if (event->serial != serial)
+            continue;
+        list_del(&event->link);
+        nv_rs_semsurf_event_free(event);
+    }
 }
 
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
