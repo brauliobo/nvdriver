@@ -1555,7 +1555,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         cases = [
             ("new mount", "none"), ("new mount", "before bind"), ("new mount", "during mount"),
             ("new mount", "source replaced"),
-            ("owned mount", "none"), ("owned mount", "reuse"),
+            ("owned mount", "none"), ("owned mount", "reuse"), ("owned mount", "stale dev"),
             ("native node", "none"), ("native node", "reuse"),
         ]
         for kind, race in cases:
@@ -1570,7 +1570,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 node = root / "sys/class/misc/nvidia-rs-rmapi-gpu12"
                 node.mkdir(parents=True)
                 (node / "device").symlink_to(device)
-                (node / "dev").write_text("0:0\n")
+                (node / "dev").write_text("10:99\n" if race == "stale dev" else "0:0\n")
                 source = root / "dev/nvidia-rs-rmapi-gpu12"
                 source.parent.mkdir()
                 source.write_text("original")
@@ -1644,6 +1644,8 @@ fi
                     self.assertEqual(proc.returncode, 1, proc.stderr)
                     if race == "source replaced":
                         self.assertTrue(mounted_source.samefile(source.with_suffix(".old")))
+                    elif race == "stale dev":
+                        self.assertIn("no longer matches the verified GPU node", proc.stderr)
                     else:
                         self.assertIn("verified GPU binding", proc.stderr)
                     self.assertEqual(alias.exists(), existing)

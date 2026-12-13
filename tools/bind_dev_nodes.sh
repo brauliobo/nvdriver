@@ -87,33 +87,44 @@ verify_gpu_binding() {
     return 1
 }
 
+verify_or_mount_gpu_node() {
+    local src=$1 gpu=$2 dst=${3:-} device
+    device=$(cat "/sys/class/misc/nvidia-rs-rmapi-gpu$gpu/dev") || return 1
+    python3 - "$src" "$device" "$dst" <<'PYTHON'
+import os
+import stat
+import subprocess
+import sys
+
+src, device, dst = sys.argv[1:]
+fd = os.open(src, os.O_PATH | os.O_NOFOLLOW)
+try:
+    source = os.fstat(fd)
+    if not stat.S_ISCHR(source.st_mode) or f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}" != device:
+        sys.exit(f"ABORT: {src} no longer matches the verified GPU node")
+    if dst:
+        sys.exit(subprocess.run(
+            ["mount", "--no-canonicalize", "--bind", f"/proc/self/fd/{fd}", dst],
+            pass_fds=(fd,),
+        ).returncode)
+finally:
+    os.close(fd)
+PYTHON
+}
+
+verify_gpu_device() {
+    local target=$1 gpu=${2:-}
+    [ -n "$gpu" ] && [ -n "${GPU_BINDINGS[$gpu]:-}" ] || return 0
+    verify_or_mount_gpu_node "$target" "$gpu"
+}
+
 mount_alias_source() {
     local src=$1 dst=$2 gpu=${3:-}
     if [ -z "$gpu" ] || [ -z "${GPU_BINDINGS[$gpu]:-}" ]; then
         mount --bind "$src" "$dst"
         return
     fi
-    local device
-    device=$(cat "/sys/class/misc/nvidia-rs-rmapi-gpu$gpu/dev") || return 1
-    python3 - "$src" "$dst" "$device" <<'PYTHON'
-import os
-import stat
-import subprocess
-import sys
-
-src, dst, device = sys.argv[1:]
-fd = os.open(src, os.O_PATH | os.O_NOFOLLOW)
-try:
-    source = os.fstat(fd)
-    if not stat.S_ISCHR(source.st_mode) or f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}" != device:
-        sys.exit(f"ABORT: {src} no longer matches the verified GPU node")
-    sys.exit(subprocess.run(
-        ["mount", "--no-canonicalize", "--bind", f"/proc/self/fd/{fd}", dst],
-        pass_fds=(fd,),
-    ).returncode)
-finally:
-    os.close(fd)
-PYTHON
+    verify_or_mount_gpu_node "$src" "$gpu" "$dst"
 }
 
 bind_one() {
@@ -126,7 +137,7 @@ bind_one() {
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         inspect_owned_mount "$dst" "$src" || mount_status=$?
         case "$mount_status" in
-            0) verify_gpu_binding "$gpu"; return $? ;;
+            0) verify_gpu_binding "$gpu" && verify_gpu_device "$dst" "$gpu" && verify_gpu_binding "$gpu"; return $? ;;
             32) ;;
             *) return 1 ;;
         esac

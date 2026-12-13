@@ -345,7 +345,8 @@ sudo() {
                     if [ -f /work/nvidia-modeset-mounted ]; then printf 'nvidia-modeset\n'; fi ;;
                 --bind)
                     if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
-                        printf '%s\n' "$*" >> /work/gpu-alias-events
+                        printf '%q ' "$@" >> /work/gpu-alias-events
+                        printf '\n' >> /work/gpu-alias-events
                         return
                     fi
                     if [ "$#" -eq 3 ]; then
@@ -361,7 +362,8 @@ sudo() {
                     echo bind >> /work/alias-events ;;
                 --unbind)
                     if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
-                        printf '%s\n' "$*" >> /work/gpu-alias-events
+                        printf '%q ' "$@" >> /work/gpu-alias-events
+                        printf '\n' >> /work/gpu-alias-events
                         return
                     fi
                     [ "$4:$5:$#" = --only:nvidiactl:5 ] || [ "$4:$5:${6:-}:$#" = --only:nvidiactl:nvidia-modeset:6 ] || return 99
@@ -946,8 +948,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return result
             if settings.get("FAIL_GPU_ALIAS_CONFIG"):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                events = (work / "gpu-alias-events").read_text().splitlines()
-                restored = [line for line in events if "--bind --only --gpu-binding" in line]
+                events = [shlex.split(line) for line in (work / "gpu-alias-events").read_text().splitlines()]
+                restored = [argv for argv in events if argv[2:5] == ["--bind", "--only", "--gpu-binding"]]
                 pending = work / "run/nvdriver-activation.pending"
                 if settings["FAIL_GPU_ALIAS_CONFIG"] == "replace":
                     self.assertEqual(restored, [], events)
@@ -956,10 +958,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 else:
                     pci = (pci_devices / "0000:01:00.0").stat()
                     node = (work / "sys/class/misc/nvidia-rs-rmapi-gpu0").stat()
-                    self.assertEqual(restored, [
-                        f"bash tools/bind_dev_nodes.sh --bind --only --gpu-binding "
-                        f"0000:01:00.0 {pci.st_dev}:{pci.st_ino} 0 {node.st_dev}:{node.st_ino} pci"
-                    ])
+                    self.assertEqual(restored, [[
+                        "bash", "tools/bind_dev_nodes.sh", "--bind", "--only", "--gpu-binding",
+                        f"0000:01:00.0 {pci.st_dev}:{pci.st_ino} 0 {node.st_dev}:{node.st_ino} pci",
+                    ]])
                     self.assertFalse(pending.exists())
                 return proc
             if alias_mapping:
@@ -971,9 +973,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual(core_note.read_bytes(), previous)
                     return proc
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertEqual((work / "gpu-alias-events").read_text().splitlines(), [
-                    "bash tools/bind_dev_nodes.sh --unbind --only nvidia1",
-                    "bash tools/bind_dev_nodes.sh --bind",
+                events = [shlex.split(line) for line in (work / "gpu-alias-events").read_text().splitlines()]
+                self.assertEqual(events, [
+                    ["bash", "tools/bind_dev_nodes.sh", "--unbind", "--only", "nvidia1"],
+                    ["bash", "tools/bind_dev_nodes.sh", "--bind"],
                 ])
                 return proc
             if settings.get("CHECK_MANAGED_RULE") == "1":
@@ -1519,6 +1522,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             (tree / name).touch()
         (work / "lib").mkdir()
         (work / "lib/modules").symlink_to(work / "modules", target_is_directory=True)
+        (work / "usr/lib").mkdir(parents=True)
+        (work / "usr/lib/modules").symlink_to(work / "modules", target_is_directory=True)
         subprocess.run([depmod, "-b", str(work), kernel], check=True)
         self.assertRegex((tree / "modules.dep").read_text(), rf"nvidia_rs\.ko: .*{RETENTION}\.ko")
         shutil.rmtree(work / "sys/module")
@@ -1735,6 +1740,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             release = "9.9.9-fixture"
             modules = root / "lib/modules" / release
             modules.mkdir(parents=True)
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/modules").symlink_to(root / "lib/modules", target_is_directory=True)
             for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
                 (modules / name).touch()
             core, _ = self.module_with_build_id(
@@ -1752,8 +1759,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             blocked = subprocess.check_output([*args, "nvidia"], text=True)
             self.assertIn("install /bin/false", blocked)
             restored = subprocess.check_output([*args, "--ignore-install", "nvidia"], text=True)
-            self.assertEqual([line.rstrip() for line in restored.splitlines()],
-                             [f"insmod {modules / name}" for name in ("stock_dep.ko", "nvidia.ko")])
+            restored_lines = [line.rstrip() for line in restored.splitlines()]
+            self.assertTrue(all(line.startswith("insmod ") for line in restored_lines), restored_lines)
+            self.assertEqual(
+                [Path(line.removeprefix("insmod ")).resolve() for line in restored_lines],
+                [(modules / name).resolve() for name in ("stock_dep.ko", "nvidia.ko")],
+            )
 
     def test_install_rejects_a_managed_module_soft_dependency_before_teardown(self):
         for configure in ("0", "1"):
@@ -1775,6 +1786,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             release = "9.9.9-fixture"
             modules = root / "lib/modules" / release
             modules.mkdir(parents=True)
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/modules").symlink_to(root / "lib/modules", target_is_directory=True)
             for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
                 (modules / name).touch()
             for name in ("hwmon", RETENTION):
@@ -1791,8 +1804,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     plan = subprocess.check_output([*args, "--show-depends", RETENTION], text=True)
                     if matches:
                         self.assertEqual(
-                            [line.rstrip() for line in plan.splitlines() if line.startswith("insmod ")],
-                            [f"insmod {modules / name}" for name in ("hwmon.ko", RETENTION + ".ko")],
+                            [
+                                Path(line.rstrip().removeprefix("insmod ")).resolve()
+                                for line in plan.splitlines()
+                                if line.startswith("insmod ")
+                            ],
+                            [(modules / name).resolve() for name in ("hwmon.ko", RETENTION + ".ko")],
                         )
                     self.assertEqual("/bin/false" in plan, not matches)
                     config = subprocess.check_output([*args, "-c"], text=True)
