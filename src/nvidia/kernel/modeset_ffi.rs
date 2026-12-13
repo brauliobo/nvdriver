@@ -1315,6 +1315,34 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     }
 }
 
+/// Detaches display channel `class`/`inst` from its push buffer through
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`) with nothing bound, so the FE
+/// push-buffer client stops reading instance memory the next driver will reuse. The equivalent of nouveau
+/// `r535_chan_fini()` -> `r535_disp_chan_set_pushbuf(..., NULL)`.
+/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
+    gpu_id: u32,
+    h_client: u32,
+    h_class: u32,
+    h_instance: u32,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, h_client, h_class, h_instance);
+        0x56
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbacks) -> i32 {
     unsafe {
