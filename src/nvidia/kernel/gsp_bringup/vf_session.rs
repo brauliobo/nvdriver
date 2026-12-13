@@ -789,7 +789,7 @@ fn vf_carve(seg: u64, vram_bytes: u64, client_base: u64, client_last: u64, heap_
 
 #[inline(never)]
 fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation: &'static VfReservation) -> bool {
-    if vram_bytes == 0 || (gpu.golden_done && gpu.golden_fecs_promoted) {
+    if vram_bytes == 0 || !gpu.fecs_event_allows_vgpu_host() {
         return false;
     }
     let slot = gpu.vf.slots[gfid];
@@ -816,9 +816,6 @@ fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation:
     if geometry.validate_span(base, bytes).is_err()
         || !unsafe { rmapi_node::vf_video_region_free(gpu.gpu_id, heap, gpu.mem.client_last) }
     {
-        return false;
-    }
-    if !gpu.prepare_fecs_event_for_vgpu_host() {
         return false;
     }
     if gpu.vf.pf_video_last == 0 {
@@ -868,6 +865,7 @@ pub(crate) fn provision_vf_vmmu(
     if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) {
         return if retire_vf_vmmu(gpu, gfid) { VfProvision::Rejected } else { VfProvision::Retiring };
     }
+    let _ = gpu.prepare_fecs_event_for_vgpu_host();
     VfProvision::Ready
 }
 
@@ -7066,6 +7064,59 @@ mod tests {
                     ),
                     NvStatus::OK
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn failed_first_vf_provision_rollback_preserves_pf_fecs_event_buffer() {
+        static RESERVATION: VfReservation = VfReservation(AtomicU32::new(VF_RESERVATION_SCRUBBING));
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x710a, gsp, || {
+                let gpu = crate::ga10x::get(0x710a).unwrap();
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+                gpu.golden_done = false;
+                gpu.golden_fecs_promoted = false;
+
+                // Held incomplete golden attempt or early FECS_EVENT promotion rejects VF reservation
+                // up front without releasing the boot-time FECS_EVENT backing.
+                gpu.golden_held.held = true;
+                assert!(!reserve_vf_vmmu(gpu, G1, 0x1000_0000, &RESERVATION));
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                gpu.golden_held.held = false;
+                gpu.golden_fecs_promoted = true;
+                assert!(!reserve_vf_vmmu(gpu, G1, 0x1000_0000, &RESERVATION));
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                gpu.golden_fecs_promoted = false;
+
+                // Reserving a VF suppresses golden FECS_EVENT promotion while keeping the boot buffer
+                // intact so rollback restores ordinary PF golden capture with id 9.
+                assert!(gpu.fecs_event_allows_vgpu_host());
+                assert!(gpu.golden_promotes_fecs_event());
+                RESERVATION.set_state(VF_RESERVATION_SCRUBBING);
+                gpu.vf.slots[G1] = VfVmmuSlot {
+                    reservation: Some(&RESERVATION),
+                    ready: false,
+                    ..ready_slot()
+                };
+                assert!(gpu.vgpu_host());
+                assert!(!gpu.golden_promotes_fecs_event());
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                assert_eq!(gpu.gr_global_size[9], 0x20000);
+
+                // Rollback clears the reservation; the PF keeps its boot-time FECS_EVENT allocation.
+                gpu.vf.slots[G1].finish_retirement();
+                assert!(!gpu.vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                assert_eq!(gpu.gr_global_size[9], 0x20000);
+                assert!(gpu.golden_promotes_fecs_event());
+
+                // Only after provisioning succeeds is the unused boot-time FECS_EVENT buffer dropped.
+                assert!(gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0);
+                assert_eq!(gpu.gr_global_size[9], 0);
             });
         });
     }

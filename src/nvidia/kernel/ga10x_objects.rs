@@ -1782,7 +1782,7 @@ const GOLD_GR: u32 = 0xbaba_0046;
 /// VA space (with our tables) and these buffers.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
-    held: bool,
+    pub(crate) held: bool,
     vid: [u64; 4],
     vid_size: [u64; 4],
     mthd: u64,
@@ -2126,6 +2126,12 @@ fn golden_run(
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
+        // From here GSP-RM may have promoted FECS_EVENT (a transport error leaves that open);
+        // a non-zero RM status says PROMOTE_CTX was refused.
+        let prev_fecs_promoted = g.golden_fecs_promoted;
+        if promoted_fecs {
+            g.golden_fecs_promoted = true;
+        }
         let st = g.rm_control(GOLD_CLIENT, GOLD_SUBDEV, 0x2080_012b, p)?;
         ga10x_gsp::note(
             g.pci,
@@ -2136,6 +2142,7 @@ fn golden_run(
             0,
         );
         if st != 0 {
+            g.golden_fecs_promoted = prev_fecs_promoted;
             return fail(g, b"golden: promote (status)\0", st);
         }
         // the 3D object: GSP-RM captures the golden context
@@ -2152,7 +2159,6 @@ fn golden_run(
             return fail(g, b"golden: 3D class (status)\0", st);
         }
         g.golden_done = true;
-        g.golden_fecs_promoted = promoted_fecs;
         g.gr_global_init = true;
     }
     Ok(())
