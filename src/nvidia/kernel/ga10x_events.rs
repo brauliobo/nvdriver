@@ -704,6 +704,19 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     let e = unsafe { &*ctx.cast::<Events>() };
     e.irqs.fetch_add(1, Ordering::Relaxed);
+    // First few interrupts only: how many deliveries the single MSI really carried. A session that
+    // never sees a display interrupt then differs from one whose MSI stopped after N deliveries.
+    let n = e.irqs.load(Ordering::Relaxed);
+    if n <= 8 {
+        ga10x_gsp::note(
+            e.pci,
+            b"events: msi#, top, nleaf\0",
+            n,
+            u64::from(e.top),
+            e.nleaf as u64,
+            0,
+        );
+    }
     let cfg = Ga10xTopConfig {
         vecs: &e.vec,
         leaves: &e.leaf[..e.nleaf],
