@@ -1549,7 +1549,7 @@ impl VgpuSession {
                 let idx = ((o - bar0_reg::VF_MAILBOX_SCRATCH_BASE) / 4) as usize;
                 self.scratch[idx] = merge(self.scratch[idx]);
             }
-            bar0_reg::VF_DOORBELL => {
+            bar0_reg::VF_DOORBELL if mask & 0xff != 0 => {
                 self.handle_doorbell(val, backend)?;
             }
             bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => {
@@ -8187,5 +8187,36 @@ mod tests {
                 (req_id, rpc_result::INVALID_ARGUMENT)
             );
         }
+    }
+
+    #[test]
+    fn narrow_doorbell_write_outside_token_byte_does_not_retire_active_session() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        assert!(session.setup_complete);
+        let initial_setups = session.stats.setup_handshakes;
+
+        // 1-byte zero write to VF_DOORBELL + 1 arrives aligned at VF_DOORBELL with mask 0xff00.
+        // Because the token low byte (mask & 0xff) is not addressed, it must not ring VF_RPC_SETUP
+        // or retire the active session.
+        assert_eq!(
+            session.bar0_write32_masked(bar0_reg::VF_DOORBELL, 0, 0x0000_ff00, &mut backend),
+            Ok(())
+        );
+        assert!(session.setup_complete);
+        assert_eq!(session.stats.setup_handshakes, initial_setups);
+
+        // A 1-byte write addressing the token low byte (mask 0x00ff) still rings the doorbell.
+        assert_eq!(
+            session.bar0_write32_masked(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                0x0000_00ff,
+                &mut backend,
+            ),
+            Ok(())
+        );
+        assert_eq!(session.stats.setup_handshakes, initial_setups + 1);
     }
 }
