@@ -497,6 +497,12 @@ impl PowerCapGovernor {
         self.closed_loop_cap
     }
 
+    /// Returns the current closed-loop GPC NDIV ceiling enforced by the board-power governor.
+    #[inline]
+    pub const fn closed_loop_cap(&self) -> u16 {
+        self.closed_loop_cap
+    }
+
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
     /// clamp) so releasing that clamp resumes ramping by at most one governor up-step from the
     /// applied NDIV.

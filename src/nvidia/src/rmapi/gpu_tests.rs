@@ -3058,6 +3058,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(gpu_info_v2(&mut ginfo), status::OK);
     assert_eq!(u32::from_le_bytes(ginfo[8..12].try_into().unwrap()), 1);
 
+    // GEMINI_BOARD (0x22) follows closed 580.178.04 `_nv030300rm` multiGpuBoards[].
+    assert!(is_multi_gpu_board(0x1789_10de, 0));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0x1160_10de));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0));
+    assert!(is_multi_gpu_board(0x13f2_10de, 0x115e_10de));
+    assert!(is_multi_gpu_board(0x25b6_10de, 0x14a9_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0x14aa_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0));
+    assert!(!is_multi_gpu_board(0x13bc_10de, 0x1140_10de));
+    assert!(!is_multi_gpu_board(0x1380_10de, 0));
+    assert!(!is_multi_gpu_board(0x15f8_10de, 0x118f_10de));
+
+    let gemini_via_subdevice = |boot0: u32, pci: u32, subsys: u32| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().pci_subsystem_id = subsys;
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        u32::from_le_bytes(params[8..12].try_into().unwrap())
+    };
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bd_10de, 0x1160_10de),
+        1
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bc_10de, 0x1140_10de),
+        0
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0x14a9_10de),
+        1
+    );
+    assert_eq!(gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0), 0);
+
     // 4. 0x20801303 FB_GET_INFO_V2 indices 0x1d (BAR1 avail) & 0x33 (CC protected)
     let mut fb = [0u8; 1028];
     fb[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -11063,6 +11098,224 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     assert_eq!(gv100.control(set, &mut request(200_000)), 0);
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
+}
+
+/// `0x2080e0af` (`_nv058436rm`, `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B):
+/// validates parser edge cases, admin privilege check, GV100 `-lgc`/`-rgc` state updates,
+/// and `NOT_SUPPORTED` rejection on GSP-RM and non-GV100 Pre-GSP GPUs.
+#[test]
+fn gv100_perf_limits_set_status_v2_locked_clocks() {
+    use crate::gpu::gv100_p0_boost::LockedGpcRange;
+    use crate::rmapi::{ctrl_ext6, nvml_ctrl};
+
+    let build_e0af = |entries: &[(u32, u32, u32, u32)]| {
+        let mut buf = std::vec![0u8; nvml_ctrl::PERF_LIMITS_SET_STATUS_V2_SIZE];
+        buf[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, &(limit_id, input_type, w3, w4)) in entries.iter().enumerate() {
+            let off = 8 + i * nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+            buf[off..off + 4].copy_from_slice(&limit_id.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&input_type.to_le_bytes());
+            buf[off + 0x0c..off + 0x10].copy_from_slice(&w3.to_le_bytes());
+            buf[off + 0x10..off + 0x14].copy_from_slice(&w4.to_le_bytes());
+        }
+        buf
+    };
+
+    let min_id = nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN;
+    let max_id = nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX;
+    let ty_dis = nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED;
+    let ty_freq = nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ;
+    let gpc = nvml_ctrl::CLK_DOMAIN_GPC2CLK;
+
+    // 1) Direct parser unit tests.
+    let mut locked = LockedGpcRange::UNLOCKED;
+    let mut short = [0u8; 64];
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+
+    // numLimits = 0 -> OK no-op.
+    let mut empty = build_e0af(&[]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut empty),
+        status::OK
+    );
+    assert_eq!(locked, LockedGpcRange::UNLOCKED);
+
+    // numLimits = 256 (> 0xff) -> INVALID_ARGUMENT.
+    let mut too_many = build_e0af(&[]);
+    too_many[0..4].copy_from_slice(&256u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut too_many),
+        status::INVALID_ARGUMENT
+    );
+
+    // `-lgc 1000,1425` (exact nvidia-smi payload) + unknown limitId skipped cleanly.
+    let mut lgc = build_e0af(&[
+        (min_id, ty_freq, 1_000_000, gpc),
+        (0x1234, ty_freq, 999_000, 0x99),
+        (max_id, ty_freq, 1_425_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut lgc),
+        status::OK
+    );
+    assert_eq!(
+        locked,
+        LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_425_000),
+        }
+    );
+
+    // Atomic batch rejection: reversed/invalid min > max leaves previous state intact.
+    let mut bad_order = build_e0af(&[
+        (min_id, ty_freq, 1_500_000, gpc),
+        (max_id, ty_freq, 1_200_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_order),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+    assert_eq!(locked.max_khz, Some(1_425_000));
+
+    // Ceilings below the enforceable active P0 minimum (555 MHz) are rejected atomically.
+    let mut bad_ceil = build_e0af(&[
+        (min_id, ty_freq, 300_000, gpc),
+        (max_id, ty_freq, 300_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_ceil),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+    assert_eq!(locked.max_khz, Some(1_425_000));
+
+    // Non-GPC clock domain -> INVALID_ARGUMENT without partial mutation.
+    let mut bad_dom = build_e0af(&[
+        (min_id, ty_freq, 900_000, gpc),
+        (max_id, ty_freq, 1_200_000, 0x20),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_dom),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+
+    // Invalid input.type (7) and PSTATE point > 4 -> INVALID_ARGUMENT; valid PSTATE/VPSTATE -> NOT_SUPPORTED.
+    let mut bad_ty = build_e0af(&[(min_id, 7, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_ty),
+        status::INVALID_ARGUMENT
+    );
+    let mut bad_pstate = build_e0af(&[(min_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_PSTATE, 0, 5)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_pstate),
+        status::INVALID_ARGUMENT
+    );
+    let mut unsup_pstate = build_e0af(&[(min_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_PSTATE, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut unsup_pstate),
+        status::NOT_SUPPORTED
+    );
+    let mut unsup_vp = build_e0af(&[(max_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_VPSTATE, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut unsup_vp),
+        status::NOT_SUPPORTED
+    );
+
+    // Reversed entry order (MAX before MIN) with `-lgc 0,9999` succeeds cleanly.
+    let mut wide = build_e0af(&[(max_id, ty_freq, 9_999_000, gpc), (min_id, ty_freq, 0, gpc)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut wide),
+        status::OK
+    );
+    assert_eq!(
+        locked,
+        LockedGpcRange {
+            min_khz: Some(0),
+            max_khz: Some(9_999_000),
+        }
+    );
+
+    // `-rgc`: clears both min and max.
+    let mut rgc = build_e0af(&[(min_id, ty_dis, 0, 0), (max_id, ty_dis, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut rgc),
+        status::OK
+    );
+    assert_eq!(locked, LockedGpcRange::UNLOCKED);
+
+    // 2) Full RM control dispatch through Node/Server.
+    let cmd = CMD_PERF_LIMITS_SET_STATUS_V2;
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut req = build_e0af(&[
+        (min_id, ty_freq, 1_425_000, gpc),
+        (max_id, ty_freq, 1_425_000, gpc),
+    ]);
+
+    // Non-admin caller must be denied with INSUFFICIENT_PERMISSIONS (0x1b).
+    gv100.who.admin = false;
+    assert_eq!(
+        gv100.control(cmd, &mut req),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    assert_eq!(gv100.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+
+    // Admin caller succeeds and updates locked_gpc_range, then `-rgc` clears it.
+    gv100.who.admin = true;
+    assert_eq!(gv100.control(cmd, &mut req), 0);
+    assert_eq!(
+        gv100.facts().locked_gpc_range,
+        LockedGpcRange {
+            min_khz: Some(1_425_000),
+            max_khz: Some(1_425_000),
+        }
+    );
+    let mut reset = build_e0af(&[(min_id, ty_dis, 0, 0), (max_id, ty_dis, 0, 0)]);
+    assert_eq!(gv100.control(cmd, &mut reset), 0);
+    assert_eq!(gv100.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+
+    // Companion `0x2080206f` (`_nv058510rm`, 12 B) called by `nvidia-smi -rgc` after `0x2080e0af`:
+    // client in 1..=4 + mode 0 -> OK, flags > 1 cleared to 0, client 0/5 -> INVALID_ARGUMENT.
+    let mut p206f = std::vec![0u8; 12];
+    p206f[0..4].copy_from_slice(&2u32.to_le_bytes());
+    p206f[8..12].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f), 0);
+    assert_eq!(word(&p206f, 8), 0);
+    p206f[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::NOT_SUPPORTED.0
+    );
+    p206f[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::INVALID_ARGUMENT.0
+    );
+    p206f[0..4].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // GSP-RM GPUs (GA100, AD106) and non-GV100 Pre-GSP GPUs (GP100, GV11B) refuse locally.
+    for (boot0, pci) in [
+        (0x1700_00a1u32, 0x20f1_10deu32),
+        (0x1960_00a1, 0x2860_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x15b0_00a2, 0x15b0_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            other.control(cmd, &mut req),
+            status::NOT_SUPPORTED.0,
+            "boot0 {boot0:#x} must reject local 0x2080e0af"
+        );
+        assert_eq!(other.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+    }
 }
 
 #[test]

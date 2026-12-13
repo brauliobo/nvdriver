@@ -293,6 +293,7 @@ pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET: u32 = 0x2080_e61e;
+pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = ctrl_ext4::CMD_PERF_E0_E0AF;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
 pub const CMD_ECC_GET_DETAILED_ERROR_COUNTS: u32 = 0x2080_b402;
 pub const CMD_INFOROM_BBX_GET_FLUSH_INFO: u32 = 0x90e7_0113;
@@ -2756,6 +2757,8 @@ pub struct GpuFacts {
     pub live_pstate_low_power: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    /// User-configured GV100 GPC locked clock range (`0x2080e0af`, `nvidia-smi -lgc` / `-rgc`).
+    pub locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange,
     /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
     /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
     /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
@@ -3040,6 +3043,7 @@ impl GpuFacts {
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
@@ -3691,9 +3695,21 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `_nv030300rm` (`st=0x82660`, closed 580.178.04 `nv-kernel.o_binary`): checks `multiGpuBoards[]`
+/// at `.rodata+0x4c3d360..0x4c3d390` to report `NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD` (`0x22`).
+/// Entry 0 (`[0x1789, 0x13bd, 0x13f2]` with `subVen = subDev = 0`) matches regardless of
+/// subsystem IDs; entry 1 (`0x25b6`, sub `0x10de:0x14a9`) requires exact subsystem IDs.
+pub const fn is_multi_gpu_board(pci_device_id: u32, pci_subsystem_id: u32) -> bool {
+    let dev_id = (pci_device_id >> 16) as u16;
+    let sub_ven = (pci_subsystem_id & 0xffff) as u16;
+    let sub_dev = (pci_subsystem_id >> 16) as u16;
+    matches!(dev_id, 0x1789 | 0x13bd | 0x13f2)
+        || (dev_id == 0x25b6 && sub_ven == 0x10de && sub_dev == 0x14a9)
+}
+
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
-    gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
+    gpu_info_v2_with_pdi_and_gemini(0x0000_d2c3_d23f_25ce, false, params)
 }
 
 /// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
@@ -3711,6 +3727,16 @@ pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
 /// (564 bytes = 70 entries in 580; 588 bytes = 73 entries in R620).
 pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
+    gpu_info_v2_with_pdi_and_gemini(pdi, false, params)
+}
+
+/// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI and
+/// `NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD` (`0x22`) flag from [`is_multi_gpu_board`].
+pub fn gpu_info_v2_with_pdi_and_gemini(
+    pdi: u64,
+    gemini_board: bool,
+    params: &mut [u8],
+) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
     let count = get(params, 0) as usize;
     if count == 0 || count > max_count {
@@ -3722,9 +3748,10 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
             // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
             // as the kernel-side RM answers when the OS supports them.
             0x11 | 0x31 | 0x37 | 0x3d => 1,
+            0x22 => u32::from(gemini_board),
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
-            0x22 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
+            0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
             // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
             // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
             0x48 if max_count >= 73 => 0,
@@ -11157,7 +11184,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && gpu.pci_device_id >> 16 == 0x15f8
                     && gpu.gp100_pdi.is_some() =>
             {
-                gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)
+                gpu_info_v2_with_pdi_and_gemini(
+                    gpu.gp100_pdi.unwrap_or_default(),
+                    is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
+                    params,
+                )
             }
             CMD_GPU_INFO_V2 => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
@@ -11174,7 +11205,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     0x0000_d2c3_d23f_25ce
                 };
-                gpu_info_v2_with_pdi(pdi, params)
+                gpu_info_v2_with_pdi_and_gemini(
+                    pdi,
+                    is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
+                    params,
+                )
             }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
@@ -11419,6 +11454,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // On GSP-RM GPUs stock forwards 0x2080e0af to GSP-RM; on Pre-GSP GPUs only GV100
+            // has a live P0/P8 GPC NAFLL clock governor that enforces locked clocks.
+            CMD_PERF_LIMITS_SET_STATUS_V2 if gpu.uses_gsp_rm() || !gpu.is_gv100() => {
+                status::NOT_SUPPORTED
+            }
+            CMD_PERF_LIMITS_SET_STATUS_V2 => crate::rmapi::nvml_ctrl::perf_limits_set_status_v2(
+                &mut gpu.locked_gpc_range,
+                params,
+            ),
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
             CMD_GR_ECC_GET_ERRORS => {
                 clear(params);

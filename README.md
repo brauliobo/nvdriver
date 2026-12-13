@@ -434,6 +434,22 @@ Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DS
 zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
 (Linux HMM/SVM gap).
 
+### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` GSP-RM & `C57D`/`C57E` Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md)
+
+Single card, bare metal (PCIe Gen3 x8), on a stacked Turing integration branch (`fc485e85`: `master` plus open PRs
+`#1204`, `#1205`, `#1227`, `#1230`, `#1232`, `#1233`, `#1241`, `#1309`, Turing display `#1421`, CE scrubber draft
+`#932`/local, and local D3 desktop WSI work — not bare `master` alone), compared against the same physical card on
+installed Stock `550.163.01`. Matches or beats Stock on **`20/25` (`80.0%`)** paired compute, CUDA API, VMM, and
+production metrics (`8,606.7 GFLOP/s` FP32 FMA `+35.6%`, `61.3–62.8 tok/s` warm `Ollama qwen3:8b`, `301–317 fps` 4K
+HDR10 `tonemap_cuda -> h264_nvenc`, active `COPY2` `0xc5b5` CE scrubber with `0` leaked words across 2× `7.65 GiB`
+`SIGKILL` tests). Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`C57D`/`C57E`) drives `DP-4` across Head 0
+and Head 1 (`1080p@120Hz`, `1440p@100Hz`), `64x64`/`256x256` HW cursor, dynamic VRR toggle, `CTM`/`GAMMA`/`DEGAMMA`,
+isolated `Xorg :2`, bit-exact Vulkan 1.4.312 3D + `vkcube` X11 WSI, and OpenGL 4.6.0 / EGL 1.5 GBM 3D + PRIME exports
+with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nvidia_rs`; `cuCtxCreate` reuse
+(`77.35` vs `62.89 ms`) and kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`) trail stock; fresh
+1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
+allocation is `89.5 µs` vs `162 µs` stock).
+
 ---
 
 ## Documentation
@@ -481,6 +497,18 @@ zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `
 - **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on 6× Quadro GV100 32GB (`GV100` `0x1dba`, alongside 2× Tesla V100-PCIE-16GB in an 8-GPU host), 2× RTX 5060 Ti (`GB206`), RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 / RTX 3080 Ti / RTX A4500 (`GA102`/`GA102GL`), RTX 3080 Ti Laptop (`GA103`), RTX 3050 / 3050 Ti Laptop (`GA107M`), RTX 2060 (`TU106`), and CMP 100-210 (`GV100` `0x1df4`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
 - **GV100 dynamic V/F above boot-voltage cap:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V` on Tesla V100 `duty=0x43`, `~0.67–0.69 V` on Quadro GV100 `duty=0x3b..0x3f`) for `1425–1530 MHz` across all bins needs the full PMU `VFE` + `THERM` + `CLK` + `VOLT` bring-up. Until then, `nvidia_rs.ko` caps GPC to `1290 MHz` on Tesla V100 (`duty >= 0x43`) and conservatively derates all four NAFLL domains (`XBAR`/`NVD`/`SYS`/`GPC`) on lower-voltage boot rails (`930–1110 MHz` on Quadro GV100 `0x3b..0x3f`) whenever voltage scaling is inactive.
 - **Discrete PCIe GPUs first (`x86_64` and `arm64`):** `Jetson AGX Xavier (T194 / GV11B)` offline SoC bring-up is wired (`#385`, `#468`, `#469`, `#470`); `Jetson Orin` and `Thor` are not supported yet.
+
+---
+
+## Maintainers
+
+- **Eric Hartford (QuixiAI)** — founder
+- **Chris Or**
+- **Joshua Dorst**
+- **Mike Biggerstaff**
+- **Alexandre N**
+- **LIghtJUNction**
+- **Dino Vitale**
 
 ---
 

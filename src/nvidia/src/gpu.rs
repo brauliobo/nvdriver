@@ -206,10 +206,12 @@ pub mod sync_timeline;
 #[cfg(test)]
 pub(crate) mod test_mmio;
 pub mod thermal_power;
+pub mod thermal_vbios_table;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
 pub mod vbios_devinit;
+pub mod vbios_voltage_map;
 pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;
