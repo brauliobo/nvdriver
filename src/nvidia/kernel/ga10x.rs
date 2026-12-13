@@ -1130,6 +1130,15 @@ impl Ga10xGpu {
         })
     }
 
+    /// A control on GSP-RM's internal subdevice that keeps the RM status: a teardown log built from this
+    /// value tells a firmware refusal apart from a transport failure, which `internal_control()` collapses
+    /// into the same `EREMOTEIO`.
+    #[inline(never)]
+    pub(crate) fn internal_control_status(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        self.rm_control(c, s, cmd, params)
+    }
+
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
     pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
