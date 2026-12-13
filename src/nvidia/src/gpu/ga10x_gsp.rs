@@ -2701,7 +2701,7 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 /// `RMRestrictProfilingToAdminUsers`, `RMEnableEcc = 0` when `disable_ecc` is set, and `RMSetSriovMode = 1` for an
 /// SR-IOV PF, which GSP-RM's registry overrides turn into `bSriovEnabled` and vGPU plugin offload).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
+    let mut entries: [(&[u8], u32); 12] = [(b"\0", 0); 12];
     let mut n = 0usize;
     for &(name, val) in REGISTRY.iter() {
         entries[n] = (name, val);
@@ -2729,6 +2729,12 @@ pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -
     }
     if opts.sriov {
         entries[n] = (b"RMSetSriovMode\0", 1);
+        n += 1;
+        // Disable FECS ctxsw event logging (`NV_REG_STR_RM_CTXSW_LOG_DISABLE = 0`) on SR-IOV
+        // vGPU hosts so GSP-RM does not require `FECS_EVENT` (bufferId 9) in VF VASes during
+        // `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` (`0x2080_012b`); virtual guests omit `FECS_EVENT`
+        // (`kernel_graphics.c:453`).
+        entries[n] = (b"RMCtxswLog\0", 0);
         n += 1;
     }
     write_registry_entries(out, &entries[..n])
@@ -4148,7 +4154,7 @@ mod tests {
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
         assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
-        assert_eq!(rd32(&full, 4).unwrap(), 10);
+        assert_eq!(rd32(&full, 4).unwrap(), 11);
         assert!(full_len <= 512);
 
         // Decode every entry and confirm names + DWORD values match.
@@ -4156,7 +4162,8 @@ mod tests {
         let mut found_p2p = false;
         let mut found_prof = false;
         let mut found_sriov = false;
-        for i in 0..10usize {
+        let mut found_ctxsw_log = false;
+        for i in 0..11usize {
             let e = 8 + i * 16;
             let name_off = rd32(&full, e).unwrap() as usize;
             let ty = rd8(&full, e + 4).unwrap();
@@ -4181,9 +4188,12 @@ mod tests {
             } else if name == b"RMSetSriovMode" {
                 assert_eq!(val, 1);
                 found_sriov = true;
+            } else if name == b"RMCtxswLog" {
+                assert_eq!(val, 0);
+                found_ctxsw_log = true;
             }
         }
-        assert!(found_ecc && found_p2p && found_prof && found_sriov);
+        assert!(found_ecc && found_p2p && found_prof && found_sriov && found_ctxsw_log);
 
         // Buffer smaller than encoded size fails cleanly with Truncated.
         let mut small = [0u8; 64];

@@ -1785,6 +1785,24 @@ impl Ga10xGpu {
         Ok(())
     }
 
+    /// Size of the PF `GR_GLOBALCTX_BUFFER_FECS_EVENT` (PROMOTE_CTX buffer ID 9) allocation.
+    ///
+    /// In SR-IOV vGPU host mode, VF channels are hosted on GSP-RM under GFID 0 while guests do not
+    /// promote `FECS_EVENT` (`bProfilingTracingEnabled = 0`, and guest `FECS_EVENT` is sysmem-only).
+    /// If the PF golden context promotes `FECS_EVENT` on GFID 0, GSP-RM populates
+    /// `pGlobalCtxBuffers[0].memDesc[FECS_EVENT]` and `grobjConstruct` then requires every GFID-0
+    /// channel's VA space to have `FECS_EVENT` mapped, failing VF GR object allocations (`0x902d`,
+    /// etc.) with `NV_ERR_OBJECT_NOT_FOUND` (`0x57`). Leaving `FECS_EVENT` unallocated on a vGPU
+    /// host keeps `memDesc[FECS_EVENT] == NULL` so `grobjConstruct` skips `FECS_EVENT` setup for
+    /// both the golden context and VF channels.
+    fn fecs_event_buffer_size(raw_size: u32, vgpu_host: bool) -> u64 {
+        if vgpu_host {
+            0
+        } else {
+            fw::align_up(u64::from(raw_size), 0x1000)
+        }
+    }
+
     /// Allocates the 6 VRAM-resident GR0 global buffers in descending `(alignment, size)` order so
     /// large-alignment buffers (such as GB205's 50 MiB Attribute CB) land at `int_floor + 0` with
     /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
@@ -1796,7 +1814,7 @@ impl Ga10xGpu {
                 self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
             }
         }
-        let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
+        let fecs = Self::fecs_event_buffer_size(self.gr_size[0x17], self.vgpu_host());
         self.gr_global_size[9] = fecs;
         ga10x_gsp::note(
             self.pci,
@@ -1992,16 +2010,18 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
-        // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
+        // Query GSP-RM's stubbed CE mask (`NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`, `kceUpdateClassDB_KERNEL`)
+        // on Turing+ (including GA102/GA106 Ampere, where unmapped LCEs such as CE4 have no PCE assigned).
         self.mem.ce_class_db = ga100
             || matches!(
-            arch,
-            Some(
-                nv_rs_core::gpu::chip_arch::ArchFamily::Turing
-                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
-                    | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
-            )
-        );
+                arch,
+                Some(
+                    nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                        | nv_rs_core::gpu::chip_arch::ArchFamily::Ampere
+                        | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
+                        | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
+                )
+            );
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory from, to, kernel-side from, to\0",
@@ -4126,5 +4146,13 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn vgpu_host_omits_fecs_event_global_buffer() {
+        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x20000, false), 0x20000);
+        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x1001, false), 0x2000);
+        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x20000, true), 0);
+        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0, true), 0);
     }
 }
