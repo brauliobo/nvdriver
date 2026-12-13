@@ -1556,7 +1556,7 @@ pub(crate) fn pre(
             && caller_owns_client
             && find(client, object).is_none()
             && node.classes.find(client, object).is_none()
-            && remove_host_only_modeset_ctx(client, object)
+            && remove_host_only_modeset_ctx(client, object, owner)
         {
             wr(top, 12, 0);
             return Some(0);
@@ -9020,11 +9020,14 @@ fn lookup_modeset_ctxdma(
     }
 }
 
-fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
+fn remove_host_only_modeset_ctx(client: u32, object: u32, owner: u64) -> bool {
+    let (authorized, nauth) = authorized_gpus(client, owner);
+    let authorized = &authorized[..nauth];
     let mut removed = false;
     unsafe {
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
-            if c.used && c.client == client && c.h_ctxdma == object {
+            if c.used && c.client == client && c.h_ctxdma == object && authorized.contains(&c.gpu)
+            {
                 let gpu = c.gpu;
                 c.used = false;
                 removed = true;
