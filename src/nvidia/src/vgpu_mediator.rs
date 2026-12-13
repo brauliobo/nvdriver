@@ -2838,8 +2838,33 @@ impl VgpuSession {
             }
         }
 
-        self.admit_request(rpc.function, backend)?;
         let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
+        if rpc.function == vgpu_func::ALLOC_OBJECT && payload_len >= 24 {
+            let payload =
+                &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            let host_class = translate_guest_class_to_host(rd_u32(payload, 0x0c));
+            let declared_param_len = rd_u32(payload, 0x10) as usize;
+            let avail_param_len = payload_len - 24;
+            if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
+                && declared_param_len > avail_param_len
+            {
+                return self.write_rpc_error_and_ack(
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                    request_id,
+                    rpc,
+                    rpc.function,
+                    rpc.sequence,
+                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
+                );
+            }
+        }
+
+        self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
 
         rpc.rpc_result = status;
