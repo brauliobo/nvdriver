@@ -7560,15 +7560,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 }
 
 /// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
-/// completed. Returns `true` if any operations or failure notifications remain pending.
+/// completed. Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> u32 {
     unsafe {
         if !valid(node) {
-            return false;
+            return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -7578,7 +7578,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            false
+            0
         }
     }
 }
@@ -7596,6 +7596,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_has_pending_mappers(node: *mut Node) -> boo
     #[cfg(not(nv_rs_edu_guest))]
     {
         crate::gsp_route::has_pending_mem_mappers()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+/// Consumes and returns whether RMAPI execution recorded a relevant mapper state change
+/// while mapper work remains pending.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_take_mapper_wake(node: *mut Node) -> bool {
+    if !valid(node) {
+        return false;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_route::take_mem_mapper_wake()
     }
     #[cfg(nv_rs_edu_guest)]
     {

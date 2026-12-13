@@ -451,6 +451,15 @@ impl Events {
             && self.kcb_head.load(Ordering::Acquire) != self.kcb_tail.load(Ordering::Acquire)
     }
 
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    pub(crate) fn cancel_pending_kcbs(&self) {
+        self.kcb_stopped.store(true, Ordering::Release);
+        self.lock_kcb();
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
+        self.kcb_head.store(tail, Ordering::Release);
+        self.unlock_kcb();
+    }
+
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
     /// Matches `osEventNotificationWithInfo` (`0x10d130`) in 580.178.04 `nv-kernel.o_binary`.
     #[inline(never)]

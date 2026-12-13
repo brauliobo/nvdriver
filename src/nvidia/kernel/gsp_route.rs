@@ -650,6 +650,15 @@ static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX
 
 static mut MM_PENDING_COUNT: u32 = 0;
 static mut MM_PUMP_CURSOR: usize = 0;
+static mut MM_WAKE_IMMEDIATE: bool = false;
+
+pub(crate) const MAPPER_DRAIN_IDLE: u32 = 0;
+pub(crate) const MAPPER_DRAIN_PROGRESS: u32 = 1;
+pub(crate) const MAPPER_DRAIN_STALLED: u32 = 2;
+
+fn mark_mem_mapper_wake_needed() {
+    unsafe { MM_WAKE_IMMEDIATE = true };
+}
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -664,9 +673,13 @@ fn mm_pending_count() -> &'static mut u32 {
 }
 
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
-    mem_mappers()[idx]
+    let pushed = mem_mappers()[idx]
         .queue
-        .push(mm_pool(), mm_pending_count(), op)
+        .push(mm_pool(), mm_pending_count(), op);
+    if pushed {
+        mark_mem_mapper_wake_needed();
+    }
+    pushed
 }
 
 fn mm_clear_queue(idx: usize) {
@@ -3530,9 +3543,19 @@ pub(crate) fn post(
                         crate::ga10x_events::arm(g);
                     }
                 }
+                let ops_before = *mm_pending_count();
+                let notif_before = pending_mem_mapper_notifications();
                 let mut remaining = MAX_MM_OPS_PER_DRAIN;
                 let (fired_any, still_waiting) =
                     poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+                if cmd == 0x00da_0004
+                    && has_pending_mem_mappers()
+                    && (*mm_pending_count() < ops_before
+                        || pending_mem_mapper_notifications() < notif_before
+                        || fired_any)
+                {
+                    mark_mem_mapper_wake_needed();
+                }
                 // Userspace `nv_rs_rmapi_ioctl` drains `kcb_ring` synchronously right after
                 // releasing `nv_rs_rmapi_lock` (<1 us). Kernel modeset callers (`nvidia-modeset.ko`)
                 // may hold `nvkms_lock` across `nv_rs_modeset_op`, so dispatch `fired_any` via a
@@ -4927,7 +4950,11 @@ fn drain_mem_mapper(
             .queue
             .apply_op_outcome(mm_pool(), mm_pending_count(), result)
         {
+            let had_notif = mm.notification_pending;
             mm.notification_pending |= mm.queue.failed_status != 0;
+            if !had_notif && mm.notification_pending {
+                mark_mem_mapper_wake_needed();
+            }
             break;
         }
     }
@@ -4939,6 +4966,7 @@ fn fail_mem_mapper(idx: usize, status: u32) {
     mm.queue.failed_status = status;
     mm.notification_pending = true;
     mm_clear_queue(idx);
+    mark_mem_mapper_wake_needed();
 }
 
 #[inline(never)]
@@ -5043,6 +5071,13 @@ fn pump_all_mem_mappers(
     result
 }
 
+fn pending_mem_mapper_notifications() -> u32 {
+    mem_mappers()
+        .iter()
+        .filter(|mm| mm.used && mm.notification_pending)
+        .count() as u32
+}
+
 /// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) instance has queued operations or a
 /// deferred failure notification awaiting delivery.
 pub(crate) fn has_pending_mem_mappers() -> bool {
@@ -5051,17 +5086,44 @@ pub(crate) fn has_pending_mem_mappers() -> bool {
         .any(|mm| mm.used && (mm.queue.q_head != 0 || mm.notification_pending))
 }
 
+/// Consumes and returns whether RMAPI execution recorded a relevant mapper state change
+/// (e.g. enqueue, failure notification, or semaphore signal that advanced a mapper) while
+/// mapper work remains pending.
+pub(crate) fn take_mem_mapper_wake() -> bool {
+    let wake = unsafe {
+        let prev = MM_WAKE_IMMEDIATE;
+        MM_WAKE_IMMEDIATE = false;
+        prev
+    };
+    wake && has_pending_mem_mappers()
+}
+
 /// Drains ready queued operations on all `NV_MEMORY_MAPPER` (`0x00fe`) instances, wakes any
 /// semaphore surface waiters unblocked by `SEMAPHORE_SIGNAL` ops, and re-arms wait thresholds.
-/// Returns `true` if any memory mapper still has pending work.
+///
+/// Returns:
+/// - [`MAPPER_DRAIN_IDLE`] (`0`): no mapper work remains pending.
+/// - [`MAPPER_DRAIN_PROGRESS`] (`1`): work remains pending and this call made forward progress.
+/// - [`MAPPER_DRAIN_STALLED`] (`2`): work remains pending and this call made no progress.
 #[inline(never)]
-pub(crate) fn drain_mem_mappers(node: &mut Node, engine: &mut dyn Engine) -> bool {
+pub(crate) fn drain_mem_mappers(node: &mut Node, engine: &mut dyn Engine) -> u32 {
     if !has_pending_mem_mappers() {
-        return false;
+        return MAPPER_DRAIN_IDLE;
     }
+    let ops_before = *mm_pending_count();
+    let notif_before = pending_mem_mapper_notifications();
     let mut remaining = MAX_MM_OPS_PER_DRAIN;
-    let _ = poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
-    has_pending_mem_mappers()
+    let (fired_any, _) = poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+    if !has_pending_mem_mappers() {
+        return MAPPER_DRAIN_IDLE;
+    }
+    let ops_after = *mm_pending_count();
+    let notif_after = pending_mem_mapper_notifications();
+    if ops_after < ops_before || notif_after < notif_before || fired_any {
+        MAPPER_DRAIN_PROGRESS
+    } else {
+        MAPPER_DRAIN_STALLED
+    }
 }
 
 /// Handles host-side `NV_MEMORY_MAPPER` (`0x00fe`) controls:
@@ -7689,18 +7751,25 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
-/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks queued while holding `nv_rs_rmapi_lock`
-/// (e.g. immediately satisfied `NV_SEMAPHORE_SURFACE` waiters).
+/// Acquires per-GPU lifetime references for every active GA10x GPU that has deferred `0x78`/`0x7e`
+/// kernel callbacks pending. Returns a bitmask of acquired slot indices that MUST be passed to
+/// [`nv_rs_gpu_dispatch_pending_kcbs`] after releasing `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs() -> u32 {
+    ga10x::acquire_pending_kcb_slots()
+}
+
+/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks for the GPU slots in `slot_mask` and
+/// releases the GPU lifetime references acquired by [`nv_rs_gpu_acquire_pending_kcb_refs`].
 ///
 /// # Safety
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
-    ga10x::each_active(|g| {
-        if g.ev.has_pending_kcb() {
-            g.ev.dispatch_kernel_cbs();
-        }
-    });
+pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
+    ga10x::dispatch_pending_kcb_slots(slot_mask);
 }
 
 /// Dispatches snapshotted modeset VBLANK/hotplug work outside `nv_rs_rmapi_lock`.
@@ -9282,21 +9351,30 @@ mod tests {
         for slot in mem_mappers().iter_mut() {
             *slot = EMPTY_MEM_MAPPER;
         }
+        unsafe { MM_WAKE_IMMEDIATE = false };
         assert!(!has_pending_mem_mappers());
         unsafe {
             assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(
                 core::ptr::null_mut()
             ));
-            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(
                 core::ptr::null_mut()
             ));
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(core::ptr::null_mut()),
+                MAPPER_DRAIN_IDLE
+            );
         }
 
         let mut node = Box::new(Node::new());
         let node_ptr: *mut Node = &mut *node;
         unsafe {
             assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
-            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr),
+                MAPPER_DRAIN_IDLE
+            );
         }
 
         // Active mapper with empty queue and no deferred notification is not pending.
@@ -9310,6 +9388,7 @@ mod tests {
         assert!(!has_pending_mem_mappers());
         unsafe {
             assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
         }
 
         // Pending deferred failure notification marks the mapper pending until published/cleared.
@@ -9323,28 +9402,80 @@ mod tests {
         assert!(has_pending_mem_mappers());
         unsafe {
             assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            // Without a recorded state change, unrelated callers must not trigger immediate wake.
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
             // Missing notification handle is terminal (ST_INVALID_OBJECT_HANDLE != ST_BUSY_RETRY),
-            // so drain_mappers clears notification_pending and reports no remaining pending work.
-            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr));
+            // so drain_mappers clears notification_pending and reports IDLE.
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr),
+                MAPPER_DRAIN_IDLE
+            );
             assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
         }
         assert!(!mem_mappers()[idx].notification_pending);
 
-        // Queued op also marks the mapper pending.
+        // Enqueuing an op marks the mapper pending and sets a one-shot immediate wake.
         mem_mappers()[idx].queue = MemMapperQueue::with_max_size(4);
         assert!(mm_push(
             idx,
             MemMapperNode {
-                op_type: 4,
+                op_type: 1,
                 ..MemMapperNode::EMPTY
             }
         ));
         assert!(has_pending_mem_mappers());
         unsafe {
             assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            // Subsequent unrelated ioctls see false and preserve delayed-work backoff.
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            // With no forward progress possible on the queued op, drain reports STALLED so the
+            // worker exits its fast burst loop immediately instead of exhausting the retry budget.
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr),
+                MAPPER_DRAIN_STALLED
+            );
         }
+        // Single stalled MAP attempt does not burn the 16-attempt retry budget.
+        let mut remaining = MAX_MM_OPS_PER_DRAIN;
+        assert!(drain_mem_mapper(idx, &mut remaining, |_| Ok(false)));
+        assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+
+        // When one mapper makes forward progress (clearing a pending notification) while another
+        // mapper remains pending, drain_mappers reports PROGRESS (1), then STALLED (2) once no
+        // further progress can be made.
+        let idx2 = 1usize;
+        mem_mappers()[idx2] = MemMapper {
+            used: true,
+            client: 0xc1d0_0002,
+            object: 0x00fe_0002,
+            queue: MemMapperQueue::with_max_size(4),
+            notification_pending: true,
+            notification: MemMapperNotification {
+                handle: 0xdead_beef,
+                instance: 2,
+                offset: 0,
+            },
+            ..EMPTY_MEM_MAPPER
+        };
+        mem_mappers()[idx2].queue.failed_status = ST_INVALID_OBJECT_HANDLE;
+        unsafe {
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr),
+                MAPPER_DRAIN_PROGRESS
+            );
+            assert!(!mem_mappers()[idx2].notification_pending);
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr),
+                MAPPER_DRAIN_STALLED
+            );
+        }
+
         mm_clear_queue(idx);
         mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        mem_mappers()[idx2] = EMPTY_MEM_MAPPER;
+        unsafe { MM_WAKE_IMMEDIATE = false };
         assert!(!has_pending_mem_mappers());
     }
 

@@ -168,8 +168,13 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
-extern bool nv_rs_rmapi_drain_mappers(void *node);
+extern u32 nv_rs_rmapi_drain_mappers(void *node);
 extern bool nv_rs_rmapi_has_pending_mappers(void *node);
+extern bool nv_rs_rmapi_take_mapper_wake(void *node);
+#ifndef NV_RS_PCI_TEST_EDU
+extern u32 nv_rs_gpu_acquire_pending_kcb_refs(void);
+extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
+#endif
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -2010,6 +2015,10 @@ static inline void nv_rs_proc_exit(void) {}
 #define NV_RS_SYSTEM_PERCPU_WQ system_wq
 #endif
 
+#define NV_RS_MAPPER_DRAIN_IDLE 0u
+#define NV_RS_MAPPER_DRAIN_PROGRESS 1u
+#define NV_RS_MAPPER_DRAIN_STALLED 2u
+
 static DEFINE_SPINLOCK(nv_rs_mapper_sched_lock);
 static atomic_t nv_rs_mapper_stopping = ATOMIC_INIT(0);
 static atomic_t nv_rs_mapper_delay_jiffies = ATOMIC_INIT(1);
@@ -2036,29 +2045,37 @@ static void nv_rs_mapper_schedule(bool immediate)
 
 static void nv_rs_mapper_work_fn(struct work_struct *work)
 {
-    bool pending = false;
+    u32 drain_rc = NV_RS_MAPPER_DRAIN_IDLE;
     int iter;
     (void)work;
 
     for (iter = 0; iter < 64 && !atomic_read(&nv_rs_mapper_stopping); iter++) {
+        u32 kcb_mask = 0;
+
         mutex_lock(&nv_rs_rmapi_lock);
-        pending = (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
-                      ? nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state)
-                      : false;
+        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+            drain_rc = nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state);
+        else
+            drain_rc = NV_RS_MAPPER_DRAIN_IDLE;
+#ifndef NV_RS_PCI_TEST_EDU
+        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs();
+#endif
         mutex_unlock(&nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
-        {
-            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-            nv_rs_gpu_dispatch_pending_kcbs();
-        }
+        if (kcb_mask)
+            nv_rs_gpu_dispatch_pending_kcbs(kcb_mask);
 #endif
-        if (!pending) {
+        if (drain_rc == NV_RS_MAPPER_DRAIN_IDLE) {
             atomic_set(&nv_rs_mapper_delay_jiffies, 1);
             break;
         }
+        if (drain_rc == NV_RS_MAPPER_DRAIN_STALLED)
+            break;
+        /* Forward progress was made; keep draining rapidly and reset backoff. */
+        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
         usleep_range(50, 150);
     }
-    if (pending) {
+    if (drain_rc != NV_RS_MAPPER_DRAIN_IDLE) {
         unsigned long flags;
 
         spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
@@ -9302,39 +9319,31 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
+    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                 gpu_access, request.command, top, request.size, params, length,
+                                 nested, nested_len, writes, &write_count, &build_major);
+    /* Reserve storage before userspace can see a successful version reply. */
+    if (build_major) {
+        build_reservation = nv_rs_rmapi_reserve_build_version();
+        if (build_reservation == SIZE_MAX)
+            result = -ENOMEM;
+    }
     {
-        bool had_pending_mappers = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
-        bool mapper_activity = request.command == 0x29;
-        bool schedule_mapper = false;
-        if (request.command == 0x2a && request.size >= 12) {
-            u32 ctrl_cls = (*(const u32 *)(top + 8)) >> 16;
-            if (ctrl_cls == 0x00feu || ctrl_cls == 0x00dau)
-                mapper_activity = true;
-        }
-        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
-                                     gpu_access, request.command, top, request.size, params, length,
-                                     nested, nested_len, writes, &write_count, &build_major);
-        /* Reserve storage before userspace can see a successful version reply. */
-        if (build_major) {
-            build_reservation = nv_rs_rmapi_reserve_build_version();
-            if (build_reservation == SIZE_MAX)
-                result = -ENOMEM;
-        }
-        {
-            bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
-                                 nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-            schedule_mapper = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
-            mutex_unlock(&nv_rs_rmapi_lock);
+        bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
+                             nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        bool wake_mapper = nv_rs_rmapi_take_mapper_wake(nv_rs_rmapi_state);
+        u32 kcb_mask = 0;
 #ifndef NV_RS_PCI_TEST_EDU
-            {
-                extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-                nv_rs_gpu_dispatch_pending_kcbs();
-            }
+        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs();
 #endif
-            nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
-            if (schedule_mapper)
-                nv_rs_mapper_schedule(!had_pending_mappers || mapper_activity);
-        }
+        mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (kcb_mask)
+            nv_rs_gpu_dispatch_pending_kcbs(kcb_mask);
+#endif
+        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+        if (wake_mapper)
+            nv_rs_mapper_schedule(true);
     }
     if (build_major && result)
         goto out;

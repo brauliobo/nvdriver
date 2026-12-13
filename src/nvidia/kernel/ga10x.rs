@@ -85,6 +85,7 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    dispatch_refs: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -96,12 +97,23 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    dispatch_refs: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 impl Slot {
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
+    }
+
+    fn wait_dispatch_refs_drain(&self) {
+        let p = self.gpu.load(Ordering::Acquire);
+        if !p.is_null() {
+            unsafe { (&*p).ev.cancel_pending_kcbs() };
+        }
+        while self.dispatch_refs.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
     }
 
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
@@ -2356,6 +2368,56 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     }
 }
 
+/// Acquires a per-slot lifetime reference on every active GA10x GPU that currently has pending
+/// `0x78`/`0x7e` kernel callbacks. Returns a bitmask of acquired slot indices (`0..MAX_GPUS`).
+/// Every set bit MUST be released by calling [`dispatch_pending_kcb_slots`].
+///
+/// Caller must hold `nv_rs_rmapi_lock`.
+pub(crate) fn acquire_pending_kcb_slots() -> u32 {
+    let mut mask = 0u32;
+    for (i, s) in SLOTS.iter().enumerate() {
+        if s.state.load(Ordering::Acquire) != ACTIVE {
+            continue;
+        }
+        let p = s.gpu.load(Ordering::Relaxed);
+        if p.is_null() {
+            continue;
+        }
+        if unsafe { (&*p).ev.has_pending_kcb() }
+            && s.dispatch_refs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+                .is_ok()
+        {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
+/// Dispatches pending `0x78`/`0x7e` kernel callbacks for every slot bit in `mask` and releases
+/// each slot's lifetime reference acquired by [`acquire_pending_kcb_slots`].
+///
+/// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
+pub(crate) fn dispatch_pending_kcb_slots(mask: u32) {
+    struct RefGuard(&'static Slot);
+    impl Drop for RefGuard {
+        fn drop(&mut self) {
+            self.0.dispatch_refs.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    for (i, s) in SLOTS.iter().enumerate() {
+        if (mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let _guard = RefGuard(s);
+        let p = s.gpu.load(Ordering::Acquire);
+        if !p.is_null() {
+            unsafe { (&*p).ev.dispatch_kernel_cbs() };
+        }
+    }
+}
+
 /// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
 pub(crate) fn hwmon_poll(
@@ -2732,6 +2794,7 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            s.wait_dispatch_refs_drain();
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
@@ -2831,6 +2894,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            s.wait_dispatch_refs_drain();
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
@@ -2994,6 +3058,7 @@ pub(crate) fn reset_slots_for_test() {
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
+        s.dispatch_refs.store(0, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
     }
 }
@@ -3280,5 +3345,35 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_kcb_dispatch_refs_release_and_drain_before_teardown() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+
+        let slot = &SLOTS[0];
+        slot.state.store(ACTIVE, Ordering::Release);
+        slot.dispatch_refs.store(1, Ordering::Release);
+        // Dispatching a mask bit whose GPU pointer is null still releases the ref cleanly.
+        dispatch_pending_kcb_slots(1u32 << 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // Concurrent teardown waits for active dispatch_refs to reach 0 before proceeding.
+        slot.dispatch_refs.store(1, Ordering::Release);
+        let drained = std::sync::Arc::new(AtomicBool::new(false));
+        let drained_bg = std::sync::Arc::clone(&drained);
+        let waiter = std::thread::spawn(move || {
+            SLOTS[0].wait_dispatch_refs_drain();
+            drained_bg.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!drained.load(Ordering::Acquire));
+        dispatch_pending_kcb_slots(1u32 << 0);
+        waiter.join().unwrap();
+        assert!(drained.load(Ordering::Acquire));
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        reset_slots_for_test();
     }
 }
