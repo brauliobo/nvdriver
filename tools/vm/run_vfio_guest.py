@@ -478,8 +478,9 @@ def validate_nvidia_gpu_device(
                 )
 
 
-MEDIATED_STOCK_VERSION = "580.178.04"
+MEDIATED_GUEST_SERIES = "620"
 STOCK_MODULES = ("nvidia.ko", "nvidia-uvm.ko")
+GUEST_USERSPACE_SONAMES = ("libcuda.so.1", "libnvidia-ml.so.1")
 
 
 def kmod_version(path: Path) -> str:
@@ -487,21 +488,37 @@ def kmod_version(path: Path) -> str:
                           check=True).stdout.strip()
 
 
-def host_stock_kmods(kbase: Path, required: str | None) -> list[Tuple[str, Path]] | None:
-    """The host's DKMS stock modules to stage, or None to load target/stock-580-kmods. A `required` version is
-    met by one of the two or refused before the guest starts."""
+def local_stock_dir(series: str | None) -> str:
+    return f"target/stock-{series or '580'}-kmods"
+
+
+def host_stock_kmods(kbase: Path, series: str | None) -> list[Tuple[str, Path]] | None:
+    """The host's DKMS stock modules to stage, or None to load the local stock modules. A required release
+    `series` is met by one of the two or refused before the guest starts."""
+    in_series = lambda path: series is None or kmod_version(path).split(".")[0] == series
     host = [resolve_host_kmod_kind(kbase, f"updates/dkms/{name}") for name in STOCK_MODULES]
-    present = all(src is not None for _, src in host)
-    if present and (required is None or all(kmod_version(src) == required for _, src in host)):
+    if all(src is not None and in_series(src) for _, src in host):
         return host
-    local = [ROOT / "target/stock-580-kmods" / name for name in STOCK_MODULES]
-    if required is not None and not all(path.exists() and kmod_version(path) == required for path in local):
-        raise RuntimeError(f"no stock {required} nvidia.ko/nvidia-uvm.ko in updates/dkms or target/stock-580-kmods")
+    local = [ROOT / local_stock_dir(series) / name for name in STOCK_MODULES]
+    if series is not None and not all(path.exists() and in_series(path) for path in local):
+        raise RuntimeError(f"no stock {series}-series nvidia.ko/nvidia-uvm.ko in updates/dkms or {local_stock_dir(series)}")
     return None
 
 
+def require_matching_userspace(modules_version: str, ldconfig: str) -> None:
+    """The guest mounts the host's /usr: its CUDA and NVML libraries must be the release of the guest's modules."""
+    for soname in GUEST_USERSPACE_SONAMES:
+        paths = [line.split(" => ")[1] for line in ldconfig.splitlines()
+                 if line.strip().startswith(f"{soname} (") and "x86-64" in line]
+        if not paths:
+            raise RuntimeError(f"no {soname} in the host userspace the guest mounts")
+        version = Path(paths[0]).resolve().name.removeprefix(soname.removesuffix("1"))
+        if version != modules_version:
+            raise RuntimeError(f"guest userspace {soname} is {version}, guest kernel modules are {modules_version}")
+
+
 def guest_driver(mediated_vf: bool, requested: str | None) -> str:
-    """The guest driver: a mediated VF boots only under stock 580, which takes the guest vGPU path."""
+    """The guest driver: a mediated VF boots only under the stock driver, which takes the guest vGPU path."""
     if not mediated_vf:
         return requested or "rust"
     if requested == "rust":
@@ -769,7 +786,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, stock_version: str | None = None) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, stock_series: str | None = None) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -824,8 +841,12 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
-        stock_paths = host_stock_kmods(kbase, stock_version)
-        stock_dir = "/repo/target/stock-580-kmods"
+        stock_paths = host_stock_kmods(kbase, stock_series)
+        stock_dir = f"/repo/{local_stock_dir(stock_series)}"
+        if stock_series is not None:
+            nvidia_ko = stock_paths[0][1] if stock_paths else ROOT / local_stock_dir(stock_series) / "nvidia.ko"
+            ldconfig = subprocess.run(["ldconfig", "-p"], text=True, capture_output=True, check=True).stdout
+            require_matching_userspace(kmod_version(nvidia_ko), ldconfig)
         if stock_paths:
             for name, (kind, src) in zip(STOCK_MODULES, stock_paths, strict=True):
                 stage_host_kmod(kind, src, fs / "kmods" / name)
@@ -1731,7 +1752,7 @@ def main() -> int:
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     vmlinuz = guest_vmlinuz(os.uname().release)
-    stock_version = MEDIATED_STOCK_VERSION if args.mediated_vf else None
+    stock_series = MEDIATED_GUEST_SERIES if args.mediated_vf else None
     if args.mediated_vf:
         bdf = bdfs[0]
         if bound_driver(bdf) != "nvidia_rs_vfio_pci" or not (Path("/sys/bus/pci/devices") / bdf / "physfn").is_symlink():
@@ -1741,7 +1762,7 @@ def main() -> int:
         except RuntimeError as error:
             ap.error(str(error))
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
-                    stock_version)
+                    stock_series)
     if not args.mediated_vf:
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
