@@ -29,7 +29,8 @@ use nv_rs_core::{
     vgpu_mediator::{
         CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
         CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, CTRL_CMD_GPU_INITIALIZE_CTX,
-        CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+        CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+        CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
 };
 
@@ -686,7 +687,7 @@ fn vf_carve(seg: u64, vram_bytes: u64, client_base: u64, client_last: u64, heap_
 
 #[inline(never)]
 fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation: &'static VfReservation) -> bool {
-    if vram_bytes == 0 {
+    if vram_bytes == 0 || (gpu.golden_done && gpu.golden_fecs_promoted) {
         return false;
     }
     let slot = gpu.vf.slots[gfid];
@@ -713,6 +714,9 @@ fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, vram_bytes: u64, reservation:
     if geometry.validate_span(base, bytes).is_err()
         || !unsafe { rmapi_node::vf_video_region_free(gpu.gpu_id, heap, gpu.mem.client_last) }
     {
+        return false;
+    }
+    if !gpu.prepare_fecs_event_for_vgpu_host() {
         return false;
     }
     if gpu.vf.pf_video_last == 0 {
@@ -1570,6 +1574,23 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return check_vf_zombie_subctx_pdb(slot, p).err().unwrap_or(NvStatus::OK);
     }
+    if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS {
+        if p.bytes().len() < 0x54 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if rd32(p.bytes(), 0x50) > 2 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `ga10x_objects::tsg_alloc` already allocates and promotes host-owned fault method
+        // buffers to GSP-RM when `KEPLER_CHANNEL_GROUP_A` (`0xa06c`) is created. Confirm that
+        // `(client, object)` names a live TSG owned by this VF with promoted method buffers
+        // before succeeding without re-promoting them.
+        return if gpu.objs.vf_tsg_has_promoted_method_buffers(client, object) {
+            NvStatus::OK
+        } else {
+            status::INVALID_OBJECT_HANDLE
+        };
+    }
     if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && let Some(ch) = channel {
         return p.put_u32(0, ch.work_submit_token()).err().unwrap_or(NvStatus::OK);
     }
@@ -1603,6 +1624,9 @@ fn forward_vf_control(
         copy(q, p.bytes());
         if let Err(st) = translate_context_control(slot, cmd, &mut VfParams(q)) {
             return st;
+        }
+        if !gpu.prepare_fecs_event_for_vgpu_host() {
+            return status::INVALID_STATE;
         }
         let golden = ga10x_objects::ensure_golden(gpu);
         if golden != 0 {
@@ -1658,13 +1682,17 @@ fn vf_answer_license_control(cmd: u32, st: NvStatus, params: &mut [u8]) -> NvSta
         params[0] = 1;
         return NvStatus::OK;
     }
-    if cmd == CMD_BINAPI_LICENSE_STATE
-        && (st == NvStatus::OK || st == NvStatus::NOT_SUPPORTED)
-        && params.len() >= 176
-    {
-        zero(params);
-        wr32(params, 0, VF_LICENSE_STATE_LICENSED);
-        return NvStatus::OK;
+    if cmd == CMD_BINAPI_LICENSE_STATE && params.len() >= 176 {
+        if st == NvStatus::OK && rd32(params, 0) == VF_LICENSE_STATE_LICENSED {
+            return NvStatus::OK;
+        }
+        if st == NvStatus::OK || st == NvStatus::NOT_SUPPORTED {
+            if st == NvStatus::NOT_SUPPORTED {
+                zero(params);
+            }
+            wr32(params, 0, VF_LICENSE_STATE_LICENSED);
+            return NvStatus::OK;
+        }
     }
     st
 }
@@ -5811,5 +5839,117 @@ mod tests {
         assert_eq!(vf_alloc_params_for_firmware(true, 0x9067, &mut ctxshare).len(), 16);
         let mut other = [0u8; 32];
         assert_eq!(vf_alloc_params_for_firmware(false, 0x90f1, &mut other).len(), 32);
+    }
+
+    #[test]
+    fn vf_answer_license_control_preserves_ok_payloads_and_only_zeroes_not_supported() {
+        const CMD_108: u32 = nv_rs_core::rmapi::r620_translate::CMD_BINARY_API_108;
+        const CMD_109: u32 = 0x2081_0109;
+
+        // 0x2081_0108: OK with byte 0 == 0 sets byte 0 = 1 while preserving trailing bytes.
+        let mut p108 = [0x5au8; 16];
+        p108[0] = 0;
+        assert_eq!(vf_answer_license_control(CMD_108, NvStatus::OK, &mut p108), NvStatus::OK);
+        assert_eq!(p108[0], 1);
+        assert!(p108[1..].iter().all(|&b| b == 0x5a));
+
+        // 0x2081_0109: OK already reporting licensed (state == 2) is returned completely unchanged.
+        let mut already_licensed = [0xabu8; 176];
+        wr32(&mut already_licensed, 0, 2);
+        assert_eq!(
+            vf_answer_license_control(CMD_109, NvStatus::OK, &mut already_licensed),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&already_licensed, 0), 2);
+        assert!(already_licensed[4..].iter().all(|&b| b == 0xab));
+
+        // 0x2081_0109: OK reporting unlicensed updates only the state word and preserves bytes 4..
+        let mut ok_unlicensed = [0xcdu8; 176];
+        wr32(&mut ok_unlicensed, 0, 1);
+        assert_eq!(
+            vf_answer_license_control(CMD_109, NvStatus::OK, &mut ok_unlicensed),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&ok_unlicensed, 0), 2);
+        assert!(ok_unlicensed[4..].iter().all(|&b| b == 0xcd));
+
+        // 0x2081_0109: NOT_SUPPORTED fallback zeroes the buffer and sets state = 2.
+        let mut not_supported = [0xefu8; 176];
+        assert_eq!(
+            vf_answer_license_control(CMD_109, NvStatus::NOT_SUPPORTED, &mut not_supported),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&not_supported, 0), 2);
+        assert!(not_supported[4..].iter().all(|&b| b == 0));
+
+        // 0x2081_0109: other errors are returned unmodified.
+        let mut err_buf = [0x33u8; 176];
+        assert_eq!(
+            vf_answer_license_control(CMD_109, status::INVALID_CLIENT, &mut err_buf),
+            status::INVALID_CLIENT
+        );
+        assert!(err_buf.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn vf_promote_fault_method_buffers_requires_live_tsg_with_promoted_buffers() {
+        const GPU: u32 = 0x7109;
+        const ROOT: u32 = 0xc1d0_0001;
+        const DEV: u32 = 0x0080_0001;
+        const TSG: u32 = 0xa06c_0001;
+        let g1 = Gfid::new(1).unwrap();
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[g1] = slot;
+                gpu.vf.clients[0] = VfClient { gfid: g1, guest: ROOT, handle: ROOT, ..gpu.vf.clients[0] };
+
+                let mut p = [0u8; 0x54];
+                wr32(&mut p, 0x50, 2);
+
+                // Unknown / non-TSG handle is rejected without sending any GSP-RM RPC.
+                assert_eq!(
+                    forward_vf_control(
+                        gpu,
+                        0,
+                        slot,
+                        0xbeef,
+                        CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                        &mut VfParams(&mut p),
+                    ),
+                    status::INVALID_OBJECT_HANDLE
+                );
+
+                // A TSG without promoted method buffers is rejected.
+                gpu.objs.record_test_tsg(ROOT, DEV, TSG);
+                assert_eq!(
+                    forward_vf_control(
+                        gpu,
+                        0,
+                        slot,
+                        TSG,
+                        CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                        &mut VfParams(&mut p),
+                    ),
+                    status::INVALID_OBJECT_HANDLE
+                );
+
+                // A live TSG with promoted host-owned method buffers succeeds without re-promoting.
+                gpu.objs.record_test_tsg_promoted(ROOT, DEV, TSG);
+                assert_eq!(
+                    forward_vf_control(
+                        gpu,
+                        0,
+                        slot,
+                        TSG,
+                        CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                        &mut VfParams(&mut p),
+                    ),
+                    NvStatus::OK
+                );
+            });
+        });
     }
 }

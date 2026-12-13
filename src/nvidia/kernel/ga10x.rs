@@ -364,6 +364,8 @@ pub(crate) struct Ga10xGpu {
     pub gr_global_size: [u64; 12],
     pub gr_global_init: bool,
     pub golden_done: bool,
+    /// True when the captured golden context promoted `GR_GLOBALCTX_BUFFER_FECS_EVENT` (id 9).
+    pub golden_fecs_promoted: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
@@ -734,8 +736,34 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
-    fn vgpu_host(&self) -> bool {
+    pub(crate) fn vgpu_host(&self) -> bool {
         self.vf.has_reservations()
+    }
+
+    /// True when golden context promotion should include `GR_GLOBALCTX_BUFFER_FECS_EVENT` (id 9):
+    /// ordinary PF mode keeps the buffer, while a PF hosting VFs omits it.
+    pub(crate) fn golden_promotes_fecs_event(&self) -> bool {
+        !self.vgpu_host() && self.gr_global_pa[9] != 0
+    }
+
+    /// Enforces the `FECS_EVENT` (id 9) golden-context policy before a PF hosts VFs.
+    ///
+    /// Returns `false` if the PF already captured a golden context with `FECS_EVENT` promoted
+    /// (which is incompatible with VF GR channels). Otherwise drops any unused boot-time
+    /// `FECS_EVENT` sysmem buffer before golden promotion runs so the first VF GR context does
+    /// not inherit it.
+    pub(crate) fn prepare_fecs_event_for_vgpu_host(&mut self) -> bool {
+        if self.golden_done && self.golden_fecs_promoted {
+            return false;
+        }
+        if !self.golden_done && self.gr_global_pa[9] != 0 {
+            let pa = self.gr_global_pa[9];
+            let sz = self.gr_global_size[9];
+            self.gr_global_pa[9] = 0;
+            self.gr_global_size[9] = 0;
+            self.sys.free(pa, sz);
+        }
+        true
     }
 
     /// The GPU's and its root port's PCIe Link Capabilities and Link Control/Status registers,
@@ -4172,5 +4200,49 @@ mod tests {
         assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x1001, false), 0x2000);
         assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x20000, true), 0);
         assert_eq!(Ga10xGpu::fecs_event_buffer_size(0, true), 0);
+    }
+
+    #[test]
+    fn fecs_event_policy_transitions_cleanly_before_golden_and_rejects_promoted_pf_golden() {
+        static RESERVATION: crate::gsp_bringup::VfReservation =
+            crate::gsp_bringup::VfReservation::owned_for_test();
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            with_test_control_gpu(0x7108, gsp, || {
+                let gpu = get(0x7108).unwrap();
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+
+                // Ordinary PF retains FECS_EVENT for golden promotion.
+                assert!(!gpu.vgpu_host());
+                assert!(gpu.golden_promotes_fecs_event());
+
+                // Switching to vGPU host mode before golden promotion drops FECS_EVENT so golden omits it.
+                assert!(gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0);
+                assert_eq!(gpu.gr_global_size[9], 0);
+                assert!(!gpu.golden_promotes_fecs_event());
+
+                // Even if a boot-time FECS_EVENT PA were still present, an active VF reservation suppresses
+                // golden promotion of id 9.
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+                gpu.vf.reserve_for_test(
+                    nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(),
+                    &RESERVATION,
+                );
+                assert!(gpu.vgpu_host());
+                assert!(!gpu.golden_promotes_fecs_event());
+
+                // Once golden has completed without FECS_EVENT, vGPU host mode remains compatible.
+                gpu.golden_done = true;
+                gpu.golden_fecs_promoted = false;
+                assert!(gpu.prepare_fecs_event_for_vgpu_host());
+
+                // If golden already promoted FECS_EVENT on an ordinary PF, hosting VFs is rejected.
+                gpu.golden_fecs_promoted = true;
+                assert!(!gpu.prepare_fecs_event_for_vgpu_host());
+            });
+        });
     }
 }
