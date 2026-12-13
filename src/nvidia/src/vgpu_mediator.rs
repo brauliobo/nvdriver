@@ -7030,7 +7030,7 @@ mod tests {
             20,
             1,
             vgpu_func::SET_GUEST_SYSTEM_INFO,
-            &[0; 16],
+            &guest_system_info(VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620),
         );
         assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
         assert!(session.setup_complete);
