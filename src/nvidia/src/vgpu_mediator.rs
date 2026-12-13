@@ -8220,17 +8220,35 @@ mod tests {
         backend.fail_write_gpa = None;
 
         // 5. Resending the original FREE request_id must still hit the owed-reply cache and NOT
-        //    re-invoke `backend.rm_free`, and every refused request's error reply is retrievable.
+        //    re-invoke `backend.rm_free`, and every refused request's error reply is retrievable
+        //    with its original function, sequence, and status.
         assert_eq!(ring(&mut session, &mut backend, None, 300), Ok(()));
         assert_eq!(backend.free_count, 1);
-        assert_eq!(answered(&mut backend).0, 300);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.sequence, resp.rpc_result),
+            (300, vgpu_func::FREE, 1, rpc_result::SUCCESS)
+        );
 
-        for req_id in [301, 302, 303] {
+        for (req_id, expected_fn, expected_seq) in [
+            (
+                301,
+                vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                2,
+            ),
+            (302, vgpu_func::IDLE_CHANNELS, 3),
+            (303, vgpu_func::IDLE_CHANNELS, 4),
+        ] {
             assert_eq!(ring(&mut session, &mut backend, None, req_id), Ok(()));
             let (id, resp) = answered(&mut backend);
             assert_eq!(
-                (id, resp.rpc_result),
-                (req_id, rpc_result::INVALID_ARGUMENT)
+                (id, resp.function, resp.sequence, resp.rpc_result),
+                (
+                    req_id,
+                    expected_fn,
+                    expected_seq,
+                    rpc_result::INVALID_ARGUMENT
+                )
             );
         }
     }
