@@ -154,6 +154,7 @@ unsafe extern "C" {
     fn nv_rs_gsp_queue_sync_read(handle: *mut c_void);
     fn nv_rs_gsp_queue_sync_read_range(handle: *mut c_void, byte_off: usize, len: usize);
     fn nv_rs_gsp_queue_free(handle: *mut c_void);
+    fn nv_rs_gsp_queue_abandon_pci(handle: *mut c_void);
 
     fn nv_rs_gsp_pci_info(pci: *mut c_void, out: *mut GspPciInfo) -> i32;
     fn nv_rs_gsp_read_vbios(
@@ -340,10 +341,11 @@ impl Radix3Owned {
         Ok(Self { handle, lvl0_dma })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn abandon_pci(&mut self) {
         if !self.handle.is_null() {
-            unsafe { nv_rs_gsp_radix3_abandon_pci(self.handle) };
+            let h = self.handle;
+            self.handle = ptr::null_mut();
+            unsafe { nv_rs_gsp_radix3_abandon_pci(h) };
         }
     }
 }
@@ -431,6 +433,16 @@ impl SharedQueueOwned {
             self.vmap = ptr::null_mut();
             self.total_bytes = 0;
             unsafe { nv_rs_gsp_queue_free(h) };
+        }
+    }
+
+    pub(crate) fn abandon_pci(&mut self) {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = ptr::null_mut();
+            self.vmap = ptr::null_mut();
+            self.total_bytes = 0;
+            unsafe { nv_rs_gsp_queue_abandon_pci(h) };
         }
     }
 }
@@ -760,6 +772,10 @@ pub(crate) struct Ga102BootSession {
     pub static_info: GspStaticInfo,
     pub static_info_620: R620GspStaticConfig,
     pub has_static_info: bool,
+    pub firmware_dma_exposed: bool,
+    pub sysmem_flush_programmed: bool,
+    pub unquiesced_hs_exec: bool,
+    pub fwsec_dma_retained: bool,
 }
 
 struct HeapGa102Session(NonNull<Ga102BootSession>);
@@ -813,6 +829,10 @@ impl HeapGa102Session {
             s.booter_unload_dma = None;
             s.booter_unload_params = None;
             s.has_static_info = false;
+            s.firmware_dma_exposed = false;
+            s.sysmem_flush_programmed = false;
+            s.unquiesced_hs_exec = false;
+            s.fwsec_dma_retained = false;
         }
         Ok(Self(ptr))
     }
@@ -831,8 +851,111 @@ impl Drop for HeapGa102Session {
     }
 }
 
+struct RetainedGa102Dma {
+    dma: LinuxDma,
+    shared: SharedQueueOwned,
+    fw_radix3: Option<Radix3Owned>,
+    ucodes_radix3: Option<Radix3Owned>,
+}
+
+// Ownership is transferred into `DmaRetirementSlot`, which serializes access
+// via atomic CAS before any drop or PCI lease abandonment.
+unsafe impl Send for RetainedGa102Dma {}
+
+impl RetainedGa102Dma {
+    fn abandon_pci(&mut self) -> bool {
+        if self.dma.abandon_pci().is_err() {
+            return false;
+        }
+        self.shared.abandon_pci();
+        if let Some(ref mut r) = self.fw_radix3 {
+            r.abandon_pci();
+        }
+        if let Some(ref mut r) = self.ucodes_radix3 {
+            r.abandon_pci();
+        }
+        true
+    }
+}
+
+static GA102_DMA_RETIREMENTS: [super::DmaRetirementSlot<RetainedGa102Dma>;
+    super::MAX_QUARANTINED_GPUS] =
+    [const { super::DmaRetirementSlot::new() }; super::MAX_QUARANTINED_GPUS];
+
+/// Retries PCI lease abandonment for any retained GA102 diagnostic DMA bundles on `gpu_id`.
+pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
+    let mut drained = true;
+    for slot in &GA102_DMA_RETIREMENTS {
+        drained &= slot.retry(gpu_id, |bundle| bundle.abandon_pci());
+    }
+    drained
+}
+
+#[inline(never)]
+fn retire_ga102_dma(
+    gpu_id: u32,
+    reservation: super::DmaReservation<'static, RetainedGa102Dma>,
+    dma: LinuxDma,
+    session: &mut Ga102BootSession,
+) {
+    super::NATIVE_DMA_QUARANTINE.record(gpu_id);
+    let bundle = RetainedGa102Dma {
+        dma,
+        shared: mem::replace(&mut session.shared, SharedQueueOwned::empty()),
+        fw_radix3: session.fw_radix3.take(),
+        ucodes_radix3: session.ucodes_radix3.take(),
+    };
+    reservation.abandon_or_retain(bundle, |b| b.abandon_pci());
+}
+
+/// Resets both SEC2 and GSP Falcons and verifies both DMA engines report idle (`DMATRFCMD_IDLE`).
+#[inline(never)]
+pub(crate) fn verify_gsp_sec2_stopped(
+    io: &mut impl RegisterIo,
+    mut delay_us: impl FnMut(u32),
+) -> bool {
+    let sec2_reset_ok = reset_falcon_ga102(io, FalconRegs::GA102_SEC2, 200_000, &mut delay_us).is_ok();
+    let gsp_reset_ok = reset_falcon_ga102(io, FalconRegs::GA102_GSP, 200_000, &mut delay_us).is_ok();
+    if !sec2_reset_ok || !gsp_reset_ok {
+        return false;
+    }
+    let sec2_dma_idle = io
+        .read32(FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD)
+        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
+    let gsp_dma_idle = io
+        .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD)
+        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
+    sec2_dma_idle && gsp_dma_idle
+}
+
+/// Clears `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (`0x100c10`) and `_HI` (`0x100c40`) before releasing
+/// the sysmem flush page so stale IOVAs cannot be dereferenced by later FB flushes.
+#[inline(never)]
+pub(crate) fn clear_sysmem_flush_regs(io: &mut impl RegisterIo) -> bool {
+    if !io.read32(0).is_ok_and(|v| v != u32::MAX) {
+        return false;
+    }
+    let lo_ok = io.write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0).is_ok();
+    let hi_ok = io.write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0).is_ok();
+    lo_ok && hi_ok
+}
+
+/// Returns `true` only when every DMA containment condition is confirmed and firmware-visible
+/// DMA backing may be safely unmapped and freed.
+#[inline]
+pub(crate) const fn can_release_diagnostic_dma(
+    dma_exposed: bool,
+    engines_stopped: bool,
+    mastering_disabled: bool,
+    flush_cleared: bool,
+    post_invalidated: bool,
+) -> bool {
+    engines_stopped && mastering_disabled && flush_cleared && (!dma_exposed || !post_invalidated)
+}
+
 impl Ga102BootSession {
-    /// Releases all DMA buffers owned by this session after GSP/SEC2 quiescence.
+    /// Releases all DMA buffers owned by this session after GSP/SEC2 quiescence and
+    /// PCI bus-master disable are confirmed.
     #[inline(never)]
     fn release_all_dma(&mut self, dma: &mut LinuxDma) {
         for slot in [
@@ -867,15 +990,25 @@ impl Ga102BootSession {
     }
 
     /// Cleanly unloads GSP-RM (`UNLOADING_GUEST_DRIVER`, FWSEC-SB, SEC2 Booter Unload, falcon resets)
-    /// before releasing DMA buffers.
+    /// and returns `true` only if GSP and SEC2 are confirmed stopped with no unquiesced execution
+    /// or retained FWSEC DMA buffer.
     #[inline(never)]
-    fn teardown_and_release(
+    fn teardown_engines_and_verify_quiesced(
         &mut self,
         dma: &mut LinuxDma,
         ws: &mut Ga102BootWorkspace,
         send_unload_rpc: bool,
-    ) {
-        if send_unload_rpc && !self.pci.is_null() {
+        invalidated: bool,
+    ) -> bool {
+        let dma_exposed = self.firmware_dma_exposed || self.sysmem_flush_programmed;
+        if !dma_exposed && !self.unquiesced_hs_exec && !self.fwsec_dma_retained {
+            return true;
+        }
+        if invalidated || self.pci.is_null() {
+            return false;
+        }
+        let mut unload_rpc_ok = true;
+        if send_unload_rpc {
             let mut host = GspPciHost::with_ws(self.pci, ws);
             let mut unload_buf = [0u8; UNLOADING_GUEST_DRIVER_V1_BYTES];
             let payload = UnloadingGuestDriverPayload {
@@ -883,44 +1016,76 @@ impl Ga102BootSession {
                 gc6_entering: false,
                 new_level: 0,
             };
-            if payload.encode_v1(&mut unload_buf).is_ok() {
-                let _ = sysmem_rpc_call(
-                    self.abi,
-                    &mut self.queue,
-                    &mut self.shared,
-                    &mut host,
-                    &mut ws.scratch,
-                    &mut ws.nvdm_buf,
-                    func::UNLOADING_GUEST_DRIVER,
-                    &unload_buf,
-                    &mut ws.rx_payload,
-                    0,
-                    GSP_RPC_POLL_ITERS,
+            unload_rpc_ok = payload.encode_v1(&mut unload_buf).is_ok()
+                && matches!(
+                    sysmem_rpc_call(
+                        self.abi,
+                        &mut self.queue,
+                        &mut self.shared,
+                        &mut host,
+                        &mut ws.scratch,
+                        &mut ws.nvdm_buf,
+                        func::UNLOADING_GUEST_DRIVER,
+                        &unload_buf,
+                        &mut ws.rx_payload,
+                        0,
+                        GSP_RPC_POLL_ITERS,
+                    ),
+                    Ok((NvStatus::OK, _))
                 );
-            }
         }
-        if !self.pci.is_null() {
-            let mut host = GspPciHost::new(self.pci);
-            let _ = reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
+        let mut host = GspPciHost::new(self.pci);
+        let gsp_pre_reset_ok =
+            reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
-            });
+            })
+            .is_ok();
+        let mut booter_unload_ok = true;
+        if self.firmware_dma_exposed {
             if let Some(ul_params) = self.booter_unload_params {
-                let _ = run_fwsec_sb_ga102(self.pci, dma, &mut host);
-                let _ = execute_hs_falcon_ga102(
-                    &mut host,
-                    FalconRegs::GA102_SEC2,
-                    &ul_params,
-                    |us| unsafe { nv_rs_os_busy_us(us) },
-                );
+                let wpr2_hi = host
+                    .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
+                    .unwrap_or(u32::MAX);
+                if wpr2_hi == u32::MAX {
+                    booter_unload_ok = false;
+                } else if (wpr2_hi >> 4) != 0 {
+                    let sb_ok = run_fwsec_sb_ga102(
+                        self.pci,
+                        dma,
+                        &mut host,
+                        &mut self.fwsec_dma_retained,
+                    )
+                    .is_ok();
+                    if self.fwsec_dma_retained {
+                        self.unquiesced_hs_exec = true;
+                    }
+                    let ul_res = execute_hs_falcon_ga102(
+                        &mut host,
+                        FalconRegs::GA102_SEC2,
+                        &ul_params,
+                        |us| unsafe { nv_rs_os_busy_us(us) },
+                    );
+                    if !hs_falcon_exec_is_quiesced(&ul_res) {
+                        self.unquiesced_hs_exec = true;
+                    }
+                    match ul_res {
+                        Ok(o) => unsafe { nv_rs_gsp_log(self.pci, 91, o.mailbox0, o.mailbox1) },
+                        Err(er) => unsafe {
+                            nv_rs_gsp_log(self.pci, 91, 0x8000_0000 | er.status().0, 0);
+                        },
+                    }
+                    booter_unload_ok = sb_ok && matches!(ul_res, Ok(o) if o.mailbox0 == 0);
+                }
             }
-            let _ = reset_falcon_ga102(&mut host, FalconRegs::GA102_SEC2, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
-            });
-            let _ = reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
-            });
         }
-        self.release_all_dma(dma);
+        let final_stopped =
+            verify_gsp_sec2_stopped(&mut host, |us| unsafe { nv_rs_os_busy_us(us) });
+        !self.unquiesced_hs_exec
+            && !self.fwsec_dma_retained
+            && unload_rpc_ok
+            && gsp_pre_reset_ok
+            && booter_unload_ok
+            && final_stopped
     }
 }
 
@@ -1371,23 +1536,26 @@ fn release_fwsec_dma_after_exec(
     dma: &mut LinuxDma,
     fwsec_dma: DmaBuffer,
     quiesced: bool,
-) {
+) -> bool {
     if quiesced {
         fwsec_dma.release(dma);
-        return;
+        return true;
     }
     // On unquiesced failure/timeout, reset the GSP Falcon and verify its DMA engine is idle
     // before unmapping/releasing the staging buffer. If reset or idle verification fails,
-    // leave the mapping intact until teardown clears bus mastering and force-closes DMA.
+    // leave the mapping intact and return `false` so teardown retires and quarantines DMA.
     let reset_ok = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
         nv_rs_os_busy_us(us);
     })
     .is_ok();
     let dma_idle = regs
         .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD)
-        .is_ok_and(|v| (v & flcn_off::DMATRFCMD_IDLE) != 0);
+        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
     if reset_ok && dma_idle {
         fwsec_dma.release(dma);
+        true
+    } else {
+        false
     }
 }
 
@@ -1400,6 +1568,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
     regs: &mut LockedGpuRegisters,
     frts_offset: u64,
     frts_size: u64,
+    fwsec_dma_retained: &mut bool,
 ) -> Result<(), i32> {
     let wpr2_hi = regs
         .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
@@ -1490,7 +1659,9 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         nv_rs_os_busy_us(us);
     });
     let quiesced = hs_falcon_exec_is_quiesced(&out);
-    release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced);
+    if !release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced) {
+        *fwsec_dma_retained = true;
+    }
     let out = out.map_err(|e| status_errno(e.status()))?;
     let scratch_e = regs.read32(0x0000_1438).unwrap_or(0);
     unsafe { nv_rs_gsp_log(pci, 52, out.mailbox0, scratch_e) };
@@ -1514,6 +1685,7 @@ pub(crate) fn run_fwsec_sb_ga102(
     pci: *mut c_void,
     dma: &mut LinuxDma,
     regs: &mut impl RegisterIo,
+    fwsec_dma_retained: &mut bool,
 ) -> Result<(), i32> {
     let mut vbios_buf = HeapBuf::allocate(VBIOS_MAX_BYTES)?;
     let mut vbios_len = 0usize;
@@ -1581,7 +1753,9 @@ pub(crate) fn run_fwsec_sb_ga102(
         nv_rs_os_busy_us(us);
     });
     let quiesced = hs_falcon_exec_is_quiesced(&out);
-    release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced);
+    if !release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced) {
+        *fwsec_dma_retained = true;
+    }
     let out = out.map_err(|e| status_errno(e.status()))?;
     let s128 = regs.read32(0x0011_8128).unwrap_or(0);
     let s234 = regs.read32(0x0011_8234).unwrap_or(0);
@@ -2149,6 +2323,7 @@ fn stage_wpr_and_init_rpcs(
         let shifted = flush.mapping.address >> 8;
         let lo = shifted as u32;
         let hi = ((shifted >> 32) as u32) & 0x7f;
+        session.sysmem_flush_programmed = true;
         let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, hi);
         let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, lo);
     }
@@ -2472,10 +2647,14 @@ fn stage_execute_and_wait_gsp(
     unsafe { nv_rs_gsp_log(pci, 57, pre_wlo, pre_whi) };
     if pre_whi != 0 && pre_wlo < frts_lo_4k {
         if let Some(ul_params) = session.booter_unload_params {
+            session.firmware_dma_exposed = true;
             let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
             });
-            let _ = run_fwsec_sb_ga102(pci, dma, guard);
+            let _ = run_fwsec_sb_ga102(pci, dma, guard, &mut session.fwsec_dma_retained);
+            if session.fwsec_dma_retained {
+                session.unquiesced_hs_exec = true;
+            }
             let _ = reset_falcon_ga102(guard, FalconRegs::GA102_SEC2, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
             });
@@ -2483,6 +2662,9 @@ fn stage_execute_and_wait_gsp(
                 execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
                     nv_rs_os_busy_us(us);
                 });
+            if !hs_falcon_exec_is_quiesced(&ul_res) {
+                session.unquiesced_hs_exec = true;
+            }
             match ul_res {
                 Ok(o) => unsafe { nv_rs_gsp_log(pci, 58, o.mailbox0, o.mailbox1) },
                 Err(e) => unsafe { nv_rs_gsp_log(pci, 58, 0x8000_0000 | e.status().0, 0) },
@@ -2490,13 +2672,19 @@ fn stage_execute_and_wait_gsp(
         }
     }
 
-    ensure_wpr2_frts_ga102(
+    session.firmware_dma_exposed = true;
+    let frts_res = ensure_wpr2_frts_ga102(
         pci,
         dma,
         guard,
         state.wpr_meta.frts_offset,
         state.wpr_meta.frts_size,
-    )?;
+        &mut session.fwsec_dma_retained,
+    );
+    if session.fwsec_dma_retained {
+        session.unquiesced_hs_exec = true;
+    }
+    frts_res?;
 
     reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
         nv_rs_os_busy_us(us);
@@ -2506,43 +2694,59 @@ fn stage_execute_and_wait_gsp(
     program_libos_boot_args_addr(guard, libos_addr).map_err(status_errno)?;
 
     let bl_params = *state.booter_load_params.as_ref().ok_or(-22)?;
-    let mut bl_out =
-        execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &bl_params, |us| unsafe {
-            nv_rs_os_busy_us(us)
-        })
-        .map_err(|e| status_errno(e.status()))?;
+    let bl_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &bl_params, |us| unsafe {
+        nv_rs_os_busy_us(us)
+    });
+    if !hs_falcon_exec_is_quiesced(&bl_res) {
+        session.unquiesced_hs_exec = true;
+    }
+    let mut bl_out = bl_res.map_err(|e| status_errno(e.status()))?;
     unsafe { nv_rs_gsp_log(pci, 60, bl_out.mailbox0, bl_out.mailbox1) };
     if bl_out.mailbox0 == 0x29 {
         if let Some(ul_params) = session.booter_unload_params {
             let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
             });
-            let _ = run_fwsec_sb_ga102(pci, dma, guard);
+            let _ = run_fwsec_sb_ga102(pci, dma, guard, &mut session.fwsec_dma_retained);
+            if session.fwsec_dma_retained {
+                session.unquiesced_hs_exec = true;
+            }
             let ul_res =
                 execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
                     nv_rs_os_busy_us(us)
                 });
+            if !hs_falcon_exec_is_quiesced(&ul_res) {
+                session.unquiesced_hs_exec = true;
+            }
             if let Ok(o) = ul_res {
                 if o.mailbox0 == 0 {
-                    ensure_wpr2_frts_ga102(
+                    let retry_frts = ensure_wpr2_frts_ga102(
                         pci,
                         dma,
                         guard,
                         state.wpr_meta.frts_offset,
                         state.wpr_meta.frts_size,
-                    )?;
+                        &mut session.fwsec_dma_retained,
+                    );
+                    if session.fwsec_dma_retained {
+                        session.unquiesced_hs_exec = true;
+                    }
+                    retry_frts?;
                     reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                         nv_rs_os_busy_us(us);
                     })
                     .map_err(status_errno)?;
                     program_libos_boot_args_addr(guard, libos_addr).map_err(status_errno)?;
-                    bl_out = execute_hs_falcon_ga102(
+                    let retry_bl = execute_hs_falcon_ga102(
                         guard,
                         FalconRegs::GA102_SEC2,
                         &bl_params,
                         |us| unsafe { nv_rs_os_busy_us(us) },
-                    )
-                    .map_err(|e| status_errno(e.status()))?;
+                    );
+                    if !hs_falcon_exec_is_quiesced(&retry_bl) {
+                        session.unquiesced_hs_exec = true;
+                    }
+                    bl_out = retry_bl.map_err(|e| status_errno(e.status()))?;
                 }
             }
         }
@@ -2631,22 +2835,6 @@ fn stage_execute_and_wait_gsp(
         if let Some(ref b) = session.logkrnl_dma {
             dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut state.rx_payload, 105);
         }
-        if let Some(ul_params) = session.booter_unload_params {
-            let _ = reset_falcon_ga102(host.regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
-            });
-            let _ = run_fwsec_sb_ga102(pci, dma, host.regs);
-            let ul_res = execute_hs_falcon_ga102(
-                host.regs,
-                FalconRegs::GA102_SEC2,
-                &ul_params,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
-            match ul_res {
-                Ok(o) => unsafe { nv_rs_gsp_log(pci, 91, o.mailbox0, o.mailbox1) },
-                Err(er) => unsafe { nv_rs_gsp_log(pci, 91, 0x8000_0000 | er.status().0, 0) },
-            }
-        }
         return Err(e);
     }
     init_res
@@ -2657,6 +2845,7 @@ fn stage_execute_and_wait_gsp(
 fn run_ga102_boot_sequence(
     lease: &GpuLease,
     pci: *mut c_void,
+    suspend_gen: u64,
     dma: &mut LinuxDma,
     session: &mut Ga102BootSession,
     state: &mut Ga102BootWorkspace,
@@ -2688,6 +2877,9 @@ fn run_ga102_boot_sequence(
         }
 
         let mut guard = unsafe { lease.lock_register_io() }?;
+        if unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) } {
+            return Err(-5);
+        }
         maybe_unlock_ada_tensor(&mut guard, session.gpu_id);
 
         let debug_mode = is_debug_mode_ga100(&mut guard).map_err(status_errno)?;
@@ -2776,7 +2968,7 @@ fn run_ga102_boot_sequence(
     // On a successful boot, GSP is executing out of WPR2 and no longer reads the boot image,
     // signature, or booter-load buffers. On boot failure, retain them in `session` until
     // teardown quiesces GSP/SEC2.
-    if res.is_ok() {
+    if res.is_ok() && !session.unquiesced_hs_exec {
         if let Some(b) = session.booter_load_dma.take() {
             b.release(dma);
         }
@@ -2981,6 +3173,7 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     }
     let pci = lease.pci_token();
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
 
     let (loaded_fw, loaded_uc, resolved_abi, fw_release) =
         match unsafe { LoadedFirmware::request_gsp(pci, fw_family) } {
@@ -3000,6 +3193,11 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     let fwimage = elf.fwimage().ok_or(-22)?;
     let profile = boot_id.profile().ok_or(-95)?;
     let signature = elf.signature_for(&profile, false).ok_or(-22)?;
+
+    let reservation = GA102_DMA_RETIREMENTS
+        .iter()
+        .find_map(|slot| slot.reserve(gpu_id))
+        .ok_or(-28)?;
 
     let radix3 = Radix3Owned::allocate(pci, fwimage)?;
     let radix3_lvl0_dma = radix3.lvl0_dma;
@@ -3029,25 +3227,24 @@ pub(crate) fn boot_ga102_r620_diagnostic(
 
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.map_err(|e| e.0)?;
     let mut bus_master = crate::pci::BootBusMaster::default();
-    if let Err(e) = unsafe { bus_master.enable(pci) } {
-        session.as_mut().release_all_dma(&mut dma);
-        let _ = dma.close();
-        return Err(e);
-    }
-
-    let boot_res = run_ga102_boot_sequence(
-        lease,
-        pci,
-        &mut dma,
-        session.as_mut(),
-        ws.as_mut(),
-        &pack,
-        signature,
-        radix3_lvl0_dma,
-        fwimage.len() as u64,
-        ucodes_lvl0_dma,
-        ucodes_len,
-    );
+    let boot_res: Result<(), i32> = (|| {
+        unsafe { bus_master.enable(pci) }?;
+        run_ga102_boot_sequence(
+            lease,
+            pci,
+            suspend_gen,
+            &mut dma,
+            session.as_mut(),
+            ws.as_mut(),
+            &pack,
+            signature,
+            radix3_lvl0_dma,
+            fwimage.len() as u64,
+            ucodes_lvl0_dma,
+            ucodes_len,
+        )?;
+        Ok(())
+    })();
     let succeeded = boot_res.is_ok();
     if succeeded {
         let fb_topology = probe_gsp_fb_topology(session.as_mut(), ws.as_mut());
@@ -3058,12 +3255,47 @@ pub(crate) fn boot_ga102_r620_diagnostic(
             }
         }
     }
-    session
-        .as_mut()
-        .teardown_and_release(&mut dma, ws.as_mut(), succeeded);
-    drop(bus_master);
-    let _ = dma.close();
-    boot_res.map(|_| ())
+
+    let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
+    let dma_exposed =
+        session.as_mut().firmware_dma_exposed || session.as_mut().sysmem_flush_programmed;
+    let engines_stopped = session.as_mut().teardown_engines_and_verify_quiesced(
+        &mut dma,
+        ws.as_mut(),
+        succeeded,
+        invalidated,
+    );
+    let disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) };
+    let mastering_disabled =
+        disabled.is_ok() || (!dma_exposed && disabled == Err(crate::pci::ESTALE));
+    let flush_cleared = if !session.as_mut().sysmem_flush_programmed {
+        true
+    } else if engines_stopped && mastering_disabled && !invalidated && disabled.is_ok() {
+        let mut host = GspPciHost::new(pci);
+        clear_sysmem_flush_regs(&mut host)
+    } else {
+        false
+    };
+    let post_invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
+    if can_release_diagnostic_dma(
+        dma_exposed,
+        engines_stopped,
+        mastering_disabled,
+        flush_cleared,
+        post_invalidated,
+    ) {
+        session.as_mut().release_all_dma(&mut dma);
+        match dma.close_in_place() {
+            Ok(()) => super::diagnostic_boot_result(boot_res, !post_invalidated),
+            Err(close_err) => {
+                retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
+                boot_res.and(Err(close_err.0))
+            }
+        }
+    } else {
+        retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
+        super::diagnostic_boot_result(boot_res, false)
+    }
 }
 
 #[cfg(test)]
@@ -3487,5 +3719,96 @@ mod tests {
         assert_eq!(topo.ltc_count, 6);
         assert_eq!(topo.ltc_mask, 0x3f);
         assert_eq!(topo.bank_swizzle_alignment, Some(0x1000));
+    }
+
+    #[test]
+    fn verify_gsp_sec2_stopped_requires_both_resets_and_dma_idle() {
+        let mut host = MockGspHost::new();
+        host.set_reg(0, 0x1720_00a1);
+        host.set_reg(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD,
+            flcn_off::DMATRFCMD_IDLE,
+        );
+        host.set_reg(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD,
+            flcn_off::DMATRFCMD_IDLE,
+        );
+        assert!(verify_gsp_sec2_stopped(&mut host, |_| {}));
+
+        // GSP DMA engine still busy -> must NOT confirm stopped.
+        host.set_reg(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD, 0);
+        assert!(!verify_gsp_sec2_stopped(&mut host, |_| {}));
+
+        // Restore GSP idle, clear SEC2 idle -> must NOT confirm stopped.
+        host.set_reg(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD,
+            flcn_off::DMATRFCMD_IDLE,
+        );
+        host.set_reg(FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD, 0);
+        assert!(!verify_gsp_sec2_stopped(&mut host, |_| {}));
+
+        // Lost GPU (all-ones read) -> must NOT confirm stopped.
+        host.set_reg(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD,
+            u32::MAX,
+        );
+        assert!(!verify_gsp_sec2_stopped(&mut host, |_| {}));
+    }
+
+    #[test]
+    fn clear_sysmem_flush_regs_clears_both_niso_regs_and_rejects_lost_bar0() {
+        let mut host = MockGspHost::new();
+        host.set_reg(0, 0x1720_00a1);
+        host.set_reg(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef);
+        host.set_reg(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x12);
+        assert!(clear_sysmem_flush_regs(&mut host));
+        assert_eq!(host.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR), Ok(0));
+        assert_eq!(host.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI), Ok(0));
+
+        // Lost GPU (BAR0[0] == u32::MAX) must fail closed without reporting cleared.
+        host.set_reg(0, u32::MAX);
+        host.set_reg(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0x1234_5678);
+        assert!(!clear_sysmem_flush_regs(&mut host));
+        assert_eq!(
+            host.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR),
+            Ok(0x1234_5678)
+        );
+    }
+
+    #[test]
+    fn can_release_diagnostic_dma_fails_closed_on_any_unconfirmed_containment() {
+        assert!(can_release_diagnostic_dma(true, true, true, true, false));
+        // Unconfirmed engine stop (e.g. unquiesced Booter error or failed reset/unload).
+        assert!(!can_release_diagnostic_dma(true, false, true, true, false));
+        // Unconfirmed PCI Bus Master disable.
+        assert!(!can_release_diagnostic_dma(true, true, false, true, false));
+        // NISO flush registers not cleared before freeing flush page.
+        assert!(!can_release_diagnostic_dma(true, true, true, false, false));
+        // Suspend invalidated DMA after firmware/flush exposure.
+        assert!(!can_release_diagnostic_dma(true, true, true, true, true));
+        // Before any DMA exposure, suspend invalidation does not block release once mastering is off.
+        assert!(can_release_diagnostic_dma(false, true, true, true, true));
+    }
+
+    #[test]
+    fn hs_falcon_exec_quiescence_distinguishes_unquiesced_and_invalid_input() {
+        assert!(hs_falcon_exec_is_quiesced(&Ok(HsFalconOutcome {
+            mailbox0: 0,
+            mailbox1: 0,
+        })));
+        assert!(hs_falcon_exec_is_quiesced(&Err(
+            HsFalconExecError::Quiesced(NvStatus(0x57))
+        )));
+        assert!(!hs_falcon_exec_is_quiesced(&Err(
+            HsFalconExecError::InvalidInput(NvStatus(0x33))
+        )));
+        assert!(!hs_falcon_exec_is_quiesced(&Err(
+            HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x65),
+                cleanup_err: NvStatus(0x65),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            }
+        )));
     }
 }

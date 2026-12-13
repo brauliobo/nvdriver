@@ -274,6 +274,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_page, void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read_range, void *, size_t, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_free, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
