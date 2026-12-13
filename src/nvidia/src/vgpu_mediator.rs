@@ -1161,7 +1161,7 @@ const fn min_payload_bytes(function: u32) -> usize {
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
         vgpu_func::SET_PAGE_DIRECTORY => 0x30,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
-        vgpu_func::ALLOC_MEMORY => 0x3c,
+        vgpu_func::ALLOC_MEMORY => 0x40,
         vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => 8 + 0x54,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
@@ -1549,7 +1549,7 @@ impl VgpuSession {
                 let idx = ((o - bar0_reg::VF_MAILBOX_SCRATCH_BASE) / 4) as usize;
                 self.scratch[idx] = merge(self.scratch[idx]);
             }
-            bar0_reg::VF_DOORBELL => {
+            bar0_reg::VF_DOORBELL if mask & 0xff != 0 => {
                 self.handle_doorbell(val, backend)?;
             }
             bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => {
@@ -2779,7 +2779,7 @@ impl VgpuSession {
             // Check whether `_issueRpcLarge` / `_issuePteDescRpc` fragmented this RPC across
             // subsequent `CONTINUATION_RECORD` (71) messages.
             let expected_total = if rpc.function == vgpu_func::ALLOC_MEMORY
-                && frame_len >= RPC_HEADER_BYTES + 0x3c
+                && frame_len >= RPC_HEADER_BYTES + 0x40
             {
                 let pte_count =
                     (rd_u32(&self.frames[self.staging][RPC_HEADER_BYTES..], 0x38) >> 16) as usize;
@@ -2860,6 +2860,51 @@ impl VgpuSession {
                     rpc.function,
                     rpc.sequence,
                     rpc_result::RPC_INVALID_MESSAGE_FORMAT,
+                );
+            }
+        }
+        if rpc.function == vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
+            && payload_len >= 8 + 0x54
+        {
+            let payload =
+                &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            if rd_u32(payload, 8 + 0x50) > 2 {
+                return self.write_rpc_error_and_ack(
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                    request_id,
+                    rpc,
+                    rpc.function,
+                    rpc.sequence,
+                    rpc_result::INVALID_ARGUMENT,
+                );
+            }
+        }
+        if rpc.function == vgpu_func::IDLE_CHANNELS {
+            let malformed = if payload_len < 12 {
+                true
+            } else {
+                let payload =
+                    &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+                (rd_u32(payload, 8) as usize) > (payload_len - 12) / 12
+            };
+            if malformed {
+                return self.write_rpc_error_and_ack(
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                    request_id,
+                    rpc,
+                    rpc.function,
+                    rpc.sequence,
+                    rpc_result::INVALID_ARGUMENT,
                 );
             }
         }
@@ -3296,7 +3341,7 @@ impl VgpuSession {
                 // +0x00 hClient, +0x04 hDevice, +0x08 hMemory, +0x0c hClass, +0x10 flags,
                 // +0x14 pteAdjust, +0x18 format, +0x20 length, +0x28 pageCount,
                 // +0x2c pageArrayGranularity, +0x30 numaNode, +0x38 pteDesc (idr/length), +0x40 pte_pde[].
-                if payload.len() < 0x3c {
+                if payload.len() < 0x40 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let h_client = rd_u32(payload, 0x00);
@@ -8058,5 +8103,153 @@ mod tests {
         assert!(!continuation(&session).0);
         assert_eq!(backend.free_count, 1);
         assert_eq!(answered(&mut backend).0, 104);
+    }
+
+    #[test]
+    fn alloc_memory_incomplete_60b_header_is_rejected_without_staging_continuation() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 60-byte (0x3c) ALLOC_MEMORY payload with pte_count = 0 is shorter than the 0x40-byte
+        // fixed header and must be rejected instead of staged as a continuation.
+        let mut short_alloc = [0u8; RPC_HEADER_BYTES + 0x3c];
+        let mut hdr = RpcHeader::request(vgpu_func::ALLOC_MEMORY, 0x3c, 10, 1);
+        hdr.rpc_result = rpc_result::RPC_PENDING;
+        hdr.rpc_result_private = rpc_result::RPC_PENDING;
+        hdr.encode(&mut short_alloc[..RPC_HEADER_BYTES]).unwrap();
+
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&short_alloc), 200),
+            Ok(())
+        );
+        assert!(!continuation(&session).0);
+        let (ack_id, resp_hdr) = answered(&mut backend);
+        assert_eq!(ack_id, 200);
+        assert_eq!(resp_hdr.rpc_result, rpc_result::RPC_INVALID_MESSAGE_FORMAT);
+
+        // A subsequent valid fragmented ALLOC_MEMORY starts cleanly without hitting -16.
+        let (first, rest) = alloc_memory_fragments(11);
+        assert_eq!(ring(&mut session, &mut backend, Some(&first), 201), Ok(()));
+        assert!(continuation(&session).0);
+        assert_eq!(ring(&mut session, &mut backend, Some(&rest), 202), Ok(()));
+        assert!(!continuation(&session).0);
+        assert_eq!(
+            (backend.alloc_mem_count, backend.last_alloc_mem_ptes),
+            (1, PTES)
+        );
+    }
+
+    #[test]
+    fn malformed_promotion_and_idle_channels_rejected_before_admission_preserving_owed_free_reply()
+    {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. Issue a FREE whose responseId acknowledgement fails so its reply stays owed.
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        let mut hdr = RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 1, 1);
+        hdr.rpc_result = rpc_result::RPC_PENDING;
+        hdr.rpc_result_private = rpc_result::RPC_PENDING;
+        hdr.encode(&mut free_frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 4, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, 0x0000_0080);
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 300),
+            Err(-14)
+        );
+        assert_eq!(backend.free_count, 1);
+
+        // 2. Send a promotion request with numValidEntries = 3 (> 2); its error ack also fails.
+        let mut promo = [0u8; RPC_HEADER_BYTES + 8 + 0x54];
+        let mut phdr = RpcHeader::request(
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            (8 + 0x54) as u32,
+            2,
+            1,
+        );
+        phdr.rpc_result = rpc_result::RPC_PENDING;
+        phdr.rpc_result_private = rpc_result::RPC_PENDING;
+        phdr.encode(&mut promo[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut promo, RPC_HEADER_BYTES + 8 + 0x50, 3);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&promo), 301),
+            Err(-14)
+        );
+
+        // 3. Send a header-only IDLE_CHANNELS (payload_len < 12).
+        let mut idle_short = [0u8; RPC_HEADER_BYTES];
+        let mut ihdr = RpcHeader::request(vgpu_func::IDLE_CHANNELS, 0, 3, 1);
+        ihdr.rpc_result = rpc_result::RPC_PENDING;
+        ihdr.rpc_result_private = rpc_result::RPC_PENDING;
+        ihdr.encode(&mut idle_short[..RPC_HEADER_BYTES]).unwrap();
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&idle_short), 302),
+            Err(-14)
+        );
+
+        // 4. Send an IDLE_CHANNELS with count = 1 but only 12 payload bytes (0 entries fit).
+        let mut idle_bad_count = [0u8; RPC_HEADER_BYTES + 12];
+        let mut ihdr2 = RpcHeader::request(vgpu_func::IDLE_CHANNELS, 12, 4, 1);
+        ihdr2.rpc_result = rpc_result::RPC_PENDING;
+        ihdr2.rpc_result_private = rpc_result::RPC_PENDING;
+        ihdr2
+            .encode(&mut idle_bad_count[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut idle_bad_count, RPC_HEADER_BYTES + 8, 1);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&idle_bad_count), 303),
+            Err(-14)
+        );
+        backend.fail_write_gpa = None;
+
+        // 5. Resending the original FREE request_id must still hit the owed-reply cache and NOT
+        //    re-invoke `backend.rm_free`, and every refused request's error reply is retrievable.
+        assert_eq!(ring(&mut session, &mut backend, None, 300), Ok(()));
+        assert_eq!(backend.free_count, 1);
+        assert_eq!(answered(&mut backend).0, 300);
+
+        for req_id in [301, 302, 303] {
+            assert_eq!(ring(&mut session, &mut backend, None, req_id), Ok(()));
+            let (id, resp) = answered(&mut backend);
+            assert_eq!(
+                (id, resp.rpc_result),
+                (req_id, rpc_result::INVALID_ARGUMENT)
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_doorbell_write_outside_token_byte_does_not_retire_active_session() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        assert!(session.setup_complete);
+        let initial_setups = session.stats.setup_handshakes;
+
+        // 1-byte zero write to VF_DOORBELL + 1 arrives aligned at VF_DOORBELL with mask 0xff00.
+        // Because the token low byte (mask & 0xff) is not addressed, it must not ring VF_RPC_SETUP
+        // or retire the active session.
+        assert_eq!(
+            session.bar0_write32_masked(bar0_reg::VF_DOORBELL, 0, 0x0000_ff00, &mut backend),
+            Ok(())
+        );
+        assert!(session.setup_complete);
+        assert_eq!(session.stats.setup_handshakes, initial_setups);
+
+        // A 1-byte write addressing the token low byte (mask 0x00ff) still rings the doorbell.
+        assert_eq!(
+            session.bar0_write32_masked(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                0x0000_00ff,
+                &mut backend,
+            ),
+            Ok(())
+        );
+        assert_eq!(session.stats.setup_handshakes, initial_setups + 1);
     }
 }
