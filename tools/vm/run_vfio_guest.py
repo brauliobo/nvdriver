@@ -481,6 +481,7 @@ def validate_nvidia_gpu_device(
 MEDIATED_GUEST_SERIES = "620"
 STOCK_MODULES = ("nvidia.ko", "nvidia-uvm.ko")
 GUEST_USERSPACE_SONAMES = ("libcuda.so.1", "libnvidia-ml.so.1")
+GUEST_LD_LIBRARY_DIRS = (Path("/usr/lib/x86_64-linux-gnu"), Path("/usr/local/cuda/lib64"))
 
 
 def kmod_version(path: Path) -> str:
@@ -505,14 +506,22 @@ def host_stock_kmods(kbase: Path, series: str | None) -> list[Tuple[str, Path]] 
     return None
 
 
-def require_matching_userspace(modules_version: str, ldconfig: str) -> None:
+def require_matching_userspace(
+    modules_version: str,
+    ldconfig: str,
+    *,
+    search_dirs: Tuple[Path, ...] = GUEST_LD_LIBRARY_DIRS,
+) -> None:
     """The guest mounts the host's /usr: its CUDA and NVML libraries must be the release of the guest's modules."""
     for soname in GUEST_USERSPACE_SONAMES:
-        paths = [line.split(" => ")[1] for line in ldconfig.splitlines()
-                 if line.strip().startswith(f"{soname} (") and "x86-64" in line]
-        if not paths:
-            raise RuntimeError(f"no {soname} in the host userspace the guest mounts")
-        version = Path(paths[0]).resolve().name.removeprefix(soname.removesuffix("1"))
+        selected = next((d / soname for d in search_dirs if (d / soname).exists()), None)
+        if selected is None:
+            paths = [line.split(" => ")[1] for line in ldconfig.splitlines()
+                     if line.strip().startswith(f"{soname} (") and "x86-64" in line]
+            if not paths:
+                raise RuntimeError(f"no {soname} in the host userspace the guest mounts")
+            selected = Path(paths[0])
+        version = selected.resolve().name.removeprefix(soname.removesuffix("1"))
         if version != modules_version:
             raise RuntimeError(f"guest userspace {soname} is {version}, guest kernel modules are {modules_version}")
 
@@ -942,7 +951,7 @@ mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
-export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
+export LD_LIBRARY_PATH="{":".join(str(d) for d in GUEST_LD_LIBRARY_DIRS)}"
 
 echo "NV_RS_VFIO_PCI_DEVICES:"
 ls -la /sys/bus/pci/devices/

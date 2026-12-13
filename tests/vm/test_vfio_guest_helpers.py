@@ -252,17 +252,46 @@ class GuestUserspaceTests(unittest.TestCase):
 
     def test_userspace_of_the_module_release_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            vfio.require_matching_userspace("620.85.02", self.ldconfig(td, dict.fromkeys(vfio.GUEST_USERSPACE_SONAMES, "620.85.02")))
+            vfio.require_matching_userspace(
+                "620.85.02",
+                self.ldconfig(td, dict.fromkeys(vfio.GUEST_USERSPACE_SONAMES, "620.85.02")),
+                search_dirs=(),
+            )
 
     def test_userspace_of_another_release_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ldconfig = self.ldconfig(td, {"libcuda.so.1": "620.85.02", "libnvidia-ml.so.1": "620.73.04"})
             with self.assertRaisesRegex(RuntimeError, "libnvidia-ml.so.1 is 620.73.04"):
-                vfio.require_matching_userspace("620.85.02", ldconfig)
+                vfio.require_matching_userspace("620.85.02", ldconfig, search_dirs=())
 
     def test_missing_userspace_is_refused(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no libcuda.so.1"):
-            vfio.require_matching_userspace("620.85.02", "0 libs found in cache")
+            vfio.require_matching_userspace("620.85.02", "0 libs found in cache", search_dirs=())
+
+    def test_guest_ld_library_path_order_overrides_ldconfig_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "first"
+            second = Path(td) / "second"
+            cache = Path(td) / "cache"
+            for d in (first, second, cache):
+                d.mkdir()
+            ldconfig = self.ldconfig(str(cache), dict.fromkeys(vfio.GUEST_USERSPACE_SONAMES, "620.85.02"))
+            # First LD_LIBRARY_PATH entry supplies mismatched 620.73.04 despite 620.85.02 in cache.
+            real_old = first / "libcuda.so.620.73.04"
+            real_old.write_bytes(b"so")
+            (first / "libcuda.so.1").symlink_to(real_old.name)
+            with self.assertRaisesRegex(RuntimeError, "libcuda.so.1 is 620.73.04"):
+                vfio.require_matching_userspace("620.85.02", ldconfig, search_dirs=(first, second))
+
+            # Replacing first with 620.85.02 accepts even when second holds 620.73.04.
+            (first / "libcuda.so.1").unlink()
+            real_new = first / "libcuda.so.620.85.02"
+            real_new.write_bytes(b"so")
+            (first / "libcuda.so.1").symlink_to(real_new.name)
+            real_sec = second / "libcuda.so.620.73.04"
+            real_sec.write_bytes(b"so")
+            (second / "libcuda.so.1").symlink_to(real_sec.name)
+            vfio.require_matching_userspace("620.85.02", ldconfig, search_dirs=(first, second))
 
 
 class GuestVmlinuzTests(unittest.TestCase):
