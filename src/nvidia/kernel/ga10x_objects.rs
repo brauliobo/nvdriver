@@ -1817,6 +1817,11 @@ fn golden(g: &mut Ga10xGpu, for_vgpu_host: bool) -> Result<(), i32> {
         if !g.prepare_fecs_event_for_vgpu_host() {
             return Err(EINVAL);
         }
+    } else if g.vf.has_only_provisional_reservations() {
+        // Defer the first PF golden capture while the first VF reservation is provisional
+        // (SCRUBBING): do not commit `golden_done` without `FECS_EVENT` before provisioning
+        // either commits or rolls back.
+        return Err(ga10x_gsp::EBUSY);
     } else if g.vgpu_host() && !g.fecs_event_allows_vgpu_host() {
         return Err(EINVAL);
     }
@@ -2096,13 +2101,28 @@ fn golden_run(
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        // From here GSP-RM may have promoted FECS_EVENT (a transport error leaves that open);
-        // a non-zero RM status says PROMOTE_CTX was refused.
-        let prev_fecs_promoted = g.golden_fecs_promoted;
-        if promoted_fecs {
-            g.golden_fecs_promoted = true;
-        }
-        let st = g.rm_control(GOLD_CLIENT, GOLD_SUBDEV, 0x2080_012b, p)?;
+        // Track `FECS_EVENT` promotion from the staged required-header outcome:
+        // - `Ok(0)` or `Ok(TIMEOUT)`: GSP-RM may have promoted `FECS_EVENT` -> mark promoted.
+        // - `Ok(other non-zero)`: confirmed rejection -> preserve prior flag.
+        // - `Err((e, published))`: if published (including short/incomplete status header or
+        //   transport timeout), promotion is ambiguous -> mark promoted; if `!published`, the
+        //   request never reached GSP-RM -> preserve prior flag.
+        let st = match g.rm_control_staged(GOLD_CLIENT, GOLD_SUBDEV, 0x2080_012b, p) {
+            Ok(st) => {
+                if promoted_fecs
+                    && (st == 0 || st == nv_rs_core::rmapi::status::TIMEOUT.0)
+                {
+                    g.golden_fecs_promoted = true;
+                }
+                st
+            }
+            Err((e, published)) => {
+                if promoted_fecs && published {
+                    g.golden_fecs_promoted = true;
+                }
+                return Err(e);
+            }
+        };
         ga10x_gsp::note(
             g.pci,
             b"golden: promote (buffers, status)\0",
@@ -2112,11 +2132,13 @@ fn golden_run(
             0,
         );
         if st != 0 {
-            g.golden_fecs_promoted = prev_fecs_promoted;
             return fail(g, b"golden: promote (status)\0", st);
         }
-        // the 3D object: GSP-RM captures the golden context
-        let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])?;
+        // the 3D object: GSP-RM captures the golden context; require a complete allocation reply
+        // before marking `golden_done` so a short RPC header leaves capture incomplete.
+        let st = g
+            .rm_alloc_staged(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])
+            .map_err(|(e, _)| e)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: 3D class (class, status)\0",
@@ -3305,7 +3327,9 @@ mod tests {
     fn ensure_golden_preserves_pf_fecs_backing_during_provisional_vf_reservation() {
         use nv_rs_core::gpu::gsp_rpc::{func, RM_CONTROL_HEADER_BYTES};
 
-        static RESERVATION: crate::gsp_bringup::VfReservation =
+        static PROVISIONAL: crate::gsp_bringup::VfReservation =
+            crate::gsp_bringup::VfReservation::scrubbing_for_test();
+        static OWNED: crate::gsp_bringup::VfReservation =
             crate::gsp_bringup::VfReservation::owned_for_test();
         let mut ce_method_buffer = [0u8; RM_CONTROL_HEADER_BYTES + 4];
         ce_method_buffer[0x10..0x14].copy_from_slice(&4u32.to_le_bytes());
@@ -3322,19 +3346,25 @@ mod tests {
                 g.golden_fecs_promoted = false;
                 g.vf.reserve_for_test(
                     nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(),
-                    &RESERVATION,
+                    &PROVISIONAL,
                 );
                 assert!(g.vgpu_host());
+                assert!(g.vf.has_only_provisional_reservations());
                 assert!(!g.golden_promotes_fecs_event());
 
-                // A PF GR allocation failing golden setup while a provisional VF reservation is
-                // active must not drop the PF's boot-time FECS_EVENT backing before provisioning
-                // commits.
-                assert_eq!(ensure_golden(g), ST_NO_MEMORY);
+                // A PF GR allocation while the first VF reservation is provisional (SCRUBBING)
+                // defers golden capture without committing `golden_done` or dropping `FECS_EVENT`.
+                assert_eq!(ensure_golden(g), ST_INVALID_STATE);
+                assert!(!g.golden_done);
                 assert_eq!(g.gr_global_pa[9], 0x4000_0000);
                 assert_eq!(g.gr_global_size[9], 0x20000);
 
-                // The ready-VF context path (for_vgpu_host = true) does release it.
+                // Once a VF reservation commits (OWNED), the ready-VF context path releases it.
+                g.vf.reserve_for_test(
+                    nv_rs_core::gpu::sriov_vgpu::Gfid::new(1).unwrap(),
+                    &OWNED,
+                );
+                assert!(!g.vf.has_only_provisional_reservations());
                 assert_eq!(ensure_golden_for_vf(g), ST_NO_MEMORY);
                 assert_eq!(g.gr_global_pa[9], 0);
                 assert_eq!(g.gr_global_size[9], 0);
