@@ -4017,13 +4017,15 @@ pub(crate) fn post(
             if st != 0 {
                 // A retained root is the only case where this escape still has work: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
-                // retry that finds the native object already gone gets INVALID_OBJECT_HANDLE from
-                // the RM server. Returning here would leave that mirror, the host-side records it
+                // retry that finds the native object already gone gets INVALID_OBJECT_HANDLE (or
+                // INVALID_CLIENT if another file reused the native client number) from the RM
+                // server. Returning here would leave that mirror, the host-side records it
                 // scopes and the firmware's own root behind for good, so the free is retried.
                 // The retry needs the mirror to record the owner that asked for this free: a
                 // request from another file, or one for a root that is not retained at all, has no
                 // owned mirror and still returns without starting a free.
-                if st == ST_INVALID_OBJECT_HANDLE
+                if (st == ST_INVALID_OBJECT_HANDLE
+                    || st == nv_rs_core::rmapi::status::INVALID_CLIENT.0)
                     && object == root
                     && (find_owned_root_any(root, owner).is_some()
                         || find_owned_pending_root_any(root, owner).is_some()
@@ -12769,7 +12771,7 @@ mod tests {
     #[test]
     fn unconfirmed_root_free_when_pending_table_full_stays_retryable_and_non_live() {
         use nv_rs_core::gpu::gsp_rpc::func;
-        use nv_rs_core::rmapi::status;
+        use nv_rs_core::rmapi::{channel::NoEngine, status};
 
         let (gpu, owner) = (7, 1);
         let (client_retry, client_close) = (0xc1d0_0058, 0xc1d0_0059);
@@ -12813,11 +12815,44 @@ mod tests {
                 assert!(find_retired_root(gpu, client_retry).is_some());
                 assert!(mirrored_client_exists(gpu, client_retry));
                 assert!(find_owned_retired_root_any(client_retry, owner).is_some());
-                // Another owner cannot authorize or steal it.
+                // Another owner cannot authorize or steal it, and its INVALID_CLIENT retry is preserved.
                 assert!(!ensure_client(ga10x::get(gpu).unwrap(), client_retry, owner + 1));
                 assert!(find_root(gpu, client_retry).is_none());
-                // Explicit retry recovers and clears the retired root.
-                assert_eq!(free_client(&mut node.gpu_nice, client_retry, owner), 0);
+                let mut other_free = [0u8; 16];
+                wr(&mut other_free, 0, client_retry);
+                wr(&mut other_free, 4, client_retry);
+                wr(&mut other_free, 8, client_retry);
+                wr(&mut other_free, 12, status::INVALID_CLIENT.0);
+                post(
+                    &mut node,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut other_free,
+                    &mut [],
+                    owner + 1,
+                    0,
+                );
+                assert_eq!(rd(&other_free, 12), status::INVALID_CLIENT.0);
+                assert!(find_retired_root(gpu, client_retry).is_some());
+                // Explicit retry via `post` after native client-number reuse (`INVALID_CLIENT`)
+                // recovers and clears `owner`'s retired root.
+                let mut owner_free = [0u8; 16];
+                wr(&mut owner_free, 0, client_retry);
+                wr(&mut owner_free, 4, client_retry);
+                wr(&mut owner_free, 8, client_retry);
+                wr(&mut owner_free, 12, status::INVALID_CLIENT.0);
+                post(
+                    &mut node,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut owner_free,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                assert_eq!(rd(&owner_free, 12), 0);
                 assert!(find_retired_root(gpu, client_retry).is_none());
                 assert!(!mirrored_client_exists(gpu, client_retry));
 
@@ -12884,34 +12919,44 @@ mod tests {
     fn release_retired_trees_of_notifies_reclaimer_on_successful_root_alloc() {
         use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, func};
 
-        let (gpu, owner, client) = (7, 1, 0xc1d0_005b);
+        let (gpu, owner, client_short, client_alloc) = (7, 1, 0xc1d0_005b, 0xc1d0_005c);
         let created = [0u8; RM_ALLOC_HEADER_BYTES + 120];
         let replies = [
             // 1. Short (ambiguous) ALLOC reply + failed cleanup FREE -> must NOT notify reclaimer.
             (func::GSP_RM_ALLOC, 0u32, &[][..]),
             (func::FREE, ST_TIMEOUT, &[][..]),
-            // 2. Next attempt reconciles pending root via FREE (from_free=false -> no notify),
-            //    then complete successful ALLOC (`Ok(0)`) -> `release_retired_trees_of` notifies.
-            (func::FREE, 0u32, &[0u8; 16][..]),
+            // 2. Isolated complete successful ALLOC (`Ok(0)`) with no pending-root FREE ->
+            //    `release_retired_trees_of` releases the seeded retired tree and notifies.
             (func::GSP_RM_ALLOC, 0u32, &created[..]),
         ];
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
-                clear_client_mirrors(client);
+                let mut node = Node::new();
+                clear_client_mirrors(client_short);
+                clear_client_mirrors(client_alloc);
                 clear_pending_roots_gpu(gpu);
 
                 let prev_pending = crate::uvm_interface_ffi::test_swap_pending_backings(true);
                 crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.set(0));
 
                 // Short ALLOC must not notify reclaimer.
-                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client, owner));
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client_short, owner));
                 assert_eq!(
                     crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get()),
                     0
                 );
 
-                // Complete successful ALLOC notifies reclaimer via `release_retired_trees_of`.
-                assert!(ensure_client(ga10x::get(gpu).unwrap(), client, owner));
+                // Seed a retired device tree for `client_alloc` with no `PendingRoot` entry so
+                // `ensure_client` performs only a successful ALLOC (no pending-root FREE).
+                let h_dev = 0x8000_0001;
+                add_device_tree(gpu, owner, client_alloc, [h_dev, 0x8000_0010, 0x8000_0011]);
+                mark_retiring(&mut node.gpu_nice, None, find(client_alloc, h_dev).unwrap());
+                assert!(has_retired_trees_of(gpu, client_alloc));
+                assert!(find_pending_root(gpu, client_alloc).is_none());
+
+                // Complete successful ALLOC releases the seeded retired tree and notifies reclaimer.
+                assert!(ensure_client(ga10x::get(gpu).unwrap(), client_alloc, owner));
+                assert!(!has_retired_trees_of(gpu, client_alloc));
                 assert_eq!(
                     crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get()),
                     1
@@ -12919,7 +12964,8 @@ mod tests {
 
                 crate::uvm_interface_ffi::test_swap_pending_backings(prev_pending);
                 clear_pending_roots_gpu(gpu);
-                clear_client_mirrors(client);
+                clear_client_mirrors(client_short);
+                clear_client_mirrors(client_alloc);
             });
         });
     }
