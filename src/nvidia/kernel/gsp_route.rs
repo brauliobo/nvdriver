@@ -8460,6 +8460,7 @@ struct DeferredRootRetry {
     used: bool,
     gpu: u32,
     remaining: u8,
+    consecutive_timeouts: u8,
     cursor: usize,
 }
 
@@ -8467,6 +8468,7 @@ const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
     used: false,
     gpu: 0,
     remaining: 0,
+    consecutive_timeouts: 0,
     cursor: 0,
 };
 
@@ -8482,12 +8484,29 @@ fn refresh_deferred_root_retry_armed(slots: &[DeferredRootRetry; ga10x::MAX_GPUS
     any
 }
 
+fn reset_deferred_root_retry_counts(gpu: u32) {
+    for idx in 0..PENDING_ROOTS_CAP {
+        let pr = pending_roots()[idx];
+        if pr.used && pr.gpu == gpu {
+            pending_roots()[idx].deferred_retries = 0;
+        }
+    }
+    for i in 0..mirror_hi() {
+        let rr = table()[i];
+        if rr.used && rr.class == CLASS_ROOT && rr.retired.is_some() && rr.gpu == gpu {
+            table()[i].root_deferred_retries = 0;
+        }
+    }
+}
+
 fn arm_deferred_root_retry(gpu: u32) -> bool {
     let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
     let mut free_idx = None;
     for (idx, slot) in slots.iter_mut().enumerate() {
         if slot.used && slot.gpu == gpu {
             slot.remaining = DEFERRED_ROOT_RETRY_MAX;
+            slot.consecutive_timeouts = 0;
+            reset_deferred_root_retry_counts(gpu);
             DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
             return true;
         }
@@ -8500,8 +8519,10 @@ fn arm_deferred_root_retry(gpu: u32) -> bool {
             used: true,
             gpu,
             remaining: DEFERRED_ROOT_RETRY_MAX,
+            consecutive_timeouts: 0,
             cursor: 0,
         };
+        reset_deferred_root_retry_counts(gpu);
         DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
         true
     } else {
@@ -8698,7 +8719,7 @@ fn retry_orphaned_roots_locked(
         };
         slots[idx].remaining = slots[idx].remaining.saturating_sub(1);
         let mut root_cursor = slots[idx].cursor;
-        let (released, _stopped) = sweep_orphaned_roots(
+        let (released, stopped) = sweep_orphaned_roots(
             g,
             gpu,
             gpu_nice.as_deref_mut(),
@@ -8706,8 +8727,16 @@ fn retry_orphaned_roots_locked(
         );
         slots[idx].cursor = root_cursor;
         released_any |= released;
+        if released || !stopped {
+            slots[idx].consecutive_timeouts = 0;
+        } else {
+            slots[idx].consecutive_timeouts =
+                slots[idx].consecutive_timeouts.saturating_add(1);
+        }
         let next_only_untried = slots[idx].remaining == 0;
-        if !has_deferred_retryable_orphaned_root(gpu, next_only_untried) {
+        if slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX
+            || !has_deferred_retryable_orphaned_root(gpu, next_only_untried)
+        {
             slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
         }
         // Sweep at most one armed GPU per lock acquisition so a slow/unresponsive GPU
@@ -13748,41 +13777,72 @@ mod tests {
         let (gpu, owner) = (7, 46);
         let freed = [0u8; 24];
         let wedged_count = usize::from(DEFERRED_ROOT_RETRY_MAX);
-        let healthy_client = 0xc1d0_00f0;
+        let split = wedged_count / 2;
+        let mid_healthy = 0xc1d0_00ef;
+        let late_healthy = 0xc1d0_00f0;
 
-        // Part 1: 8 wedged roots ahead of a 9th healthy root. Every eligible root must get
-        // a first deferred FREE attempt before the GPU disarms.
+        // Part 1: 8 wedged roots interleaved with a mid-pass healthy root ahead of a 10th
+        // healthy root. Because progress resets the consecutive-timeout counter, every eligible
+        // root still gets a first deferred FREE attempt even after the 8-pass budget expires.
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
-        for i in 0..wedged_count {
+        for i in 0..split {
             let client = 0xc1d0_00e0 + i as u32;
             assert!(record_pending_root(gpu, client, owner, false));
             pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
         }
-        assert!(record_pending_root(gpu, healthy_client, owner, false));
-        pending_roots()[find_pending_root(gpu, healthy_client).unwrap()].orphaned = true;
+        assert!(record_pending_root(gpu, mid_healthy, owner, false));
+        pending_roots()[find_pending_root(gpu, mid_healthy).unwrap()].orphaned = true;
+        for i in split..wedged_count {
+            let client = 0xc1d0_00e0 + i as u32;
+            assert!(record_pending_root(gpu, client, owner, false));
+            pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
+        }
+        assert!(record_pending_root(gpu, late_healthy, owner, false));
+        pending_roots()[find_pending_root(gpu, late_healthy).unwrap()].orphaned = true;
         assert!(arm_deferred_root_retry(gpu));
 
         let one_timeout = [(func::FREE, status::TIMEOUT.0, &[][..])];
+        let ok_then_timeout = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+        ];
         let mut node = Node::new();
-        // First 8 passes each time out on one of the 8 wedged roots; GPU must stay armed
-        // even after pass 8 because the 9th root has not received a first deferred attempt yet.
-        for _ in 0..wedged_count {
+        // Passes 1..=split time out on the first half of wedged roots.
+        for _ in 0..split {
             crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
                 });
             });
         }
-        assert!(find_pending_root(gpu, healthy_client).is_some());
+        // Next pass frees `mid_healthy` (resetting consecutive_timeouts) then times out on the
+        // next wedged root.
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_then_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                assert!(find_pending_root(gpu, mid_healthy).is_none());
+            });
+        });
+        // Remaining wedged roots exhaust the 8-pass budget; GPU must stay armed because
+        // `late_healthy` has not received a first deferred attempt yet and consecutive_timeouts
+        // is below `DEFERRED_ROOT_RETRY_MAX`.
+        for _ in (split + 1)..wedged_count {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                });
+            });
+        }
+        assert!(find_pending_root(gpu, late_healthy).is_some());
 
-        // Pass 9 starts at the 9th root, frees it, skips the already-tried 8 wedged roots,
-        // and disarms the GPU.
+        // Pass 9 (`only_untried`) starts at `late_healthy`, frees it, skips the already-tried
+        // wedged roots, and disarms the GPU.
         let one_ok = [(func::FREE, 0u32, &freed[..])];
         crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
-                assert!(find_pending_root(gpu, healthy_client).is_none());
+                assert!(find_pending_root(gpu, late_healthy).is_none());
             });
         });
 
@@ -13797,11 +13857,18 @@ mod tests {
             assert!(find_pending_root(gpu, 0xc1d0_00e0 + i as u32).is_some());
         }
 
-        // Part 2: all 9 roots time out -> bounded at exactly 9 passes (one first-round attempt
-        // for the 9th root), then disarms immediately without retrying the first 8 again.
+        // Part 2: when `late_healthy` also times out on pass 9, it gets its one first-round
+        // attempt and the GPU disarms immediately without retrying the first 8 wedged roots.
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
-        for i in 0..=wedged_count {
+        for i in 0..split {
+            let client = 0xc1d0_0100 + i as u32;
+            assert!(record_pending_root(gpu, client, owner, false));
+            pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
+        }
+        assert!(record_pending_root(gpu, mid_healthy, owner, false));
+        pending_roots()[find_pending_root(gpu, mid_healthy).unwrap()].orphaned = true;
+        for i in split..=wedged_count {
             let client = 0xc1d0_0100 + i as u32;
             assert!(record_pending_root(gpu, client, owner, false));
             pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
@@ -13809,7 +13876,12 @@ mod tests {
         assert!(arm_deferred_root_retry(gpu));
         for pass in 0..=wedged_count {
             let want_more = pass < wedged_count;
-            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            let replies: &[(u32, u32, &[u8])] = if pass == split {
+                &ok_then_timeout
+            } else {
+                &one_timeout
+            };
+            crate::ga10x_gsp::with_test_rpc_replies(replies, |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     assert_eq!(
                         retry_orphaned_roots_locked(Some(&mut node.gpu_nice)),
@@ -13821,6 +13893,120 @@ mod tests {
         crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+    }
+
+    #[test]
+    fn deferred_retry_disarms_after_consecutive_timeouts_on_sustained_stall() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 47);
+        let root_count = usize::from(DEFERRED_ROOT_RETRY_MAX) + 4;
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        for i in 0..root_count {
+            let client = 0xc1d0_0120 + i as u32;
+            assert!(record_pending_root(gpu, client, owner, false));
+            pending_roots()[find_pending_root(gpu, client).unwrap()].orphaned = true;
+        }
+        assert!(arm_deferred_root_retry(gpu));
+
+        let one_timeout = [(func::FREE, status::TIMEOUT.0, &[][..])];
+        let mut node = Node::new();
+        // With 0 progress on every pass, the GPU must disarm after exactly
+        // `DEFERRED_ROOT_RETRY_MAX` consecutive timeouts even though 4 roots remain untried.
+        for pass in 0..DEFERRED_ROOT_RETRY_MAX {
+            let want_more = pass + 1 < DEFERRED_ROOT_RETRY_MAX;
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert_eq!(
+                        retry_orphaned_roots_locked(Some(&mut node.gpu_nice)),
+                        want_more
+                    );
+                });
+            });
+        }
+
+        // Extra tick issues no RPC and returns false; all roots remain recorded.
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        for i in 0..root_count {
+            assert!(find_pending_root(gpu, 0xc1d0_0120 + i as u32).is_some());
+        }
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+    }
+
+    #[test]
+    fn deferred_retry_new_window_retries_previously_exhausted_root() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner_a, owner_b) = (7, 48, 49);
+        let client_a = 0xc1d0_0141;
+        let client_b = 0xc1d0_0142;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+
+        let one_timeout = [(func::FREE, status::TIMEOUT.0, &[][..])];
+        let mut node = Node::new();
+
+        // Window 1: close times out on root A, then 8 deferred passes exhaust A and disarm.
+        assert!(record_pending_root(gpu, client_a, owner_a, false));
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_a);
+            });
+        });
+        for pass in 0..DEFERRED_ROOT_RETRY_MAX {
+            let want_more = pass + 1 < DEFERRED_ROOT_RETRY_MAX;
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert_eq!(
+                        retry_orphaned_roots_locked(Some(&mut node.gpu_nice)),
+                        want_more
+                    );
+                });
+            });
+        }
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        assert_eq!(pending_roots()[idx_a].deferred_retries, DEFERRED_ROOT_RETRY_MAX);
+
+        // Window 2: a later close times out on root B, arming a fresh window and resetting A's
+        // deferred retry counter so A becomes eligible again.
+        assert!(record_pending_root(gpu, client_b, owner_b, false));
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_b);
+            });
+        });
+        assert_eq!(pending_roots()[idx_a].deferred_retries, 0);
+
+        // Firmware now responds: one deferred pass clears both A and B and disarms.
+        let two_ok = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&two_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+                assert!(find_pending_root(gpu, client_a).is_none());
+                assert!(find_pending_root(gpu, client_b).is_none());
             });
         });
 
