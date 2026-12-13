@@ -7788,8 +7788,14 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 }
 
 /// A file was released: its clients go, in GSP-RM too.
+///
+/// # Safety
+/// `gpu_nice` must point to the valid, initialized `GpuNiceTable` protected by
+/// `nv_rs_rmapi_node_lock`, and the caller must hold `nv_rs_rmapi_node_lock`.
+/// Passing a raw pointer rather than `&mut` avoids holding a live exclusive reference
+/// across `ga10x::wait_ending_complete`, which temporarily releases the node lock.
 #[inline(never)]
-pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+pub(crate) unsafe fn close(gpu_nice: *mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
     while let Some(c) = table()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
@@ -7824,7 +7830,9 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
                     break;
                 }
             }
-            status = free_client(gpu_nice, c, owner);
+            // Create a short-lived `&mut GpuNiceTable` only while `nv_rs_rmapi_node_lock` is held
+            // and after revalidating root ownership.
+            status = free_client(unsafe { &mut *gpu_nice }, c, owner);
             // Stop retrying once the free succeeds or no owned root mirror remains (e.g. a stale
             // mirror with no live GSP-RM session was already dropped by `free_client`).
             if status == 0 || find_owned_root_any(c, owner).is_none() {
@@ -7840,7 +7848,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
             forget_client(c, owner);
             // The TSGs stay behind only when the firmware refused the free; a handle another
             // session reuses on another GPU keeps its records.
-            gpu_nice.remove_client_scoped(c, Some(&authorized[..nauth]));
+            unsafe { &mut *gpu_nice }.remove_client_scoped(c, Some(&authorized[..nauth]));
         }
     }
 }
@@ -10788,17 +10796,25 @@ mod tests {
             assert!(find_owned_root_any(client, owner).is_some());
 
             // `close` waits for `ENDING` to publish a terminal state before dropping cleanup
-            // ownership. Release `ENDING` from a background thread after confirming `close` is
-            // blocked waiting.
+            // ownership. Synchronize the releaser with `wait_ending_complete`'s wait checkpoint
+            // before clearing `ENDING` so the test deterministically exercises the wait path.
+            let wait_before = ga10x::test_wait_ending_entered_count();
             let close_done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
             let close_done_bg = std::sync::Arc::clone(&close_done);
             let releaser = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ga10x::test_wait_ending_entered_count() == wait_before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "close did not enter wait_ending_complete before timeout"
+                    );
+                    std::thread::yield_now();
+                }
                 assert!(!close_done_bg.load(core::sync::atomic::Ordering::Acquire));
                 slot_state.store(0, core::sync::atomic::Ordering::Release);
             });
 
-            close(&mut gpu_nice, owner);
+            unsafe { close(&mut gpu_nice as *mut _, owner) };
             close_done.store(true, core::sync::atomic::Ordering::Release);
             releaser.join().unwrap();
             assert!(find_owned_root_any(client, owner).is_none());

@@ -86,6 +86,7 @@ struct Slot {
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     dispatch_refs: AtomicU32,
+    skipped_teardown_pending: AtomicBool,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -98,13 +99,16 @@ const EMPTY: Slot = Slot {
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     dispatch_refs: AtomicU32::new(0),
+    skipped_teardown_pending: AtomicBool::new(false),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+#[cfg(test)]
+static TEST_WAIT_ENDING_ENTERED: AtomicU32 = AtomicU32::new(0);
 struct DispatchRefGuard(&'static Slot);
 
 impl Drop for DispatchRefGuard {
     fn drop(&mut self) {
-        self.0.dispatch_refs.fetch_sub(1, Ordering::Release);
+        self.0.dispatch_refs.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -190,6 +194,8 @@ impl Slot {
         // after its KCB dispatch references drain. Release the node lock while waiting so
         // the owner can finish teardown and publish the terminal DMA/quarantine disposition.
         unlock();
+        #[cfg(test)]
+        TEST_WAIT_ENDING_ENTERED.fetch_add(1, Ordering::Release);
         while self.state.load(Ordering::Acquire) == ENDING {
             #[cfg(not(any(test, feature = "host")))]
             ga10x_gsp::sleep_us(50);
@@ -227,6 +233,10 @@ impl Slot {
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
+        if !quarantine {
+            self.skipped_teardown_pending
+                .store(false, Ordering::Relaxed);
+        }
         let state = if quarantine { QUARANTINED } else { FREE };
         let previous = self.state.swap(state, Ordering::Release);
         #[cfg(not(any(test, feature = "host")))]
@@ -264,6 +274,19 @@ impl Slot {
         crate::gsp_route::forget_gpu(gpu_id, None);
     }
 
+    fn retire_quarantined_gpu(&self) {
+        let p = self.gpu.load(Ordering::Acquire);
+        if p.is_null() {
+            self.skipped_teardown_pending
+                .store(false, Ordering::Relaxed);
+            return;
+        }
+        if self.skipped_teardown_pending.swap(false, Ordering::AcqRel) {
+            unsafe { &mut *p }.quarantine_skipped_teardown();
+        }
+        self.retire_gpu(p);
+    }
+
     fn retire_gpu(&self, gpu: *mut Ga10xGpu) {
         self.retire_with(gpu, |gpu| {
             let abandoned = unsafe { &mut *gpu }.abandon_dma();
@@ -277,7 +300,7 @@ impl Slot {
     fn retire_with(&self, gpu: *mut Ga10xGpu, abandon: impl FnOnce(*mut Ga10xGpu) -> bool) {
         if !gpu.is_null() {
             let retained = if abandon(gpu) { ptr::null_mut() } else { gpu };
-            self.gpu.store(retained, Ordering::Relaxed);
+            self.gpu.store(retained, Ordering::Release);
         }
     }
 
@@ -2490,6 +2513,11 @@ pub(crate) fn is_ending(gpu_id: u32) -> bool {
     false
 }
 
+#[cfg(test)]
+pub(crate) fn test_wait_ending_entered_count() -> u32 {
+    TEST_WAIT_ENDING_ENTERED.load(Ordering::Acquire)
+}
+
 /// Waits for any `ENDING` GA10x slot belonging to `gpu_id` to finish teardown and publish its
 /// terminal state. Returns `true` if a wait occurred (temporarily dropping and re-acquiring
 /// `nv_rs_rmapi_node_lock`). Caller must hold `nv_rs_rmapi_node_lock`.
@@ -2965,8 +2993,9 @@ fn end_with_restore(
                 .is_ok()
             {
                 s.wait_dispatch_refs_drain(holds_node_lock);
+                let skipped_teardown = s.skipped_teardown_pending.swap(false, Ordering::AcqRel);
                 let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-                let mut dma_leaked = false;
+                let mut dma_leaked = skipped_teardown;
                 let mut pending_hbm = 0u32;
                 let mut pci_raw = ptr::null_mut();
                 let mut dsn = 0u64;
@@ -2976,10 +3005,15 @@ fn end_with_restore(
                     pci_raw = h.get().pci;
                     gmc = h.get().gmc();
                     dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
-                    (dma_leaked, pending_hbm) = h.get().teardown();
-                    stopped = true;
-                    if dma_leaked {
+                    if skipped_teardown {
+                        h.get().quarantine_skipped_teardown();
                         s.retire_gpu(h.into_raw());
+                    } else {
+                        (dma_leaked, pending_hbm) = h.get().teardown();
+                        stopped = true;
+                        if dma_leaked {
+                            s.retire_gpu(h.into_raw());
+                        }
                     }
                 }
                 dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
@@ -3052,6 +3086,9 @@ fn end_with_restore(
                 if removing {
                     s.pci_token.store(0, Ordering::Relaxed);
                 }
+                if s.dispatch_refs.load(Ordering::SeqCst) == 0 {
+                    s.retire_quarantined_gpu();
+                }
                 result = Err(EIO);
             }
             break;
@@ -3062,42 +3099,55 @@ fn end_with_restore(
 
 /// Quarantines an active GA10x slot or freezes a booting slot until its owner returns.
 /// Caller holds the RM API node lock.
+///
+/// Fault-handling callers (lost-GPU suspend and PCIe AER) must never wait indefinitely for an
+/// external KCB/modeset callback to retire. If `dispatch_refs > 0`, the slot is immediately
+/// marked `QUARANTINED` with permanent DMA quarantine while preserving `s.gpu` until
+/// `dispatch_refs` drains and `retry_retained_dma` / `end` / `end_all` retires it.
 #[inline(never)]
 pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
     for s in SLOTS.iter() {
-        loop {
-            if s.gpu_id.load(Ordering::Acquire) != gpu_id {
-                break;
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
+        if s.state
+            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            let p = s.gpu.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe { (&*p).ev.cancel_pending_kcbs() };
             }
-            if s.state
-                .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
-                .is_ok()
-            {
-                s.wait_dispatch_refs_drain(true);
+            s.pci_token.store(0, Ordering::Relaxed);
+            s.dma_leaked.store(true, Ordering::Release);
+            if s.dispatch_refs.load(Ordering::SeqCst) == 0 {
                 let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
                 if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                     h.get().quarantine_skipped_teardown();
                     s.retire_gpu(h.into_raw());
                 }
-                s.pci_token.store(0, Ordering::Relaxed);
-                s.dma_leaked.store(true, Ordering::Relaxed);
-                s.state.store(QUARANTINED, Ordering::Release);
-                #[cfg(not(any(test, feature = "host")))]
-                unsafe {
-                    nv_rs_pci_notify_boot_ended();
-                }
-                crate::gsp_route::forget_gpu(gpu_id, None);
-                break;
+            } else {
+                s.skipped_teardown_pending.store(true, Ordering::Release);
             }
-            let st = s.state.load(Ordering::Acquire);
-            if st == ENDING {
-                s.wait_ending_complete(true);
-                continue;
+            s.state.store(QUARANTINED, Ordering::Release);
+            #[cfg(not(any(test, feature = "host")))]
+            unsafe {
+                nv_rs_pci_notify_boot_ended();
             }
-            if st == BOOTING {
-                s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            continue;
+        }
+        let st = s.state.load(Ordering::Acquire);
+        if st == ENDING {
+            let p = s.gpu.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe { (&*p).ev.cancel_pending_kcbs() };
             }
-            break;
+            s.dma_leaked.store(true, Ordering::Release);
+            s.skipped_teardown_pending.store(true, Ordering::Release);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+        } else if st == BOOTING {
+            s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
         }
     }
 }
@@ -3117,8 +3167,12 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             && s.gpu_id.load(Ordering::Relaxed) == gpu_id
             && s.dma_leaked.load(Ordering::Relaxed)
         {
-            s.retire_gpu(s.gpu.load(Ordering::Relaxed));
-            drained &= s.gpu.load(Ordering::Relaxed).is_null();
+            if s.dispatch_refs.load(Ordering::SeqCst) != 0 {
+                drained = false;
+                continue;
+            }
+            s.retire_quarantined_gpu();
+            drained &= s.gpu.load(Ordering::Acquire).is_null();
         }
     }
     drained
@@ -3148,13 +3202,19 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
+        let st = s.state.load(Ordering::Acquire);
+        if st == ACTIVE {
             let _ = end_with_restore(
                 s.gpu_id.load(Ordering::Relaxed),
                 true,
                 false,
                 ga10x_gsp::retry_ga100_hbm_baseline_restore,
             );
+        } else if st == QUARANTINED
+            && s.dma_leaked.load(Ordering::Acquire)
+            && s.dispatch_refs.load(Ordering::SeqCst) == 0
+        {
+            s.retire_quarantined_gpu();
         }
     }
 }
@@ -3274,6 +3334,7 @@ pub(crate) fn reset_slots_for_test() {
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
         s.dispatch_refs.store(0, Ordering::Relaxed);
+        s.skipped_teardown_pending.store(false, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
     }
 }
@@ -3727,5 +3788,69 @@ mod tests {
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
 
         reset_slots_for_test();
+    }
+
+    #[test]
+    fn ga10x_mark_suspend_teardown_skipped_defers_retire_while_dispatch_ref_held() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0009_0000u32;
+        let slot = &SLOTS[0];
+        let device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let gpu_ptr = device.into_raw();
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        // Hold an external dispatch reference as an in-flight KCB/modeset callback would.
+        let pin = slot
+            .try_pin_active_dispatch(gpu_id)
+            .expect("ACTIVE slot must pin");
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+
+        // Lost-GPU suspend / PCIe AER fault path must return immediately without blocking on
+        // `pin`, while immediately publishing permanent DMA quarantine and keeping `s.gpu` alive.
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(slot.dma_leaked.load(Ordering::Acquire));
+        assert!(slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+        assert!(dma_quarantined(gpu_id));
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+        assert!(slot.try_pin_active_dispatch(gpu_id).is_none());
+
+        // While `pin` is still held, neither `retry_retained_dma` nor `end_with_restore` may free
+        // `Ga10xGpu`.
+        assert!(!retry_retained_dma(gpu_id));
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+        assert!(slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(end_with_restore(gpu_id, true, true, |_, _| false), Err(EIO));
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+
+        // Once the external callback finishes and drops its `DispatchRefGuard`, deferred
+        // skipped-teardown retirement succeeds and frees `Ga10xGpu` while preserving quarantine.
+        drop(pin);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+        assert!(retry_retained_dma(gpu_id));
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+        assert!(!slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+
+        // If another teardown already owns `ENDING`, `mark_suspend_teardown_skipped` must also
+        // return without blocking and flag deferred skipped-teardown + permanent DMA quarantine.
+        slot.state.store(ENDING, Ordering::Release);
+        slot.dma_leaked.store(false, Ordering::Release);
+        slot.skipped_teardown_pending.store(false, Ordering::Release);
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(slot.state.load(Ordering::Acquire), ENDING);
+        assert!(slot.dma_leaked.load(Ordering::Acquire));
+        assert!(slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_BOOT_IN_PROGRESS);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
     }
 }
