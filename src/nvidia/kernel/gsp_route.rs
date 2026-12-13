@@ -264,7 +264,11 @@ struct Mirror {
     cuda_limit_desynced: bool,
     /// The retired tree of a device whose GSP-RM FREE is unconfirmed, on that device and every mirror below it: hidden
     /// from lookups and kept, with the device's identity, for the FREE's retry.
+    /// Also used on a `CLASS_ROOT` mirror when `free_client` fails to confirm the firmware FREE and `PENDING_ROOTS` is
+    /// full, keeping the root non-live (`find_root` ignores it) while still reachable for retry, close, and `sync_gpu`.
     retired: Option<RetiredTree>,
+    /// True once `close` gave up retrying a retired `CLASS_ROOT` mirror (analogous to `PendingRoot::orphaned`).
+    root_orphaned: bool,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -310,6 +314,7 @@ const EMPTY: Mirror = Mirror {
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
     retired: None,
+    root_orphaned: false,
     next: 0,
 };
 
@@ -861,8 +866,37 @@ fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let hi = mirror_hi();
     mirrors()[..hi]
         .iter()
-        .find(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client)
+        .find(|m| {
+            m.used
+                && m.class == CLASS_ROOT
+                && m.retired.is_none()
+                && m.gpu == gpu
+                && m.client == client
+        })
         .copied()
+}
+
+fn find_retired_root(gpu: u32, client: u32) -> Option<usize> {
+    let hi = mirror_hi();
+    mirrors()[..hi].iter().position(|m| {
+        m.used
+            && m.class == CLASS_ROOT
+            && m.retired.is_some()
+            && m.gpu == gpu
+            && m.client == client
+    })
+}
+
+fn find_owned_retired_root_any(client: u32, owner: u64) -> Option<usize> {
+    let hi = mirror_hi();
+    mirrors()[..hi].iter().position(|m| {
+        m.used
+            && m.class == CLASS_ROOT
+            && m.retired.is_some()
+            && !m.root_orphaned
+            && m.client == client
+            && m.owner == owner
+    })
 }
 
 fn add(m: Mirror) -> bool {
@@ -1055,13 +1089,16 @@ const MAX_SUBTREE_DEPTH: usize = 16;
 
 /// A client whose GSP-RM FREE was not confirmed: every remaining live device tree is marked retiring
 /// (preserving its saved identity for independent retry at the GPU's last close), and every other
-/// live mirror of `(gpu, client)` — including `CLASS_ROOT` — is dropped so the pending-FREE root
-/// stays out of the live allocation path (`ensure_client` reconciles it via `PendingRoot`).
+/// live mirror of `(gpu, client)` is dropped. When `keep_retired_root` is `false` (the root was
+/// recorded in `PendingRoot`), `CLASS_ROOT` is dropped too; when `keep_retired_root` is `true`
+/// (`PendingRoot` was full), `CLASS_ROOT` is marked retired in place so it stays out of `find_root`
+/// while remaining reachable for retry, close, and `sync_gpu`.
 fn drop_client_keeping_retiring(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: &mut Ga10xGpu,
     gpu: u32,
     client: u32,
+    keep_retired_root: bool,
 ) {
     // One pass: each slot is visited once, so a `mark_retiring` that makes no change cannot spin.
     for i in 0..mirror_hi() {
@@ -1077,7 +1114,12 @@ fn drop_client_keeping_retiring(
             && e.client == client
             && e.retired.is_none()
         {
-            clear_mirror_slot(i);
+            if keep_retired_root && e.class == CLASS_ROOT {
+                table()[i].retired = Some(RetiredTree::next(gpu));
+                table()[i].root_orphaned = false;
+            } else {
+                clear_mirror_slot(i);
+            }
         }
     }
 }
@@ -1182,6 +1224,9 @@ pub(crate) fn clear_pending_root_for(gpu: u32, client: u32) {
     if let Some(idx) = find_pending_root(gpu, client) {
         clear_pending_root(idx);
     }
+    while let Some(slot) = find_retired_root(gpu, client) {
+        clear_mirror_slot(slot);
+    }
 }
 
 fn clear_pending_roots_gpu(gpu: u32) {
@@ -1243,11 +1288,8 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
             }
             objs::client_free(g, client);
             if pr.from_free {
-                let had_retired = has_retired_trees_of(g.gpu_id, client);
                 drop_client(g.gpu_id, client);
-                if had_retired {
-                    notify_retired_backing_release();
-                }
+                notify_retired_backing_release();
             } else {
                 clear_pending_root(idx);
             }
@@ -1256,6 +1298,19 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         // free the root by handle alone while the old root's identity is uncertain; fall through
         // to `rm_alloc_staged`, which only succeeds and releases the retired trees if firmware has
         // no live root.
+    }
+    if let Some(slot) = find_retired_root(g.gpu_id, client) {
+        let rr = mirrors()[slot];
+        if !rr.root_orphaned && rr.owner != owner {
+            return false;
+        }
+        let free_r = g.rm_free(client, 0, client);
+        if !pending_root_free_confirmed(free_r) {
+            return false;
+        }
+        objs::client_free(g, client);
+        drop_client(g.gpu_id, client);
+        notify_retired_backing_release();
     }
     // Fail closed before issuing `rm_alloc_staged` if the pending-root table has no slot to
     // track a potential ambiguous reply for `(g.gpu_id, client)`.
@@ -1313,6 +1368,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         retired: None,
+        root_orphaned: false,
         next: 0,
     };
     if add(root) {
@@ -1326,7 +1382,9 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
 }
 
 pub(crate) fn mirrored_client_exists(gpu_id: u32, client: u32) -> bool {
-    find_root(gpu_id, client).is_some() || find_pending_root(gpu_id, client).is_some()
+    find_root(gpu_id, client).is_some()
+        || find_pending_root(gpu_id, client).is_some()
+        || find_retired_root(gpu_id, client).is_some()
 }
 
 /// The 615+ RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of
@@ -1680,6 +1738,7 @@ fn owns_client(node: &Node, owner: u64, client: u32) -> bool {
     node.server.client_owner(client) == Some(owner)
         || find_owned_root_any(client, owner).is_some()
         || find_owned_pending_root_any(client, owner).is_some()
+        || find_owned_retired_root_any(client, owner).is_some()
 }
 
 fn reconcile_retained_tsg(owner: u64, client: u32, object: u32, gpu: Option<u32>) -> Option<u32> {
@@ -3942,7 +4001,8 @@ pub(crate) fn post(
                 if st == ST_INVALID_OBJECT_HANDLE
                     && object == root
                     && (find_owned_root_any(root, owner).is_some()
-                        || find_owned_pending_root_any(root, owner).is_some())
+                        || find_owned_pending_root_any(root, owner).is_some()
+                        || find_owned_retired_root_any(root, owner).is_some())
                 {
                     // A zero now means the firmware client really was released, while a
                     // non-zero keeps the failure reported. The retry may succeed over the
@@ -4104,6 +4164,7 @@ fn post_dup_object(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         retired: None,
+        root_orphaned: false,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5758,6 +5819,7 @@ fn post_alloc(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         retired: None,
+        root_orphaned: false,
         next: 0,
     };
     match class {
@@ -6252,6 +6314,7 @@ fn free_memory_users(
     for m in table()[..mirror_hi()].iter() {
         if m.used
             && m.class == CLASS_ROOT
+            && m.retired.is_none()
             && m.client == client
             && m.owner == owner
             && n < gpus.len()
@@ -6351,11 +6414,11 @@ fn release_tree(g: &mut Ga10xGpu, m: Mirror, mut drop: impl FnMut(&mut Ga10xGpu,
     }
 }
 
-/// Whether any retired tree of `client` on `gpu` is still held.
+/// Whether any retired device tree of `client` on `gpu` is still held.
 fn has_retired_trees_of(gpu: u32, client: u32) -> bool {
     mirrors()[..mirror_hi()]
         .iter()
-        .any(|m| m.used && m.gpu == gpu && m.client == client && m.retired.is_some())
+        .any(|m| m.used && m.gpu == gpu && m.client == client && m.class != CLASS_ROOT && m.retired.is_some())
 }
 
 /// GSP-RM created client `client` of `g` anew, which it refuses while a client of that handle exists, so the client
@@ -6370,6 +6433,7 @@ pub(crate) fn release_retired_trees_of(g: &mut Ga10xGpu, client: u32) {
         release_tree(g, m, |g, i, e| end_mirror_slot(Some(g), true, i, client, e));
     }
     objs::client_free(g, client);
+    notify_retired_backing_release();
 }
 
 /// A first device FREE that reached GSP-RM without a confirmed answer: its device stays, retired.
@@ -7812,7 +7876,13 @@ fn authorized_gpus(client: u32, owner: u64) -> ([u32; 8], usize) {
     let mut a = [0u32; 8];
     let mut n = 0;
     for m in table().iter() {
-        if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
+        if m.used
+            && m.class == CLASS_ROOT
+            && m.retired.is_none()
+            && m.client == client
+            && m.owner == owner
+            && n < 8
+        {
             a[n] = m.gpu;
             n += 1;
         }
@@ -7881,10 +7951,10 @@ fn free_client(
                 // Move the unconfirmed root FREE out of the live mirror table into `PendingRoot`
                 // (so a same-owner reuse reconciles the pending FREE instead of skipping root ALLOC)
                 // and retire every remaining live device for independent retry at the GPU's last
-                // close. A later failing GPU keeps its pending root too, without overwriting the
-                // first status this call reports.
-                drop_client_keeping_retiring(gpu_nice, g, gpu, client);
-                let _ = record_pending_root(gpu, client, owner, true);
+                // close. If `PendingRoot` is full, keep the `CLASS_ROOT` mirror retired in place so
+                // it stays non-live while remaining reachable for retry, close, and `sync_gpu`.
+                let recorded = record_pending_root(gpu, client, owner, true);
+                drop_client_keeping_retiring(gpu_nice, g, gpu, client, !recorded);
                 if status == 0 {
                     status = err(r);
                 }
@@ -7929,6 +7999,7 @@ fn free_client(
                 objs::client_free(g, client);
                 if pr.from_free {
                     drop_client(pr.gpu, client);
+                    notify_retired_backing_release();
                     gpu_nice.remove_client_scoped(client, Some(&[pr.gpu]));
                 } else {
                     clear_pending_root(idx);
@@ -7945,6 +8016,46 @@ fn free_client(
                 }
             } else {
                 clear_pending_root(idx);
+            }
+        }
+    }
+    for i in 0..mirror_hi() {
+        let rr = table()[i];
+        if !rr.used
+            || rr.class != CLASS_ROOT
+            || rr.retired.is_none()
+            || rr.root_orphaned
+            || rr.client != client
+            || rr.owner != owner
+        {
+            continue;
+        }
+        if authorized.contains(&rr.gpu) {
+            continue;
+        }
+        if let Some(g) = ga10x::get(rr.gpu) {
+            if g.vf.owns_client_handle(client) {
+                continue;
+            }
+            let r = g.rm_free(client, 0, client);
+            if pending_root_free_confirmed(r) {
+                objs::client_free(g, client);
+                drop_client(rr.gpu, client);
+                notify_retired_backing_release();
+                gpu_nice.remove_client_scoped(client, Some(&[rr.gpu]));
+            } else {
+                if record_pending_root(rr.gpu, client, owner, true) {
+                    clear_mirror_slot(i);
+                }
+                if status == 0 {
+                    status = err(r);
+                }
+            }
+        } else {
+            drop_client(rr.gpu, client);
+            gpu_nice.remove_client_scoped(client, Some(&[rr.gpu]));
+            if status == 0 {
+                status = ST_INVALID_STATE;
             }
         }
     }
@@ -8151,6 +8262,7 @@ pub(crate) fn test_seed_client_root_and_action(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         retired: None,
+        root_orphaned: false,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -8191,7 +8303,7 @@ pub(crate) fn test_holds_retired(client: u32, object: u32) -> bool {
 pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
     while let Some(c) = table()
         .iter()
-        .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
+        .find(|e| e.used && e.class == CLASS_ROOT && e.retired.is_none() && e.owner == owner)
         .map(|e| e.client)
     {
         let mut status = 0u32;
@@ -8201,7 +8313,8 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
             status = free_client(gpu_nice, c, owner);
             if status == 0
                 || (find_owned_root_any(c, owner).is_none()
-                    && find_owned_pending_root_any(c, owner).is_none())
+                    && find_owned_pending_root_any(c, owner).is_none()
+                    && find_owned_retired_root_any(c, owner).is_none())
             {
                 break;
             }
@@ -8221,6 +8334,19 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
                 if pr.used && !pr.orphaned && pr.client == c && pr.owner == owner {
                     pending_roots()[idx].orphaned = true;
                     gpu_nice.remove_client_scoped(c, Some(&[pr.gpu]));
+                }
+            }
+            for i in 0..mirror_hi() {
+                let rr = table()[i];
+                if rr.used
+                    && rr.class == CLASS_ROOT
+                    && rr.retired.is_some()
+                    && !rr.root_orphaned
+                    && rr.client == c
+                    && rr.owner == owner
+                {
+                    table()[i].root_orphaned = true;
+                    gpu_nice.remove_client_scoped(c, Some(&[rr.gpu]));
                 }
             }
         }
@@ -8262,6 +8388,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
                 objs::client_free(g, pr.client);
                 if pr.from_free {
                     drop_client(pr.gpu, pr.client);
+                    notify_retired_backing_release();
                     gpu_nice.remove_client_scoped(pr.client, Some(&[pr.gpu]));
                 } else {
                     clear_pending_root(idx);
@@ -8282,6 +8409,53 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
             if pr.from_free {
                 gpu_nice.remove_client_scoped(pr.client, Some(&[pr.gpu]));
             }
+        }
+    }
+    for i in 0..mirror_hi() {
+        let rr = table()[i];
+        if !rr.used
+            || rr.class != CLASS_ROOT
+            || rr.retired.is_none()
+            || rr.root_orphaned
+            || rr.owner != owner
+        {
+            continue;
+        }
+        let Some(g) = ga10x::get(rr.gpu) else {
+            drop_client(rr.gpu, rr.client);
+            gpu_nice.remove_client_scoped(rr.client, Some(&[rr.gpu]));
+            continue;
+        };
+        if g.vf.owns_client_handle(rr.client) {
+            continue;
+        }
+        if timed_out_gpus[..n_timed_out_gpus].contains(&rr.gpu) {
+            table()[i].root_orphaned = true;
+            gpu_nice.remove_client_scoped(rr.client, Some(&[rr.gpu]));
+            continue;
+        }
+        let mut freed = false;
+        for _ in 0..CLOSE_FREE_TRIES {
+            let r = g.rm_free(rr.client, 0, rr.client);
+            if pending_root_free_confirmed(r) {
+                objs::client_free(g, rr.client);
+                drop_client(rr.gpu, rr.client);
+                notify_retired_backing_release();
+                gpu_nice.remove_client_scoped(rr.client, Some(&[rr.gpu]));
+                freed = true;
+                break;
+            }
+            if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
+                if n_timed_out_gpus < timed_out_gpus.len() {
+                    timed_out_gpus[n_timed_out_gpus] = rr.gpu;
+                    n_timed_out_gpus += 1;
+                }
+                break;
+            }
+        }
+        if !freed {
+            table()[i].root_orphaned = true;
+            gpu_nice.remove_client_scoped(rr.client, Some(&[rr.gpu]));
         }
     }
 }
@@ -8329,6 +8503,29 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
                 } else {
                     clear_pending_root(idx);
                 }
+                released = true;
+            } else if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
+                stopped = true;
+            }
+        }
+    }
+    for i in 0..mirror_hi() {
+        if stopped {
+            break;
+        }
+        let rr = table()[i];
+        if rr.used
+            && rr.class == CLASS_ROOT
+            && rr.retired.is_some()
+            && rr.root_orphaned
+            && rr.gpu == gpu
+            && !g.vf.owns_client_handle(rr.client)
+        {
+            let r = g.rm_free(rr.client, 0, rr.client);
+            if pending_root_free_confirmed(r) {
+                objs::client_free(g, rr.client);
+                drop_client(gpu, rr.client);
+                node.gpu_nice.remove_client_scoped(rr.client, Some(&[gpu]));
                 released = true;
             } else if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
                 stopped = true;
@@ -9443,7 +9640,7 @@ fn find_root_by_client(client: u32) -> Option<Mirror> {
         (*core::ptr::addr_of!(MIRRORS))
             .iter()
             .copied()
-            .find(|m| m.used && m.client == client && m.object == client)
+            .find(|m| m.used && m.retired.is_none() && m.client == client && m.object == client)
     }
 }
 
@@ -9458,6 +9655,7 @@ fn find_owned_root_any(client: u32, owner: u64) -> Option<Mirror> {
         (*core::ptr::addr_of!(MIRRORS)).iter().copied().find(|m| {
             m.used
                 && m.class == CLASS_ROOT
+                && m.retired.is_none()
                 && m.client == client
                 && m.object == client
                 && m.owner == owner
@@ -9627,6 +9825,7 @@ pub(crate) fn modeset_gsp_register_mem(
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
             retired: None,
+            root_orphaned: false,
             next: 0,
         },
     )
@@ -12464,6 +12663,165 @@ mod tests {
                 clear_pending_root_for(gpu, client);
                 assert!(!mirrored_client_exists(gpu, client));
 
+                clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn unconfirmed_root_free_when_pending_table_full_stays_retryable_and_non_live() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu, owner) = (7, 1);
+        let (client_retry, client_close) = (0xc1d0_0058, 0xc1d0_0059);
+        let freed = [0u8; 16];
+        let replies = [
+            // 1. `client_retry`: initial `free_client` times out while `PENDING_ROOTS` is full.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // 2. `client_retry`: explicit retry via `free_client` succeeds.
+            (func::FREE, 0u32, &freed[..]),
+            // 3. `client_close`: `close` retries `CLOSE_FREE_TRIES` times and times out each time.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // 4. `client_close`: `sync_gpu` recovers the orphaned retired root.
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client_retry);
+                clear_client_mirrors(client_close);
+
+                // Occupy all 64 `PENDING_ROOTS` slots with other clients.
+                for i in 0..PENDING_ROOTS_CAP {
+                    assert!(record_pending_root(gpu, 0xc1d0_3000 + i as u32, owner + 9, false));
+                }
+
+                // Case 1: explicit retry after `free_client` timeout with full `PENDING_ROOTS`.
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client: client_retry,
+                    object: client_retry,
+                    ..EMPTY
+                }));
+                assert_eq!(free_client(&mut node.gpu_nice, client_retry, owner), status::TIMEOUT.0);
+                // Not live (`find_root` is None), not in `PENDING_ROOTS`, but preserved as a
+                // retired root mirror so retry/VF-fence/ownership still see it.
+                assert!(find_root(gpu, client_retry).is_none());
+                assert!(find_pending_root(gpu, client_retry).is_none());
+                assert!(find_retired_root(gpu, client_retry).is_some());
+                assert!(mirrored_client_exists(gpu, client_retry));
+                assert!(find_owned_retired_root_any(client_retry, owner).is_some());
+                // Another owner cannot authorize or steal it.
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client_retry, owner + 1));
+                assert!(find_root(gpu, client_retry).is_none());
+                // Explicit retry recovers and clears the retired root.
+                assert_eq!(free_client(&mut node.gpu_nice, client_retry, owner), 0);
+                assert!(find_retired_root(gpu, client_retry).is_none());
+                assert!(!mirrored_client_exists(gpu, client_retry));
+
+                // Case 2: `close` exhausts `CLOSE_FREE_TRIES` with full `PENDING_ROOTS`, orphans
+                // the retired root, and `sync_gpu` later frees it.
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client: client_close,
+                    object: client_close,
+                    ..EMPTY
+                }));
+                close(&mut node.gpu_nice, owner);
+                assert!(find_root(gpu, client_close).is_none());
+                let slot = find_retired_root(gpu, client_close).expect("retired root preserved");
+                assert!(table()[slot].root_orphaned);
+                assert!(sync_gpu(&mut node, gpu));
+                assert!(find_retired_root(gpu, client_close).is_none());
+
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client_retry);
+                clear_client_mirrors(client_close);
+            });
+        });
+    }
+
+    #[test]
+    fn ensure_client_notifies_reclaimer_on_pending_root_free_without_retired_mirrors() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, func};
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_005a);
+        let freed = [0u8; 16];
+        let created = [0u8; RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [
+            // Confirmed pending-root FREE when no retired device mirrors remain.
+            (func::FREE, 0u32, &freed[..]),
+            // Fresh root ALLOC fails definitively (not ambiguous) so only the pending-root FREE
+            // path triggers the reclaimer notification.
+            (func::GSP_RM_ALLOC, ST_INVALID_STATE, &created[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                clear_client_mirrors(client);
+                clear_pending_roots_gpu(gpu);
+                assert!(record_pending_root(gpu, client, owner, true));
+                assert!(!has_retired_trees_of(gpu, client));
+
+                let prev_pending = crate::uvm_interface_ffi::test_swap_pending_backings(true);
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.set(0));
+
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client, owner));
+                let queued =
+                    crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
+                assert_eq!(queued, 1);
+
+                crate::uvm_interface_ffi::test_swap_pending_backings(prev_pending);
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn release_retired_trees_of_notifies_reclaimer_on_successful_root_alloc() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, func};
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_005b);
+        let created = [0u8; RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [
+            // 1. Short (ambiguous) ALLOC reply + failed cleanup FREE -> must NOT notify reclaimer.
+            (func::GSP_RM_ALLOC, 0u32, &[][..]),
+            (func::FREE, ST_TIMEOUT, &[][..]),
+            // 2. Next attempt reconciles pending root via FREE (from_free=false -> no notify),
+            //    then complete successful ALLOC (`Ok(0)`) -> `release_retired_trees_of` notifies.
+            (func::FREE, 0u32, &[0u8; 16][..]),
+            (func::GSP_RM_ALLOC, 0u32, &created[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                clear_client_mirrors(client);
+                clear_pending_roots_gpu(gpu);
+
+                let prev_pending = crate::uvm_interface_ffi::test_swap_pending_backings(true);
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.set(0));
+
+                // Short ALLOC must not notify reclaimer.
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client, owner));
+                assert_eq!(
+                    crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get()),
+                    0
+                );
+
+                // Complete successful ALLOC notifies reclaimer via `release_retired_trees_of`.
+                assert!(ensure_client(ga10x::get(gpu).unwrap(), client, owner));
+                assert_eq!(
+                    crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get()),
+                    1
+                );
+
+                crate::uvm_interface_ffi::test_swap_pending_backings(prev_pending);
+                clear_pending_roots_gpu(gpu);
                 clear_client_mirrors(client);
             });
         });
