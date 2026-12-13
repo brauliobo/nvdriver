@@ -648,10 +648,70 @@ const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
+#[derive(Clone, Copy)]
+struct MapperRetryState {
+    /// Per-slot eligibility bitmap (`MAX_MEM_MAPPERS == 128`) for deferred-MAP retries within
+    /// the active `drain_mem_mappers` call. Bits are only consumed when a slot is actually
+    /// visited with remaining op budget, so unvisited slots keep `queue.retry_deferred == true`.
+    retry_eligible: [u64; 2],
+    consume_retry_budget: bool,
+}
+
+impl MapperRetryState {
+    const DEFAULT: Self = Self {
+        retry_eligible: [0, 0],
+        consume_retry_budget: true,
+    };
+}
+
+struct RetryStateGuard(MapperRetryState);
+impl Drop for RetryStateGuard {
+    fn drop(&mut self) {
+        unsafe { MM_RETRY_STATE = self.0 };
+    }
+}
+
 static mut MM_PENDING_COUNT: u32 = 0;
 static mut MM_PUMP_CURSOR: usize = 0;
 static mut MM_WAKE_IMMEDIATE: bool = false;
-static mut MM_CONSUME_RETRY_BUDGET: bool = true;
+static mut MM_RETRY_STATE: MapperRetryState = MapperRetryState::DEFAULT;
+
+fn enter_mm_retry_state(retry_mode: u32) -> RetryStateGuard {
+    let mut eligible = [0u64; 2];
+    if matches!(
+        retry_mode,
+        MAPPER_RETRY_SCHEDULED | MAPPER_RETRY_UNMAP_PROBE
+    ) {
+        for (i, mm) in mem_mappers().iter().enumerate() {
+            if mm.used && mm.queue.retry_deferred {
+                eligible[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+    }
+    let next = MapperRetryState {
+        retry_eligible: eligible,
+        consume_retry_budget: retry_mode != MAPPER_RETRY_UNMAP_PROBE,
+    };
+    let prev = unsafe {
+        let prev = MM_RETRY_STATE;
+        MM_RETRY_STATE = next;
+        prev
+    };
+    RetryStateGuard(prev)
+}
+
+fn take_mm_retry_eligible(idx: usize) -> bool {
+    let word = idx / 64;
+    let bit = 1u64 << (idx % 64);
+    unsafe {
+        if (MM_RETRY_STATE.retry_eligible[word] & bit) != 0 {
+            MM_RETRY_STATE.retry_eligible[word] &= !bit;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub(crate) const MAPPER_DRAIN_IDLE: u32 = 0;
 pub(crate) const MAPPER_DRAIN_PROGRESS: u32 = 1;
@@ -4981,7 +5041,9 @@ fn drain_mem_mapper(
     remaining: &mut usize,
     mut exec: impl FnMut(&MemMapperNode) -> Result<bool, u32>,
 ) -> bool {
-    if mem_mappers()[idx].queue.retry_deferred {
+    if mem_mappers()[idx].queue.retry_deferred
+        && (*remaining == 0 || !take_mm_retry_eligible(idx))
+    {
         return mem_mappers()[idx].queue.q_head != 0;
     }
     while *remaining != 0 {
@@ -4994,7 +5056,7 @@ fn drain_mem_mapper(
             other => other,
         };
         let mm = &mut mem_mappers()[idx];
-        let consume_retry_budget = unsafe { MM_CONSUME_RETRY_BUDGET };
+        let consume_retry_budget = unsafe { MM_RETRY_STATE.consume_retry_budget };
         if !mm.queue.apply_op_outcome_with_budget(
             mm_pool(),
             mm_pending_count(),
@@ -5171,29 +5233,10 @@ pub(crate) fn drain_mem_mappers(
     engine: &mut dyn Engine,
     retry_mode: u32,
 ) -> u32 {
-    struct RetryBudgetGuard(bool);
-    impl Drop for RetryBudgetGuard {
-        fn drop(&mut self) {
-            unsafe { MM_CONSUME_RETRY_BUDGET = self.0 };
-        }
-    }
-
     if !has_pending_mem_mappers() {
         return MAPPER_DRAIN_IDLE;
     }
-    if matches!(retry_mode, MAPPER_RETRY_SCHEDULED | MAPPER_RETRY_UNMAP_PROBE) {
-        for mm in mem_mappers().iter_mut() {
-            if mm.used {
-                mm.queue.retry_deferred = false;
-            }
-        }
-    }
-    let prev_budget = unsafe {
-        let prev = MM_CONSUME_RETRY_BUDGET;
-        MM_CONSUME_RETRY_BUDGET = retry_mode != MAPPER_RETRY_UNMAP_PROBE;
-        prev
-    };
-    let _budget_guard = RetryBudgetGuard(prev_budget);
+    let _retry_guard = enter_mm_retry_state(retry_mode);
     let ops_before = *mm_pending_count();
     let notif_before = pending_mem_mapper_notifications();
     let mut remaining = MAX_MM_OPS_PER_DRAIN;
@@ -7960,6 +8003,16 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
+/// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
+/// pending without acquiring a slot reference.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_has_pending_kcbs() -> bool {
+    ga10x::has_pending_kcb_slots()
+}
+
 /// Acquires a per-GPU lifetime reference for the first active GA10x GPU at or after `start_slot`
 /// that has deferred `0x78`/`0x7e` kernel callbacks pending. Returns a single-bit mask of the
 /// acquired slot index (or `0` if none) that MUST be passed to [`nv_rs_gpu_dispatch_pending_kcbs`]
@@ -9792,7 +9845,8 @@ mod tests {
                 ),
                 MAPPER_DRAIN_STALLED
             );
-            // Node-wide DMA-unmap probe clears retry_deferred without spending head_retries.
+            // Node-wide DMA-unmap probe leaves `retry_deferred` intact on any mapper that did not
+            // execute (e.g. no active GPU or exhausted budget) and does not spend `head_retries`.
             assert_eq!(
                 crate::rmapi_node::nv_rs_rmapi_drain_mappers(
                     node_ptr,
@@ -9800,7 +9854,7 @@ mod tests {
                 ),
                 MAPPER_DRAIN_STALLED
             );
-            assert!(!mem_mappers()[idx].queue.retry_deferred);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
             assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
         }
 
@@ -9862,32 +9916,70 @@ mod tests {
         // Unrelated DMA-unmap wakes (probe without budget consumption) must NOT spend mapper A's
         // 16-attempt retry budget or abort its FIFO, even across >16 probes.
         for _ in 0..24 {
-            mem_mappers()[idx].queue.retry_deferred = false;
-            unsafe { MM_CONSUME_RETRY_BUDGET = false };
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
             let mut rem = 1usize;
             assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
-            unsafe { MM_CONSUME_RETRY_BUDGET = true };
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+        // Budget exhaustion on mapper B during an unmap probe must leave unvisited deferred
+        // mapper A with `retry_deferred == true` so a subsequent SKIP_DEFERRED burst never
+        // charges mapper A before its scheduled deadline.
+        for i in 0..2u64 {
+            assert!(mm_push(
+                idx2,
+                MemMapperNode {
+                    op_type: 4,
+                    h_virt: 0,
+                    virt_off: i + 1,
+                    ..MemMapperNode::EMPTY
+                },
+            ));
+        }
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
+            let mut probe_cursor = idx2;
+            let mut rem = 2usize;
+            let _ = pump_mapper_slots(&mut probe_cursor, 2, &mut rem, |slot, budget| {
+                if slot == idx {
+                    (false, drain_mem_mapper(slot, budget, |_| Ok(false)))
+                } else {
+                    (true, drain_mem_mapper(slot, budget, |_| Ok(true)))
+                }
+            });
+            assert_eq!(rem, 0);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        }
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_SKIP_DEFERRED);
+            let mut rem = 4usize;
+            assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
+            assert_eq!(rem, 4);
             assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
             assert!(mem_mappers()[idx].queue.retry_deferred);
             assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
         }
         // Next scheduled backoff tick consumes head_retries normally.
-        mem_mappers()[idx].queue.retry_deferred = false;
-        let mut rem = 1usize;
-        assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
-        assert_eq!(mem_mappers()[idx].queue.head_retries, 2);
-        assert!(mem_mappers()[idx].queue.retry_deferred);
-        assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_SCHEDULED);
+            let mut rem = 1usize;
+            assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 2);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
         // Once the real blocker clears, an unmap probe unblocks the MAP immediately.
-        mem_mappers()[idx].queue.retry_deferred = false;
-        unsafe { MM_CONSUME_RETRY_BUDGET = false };
-        let mut rem = 1usize;
-        assert!(!drain_mem_mapper(idx, &mut rem, |_| Ok(true)));
-        unsafe { MM_CONSUME_RETRY_BUDGET = true };
-        assert_eq!(mem_mappers()[idx].queue.q_len, 0);
-        assert_eq!(mem_mappers()[idx].queue.head_retries, 0);
-        assert!(!mem_mappers()[idx].queue.retry_deferred);
-        assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
+            let mut rem = 1usize;
+            assert!(!drain_mem_mapper(idx, &mut rem, |_| Ok(true)));
+            assert_eq!(mem_mappers()[idx].queue.q_len, 0);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 0);
+            assert!(!mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
 
         mm_clear_queue(idx);
         mm_clear_queue(idx2);

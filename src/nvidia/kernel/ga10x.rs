@@ -148,6 +148,42 @@ impl Slot {
         );
     }
 
+    fn wait_ending_complete_with(&self, unlock: impl FnOnce(), relock: impl FnOnce()) {
+        if self.state.load(Ordering::Acquire) != ENDING {
+            return;
+        }
+        // Another teardown owns `ENDING` for this slot and may need `nv_rs_rmapi_node_lock`
+        // after its KCB dispatch references drain. Release the node lock while waiting so
+        // the owner can finish teardown and publish the terminal DMA/quarantine disposition.
+        unlock();
+        while self.state.load(Ordering::Acquire) == ENDING {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
+            core::hint::spin_loop();
+        }
+        relock();
+    }
+
+    fn wait_ending_complete(&self, holds_node_lock: bool) {
+        self.wait_ending_complete_with(
+            || {
+                #[cfg(not(any(test, feature = "host")))]
+                if holds_node_lock {
+                    unsafe { nv_rs_rmapi_node_unlock() };
+                }
+                #[cfg(any(test, feature = "host"))]
+                let _ = holds_node_lock;
+            },
+            || {
+                #[cfg(not(any(test, feature = "host")))]
+                if holds_node_lock {
+                    unsafe { nv_rs_rmapi_node_lock() };
+                }
+            },
+        );
+    }
+
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
         let quarantine = dma_leaked || pending_hbm != 0;
         self.pci_token
@@ -160,7 +196,7 @@ impl Slot {
         let state = if quarantine { QUARANTINED } else { FREE };
         let previous = self.state.swap(state, Ordering::Release);
         #[cfg(not(any(test, feature = "host")))]
-        if previous == BOOTING_SUSPEND_LOST {
+        if previous == BOOTING_SUSPEND_LOST || previous == ENDING {
             unsafe { nv_rs_pci_notify_boot_ended() };
         }
         #[cfg(any(test, feature = "host"))]
@@ -2417,6 +2453,21 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
 /// Acquiring one slot at a time avoids pinning unrelated GPU slots while an earlier GPU's
 /// callbacks are executing, so teardown on another GPU never spins behind unrelated callbacks.
 ///
+/// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
+/// pending. Caller must hold `nv_rs_rmapi_lock`.
+pub(crate) fn has_pending_kcb_slots() -> bool {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != ACTIVE {
+            continue;
+        }
+        let p = s.gpu.load(Ordering::Relaxed);
+        if !p.is_null() && unsafe { (*p).ev.has_pending_kcb() } {
+            return true;
+        }
+    }
+    false
+}
+
 /// Caller must hold `nv_rs_rmapi_lock`.
 pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
     let start = start_slot as usize;
@@ -2837,96 +2888,105 @@ fn end_with_restore(
 ) -> Result<(), i32> {
     let mut result = Ok(());
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
-            continue;
-        }
-        if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            s.wait_dispatch_refs_drain(holds_node_lock);
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-            let mut dma_leaked = false;
-            let mut pending_hbm = 0u32;
-            let mut pci_raw = ptr::null_mut();
-            let mut dsn = 0u64;
-            let mut gmc = false;
-            let mut stopped = false;
-            if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-                pci_raw = h.get().pci;
-                gmc = h.get().gmc();
-                dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
-                (dma_leaked, pending_hbm) = h.get().teardown();
-                stopped = true;
-                if dma_leaked {
-                    s.retire_gpu(h.into_raw());
+        loop {
+            if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+                break;
+            }
+            if s.state
+                .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                s.wait_dispatch_refs_drain(holds_node_lock);
+                let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+                let mut dma_leaked = false;
+                let mut pending_hbm = 0u32;
+                let mut pci_raw = ptr::null_mut();
+                let mut dsn = 0u64;
+                let mut gmc = false;
+                let mut stopped = false;
+                if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+                    pci_raw = h.get().pci;
+                    gmc = h.get().gmc();
+                    dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
+                    (dma_leaked, pending_hbm) = h.get().teardown();
+                    stopped = true;
+                    if dma_leaked {
+                        s.retire_gpu(h.into_raw());
+                    }
                 }
-            }
-            dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
-            unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
-            if stopped && !dma_leaked {
-                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
-            }
-            if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
-                // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
-                if restore(pci_raw, pending_hbm) {
-                    pending_hbm = 0;
-                } else {
-                    ga10x_gsp::error(
-                        pci_raw,
-                        b"GA100 HBM baseline restore failed on teardown: hardware reset required (coeff)\0",
-                        u64::from(pending_hbm),
-                        0,
-                        0,
-                        0,
-                    );
+                dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
+                unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
+                if stopped && !dma_leaked {
+                    unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
                 }
+                if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
+                    // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
+                    if restore(pci_raw, pending_hbm) {
+                        pending_hbm = 0;
+                    } else {
+                        ga10x_gsp::error(
+                            pci_raw,
+                            b"GA100 HBM baseline restore failed on teardown: hardware reset required (coeff)\0",
+                            u64::from(pending_hbm),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                let quarantine = dma_leaked || pending_hbm != 0;
+                if quarantine {
+                    result = Err(EIO);
+                }
+                if gmc && stopped && !dma_leaked {
+                    // GSP-RM confirmed stopped after a successful boot: the next open boots it again
+                    gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
+                    if !quarantine && !pci_raw.is_null() {
+                        ga10x_gsp::note(
+                            pci_raw,
+                            b"gmc: GSP-RM stopped cleanly; the next open boots it again (gpu)\0",
+                            u64::from(gpu_id),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                let token = if removing { 0 } else { pci_raw as usize };
+                s.finish_teardown(token, dsn, dma_leaked, pending_hbm);
+                #[cfg(not(feature = "host"))]
+                crate::uvm_interface_ffi::notify_backing_retirement();
+                break;
             }
-            let quarantine = dma_leaked || pending_hbm != 0;
-            if quarantine {
+            if s.state.load(Ordering::Acquire) == ENDING {
+                s.wait_ending_complete(holds_node_lock);
+                continue;
+            }
+            if s.state.load(Ordering::Acquire) == QUARANTINED
+                && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
+                && !s.dma_leaked.load(Ordering::Acquire)
+            {
+                let token = s.pci_token.load(Ordering::Relaxed);
+                if token != 0 {
+                    let pci = token as *mut c_void;
+                    if s.try_pending_hbm(token, 0, |pending| restore(pci, pending)) {
+                        break;
+                    }
+                    if removing {
+                        s.pci_token.store(0, Ordering::Relaxed);
+                    }
+                }
                 result = Err(EIO);
             }
-            if gmc && stopped && !dma_leaked {
-                // GSP-RM confirmed stopped after a successful boot: the next open boots it again
-                gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
-                if !quarantine && !pci_raw.is_null() {
-                    ga10x_gsp::note(
-                        pci_raw,
-                        b"gmc: GSP-RM stopped cleanly; the next open boots it again (gpu)\0",
-                        u64::from(gpu_id),
-                        0,
-                        0,
-                        0,
-                    );
-                }
-            }
-            let token = if removing { 0 } else { pci_raw as usize };
-            s.finish_teardown(token, dsn, dma_leaked, pending_hbm);
-            #[cfg(not(feature = "host"))]
-            crate::uvm_interface_ffi::notify_backing_retirement();
-            continue;
-        }
-        if s.state.load(Ordering::Acquire) == QUARANTINED
-            && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
-            && !s.dma_leaked.load(Ordering::Acquire)
-        {
-            let token = s.pci_token.load(Ordering::Relaxed);
-            if token != 0 {
-                let pci = token as *mut c_void;
-                if s.try_pending_hbm(token, 0, |pending| restore(pci, pending)) {
-                    continue;
-                }
+            if s.state.load(Ordering::Acquire) == QUARANTINED
+                && s.dma_leaked.load(Ordering::Acquire)
+            {
                 if removing {
                     s.pci_token.store(0, Ordering::Relaxed);
                 }
+                result = Err(EIO);
             }
-            result = Err(EIO);
-        }
-        if s.state.load(Ordering::Acquire) == QUARANTINED && s.dma_leaked.load(Ordering::Acquire) {
-            if removing {
-                s.pci_token.store(0, Ordering::Relaxed);
-            }
-            result = Err(EIO);
+            break;
         }
     }
     result
@@ -2937,28 +2997,39 @@ fn end_with_restore(
 #[inline(never)]
 pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
-            continue;
-        }
-        if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            s.wait_dispatch_refs_drain(true);
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-            if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-                h.get().quarantine_skipped_teardown();
-                s.retire_gpu(h.into_raw());
+        loop {
+            if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+                break;
             }
-            s.pci_token.store(0, Ordering::Relaxed);
-            s.dma_leaked.store(true, Ordering::Relaxed);
-            s.state.store(QUARANTINED, Ordering::Release);
-            crate::gsp_route::forget_gpu(gpu_id, None);
-            continue;
-        }
-        let st = s.state.load(Ordering::Acquire);
-        if st == BOOTING {
-            s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
+            if s.state
+                .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                s.wait_dispatch_refs_drain(true);
+                let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+                if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+                    h.get().quarantine_skipped_teardown();
+                    s.retire_gpu(h.into_raw());
+                }
+                s.pci_token.store(0, Ordering::Relaxed);
+                s.dma_leaked.store(true, Ordering::Relaxed);
+                s.state.store(QUARANTINED, Ordering::Release);
+                #[cfg(not(any(test, feature = "host")))]
+                unsafe {
+                    nv_rs_pci_notify_boot_ended();
+                }
+                crate::gsp_route::forget_gpu(gpu_id, None);
+                break;
+            }
+            let st = s.state.load(Ordering::Acquire);
+            if st == ENDING {
+                s.wait_ending_complete(true);
+                continue;
+            }
+            if st == BOOTING {
+                s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
+            }
+            break;
         }
     }
 }
@@ -2998,7 +3069,7 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
                 return None;
             }
             match state {
-                BOOTING_SUSPEND_LOST => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
+                BOOTING_SUSPEND_LOST | ENDING => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
                 _ if s.dma_leaked.load(Ordering::Relaxed) => Some(PM_QUARANTINE_PERMANENT),
                 _ => None,
             }
@@ -3421,16 +3492,22 @@ mod tests {
         let lock_held_bg = std::sync::Arc::clone(&lock_held);
         let drained = std::sync::Arc::new(AtomicBool::new(false));
         let drained_bg = std::sync::Arc::clone(&drained);
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let lock_for_unlock = std::sync::Arc::clone(&lock_held_bg);
             let lock_for_relock = std::sync::Arc::clone(&lock_held_bg);
             SLOTS[0].wait_dispatch_refs_drain_with(
-                move || lock_for_unlock.store(false, Ordering::Release),
+                move || {
+                    lock_for_unlock.store(false, Ordering::Release);
+                    let _ = unlock_tx.send(());
+                },
                 move || lock_for_relock.store(true, Ordering::Release),
             );
             drained_bg.store(true, Ordering::Release);
         });
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        unlock_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("teardown waiter did not release node lock");
         assert!(!drained.load(Ordering::Acquire));
         assert!(!lock_held.load(Ordering::Acquire));
         dispatch_pending_kcb_slots(1u32 << 0);
@@ -3448,5 +3525,59 @@ mod tests {
         assert!(!unlocked.load(Ordering::Acquire));
 
         reset_slots_for_test();
+    }
+
+    #[test]
+    fn ga10x_ending_slot_blocks_concurrent_end_and_reports_quarantine_in_progress() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0007_0000u32;
+        let slot = &SLOTS[0];
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ENDING, Ordering::Release);
+
+        // While teardown owns `ENDING`, quarantine_state/dma_quarantined must not report NONE,
+        // preventing `rusd_release` from freeing firmware-visible pages prematurely.
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_BOOT_IN_PROGRESS);
+        assert!(dma_quarantined(gpu_id));
+
+        // A concurrent waiter releases the node lock while waiting for `ENDING` to finish,
+        // then re-acquires it once the owner transitions the slot to a terminal state.
+        let lock_held = std::sync::Arc::new(AtomicBool::new(true));
+        let lock_held_bg = std::sync::Arc::clone(&lock_held);
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done_bg = std::sync::Arc::clone(&done);
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lock_for_unlock = std::sync::Arc::clone(&lock_held_bg);
+            let lock_for_relock = std::sync::Arc::clone(&lock_held_bg);
+            SLOTS[0].wait_ending_complete_with(
+                move || {
+                    lock_for_unlock.store(false, Ordering::Release);
+                    let _ = unlock_tx.send(());
+                },
+                move || lock_for_relock.store(true, Ordering::Release),
+            );
+            done_bg.store(true, Ordering::Release);
+        });
+        unlock_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent end waiter did not release node lock");
+        assert!(!done.load(Ordering::Acquire));
+        assert!(!lock_held.load(Ordering::Acquire));
+
+        // Owner publishes permanent DMA quarantine on completion.
+        slot.finish_teardown(0, 0xdead_beef, true, 0);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert!(lock_held.load(Ordering::Acquire));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+        assert!(dma_quarantined(gpu_id));
+        assert_eq!(end_with_restore(gpu_id, true, true, |_, _| false), Err(EIO));
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
     }
 }

@@ -172,6 +172,7 @@ extern u32 nv_rs_rmapi_drain_mappers(void *node, u32 retry_mode);
 extern bool nv_rs_rmapi_has_pending_mappers(void *node);
 extern bool nv_rs_rmapi_take_mapper_wake(void *node);
 #ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_gpu_has_pending_kcbs(void);
 extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
 extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
 #endif
@@ -2064,6 +2065,35 @@ static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
         mutex_unlock(&nv_rs_rmapi_lock);
     }
 }
+
+/*
+ * Dedicated worker for kernel callbacks queued by `nv_rs_mapper_work_fn`, keeping slow
+ * callback execution on one GPU from blocking mapper drain/retry progress or timer re-arming
+ * on other GPUs.
+ */
+static void nv_rs_mapper_kcb_work_fn(struct work_struct *work)
+{
+    u32 kcb_mask = 0;
+    (void)work;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (kcb_mask)
+        nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+}
+static DECLARE_WORK(nv_rs_mapper_kcb_work, nv_rs_mapper_kcb_work_fn);
+
+static void nv_rs_mapper_schedule_kcb_dispatch(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+    if (!atomic_read(&nv_rs_mapper_stopping))
+        schedule_work(&nv_rs_mapper_kcb_work);
+    spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+}
 #endif
 
 static void nv_rs_mapper_schedule(bool immediate)
@@ -2097,7 +2127,9 @@ static void nv_rs_mapper_work_fn(struct work_struct *work)
     (void)work;
 
     for (iter = 0; iter < 64 && !atomic_read(&nv_rs_mapper_stopping); iter++) {
-        u32 kcb_mask = 0;
+#ifndef NV_RS_PCI_TEST_EDU
+        bool has_kcb = false;
+#endif
         bool unmap_woke = atomic_xchg(&nv_rs_mapper_unmap_wake, 0) != 0;
         bool scheduled_due = (iter == 0) &&
                              (!nv_rs_mapper_retry_armed ||
@@ -2117,12 +2149,12 @@ static void nv_rs_mapper_work_fn(struct work_struct *work)
         else
             drain_rc = NV_RS_MAPPER_DRAIN_IDLE;
 #ifndef NV_RS_PCI_TEST_EDU
-        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+        has_kcb = nv_rs_gpu_has_pending_kcbs();
 #endif
         mutex_unlock(&nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
-        if (kcb_mask)
-            nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+        if (has_kcb)
+            nv_rs_mapper_schedule_kcb_dispatch();
 #endif
         if (drain_rc == NV_RS_MAPPER_DRAIN_IDLE) {
             atomic_set(&nv_rs_mapper_delay_jiffies, 1);
@@ -11389,6 +11421,7 @@ void nv_rs_rmapi_node_exit(void)
     }
     cancel_delayed_work_sync(&nv_rs_mapper_work);
 #ifndef NV_RS_PCI_TEST_EDU
+    cancel_work_sync(&nv_rs_mapper_kcb_work);
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
