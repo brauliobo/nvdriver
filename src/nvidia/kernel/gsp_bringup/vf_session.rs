@@ -559,6 +559,11 @@ impl VfSession {
         client != 0 && self.clients.iter().any(|c| c.handle == client)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_seed_client_handle(&mut self, client: u32) {
+        self.clients[0].handle = client;
+    }
+
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
         if pri != 0
             && let Some(r) = self.runlists.get_mut(runlist as usize)
@@ -1140,6 +1145,7 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     }
     if reply == Ok(0) {
         crate::gsp_route::release_retired_trees_of(gpu, client);
+        crate::gsp_route::clear_pending_root_for(gpu.gpu_id, client);
     }
     gpu.vf.record_client_alloc(i, gfid, guest, client, reply)
 }
