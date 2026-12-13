@@ -3853,7 +3853,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         self.last_alloc_handles = (client, parent, object);
         let head = params.len().min(24);
         self.last_alloc_params_head = [0; 24];
-        self.last_alloc_params_head[..head].copy_from_slice(&params[..head]);
+        crate::le::idx::copy(&mut self.last_alloc_params_head[..head], &params[..head]);
         if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
             self.last_alloc_vas_va_base = rd_u64(params, 0x28);
         } else if host_class == rm_class::NV01_DEVICE_0 && params.len() >= 56 {
