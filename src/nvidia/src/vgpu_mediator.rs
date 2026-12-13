@@ -3014,9 +3014,15 @@ impl VgpuSession {
                 let h_parent = rd_u32(payload, 0x04);
                 let h_object = rd_u32(payload, 0x08);
                 let guest_class = rd_u32(payload, 0x0c);
-                let param_len =
-                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(24));
+                let declared_param_len = rd_u32(payload, 0x10) as usize;
+                let avail_param_len = payload.len().saturating_sub(24);
+                let param_len = declared_param_len.min(avail_param_len);
                 let host_class = Self::map_class(&mut self.stats, guest_class);
+                if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
+                    && declared_param_len > avail_param_len
+                {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
                 if host_class == rm_class::FERMI_VASPACE_A && param_len >= 32 {
                     // Repack `alloc_object_FERMI_VASPACE_A_v2B_04` (40 B) -> SDK `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B).
                     let wire = &mut payload[24..24 + param_len];
@@ -3036,7 +3042,9 @@ impl VgpuSession {
                         wr_u64(wire, 0x18, rd_u64(&sdk_vas, 0x28));
                     }
                     st
-                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && param_len == 12 {
+                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
+                    && declared_param_len == 12
+                {
                     // Repack `param_KEPLER_CHANNEL_GROUP_A` (12 B: hObjectError, hVASpace, engineType;
                     // `rpc.c:2852-2861`) -> SDK `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (32 B on R620;
                     // `vf_alloc_params_for_firmware` truncates the zeroed tail to 20 B on R580).
