@@ -862,7 +862,7 @@ pub(crate) fn provision_vf_vmmu(
         return if reservation.released() { VfProvision::Rejected } else { VfProvision::Retiring };
     };
     reservation.set_state(VF_RESERVATION_OWNED);
-    if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) {
+    if !scrubbed || !gpu.fecs_event_allows_vgpu_host() || !publish_vf_vmmu(gpu, gfid, slot) {
         return if retire_vf_vmmu(gpu, gfid) { VfProvision::Rejected } else { VfProvision::Retiring };
     }
     let _ = gpu.prepare_fecs_event_for_vgpu_host();
@@ -973,6 +973,21 @@ impl VfSession {
     pub(crate) fn has_reservations(&self) -> bool {
         self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
     }
+
+    /// True when every active VF reservation is still provisional (`SCRUBBING`) and none has
+    /// committed yet.
+    pub(crate) fn has_only_provisional_reservations(&self) -> bool {
+        let mut provisional = false;
+        for (_, slot) in self.slots.iter() {
+            if slot.reservation.is_some() {
+                if !slot.scrubbing() {
+                    return false;
+                }
+                provisional = true;
+            }
+        }
+        provisional
+    }
 }
 
 #[cfg(test)]
@@ -986,6 +1001,10 @@ impl VfSession {
 impl VfReservation {
     pub(crate) const fn owned_for_test() -> Self {
         Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) const fn scrubbing_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_SCRUBBING))
     }
 
     pub(crate) fn own_for_test(&self) {
