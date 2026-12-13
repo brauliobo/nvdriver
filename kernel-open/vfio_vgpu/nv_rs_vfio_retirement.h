@@ -56,17 +56,19 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 	return ret;
 }
 
-/* After PF retirement. Unbinding returns the VF to the DMA API domain, so Bus Master
- * must read back off first; otherwise the binding and the retirement stay for a retry.
- * The nvidia_rs slot is released last: until then a removal hands it over, whatever
- * step is left. A finished retirement cancels its queued retry. */
+/* After PF retirement. Hardware DMA containment (Bus Master confirmed off) is
+ * required before unbinding any retained IOMMUFD binding or settling the
+ * retirement record, including Type1 paths without a retained binding;
+ * otherwise the binding and the retirement stay for a retry. The nvidia_rs slot
+ * is released last: until then a removal hands it over, whatever step is left.
+ * A finished retirement cancels its queued retry. */
 static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
 {
 	lockdep_assert_held(owner->lock);
+	if (nv_rs_vgpu_fence_vf_dma(owner->pdev))
+		return false;
 #if IS_ENABLED(CONFIG_IOMMUFD)
 	if (owner->binding) {
-		if (nv_rs_vgpu_fence_vf_dma(owner->pdev))
-			return false;
 		iommufd_device_unbind(owner->binding);
 		owner->binding = NULL;
 	}
