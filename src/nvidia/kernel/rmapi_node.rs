@@ -4489,6 +4489,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
+    let _qguard = crate::gsp_bringup::test_quarantine_lock();
     let _lock = lock_test_engine_pool();
     unsafe { nv_rs_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
