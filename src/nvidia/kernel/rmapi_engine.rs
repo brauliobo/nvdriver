@@ -12201,10 +12201,23 @@ impl Engine for LiveEnginePool {
             Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
             None => {}
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_active_session(gpu) {
+            return crate::gsp_bringup::scrub_video_memory(gpu, offset, bytes);
+        }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
             None => status::OK,
         }
+    }
+
+    fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_active_session(gpu) {
+            crate::gsp_bringup::async_scrub_video_memory(gpu, offset, bytes);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, offset, bytes);
     }
 
     fn retry_bar1_pending_unmaps(&mut self, gpu: u32) {

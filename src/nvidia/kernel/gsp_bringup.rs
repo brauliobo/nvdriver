@@ -18,6 +18,9 @@
 //! - `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`)
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
+mod ce_scrub;
+pub(crate) use ce_scrub::{async_scrub_video_memory, bar1_identity_len, scrub_video_memory};
+
 use crate::{
     dma::LinuxDma,
     firmware_pack::{self, RequestError, Requested},
@@ -427,6 +430,9 @@ pub(crate) struct GspWorkspace {
     /// parent removes descendant TSG and subdevice tracking entries.
     #[cfg(not(nv_rs_edu_guest))]
     legacy_objects: LegacyObjectTable<MAX_LEGACY_OBJECTS>,
+    /// Scratch pushbuffer and async-scrub extent tracker for the GSP CE VRAM scrubber.
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    ce_scrub: ce_scrub::GspCeScrubWorkspace,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -471,6 +477,11 @@ impl DmaBuffer {
             }
         };
         Ok(Self { backing, mapping })
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn read_u32(&self, dma: &LinuxDma, offset: u64) -> u32 {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, offset) }.unwrap_or(0)
     }
 
     fn release(self, dma: &mut LinuxDma) {
@@ -1764,6 +1775,8 @@ struct LiveGspSession {
     access_bits_owners: [(u32, u32); ACCESS_BITS_OWNER_SLOTS],
     #[cfg(not(nv_rs_edu_guest))]
     access_bits_pending_free: u32,
+    /// BAR1 identity window, page-table VRAM allocator, and GSP CE VRAM scrubber state.
+    ce_scrub: ce_scrub::GspBar1CeScrubState,
 }
 
 impl LiveGspSession {
@@ -1795,6 +1808,7 @@ impl LiveGspSession {
             access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_pending_free: 0,
+            ce_scrub: ce_scrub::GspBar1CeScrubState::empty(),
         }
     }
 
@@ -1917,6 +1931,7 @@ impl LiveGspSession {
     }
 
     fn clear_dma_descriptors(&mut self) {
+        self.ce_scrub.scrub_ce.ctrl_dma = None;
         self.bootloader_dma = None;
         self.crash_report_dma = None;
         self.signature_dma = None;
@@ -1947,6 +1962,21 @@ impl LiveGspSession {
                 queue,
             };
             let ws = unsafe { &mut *self.workspace };
+            if self.ce_scrub.scrub_ce.client != 0 {
+                let sc_client = self.ce_scrub.scrub_ce.client;
+                self.ce_scrub.scrub_ce.active = false;
+                self.ce_scrub.scrub_ce.client = 0;
+                let _ = self.engine.rm_free_staged(
+                    &mut host,
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    sc_client,
+                    sc_client,
+                );
+            }
             let st = self.engine.unloading_guest_driver(
                 &mut host,
                 &mut ws.cmdq,
@@ -1987,6 +2017,9 @@ impl LiveGspSession {
         let mut dma_closed = true;
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
+                if let Some(b) = self.ce_scrub.scrub_ce.ctrl_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = self.bootloader_dma.take() {
                     b.release(&mut dma);
                 }
@@ -2018,6 +2051,7 @@ impl LiveGspSession {
             }
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2048,6 +2082,7 @@ impl LiveGspSession {
             dma.retire();
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -3760,6 +3795,9 @@ pub fn forward_escape(
     // ROUTE_TO_PHYSICAL controls FINN does not serialize (DEFERRED_API, DEFERRED_API_INTERNAL,
     // MIGRATE_ENGINE_CTX_DATA) still go flat, as they do in stock.
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
+        return None;
+    }
+    if top.len() >= 4 && idx::u32(top, 0) == ce_scrub::SCRUB_CE_CLIENT {
         return None;
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };

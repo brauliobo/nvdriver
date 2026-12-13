@@ -208,6 +208,14 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
+        let gsp_bar1_len = crate::gsp_bringup::bar1_identity_len(gpu);
+        if gsp_bar1_len != 0
+            && offset
+                .checked_add(length)
+                .is_none_or(|end| end > gsp_bar1_len)
+        {
+            return Err(status::NOT_SUPPORTED);
+        }
         // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v` for `v < identity_bytes`:
         // the identity window starts at `base` (the instance-block/mailbox area below it
         // is reserved) and ends at `base + identity_bytes` (on 256 MiB BAR1 boards, the
@@ -530,6 +538,8 @@ impl OsMemory for KernelOs {
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
+        let gsp_bar1_len = crate::gsp_bringup::bar1_identity_len(gpu);
+        #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -542,6 +552,14 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
+                if gsp_bar1_len != 0
+                    && ext
+                        .base
+                        .checked_add(seg_len)
+                        .is_none_or(|end| end > gsp_bar1_len)
+                {
+                    return Err(status::NOT_SUPPORTED);
+                }
                 let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
                     ext.base, seg_len, bar1_base, id_bytes,
                 )
