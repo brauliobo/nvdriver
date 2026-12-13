@@ -746,17 +746,27 @@ impl Ga10xGpu {
         !self.vgpu_host() && self.gr_global_pa[9] != 0
     }
 
-    /// Enforces the `FECS_EVENT` (id 9) golden-context policy before a PF hosts VFs.
+    /// True when the PF's `FECS_EVENT` (id 9) golden-context state allows hosting VFs.
     ///
-    /// Returns `false` if the PF already captured a golden context with `FECS_EVENT` promoted
-    /// (which is incompatible with VF GR channels). Otherwise drops any unused boot-time
-    /// `FECS_EVENT` sysmem buffer before golden promotion runs so the first VF GR context does
-    /// not inherit it.
+    /// Returns `false` if golden promotion already promoted `FECS_EVENT` (including an attempt
+    /// whose `PROMOTE_CTX` was published before capture completed) or while an incomplete golden
+    /// attempt is still held (`golden_held.held`, whose retained page tables may still reference
+    /// the boot-time `FECS_EVENT` backing).
+    pub(crate) fn fecs_event_allows_vgpu_host(&self) -> bool {
+        !self.golden_fecs_promoted && (!self.golden_held.held || self.golden_done)
+    }
+
+    /// Enforces the `FECS_EVENT` (id 9) golden-context policy once a PF is hosting VFs.
+    ///
+    /// Returns `false` if `FECS_EVENT` was already promoted or an incomplete golden attempt is
+    /// still held (keeping its backing allocated until cleanup is confirmed). Otherwise drops any
+    /// unused boot-time `FECS_EVENT` sysmem buffer before golden promotion runs so the first VF
+    /// GR context does not inherit it.
     pub(crate) fn prepare_fecs_event_for_vgpu_host(&mut self) -> bool {
-        if self.golden_done && self.golden_fecs_promoted {
+        if !self.fecs_event_allows_vgpu_host() {
             return false;
         }
-        if !self.golden_done && self.gr_global_pa[9] != 0 {
+        if !self.golden_done && !self.golden_held.held && self.gr_global_pa[9] != 0 {
             let pa = self.gr_global_pa[9];
             let sz = self.gr_global_size[9];
             self.gr_global_pa[9] = 0;
@@ -4242,6 +4252,51 @@ mod tests {
                 // If golden already promoted FECS_EVENT on an ordinary PF, hosting VFs is rejected.
                 gpu.golden_fecs_promoted = true;
                 assert!(!gpu.prepare_fecs_event_for_vgpu_host());
+            });
+        });
+    }
+
+    #[test]
+    fn fecs_event_backing_kept_while_golden_held_or_promoted_before_done() {
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            with_test_control_gpu(0x7109, gsp, || {
+                let gpu = get(0x7109).unwrap();
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+                gpu.golden_done = false;
+
+                // Held incomplete golden attempt keeps FECS_EVENT backing allocated and blocks vGPU host.
+                gpu.golden_held.held = true;
+                gpu.golden_fecs_promoted = false;
+                assert!(!gpu.fecs_event_allows_vgpu_host());
+                assert!(!gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                assert_eq!(gpu.gr_global_size[9], 0x20000);
+
+                // PROMOTE_CTX with FECS_EVENT before golden_done also keeps backing and blocks vGPU host.
+                gpu.golden_held.held = false;
+                gpu.golden_fecs_promoted = true;
+                assert!(!gpu.fecs_event_allows_vgpu_host());
+                assert!(!gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+                assert_eq!(gpu.gr_global_size[9], 0x20000);
+
+                // A completed vGPU-host golden (without FECS_EVENT) with pending client-free retry stays allowed.
+                gpu.golden_done = true;
+                gpu.golden_fecs_promoted = false;
+                gpu.golden_held.held = true;
+                assert!(gpu.fecs_event_allows_vgpu_host());
+                assert!(gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+
+                // Once neither held nor promoted before golden_done, preparing drops the unused boot buffer.
+                gpu.golden_done = false;
+                gpu.golden_held.held = false;
+                assert!(gpu.fecs_event_allows_vgpu_host());
+                assert!(gpu.prepare_fecs_event_for_vgpu_host());
+                assert_eq!(gpu.gr_global_pa[9], 0);
+                assert_eq!(gpu.gr_global_size[9], 0);
             });
         });
     }
