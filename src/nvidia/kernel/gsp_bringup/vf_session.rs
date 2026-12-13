@@ -27,9 +27,9 @@ use nv_rs_core::{
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{gpu::is_gpfifo_class, status},
     vgpu_mediator::{
-        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB, CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
-        CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
-        CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
+        CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, CTRL_CMD_GPU_INITIALIZE_CTX,
+        CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
 };
 
@@ -138,6 +138,17 @@ impl VfVmmuSlot {
         let spa = self.base.checked_add(gpa)?;
         spa.checked_add(bytes)?;
         Some(spa)
+    }
+
+    /// The VF's TLB is tagged by the PDB address its instance blocks hold, a GPA, as when the guest writes
+    /// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` itself. `0` invalidates every PDB of the GFID.
+    fn invalidate_pdb(self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
+        const ALL_PDB: u32 = 1 << 1;
+        match (reg_val & ALL_PDB != 0 || pdb_gpa == 0, self.spa(pdb_gpa, 1)) {
+            (true, _) => Ok(0),
+            (false, Some(_)) => Ok(pdb_gpa),
+            (false, None) => Err(status::INVALID_ADDRESS),
+        }
     }
 
     fn channel_backing(self, gpa: u64, bytes: u64, block_bytes: u64) -> Option<VfChannelBacking> {
@@ -1382,6 +1393,20 @@ fn dispatch_vf_escape(
     }
 }
 
+/// Adapts R620-resized allocation parameter structs whose new fields sit strictly at the tail
+/// (`0xa06c` `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS`: 32 → 20 bytes; `0x9067`
+/// `NV_CTXSHARE_ALLOCATION_PARAMETERS`: 16 → 12 bytes) onto R580 GSP-RM.
+fn vf_alloc_params_for_firmware<'a>(gmc: bool, class: u32, p: &'a mut [u8]) -> &'a mut [u8] {
+    if gmc {
+        return p;
+    }
+    match (class, p.len()) {
+        (0xa06c, 32) => &mut p[..20],
+        (0x9067, 16) => &mut p[..12],
+        _ => p,
+    }
+}
+
 fn forward_vf_alloc(
     gpu: &mut Ga10xGpu,
     i: usize,
@@ -1394,6 +1419,7 @@ fn forward_vf_alloc(
     if let Err(st) = check_vf_object_allocation(gpu, gfid, client, parent, object, class == 0xa06c) {
         return st;
     }
+    let p = vf_alloc_params_for_firmware(gpu.gmc(), class, p);
     match class {
         0 | 0x41 => NvStatus::OK,
         0x80 => {
@@ -1564,7 +1590,12 @@ fn forward_vf_control(
             Err(st) => return st,
         }
     }
-    let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
+    let st = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
+        if let Err(st) = validate_set_page_directory(slot, p.bytes()) {
+            return st;
+        }
+        rm_status(gpu.rm_control(client, object, cmd, p.bytes()))
+    } else if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.bytes().len()) else {
             return status::NO_MEMORY;
         };
@@ -1573,7 +1604,21 @@ fn forward_vf_control(
         if let Err(st) = translate_context_control(slot, cmd, &mut VfParams(q)) {
             return st;
         }
+        let golden = ga10x_objects::ensure_golden(gpu);
+        if golden != 0 {
+            return NvStatus(golden);
+        }
         rm_status(gpu.rm_control(client, object, cmd, q))
+    } else if !gpu.gmc()
+        && nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, p.bytes().len())
+    {
+        NvStatus::NOT_SUPPORTED
+    } else if !gpu.gmc()
+        && let Some(target_len) =
+            nv_rs_core::rmapi::r620_translate::target_580_size(cmd, p.bytes().len())
+    {
+        let st = forward_vf_r620_resized(gpu, client, object, cmd, target_len, p.bytes());
+        vf_answer_license_control(cmd, st, p.bytes())
     } else {
         let reply = gpu.rm_control_with_outcome(client, object, cmd, p.bytes());
         let st = rm_status(reply.map_err(|(error, _)| error));
@@ -1583,7 +1628,7 @@ fn forward_vf_control(
             hold_unconfirmed_userd_update(gpu, gfid, client, handle);
             return st;
         }
-        st
+        vf_answer_license_control(cmd, st, p.bytes())
     };
     let channel = match named {
         Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
@@ -1597,6 +1642,122 @@ fn forward_vf_control(
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
     }
     st
+}
+
+/// Answers mediated vGPU VF license queries (`0x2081_0108` feature/licensed flag and
+/// `0x2081_0109` license state = 2) when PF GSP-RM reports unlicensed/unsupported on consumer
+/// hardware, so unmodified guest `libcuda.so` accepts `cuDevicePrimaryCtxRetain`.
+fn vf_answer_license_control(cmd: u32, st: NvStatus, params: &mut [u8]) -> NvStatus {
+    const CMD_BINAPI_LICENSE_STATE: u32 = 0x2081_0109;
+    const VF_LICENSE_STATE_LICENSED: u32 = 2;
+    if cmd == nv_rs_core::rmapi::r620_translate::CMD_BINARY_API_108
+        && st == NvStatus::OK
+        && !params.is_empty()
+        && params[0] == 0
+    {
+        params[0] = 1;
+        return NvStatus::OK;
+    }
+    if cmd == CMD_BINAPI_LICENSE_STATE
+        && (st == NvStatus::OK || st == NvStatus::NOT_SUPPORTED)
+        && params.len() >= 176
+    {
+        zero(params);
+        wr32(params, 0, VF_LICENSE_STATE_LICENSED);
+        return NvStatus::OK;
+    }
+    st
+}
+
+/// Validates `NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS` (`0x0080_1813`) for a VF:
+/// when `flags.aperture == VIDMEM (0)`, verifies the guest-physical PDB address lies within
+/// the VF's VMMU partition (`slot.spa`), while keeping the GPA intact because hardware VMMU
+/// translates `NV_RAMIN_PAGE_DIR_BASE` (`inst+0x200`) for GFID!=0 channels.
+fn validate_set_page_directory(slot: VfVmmuSlot, params: &[u8]) -> Result<(), NvStatus> {
+    if params.len() < 32 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let aperture = rd32(params, 0x0c) & 0x3;
+    if aperture == 0 {
+        let gpa = rd64(params, 0x00);
+        slot.spa(gpa, 0x1000).ok_or(status::INVALID_ADDRESS)?;
+    }
+    Ok(())
+}
+
+/// Translates an R620-sized VF RM control (`NV2080_CTRL_CMD_GPU_GET_INFO_V2` 588→564 bytes,
+/// `0x2080_852e` 1432→528, `0x2081_0108` 1376→992, etc.) onto an R580 GSP-RM using `r620_translate`,
+/// matching the PF path (`gsp_route::forward_r620_resized_gsp`).
+#[inline(never)]
+fn forward_vf_r620_resized(
+    gpu: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    target_len: usize,
+    params: &mut [u8],
+) -> NvStatus {
+    forward_vf_r620_resized_with(cmd, target_len, params, |len, params, fill, on_reply| {
+        match gpu.rm_control_in_scratch(client, object, cmd, len, |v580| fill(params, v580)) {
+            Ok((0, Some(v580))) => match on_reply(v580, params) {
+                Ok(()) => NvStatus::OK,
+                Err(st) => NvStatus(st),
+            },
+            Ok((0, None)) => status::INVALID_STATE,
+            Ok((st, _)) => NvStatus(st),
+            Err((e, _)) => rm_status(Err(e)),
+        }
+    })
+}
+
+fn forward_vf_r620_resized_with(
+    cmd: u32,
+    target_len: usize,
+    params: &mut [u8],
+    mut call: impl FnMut(
+        usize,
+        &mut [u8],
+        &mut dyn FnMut(&[u8], &mut [u8]) -> Result<(), u32>,
+        &mut dyn FnMut(&[u8], &mut [u8]) -> Result<(), u32>,
+    ) -> NvStatus,
+) -> NvStatus {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if cmd == r620::CMD_GPU_GET_INFO_V2 {
+        let plan = match r620::gpu_info_v2_plan(params) {
+            Ok(p) => p,
+            Err(st) => return NvStatus(st),
+        };
+        let total_fwd = plan.forwarded_len as usize;
+        let mut start = 0usize;
+        while start < total_fwd {
+            let end = (start + r620::GPU_INFO_V2_MAX_580).min(total_fwd);
+            let st = call(
+                target_len,
+                params,
+                &mut |req, v580| {
+                    r620::gpu_info_v2_encode_batch(&plan, start, end, req, v580);
+                    Ok(())
+                },
+                &mut |v580, resp| {
+                    r620::gpu_info_v2_decode_batch(&plan, start, end, v580, resp);
+                    Ok(())
+                },
+            );
+            if st != NvStatus::OK {
+                return st;
+            }
+            start = end;
+        }
+        r620::gpu_info_v2_fill_r620_only(&plan, params);
+        return NvStatus::OK;
+    }
+
+    call(
+        target_len,
+        params,
+        &mut |req, v580| r620::encode_single_req(cmd, req, v580),
+        &mut |v580, resp| r620::decode_single_reply(cmd, v580, resp),
+    )
 }
 
 /// Publishes a channel once nothing can schedule it with a USERD its runlist entry no longer names: its hold is
@@ -2035,12 +2196,9 @@ pub(crate) fn vf_invalidate_tlb_gsp(
     let Some(slot) = gpu.vf.slot(gfid) else {
         return Some(status::INVALID_STATE);
     };
-    let pdb = if reg_val & 2 != 0 || pdb_gpa == 0 {
-        0
-    } else if let Some(spa) = slot.spa(pdb_gpa, 1) {
-        spa
-    } else {
-        return Some(status::INVALID_ADDRESS);
+    let pdb = match slot.invalidate_pdb(pdb_gpa, reg_val) {
+        Ok(pdb) => pdb,
+        Err(st) => return Some(st),
     };
     let st = vf_tlb_invalidate(&gpu.mem, gfid, pdb);
     trace(gpu, 67, pdb_gpa as u32, reg_val);
@@ -2214,11 +2372,13 @@ fn alloc_vf_channel(
             rd32(guest, src + 16),
             rd32(guest, src + 20),
         );
-        if bytes == 0 || (i >= 4 && aperture != 2) {
-            continue;
-        }
-        if aperture != 2 {
-            return Err(NvStatus::NOT_SUPPORTED);
+        match channel_desc_placement(i, bytes, aperture)? {
+            ChannelDescPlacement::Skip => continue,
+            ChannelDescPlacement::Virtual => {
+                write_channel_memdesc(p, dst, gpa, bytes, aperture, cache);
+                continue;
+            }
+            ChannelDescPlacement::Framebuffer => {}
         }
         let spa = match i {
             0 | 1 => {
@@ -2299,6 +2459,29 @@ fn alloc_vf_channel(
     }
     trace(gpu, 87, NvStatus::OK.0, chid);
     Ok(guest_chid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelDescPlacement {
+    Skip,
+    Framebuffer,
+    Virtual,
+}
+
+/// Where a guest channel descriptor (instance, USERD, RAMFC, method buffer, error notifiers, in
+/// `NV_CHANNEL_ALLOC_PARAMS` order) lives. A full SR-IOV guest names its method buffer by its BAR2
+/// VA (`kernel_channel.c` `_kchannelSendChannelAllocRpc`), which passes to GSP-RM unchanged.
+fn channel_desc_placement(index: usize, bytes: u64, aperture: u32) -> Result<ChannelDescPlacement, NvStatus> {
+    const ADDR_FBMEM: u32 = 2;
+    const ADDR_VIRTUAL: u32 = 4;
+    const MTHDBUF: usize = 3;
+    match (index, aperture) {
+        _ if bytes == 0 => Ok(ChannelDescPlacement::Skip),
+        (_, ADDR_FBMEM) => Ok(ChannelDescPlacement::Framebuffer),
+        (MTHDBUF, ADDR_VIRTUAL) => Ok(ChannelDescPlacement::Virtual),
+        (4.., _) => Ok(ChannelDescPlacement::Skip),
+        _ => Err(NvStatus::NOT_SUPPORTED),
+    }
 }
 
 fn write_channel_memdesc(
@@ -2795,13 +2978,30 @@ fn encode_vf_intr_tables(table: &[u8], sd: &mut [u8], notif_count: usize) -> Opt
     Some((static_cnt as u32, table_len as u32, max_static_vec, safe_gin, max_notif_vec))
 }
 
-fn encode_vf_ce_caps(reply: &[u8], sd: &mut [u8]) {
-    copy(&mut sd[0xbf10..0xbf94], &reply[..0x84]);
-    let present = rd64(reply, 0x80);
+fn ce_engine_type(ce_idx: usize) -> usize {
+    if ce_idx < 10 { 0x09 + ce_idx } else { 0x34 + ce_idx - 10 }
+}
+
+/// Clears copy engines stubbed out by GSP-RM (`NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`, no PCE assigned)
+/// from the guest's `VGPU_STATIC_DATA.engineList` bitmask so guest RM / UVM never allocate channels
+/// on an unmapped LCE (matching `kceUpdateClassDB_KERNEL` + `gpuUpdateEngineTable`).
+fn mask_stubbed_ces(eng_mask: &mut [u64; 4], ce_stubbed: u32) {
+    for i in 0..20usize {
+        if ce_stubbed & (1u32 << i) != 0 {
+            let engine = ce_engine_type(i);
+            eng_mask[engine >> 6] &= !(1u64 << (engine & 63));
+        }
+    }
+}
+
+fn encode_vf_ce_caps(reply: &[u8], ce_stubbed: u32, sd: &mut [u8]) {
+    copy(&mut sd[0xbf10..0xbf90], &reply[..0x80]);
+    let present = rd64(reply, 0x80) & !u64::from(ce_stubbed);
+    wr32(sd, 0xbf10 + 0x80, present as u32);
     for i in 0..20 {
         if present & (1 << i) != 0 {
             let off = 0xaf30 + i * 8;
-            let engine = if i < 10 { 0x09 + i } else { 0x34 + i - 10 };
+            let engine = ce_engine_type(i);
             wr32(sd, off, engine as u32);
             copy(&mut sd[off + 4..off + 6], &reply[i * 2..i * 2 + 2]);
         }
@@ -3129,13 +3329,14 @@ pub(crate) fn populate_vgpu_static_blobs(
     ); // INTERNAL_MEMSYS_GET_STATIC_CONFIG
 
     // CE_GET_ALL_CAPS (0x20802a0a) and the v2E_0A blob have caps at +0x00 and present at +0x80.
+    let ce_stubbed = gpu.mem.ce_stubbed;
     {
         let Ok(mut p) = ga10x_mem::params(136) else {
             return false;
         };
         let p = p.get();
         if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, p) == NvStatus::OK {
-            encode_vf_ce_caps(p, sd);
+            encode_vf_ce_caps(p, ce_stubbed, sd);
         }
     }
 
@@ -3215,6 +3416,7 @@ pub(crate) fn populate_vgpu_static_blobs(
     if query_pf_ctrl_into(gpu, client, dev, 0x0080_1109, &mut caps) == NvStatus::OK {
         copy(&mut sd[sd_off + 0x160..sd_off + 0x160 + 23], &caps[..23]);
     }
+    mask_stubbed_ces(&mut eng_mask, ce_stubbed);
     for i in 0..4usize {
         wr64(sd, sd_off + 0x1f8 + i * 8, eng_mask[i]);
     }
@@ -3298,6 +3500,21 @@ mod tests {
     }
 
     #[test]
+    fn a_full_sriov_method_buffer_passes_by_its_bar2_va_and_other_non_fb_descriptors_do_not() {
+        use ChannelDescPlacement::*;
+        assert_eq!(channel_desc_placement(3, 0x1000, 4), Ok(Virtual));
+        assert_eq!(channel_desc_placement(3, 0x1000, 2), Ok(Framebuffer));
+        assert_eq!(channel_desc_placement(3, 0, 4), Ok(Skip));
+        for i in 0..3 {
+            assert_eq!(channel_desc_placement(i, 0x1000, 4), Err(NvStatus::NOT_SUPPORTED));
+            assert_eq!(channel_desc_placement(i, 0x1000, 1), Err(NvStatus::NOT_SUPPORTED));
+        }
+        assert_eq!(channel_desc_placement(3, 0x1000, 1), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(channel_desc_placement(4, 0x1000, 1), Ok(Skip));
+        assert_eq!(channel_desc_placement(5, 0x1000, 2), Ok(Framebuffer));
+    }
+
+    #[test]
     fn channel_descriptors_and_accesses_fit_at_the_vf_boundary() {
         let slot = ready_slot();
         for (block_bytes, last_offset) in [(VF_CHANNEL_INSTANCE_BYTES, 0x690), (VF_CHANNEL_USERD_BYTES, 0x88)] {
@@ -3367,7 +3584,7 @@ mod tests {
         p[20..22].copy_from_slice(&[0x10, 0x20]);
         wr64(&mut p, 0x80, (1 << 0) | (1 << 10) | (1 << 63));
         let mut sd = [0; 0xbf95];
-        encode_vf_ce_caps(&p, &mut sd);
+        encode_vf_ce_caps(&p, 0, &mut sd);
         assert_eq!(rd32(&sd, 0xbf10), 0x0403_0201);
         assert_eq!(rd32(&sd, 0xbf8c), 0x0807_0605);
         assert_eq!(rd32(&sd, 0xbf90), (1 << 0) | (1 << 10));
@@ -3375,6 +3592,79 @@ mod tests {
         assert_eq!(&sd[0xaf30..0xaf38], &[9, 0, 0, 0, 1, 2, 0, 0]);
         assert_eq!(&sd[0xaf38..0xaf40], &[0; 8]);
         assert_eq!(&sd[0xaf80..0xaf88], &[0x34, 0, 0, 0, 0x10, 0x20, 0, 0]);
+    }
+
+    #[test]
+    fn stubbed_ces_are_cleared_from_vf_engine_list_and_ce_caps() {
+        // GA106 exposes COPY0..4 (engine IDs 0x09..0x0d) in FIFO device info, but LCE 4
+        // (CE4, bit 4 in stubbedCeMask) has no PCE assigned and must not be advertised to guests.
+        let mut eng_mask = [0u64; 4];
+        eng_mask[0] = (1 << 1) | (1 << 0x09) | (1 << 0x0a) | (1 << 0x0b) | (1 << 0x0c) | (1 << 0x0d);
+        mask_stubbed_ces(&mut eng_mask, 1 << 4);
+        assert_eq!(
+            eng_mask[0],
+            (1 << 1) | (1 << 0x09) | (1 << 0x0a) | (1 << 0x0b) | (1 << 0x0c),
+            "COPY4 (0x0d) must be cleared when bit 4 is stubbed"
+        );
+
+        let mut p = [0; 136];
+        p[8..10].copy_from_slice(&[0xaa, 0xbb]);
+        wr64(&mut p, 0x80, 0x1f);
+        let mut sd = [0; 0xbf95];
+        encode_vf_ce_caps(&p, 1 << 4, &mut sd);
+        assert_eq!(rd32(&sd, 0xbf90), 0x0f);
+        assert_eq!(&sd[0xaf30 + 4 * 8..0xaf30 + 5 * 8], &[0; 8]);
+    }
+
+    #[test]
+    fn vf_set_page_directory_validates_vidmem_gpa_bounds_without_rewriting_to_spa() {
+        let slot = VfVmmuSlot { base: 0x4000_0000, bytes: 0x8000_0000, ..ready_slot() };
+        let mut vid = [0u8; 32];
+        wr64(&mut vid, 0x00, 0x0012_3000);
+        wr32(&mut vid, 0x08, 4);
+        wr32(&mut vid, 0x0c, 0); // VIDMEM
+        assert_eq!(validate_set_page_directory(slot, &vid), Ok(()));
+        assert_eq!(rd64(&vid, 0x00), 0x0012_3000);
+
+        let mut sys = [0u8; 32];
+        wr64(&mut sys, 0x00, 0x0000_0001_2345_6000);
+        wr32(&mut sys, 0x0c, 1); // SYSMEM_COH
+        assert_eq!(validate_set_page_directory(slot, &sys), Ok(()));
+
+        let mut oob = [0u8; 32];
+        wr64(&mut oob, 0x00, 0x9000_0000);
+        wr32(&mut oob, 0x0c, 0); // VIDMEM out of VF bounds
+        assert_eq!(
+            validate_set_page_directory(slot, &oob),
+            Err(status::INVALID_ADDRESS)
+        );
+    }
+
+    #[test]
+    fn vf_binapi_108_and_109_mark_mediated_vf_licensed_for_unmodified_guest_cuda() {
+        let mut reply = [0u8; 16];
+        assert_eq!(vf_answer_license_control(0x2081_0108, NvStatus::OK, &mut reply), NvStatus::OK);
+        assert_eq!(reply[0], 1);
+        assert!(reply[1..].iter().all(|&b| b == 0));
+
+        let mut failed = [0u8; 16];
+        assert_eq!(
+            vf_answer_license_control(0x2081_0108, NvStatus::NOT_SUPPORTED, &mut failed),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(failed[0], 0);
+
+        let mut state = [0xaa; 176];
+        assert_eq!(
+            vf_answer_license_control(0x2081_0109, NvStatus::NOT_SUPPORTED, &mut state),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&state, 0), 2);
+        assert!(state[4..].iter().all(|&b| b == 0));
+
+        let mut other = [0u8; 16];
+        assert_eq!(vf_answer_license_control(0x2080_0102, NvStatus::OK, &mut other), NvStatus::OK);
+        assert_eq!(other[0], 0);
     }
 
     #[test]
@@ -4011,7 +4301,9 @@ mod tests {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
-                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.golden_done = true;
                 let mut root = top(&[(0, ROOT), (4, 0), (8, ROOT), (12, 0x41)]);
                 assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
 
@@ -4034,6 +4326,50 @@ mod tests {
             });
             assert_eq!((sent(gsp, 0, 0), sent(gsp, 1, 0)), (fw, fw));
             assert_eq!((sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 4), sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 0x0c)), (fw, fw));
+        });
+    }
+
+    #[test]
+    fn a_vf_context_control_reaches_firmware_only_after_the_golden_context() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0002;
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 120];
+        let mut ce_method_buffer = [0; RM_CONTROL_HEADER_BYTES + 4];
+        wr32(&mut ce_method_buffer, 0x10, 4);
+        wr32(&mut ce_method_buffer, RM_CONTROL_HEADER_BYTES, 0x1000);
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0, &ce_method_buffer[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                for cmd in [CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_GPU_INITIALIZE_CTX] {
+                    let mut control = [0; 0x30];
+                    for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, cmd)] {
+                        wr32(&mut control, off, value);
+                    }
+                    let mut params = [0; 0x38];
+                    assert_eq!(
+                        forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params),
+                        Some(VfEscapeOutcome::Complete(status::NO_MEMORY))
+                    );
+                }
+                assert!(!ga10x::get(GPU).unwrap().golden_done);
+            });
         });
     }
 
@@ -4501,6 +4837,16 @@ mod tests {
         assert!(ramfc_userd(slot, slot.base + gpa + 2).is_none());
         assert!(ramfc_userd(slot, slot.base - 0x200).is_none());
         assert!(ramfc_userd(slot, slot.base + slot.bytes).is_none());
+    }
+
+    #[test]
+    fn a_vf_tlb_invalidate_targets_the_guest_pdb_address() {
+        let slot = ready_slot();
+        assert_ne!(slot.base, 0);
+        assert_eq!(slot.invalidate_pdb(0x1000, 0x8001_0005), Ok(0x1000));
+        assert_eq!(slot.invalidate_pdb(0x1000, 0x8001_0007), Ok(0));
+        assert_eq!(slot.invalidate_pdb(0, 0x8001_0005), Ok(0));
+        assert_eq!(slot.invalidate_pdb(slot.bytes, 0x8001_0005), Err(status::INVALID_ADDRESS));
     }
 
     #[test]
@@ -5416,5 +5762,54 @@ mod tests {
         VfMapMemoryDma::set_dma_offset(&mut top, 0x40_0000).unwrap();
         assert_eq!(VfMapMemoryDma::dma_offset(&top), Ok(0x40_0000));
         assert!(VfMapMemoryDma::decode(&top[..VF_MAP_MEMORY_DMA_BYTES - 1]).is_err());
+    }
+
+    #[test]
+    fn vf_r620_resized_control_translates_gpu_info_v2_for_580_gsp() {
+        use nv_rs_core::rmapi::r620_translate as r620;
+        let mut params = [0u8; 588];
+        // 2 entries: a 580-known index with INDEX_FORWARD_TO_PHYSICAL (bit 31) and an R620-only index (0x46).
+        wr32(&mut params, 0, 2);
+        wr32(&mut params, 4, 0x8000_0001);
+        wr32(&mut params, 12, 0x8000_0046);
+        wr32(&mut params, 16, 0x1234_5678);
+        let target = r620::target_580_size(r620::CMD_GPU_GET_INFO_V2, params.len()).unwrap();
+        assert_eq!(target, 564);
+        let mut seen_len = 0usize;
+        let st = forward_vf_r620_resized_with(
+            r620::CMD_GPU_GET_INFO_V2,
+            target,
+            &mut params,
+            |len, req_resp, fill, on_reply| {
+                seen_len = len;
+                let mut buf = [0u8; 564];
+                fill(req_resp, &mut buf[..len]).unwrap();
+                assert_eq!(rd32(&buf, 0), 1);
+                assert_eq!(rd32(&buf, 4), 0x8000_0001);
+                // Physical RM clears bit 31 and writes data.
+                wr32(&mut buf, 4, 0x0000_0001);
+                wr32(&mut buf, 8, 0xdead_beef);
+                on_reply(&buf[..len], req_resp).unwrap();
+                NvStatus::OK
+            },
+        );
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(seen_len, 564);
+        assert_eq!(rd32(&params, 4), 0x0000_0001);
+        assert_eq!(rd32(&params, 8), 0xdead_beef);
+        assert_eq!(rd32(&params, 12), 0x0000_0046);
+        assert_eq!(rd32(&params, 16), 0);
+    }
+
+    #[test]
+    fn vf_alloc_params_truncates_r620_tsg_and_ctxshare_for_580_gsp() {
+        let mut tsg = [0u8; 32];
+        assert_eq!(vf_alloc_params_for_firmware(false, 0xa06c, &mut tsg).len(), 20);
+        assert_eq!(vf_alloc_params_for_firmware(true, 0xa06c, &mut tsg).len(), 32);
+        let mut ctxshare = [0u8; 16];
+        assert_eq!(vf_alloc_params_for_firmware(false, 0x9067, &mut ctxshare).len(), 12);
+        assert_eq!(vf_alloc_params_for_firmware(true, 0x9067, &mut ctxshare).len(), 16);
+        let mut other = [0u8; 32];
+        assert_eq!(vf_alloc_params_for_firmware(false, 0x90f1, &mut other).len(), 32);
     }
 }

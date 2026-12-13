@@ -807,6 +807,12 @@ impl GpuInfoV2Plan {
     }
 }
 
+/// Mask for `NV2080_CTRL_GPU_INFO_INDEX_INDEX` (bits `23:0`, `ctrl2080gpu.h:65`).
+const GPU_INFO_INDEX_MASK: u32 = 0x00ff_ffff;
+/// `INDEX_FORWARD_TO_PHYSICAL` (`NV2080_CTRL_GPU_INFO_INDEX_RESERVED`, bit 31): set by a vGPU
+/// guest or GSP client RM on entries that physical RM must answer (`subdevice_ctrl_gpu_kernel.c:87`).
+const GPU_INFO_INDEX_FORWARD_TO_PHYSICAL: u32 = 0x8000_0000;
+
 /// Validates a 588-byte R620 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
 #[inline(never)]
 pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
@@ -825,11 +831,11 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     };
     let mut i = 0usize;
     while i < count {
-        let idx = idx::u32(r620_in, 4 + i * 8);
-        if idx > GPU_INFO_INDEX_MAX_620 {
+        let base_idx = idx::u32(r620_in, 4 + i * 8) & GPU_INFO_INDEX_MASK;
+        if base_idx > GPU_INFO_INDEX_MAX_620 {
             return Err(status::INVALID_ARGUMENT.0);
         }
-        if idx <= GPU_INFO_INDEX_MAX_580 {
+        if base_idx <= GPU_INFO_INDEX_MAX_580 {
             plan.mark_forwarded(i);
             plan.forwarded_len += 1;
         }
@@ -858,8 +864,10 @@ pub fn gpu_info_v2_encode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                let idx = idx::u32(r620_in, 4 + orig * 8);
-                wr32(v580_out, 4 + j * 8, idx);
+                let raw_idx = idx::u32(r620_in, 4 + orig * 8);
+                let data = idx::u32(r620_in, 4 + orig * 8 + 4);
+                wr32(v580_out, 4 + j * 8, raw_idx);
+                wr32(v580_out, 4 + j * 8 + 4, data);
             }
             seen += 1;
         }
@@ -884,7 +892,9 @@ pub fn gpu_info_v2_decode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
+                let raw_idx = idx::u32(v580_in, 4 + j * 8);
                 let data = idx::u32(v580_in, 4 + j * 8 + 4);
+                wr32(r620_out, 4 + orig * 8, raw_idx);
                 wr32(r620_out, 4 + orig * 8 + 4, data);
             }
             seen += 1;
@@ -899,8 +909,14 @@ pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8]) {
     let count = plan.total_count as usize;
     let mut i = 0usize;
     while i < count {
-        let idx = idx::u32(r620_out, 4 + i * 8);
-        if idx > GPU_INFO_INDEX_MAX_580 && idx <= GPU_INFO_INDEX_MAX_620 {
+        let raw_idx = idx::u32(r620_out, 4 + i * 8);
+        let base_idx = raw_idx & GPU_INFO_INDEX_MASK;
+        if base_idx > GPU_INFO_INDEX_MAX_580 && base_idx <= GPU_INFO_INDEX_MAX_620 {
+            wr32(
+                r620_out,
+                4 + i * 8,
+                raw_idx & !GPU_INFO_INDEX_FORWARD_TO_PHYSICAL,
+            );
             wr32(r620_out, 4 + i * 8 + 4, 0);
         }
         i += 1;

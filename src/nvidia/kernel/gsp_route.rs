@@ -1530,7 +1530,8 @@ pub(crate) fn pre(
             && caller_owns_client
             && node.classes.find(client, object).is_none()
             && let Some(st) = retry_retired(&mut node.gpu_nice, || {
-                owned_retired_device(owner, None, client, object).filter(|m| m.object == object)
+                retired_devices_holding(client, object)
+                    .find(|m| m.owner == owner && m.object == object)
             })
         {
             wr(top, 12, st);
@@ -7816,14 +7817,19 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
     let Some(g) = ga10x::get(gpu) else { return false };
     let mut released = false;
+    let mut stopped = false;
     for i in 0..mirror_hi() {
         let m = table()[i];
         if m.is_device_of(gpu) && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none()) {
+            if stopped {
+                // GSP-RM stopped answering: retire the remaining orphaned device without an RPC
+                // so owner-triggered ALLOC/DUP/FREE and the next last close can retry it.
+                mark_retiring(&mut node.gpu_nice, Some(&mut *g), m);
+                continue;
+            }
             let r = free_device(&mut node.gpu_nice, g, m);
             released |= r.is_ok_and(gone_from_gsp_rm);
-            if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
-                break;
-            }
+            stopped |= matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT));
         }
     }
     released
@@ -11255,7 +11261,8 @@ mod tests {
 
         let (gpu, owner, client) = (7, 1, 0xc1d0_0048);
         let freed = [0u8; 16];
-        // Three retired trees: 1st succeeds, 2nd times out, 3rd must not be issued an RPC.
+        // Three retired trees plus one live orphaned device: 1st succeeds, 2nd times out,
+        // 3rd stays retired without an RPC, and the 4th live device is retired without an RPC.
         let replies = [
             (func::FREE, 0u32, &freed[..]),
             (func::FREE, ST_TIMEOUT, &[][..]),
@@ -11270,12 +11277,59 @@ mod tests {
                 mark_retiring(&mut node.gpu_nice, None, find(client, 6).unwrap());
                 add_device_tree(gpu, owner, client, [9, 10, 11]);
                 mark_retiring(&mut node.gpu_nice, None, find(client, 9).unwrap());
+                add_device_tree(gpu, owner, client, [12, 13, 14]);
 
                 assert!(sync_gpu(&mut node, gpu));
                 assert!(retired_devices_holding(client, 5).next().is_none());
                 assert!(retired_devices_holding(client, 8).next().is_some());
                 assert!(retired_devices_holding(client, 11).next().is_some());
+                assert!(find(client, 12).is_none());
+                assert!(find(client, 14).is_none());
+                assert!(retired_devices_holding(client, 12).next().is_some());
+                assert!(retired_devices_holding(client, 14).next().is_some());
                 clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn pre_rm_free_retries_exact_retired_device_behind_descendant_on_other_gpu() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let (gpu_a, gpu_b, owner, client) = (7, 8, 1, 0xc1d0_0049);
+        let freed = [0u8; 16];
+        let replies_a = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
+            crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
+                    // Retired device H=5 on GPU A, then a newer retired tree D=6 on GPU B
+                    // holding H=5 as a descendant (prepended ahead of GPU A's H=5 in bucket).
+                    add_device_tree(gpu_a, owner, client, [5, 20, 21]);
+                    mark_retiring(&mut node.gpu_nice, None, find(client, 5).unwrap());
+                    add_device_tree(gpu_b, owner, client, [6, 7, 5]);
+                    mark_retiring(&mut node.gpu_nice, None, find(client, 6).unwrap());
+                    assert_eq!(
+                        retired_devices_holding(client, 5).next().map(|m| (m.gpu, m.object)),
+                        Some((gpu_b, 6))
+                    );
+
+                    let mut top = [0u8; 16];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, client);
+                    wr(&mut top, 8, 5);
+                    assert_eq!(
+                        pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut []),
+                        Some(0)
+                    );
+                    assert_eq!(rd(&top, 12), 0);
+                    assert!(retired_devices_holding(client, 5).find(|m| m.object == 5).is_none());
+                    assert!(retired_devices_holding(client, 5).find(|m| m.object == 6).is_some());
+                    clear_client_mirrors(client);
+                });
             });
         });
     }
