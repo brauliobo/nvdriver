@@ -871,19 +871,19 @@ impl VfSession {
         self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
     }
 
-    /// True when every active VF reservation is still provisional (`SCRUBBING`) and none has
-    /// committed yet.
+    /// True when every active VF reservation is still uncommitted (`!slot.ready`, covering both
+    /// provisional `SCRUBBING` slots and failed first-VF provisions awaiting retirement).
     pub(crate) fn has_only_provisional_reservations(&self) -> bool {
-        let mut provisional = false;
+        let mut uncommitted = false;
         for (_, slot) in self.slots.iter() {
             if slot.reservation.is_some() {
-                if !slot.scrubbing() {
+                if slot.ready {
                     return false;
                 }
-                provisional = true;
+                uncommitted = true;
             }
         }
-        provisional
+        uncommitted
     }
 }
 
@@ -891,6 +891,7 @@ impl VfSession {
 impl VfSession {
     pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
         self.slots[gfid].reservation = Some(reservation);
+        self.slots[gfid].ready = !self.slots[gfid].scrubbing();
     }
 }
 
