@@ -447,6 +447,51 @@ VGPU_VKPEAK_GPU_DONE
                 harness.ensure_vfio_bound("0000:01:00.4", allow_bind=True)
         write.assert_not_called()
 
+    def test_ensure_vfio_bound_refuses_prebound_generic_vfio_pci_of_nvidia_rs_vf(self) -> None:
+        dev = "/sys/bus/pci/devices/0000:01:00.4"
+        orig_exists, orig_resolve, orig_is_file = Path.exists, Path.resolve, Path.is_file
+
+        def _make_patches(bound_drv: str):
+            def _exists(p: Path) -> bool:
+                if str(p) in (f"{dev}/driver", f"{dev}/physfn/driver"):
+                    return True
+                return orig_exists(p)
+
+            def _resolve(p: Path, strict: bool = False) -> Path:
+                if str(p) == f"{dev}/driver":
+                    return Path(f"/sys/bus/pci/drivers/{bound_drv}")
+                if str(p) == f"{dev}/physfn/driver":
+                    return Path("/sys/bus/pci/drivers/nvidia_rs")
+                return orig_resolve(p, strict=strict)
+
+            def _is_file(p: Path) -> bool:
+                if str(p) == f"{dev}/reset_method":
+                    return False
+                return orig_is_file(p)
+
+            return _exists, _resolve, _is_file
+
+        _exists, _resolve, _is_file = _make_patches("vfio-pci")
+        with mock.patch.object(harness, "resolve_vfio_group", return_value=7), mock.patch.object(
+            harness, "check_vfio_group_idle"
+        ), mock.patch.object(Path, "exists", _exists), mock.patch.object(
+            Path, "resolve", _resolve
+        ), mock.patch.object(Path, "is_file", _is_file):
+            for allow_bind in (False, True):
+                with self.subTest(allow_bind=allow_bind):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "VF of an nvidia_rs PF.*refusing a generic vfio-pci binding"
+                    ):
+                        harness.ensure_vfio_bound("0000:01:00.4", allow_bind=allow_bind)
+
+        _exists, _resolve, _is_file = _make_patches("nvidia_rs_vfio_pci")
+        with mock.patch.object(harness, "resolve_vfio_group", return_value=7), mock.patch.object(
+            harness, "check_vfio_group_idle"
+        ), mock.patch.object(Path, "exists", _exists), mock.patch.object(
+            Path, "resolve", _resolve
+        ), mock.patch.object(Path, "is_file", _is_file):
+            self.assertEqual(harness.ensure_vfio_bound("0000:01:00.4", allow_bind=False), 7)
+
     def test_ensure_vfio_bound_restores_host_driver_on_bind_failure(self) -> None:
         writes: list[tuple[str, str]] = []
 
