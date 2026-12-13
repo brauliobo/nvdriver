@@ -77,6 +77,8 @@ pub const CTRL_CMD_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
 pub const CTRL_CMD_CH_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
 /// `NVA06C_CTRL_CMD_PREEMPT` (`0xa06c0105`).
 pub const CTRL_CMD_TSG_PREEMPT: u32 = 0xa06c_0105;
+/// `NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS` (`0xa06c010a`).
+pub const CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS: u32 = 0xa06c_010a;
 /// `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` (`0x2080012b`).
 pub const CTRL_CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 /// `NV2080_CTRL_CMD_GPU_EVICT_CTX` (`0x2080012c`).
@@ -277,6 +279,7 @@ pub mod vgpu_func {
 pub mod rpc_result {
     pub const SUCCESS: u32 = 0x0000_0000;
     pub const INVALID_ARGUMENT: u32 = 0x0000_001f;
+    pub const INVALID_OBJECT_HANDLE: u32 = 0x0000_0033;
     pub const NOT_SUPPORTED: u32 = 0x0000_0056;
     pub const INVALID_STATE: u32 = 0x0000_002b;
     pub const GENERIC: u32 = 0x0000_ffff;
@@ -3451,14 +3454,25 @@ impl VgpuSession {
                 // (`methodBufferMemdesc[2]` 64 B, `bar2Addr[2]` 16 B, `numValidEntries` at +0x50).
                 // The host (`ga10x_objects::tsg_alloc`) already allocates and promotes host-DMA-accessible
                 // fault method buffers to GSP-RM when `KEPLER_CHANNEL_GROUP_A` (`0xa06c`) is created.
+                // Route through `backend.rm_control` with `0xa06c_010a` so the host verifies that
+                // `(hClient, hObject)` names a live TSG owned by this VF with promoted method buffers,
+                // returning `SUCCESS` for valid targets without re-promoting and rejecting unknown or
+                // non-TSG handles.
                 if payload.len() < 8 + 0x54 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
+                let h_client = rd_u32(payload, 0x00);
+                let h_object = rd_u32(payload, 0x04);
                 let num_entries = rd_u32(payload, 8 + 0x50);
                 if num_entries > 2 {
                     return rpc_result::INVALID_ARGUMENT;
                 }
-                rpc_result::SUCCESS
+                backend.rm_control(
+                    h_client,
+                    h_object,
+                    CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                    &mut payload[8..8 + 0x54],
+                )
             }
 
             vgpu_func::SET_PAGE_DIRECTORY => {
@@ -3620,6 +3634,8 @@ pub struct MockVgpuHostBackend {
     pub hw_write_error: i32,
     pub hw_invalidate_pdb: u32,
     pub sysinfo_ext_count: u32,
+    /// Live `(client, object)` TSG handles allocated via `KEPLER_CHANNEL_GROUP_A` (`0xa06c`).
+    promoted_tsgs: [(u32, u32); 8],
 }
 
 impl MockVgpuHostBackend {
@@ -3665,6 +3681,7 @@ impl MockVgpuHostBackend {
             hw_write_error: 0,
             hw_invalidate_pdb: 0,
             sysinfo_ext_count: 0,
+            promoted_tsgs: [(0, 0); 8],
         }
     }
 
@@ -3809,14 +3826,25 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             self.last_alloc_vas_va_base = rd_u64(params, 0x28);
         } else if host_class == rm_class::NV01_DEVICE_0 && params.len() >= 56 {
             self.last_alloc_dev_va_mode = rd_u32(params, 0x30);
+        } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && object != 0 {
+            if let Some(slot) = self.promoted_tsgs.iter_mut().find(|&&mut s| s == (0, 0)) {
+                *slot = (client, object);
+            }
         }
         rpc_result::SUCCESS
     }
 
     fn rm_free(&mut self, client: u32, _parent: u32, object: u32) -> u32 {
         self.free_count += 1;
-        if self.free_status == rpc_result::SUCCESS && (client, object) == self.publication_owner {
-            self.publication_pending = false;
+        if self.free_status == rpc_result::SUCCESS {
+            if (client, object) == self.publication_owner {
+                self.publication_pending = false;
+            }
+            for slot in &mut self.promoted_tsgs {
+                if *slot == (client, object) || (object == client && slot.0 == client) {
+                    *slot = (0, 0);
+                }
+            }
         }
         self.free_status
     }
@@ -3839,6 +3867,13 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         self.publication_owner = (client, object);
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
+        if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS {
+            return if object != 0 && self.promoted_tsgs.contains(&(client, object)) {
+                self.control_status
+            } else {
+                rpc_result::INVALID_OBJECT_HANDLE
+            };
+        }
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
         } else if cmd == CTRL_CMD_CH_GPFIFO_SCHEDULE && params.len() >= 3 {
@@ -4786,8 +4821,9 @@ mod tests {
 
         // 3c. CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS (175) after TSG alloc.
         let mut promote_mthd = [0u8; 8 + 0x58];
-        wr_u32(&mut promote_mthd, 0x00, 0xc1d0_0001);
-        wr_u32(&mut promote_mthd, 0x04, 0xa06c_0001);
+        // Unknown / non-TSG target must be rejected even with valid numValidEntries.
+        wr_u32(&mut promote_mthd, 0x00, 0xdead);
+        wr_u32(&mut promote_mthd, 0x04, 0xbeef);
         wr_u32(&mut promote_mthd, 8 + 0x50, 2); // numValidEntries = 2
         let (h, _) = send_vrpc(
             &mut session,
@@ -4797,13 +4833,31 @@ mod tests {
             vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
             &promote_mthd,
         );
-        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
-        wr_u32(&mut promote_mthd, 8 + 0x50, 3); // invalid numValidEntries
+        assert_eq!(h.rpc_result, rpc_result::INVALID_OBJECT_HANDLE);
+        assert_eq!(
+            backend.last_control_cmd,
+            CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
+        );
+
+        // Live allocated TSG with promoted host-owned buffers succeeds.
+        wr_u32(&mut promote_mthd, 0x00, 0xc1d0_0001);
+        wr_u32(&mut promote_mthd, 0x04, 0xa06c_0001);
+        wr_u32(&mut promote_mthd, 8 + 0x50, 2); // numValidEntries = 2
         let (h, _) = send_vrpc(
             &mut session,
             &mut backend,
             42,
             32,
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            &promote_mthd,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        wr_u32(&mut promote_mthd, 8 + 0x50, 3); // invalid numValidEntries
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            43,
+            33,
             vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
             &promote_mthd,
         );

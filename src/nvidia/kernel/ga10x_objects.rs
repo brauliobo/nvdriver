@@ -83,6 +83,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
 const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
@@ -346,8 +347,28 @@ impl Objects {
         tsg.lifetime = RmObjectLifetime::Live;
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_test_tsg_promoted(&mut self, client: u32, parent: u32, handle: u32) {
+        self.record_test_tsg(client, parent, handle);
+        let tsg = &mut self.tsg[0];
+        tsg.mthd_size = 0x1000;
+        tsg.mthd = [0x1_0000_0000, 0x1_0000_1000];
+    }
+
     pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
         self.tsg(client, handle).is_some_and(|index| self.tsg[index].lifetime != RmObjectLifetime::Live)
+    }
+
+    /// True when `(client, handle)` names a live non-implicit TSG whose host-owned fault method
+    /// buffers were already allocated and promoted to GSP-RM by `tsg_alloc`.
+    pub(crate) fn vf_tsg_has_promoted_method_buffers(&self, client: u32, handle: u32) -> bool {
+        self.tsg(client, handle).is_some_and(|index| {
+            let t = &self.tsg[index];
+            t.lifetime == RmObjectLifetime::Live
+                && t.mthd_size != 0
+                && t.mthd[0] != 0
+                && t.mthd[1] != 0
+        })
     }
 
     #[cfg(test)]
@@ -1740,6 +1761,13 @@ pub(crate) fn ensure_golden(g: &mut Ga10xGpu) -> u32 {
     }
 }
 
+/// On a retry of a previously-failed `GOLD_CLIENT` root FREE, either `Ok(0)` or
+/// `Ok(ST_INVALID_CLIENT)` confirms the temporary client is absent in firmware; timeouts and all
+/// other statuses remain unconfirmed so temporary backing stays held.
+fn golden_retry_free_confirmed(reply: Result<u32, i32>) -> bool {
+    matches!(reply, Ok(0 | ST_INVALID_CLIENT))
+}
+
 /// The golden context. Before any client's GR context, NVIDIA's kernel side makes one GR channel of its own during
 /// init: an internal client with device, subdevice and a kernel-managed VA space, a channel under the device (engine
 /// GR0, no subcontexts, privileged, internalFlags 0x16, hPhysChannelGroup naming its internal group), PROMOTE_CTX of
@@ -1753,7 +1781,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
-        if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+        if !golden_retry_free_confirmed(g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT)) {
             return if g.golden_done {
                 Ok(())
             } else {
@@ -1956,6 +1984,7 @@ fn golden_run(
     if st != 0 {
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
+    let include_fecs = g.golden_promotes_fecs_event();
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {
         if gva[i] == 0 {
@@ -1964,6 +1993,7 @@ fn golden_run(
         let (pa, sz, sys) = match GID[i] {
             0 => (main, ctx[0], false),
             2 => (patch, ctx[2], false),
+            9 if !include_fecs => (0, 0, true),
             id => (
                 g.gr_global_pa[id as usize],
                 g.gr_global_size[id as usize],
@@ -2021,15 +2051,20 @@ fn golden_run(
         fw::wr32(p, 0x0c, GOLD_CLIENT).map_err(e)?;
         fw::wr32(p, 0x10, GOLD_CHAN).map_err(e)?;
         let mut n = 0usize;
+        let mut promoted_fecs = false;
         for i in 0..9 {
             let id = GID[i];
             let (pa, sz) = match id {
                 0 => (main, ctx[0]),
                 2 => (patch, ctx[2]),
+                9 if !include_fecs => (0, 0),
                 id => (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]),
             };
             if pa == 0 {
                 continue;
+            }
+            if id == 9 {
+                promoted_fecs = true;
             }
             let o = 0x30 + 0x20 * n;
             if matches!(id, 0 | 2 | 9 | 10 | 11) {
@@ -2056,22 +2091,23 @@ fn golden_run(
         if st != 0 {
             return fail(g, b"golden: promote (status)\0", st);
         }
+        // the 3D object: GSP-RM captures the golden context
+        let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])?;
+        ga10x_gsp::note(
+            g.pci,
+            b"golden: 3D class (class, status)\0",
+            u64::from(gr_class),
+            u64::from(st),
+            0,
+            0,
+        );
+        if st != 0 {
+            return fail(g, b"golden: 3D class (status)\0", st);
+        }
+        g.golden_done = true;
+        g.golden_fecs_promoted = promoted_fecs;
+        g.gr_global_init = true;
     }
-    // the 3D object: GSP-RM captures the golden context
-    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])?;
-    ga10x_gsp::note(
-        g.pci,
-        b"golden: 3D class (class, status)\0",
-        u64::from(gr_class),
-        u64::from(st),
-        0,
-        0,
-    );
-    if st != 0 {
-        return fail(g, b"golden: 3D class (status)\0", st);
-    }
-    g.golden_done = true;
-    g.gr_global_init = true;
     Ok(())
 }
 
@@ -3203,5 +3239,42 @@ mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    #[test]
+    fn golden_held_retry_releases_on_invalid_client_and_holds_on_unconfirmed_errors() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        assert!(golden_retry_free_confirmed(Ok(0)));
+        assert!(golden_retry_free_confirmed(Ok(ST_INVALID_CLIENT)));
+        assert!(!golden_retry_free_confirmed(Ok(status::TIMEOUT.0)));
+        assert!(!golden_retry_free_confirmed(Ok(ST_INVALID_OBJECT_HANDLE)));
+        assert!(!golden_retry_free_confirmed(Err(crate::ga10x_gsp::EIO)));
+
+        let replies = [
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, ST_INVALID_OBJECT_HANDLE, &[][..]),
+            (func::FREE, ST_INVALID_CLIENT, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(7, gsp, || {
+                let g = crate::ga10x::get(7).unwrap();
+                g.golden_held.held = true;
+                g.golden_done = false;
+
+                // Timeout and non-client-absence errors keep backing held and fail with INVALID_STATE.
+                assert_eq!(ensure_golden(g), ST_INVALID_STATE);
+                assert!(g.golden_held.held);
+                assert_eq!(ensure_golden(g), ST_INVALID_STATE);
+                assert!(g.golden_held.held);
+
+                // Confirmed absence (INVALID_CLIENT) clears golden_held and releases the temporary
+                // backing so golden setup can proceed (or return 0 when golden_done is already set).
+                g.golden_done = true;
+                assert_eq!(ensure_golden(g), 0);
+                assert!(!g.golden_held.held);
+            });
+        });
     }
 }
