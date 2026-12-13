@@ -1623,12 +1623,15 @@ fn forward_vf_control(
         if let Err(st) = translate_context_control(slot, cmd, &mut VfParams(q)) {
             return st;
         }
-        if !gpu.prepare_fecs_event_for_vgpu_host() {
+        if gpu.golden_fecs_promoted {
             return status::INVALID_STATE;
         }
-        let golden = ga10x_objects::ensure_golden(gpu);
+        let golden = ga10x_objects::ensure_golden_for_vf(gpu);
         if golden != 0 {
             return NvStatus(golden);
+        }
+        if !gpu.prepare_fecs_event_for_vgpu_host() {
+            return status::INVALID_STATE;
         }
         rm_status(gpu.rm_control(client, object, cmd, q))
     } else if !gpu.gmc()
@@ -4379,6 +4382,86 @@ mod tests {
                     );
                 }
                 assert!(!ga10x::get(GPU).unwrap().golden_done);
+            });
+        });
+    }
+
+    #[test]
+    fn vf_context_control_retries_held_unpromoted_golden_cleanup_before_fecs_policy() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0002;
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 120];
+        let mut ce_method_buffer = [0; RM_CONTROL_HEADER_BYTES + 4];
+        wr32(&mut ce_method_buffer, 0x10, 4);
+        wr32(&mut ce_method_buffer, RM_CONTROL_HEADER_BYTES, 0x1000);
+        let free_ok = [0u8; 20];
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+            // First retry: GOLD_CLIENT FREE times out -> held stays true, FECS backing stays intact.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // Second retry: GOLD_CLIENT FREE succeeds -> held clears, unused FECS buffer dropped,
+            // then capture queries CE method buffer size and fails with NO_MEMORY on test GPU without VRAM heap.
+            (func::FREE, 0, &free_ok[..]),
+            (func::GSP_RM_CONTROL, 0, &ce_method_buffer[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+                gpu.golden_done = false;
+                gpu.golden_held.held = true;
+                gpu.golden_fecs_promoted = false;
+                let mut root = [0; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+
+                // First context control retries GOLD_CLIENT FREE; on timeout, backing stays intact.
+                let mut control = [0; 0x30];
+                for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, CTRL_CMD_GPU_PROMOTE_CTX)] {
+                    wr32(&mut control, off, value);
+                }
+                let mut params = [0; 0x38];
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(gpu.golden_held.held);
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
+
+                // Second context control completes held cleanup and drops unused FECS_EVENT before capture.
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params),
+                    Some(VfEscapeOutcome::Complete(status::NO_MEMORY))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(!gpu.golden_held.held);
+                assert_eq!(gpu.gr_global_pa[9], 0);
+                assert_eq!(gpu.gr_global_size[9], 0);
+
+                // Incompatible promoted state is still rejected immediately without freeing backing.
+                gpu.gr_global_pa[9] = 0x4000_0000;
+                gpu.gr_global_size[9] = 0x20000;
+                gpu.golden_fecs_promoted = true;
+                gpu.golden_held.held = true;
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(gpu.golden_held.held);
+                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
             });
         });
     }
