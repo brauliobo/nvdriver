@@ -865,7 +865,15 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
     dev_dir = Path(f"/sys/bus/pci/devices/{bdf}")
     drv_link = dev_dir / "driver"
     current_drv = drv_link.resolve().name if drv_link.exists() else None
+    pf_drv_link = dev_dir / "physfn" / "driver"
+    pf_is_nvidia_rs = pf_drv_link.exists() and pf_drv_link.resolve().name == "nvidia_rs"
     if current_drv in ("vfio-pci", "nvidia_rs_vfio_pci"):
+        if current_drv == "vfio-pci" and pf_is_nvidia_rs:
+            raise RuntimeError(
+                f"{bdf} is a VF of an nvidia_rs PF and is bound to generic vfio-pci: "
+                "bind it to nvidia_rs_vfio_pci, whose probe waits for the VF's retirement; "
+                "refusing a generic vfio-pci binding."
+            )
         # Guard 2: on nvidia_rs_vfio_pci (GA10x VF), hardware FLR hangs the VF; verify reset_method is cleared.
         reset_method_path = dev_dir / "reset_method"
         if current_drv == "nvidia_rs_vfio_pci" and reset_method_path.is_file():
@@ -883,8 +891,7 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
             "Bind it to vfio-pci/nvidia_rs_vfio_pci first or pass --bind-vfio."
         )
 
-    pf_drv_link = dev_dir / "physfn" / "driver"
-    if pf_drv_link.exists() and pf_drv_link.resolve().name == "nvidia_rs":
+    if pf_is_nvidia_rs:
         raise RuntimeError(
             f"{bdf} is a VF of an nvidia_rs PF: bind it to nvidia_rs_vfio_pci, whose probe waits for the VF's "
             "retirement; refusing a generic vfio-pci bind."
