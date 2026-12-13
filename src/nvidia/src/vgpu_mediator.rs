@@ -2226,9 +2226,9 @@ impl VgpuSession {
         }
         rpc.encode(header).map_err(|_| -22)?;
         if !backend.control_publication_pending()
-            && self
-                .replies
-                .drop_where(|o| matches!(o.body, ReplyBody::Saved(_)))
+            && self.replies.drop_where(|o| {
+                matches!(o.body, ReplyBody::Saved(_)) && o.reply.status == rpc_result::SUCCESS
+            })
         {
             self.had_abandoned_rpc_reply = true;
         }
@@ -2717,6 +2717,30 @@ impl VgpuSession {
         }
 
         let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
+        if rpc.function == vgpu_func::ALLOC_OBJECT && payload_len >= 24 {
+            let payload =
+                &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            let host_class = translate_guest_class_to_host(rd_u32(payload, 0x0c));
+            let declared_param_len = rd_u32(payload, 0x10) as usize;
+            let avail_param_len = payload_len - 24;
+            if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
+                && declared_param_len > avail_param_len
+            {
+                return self.write_rpc_error_and_ack(
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                    request_id,
+                    rpc,
+                    rpc.function,
+                    rpc.sequence,
+                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
+                );
+            }
+        }
         if rpc.function == vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
             && payload_len >= 8 + 0x54
         {
@@ -2938,9 +2962,15 @@ impl VgpuSession {
                 let h_parent = rd_u32(payload, 0x04);
                 let h_object = rd_u32(payload, 0x08);
                 let guest_class = rd_u32(payload, 0x0c);
-                let param_len =
-                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(24));
+                let declared_param_len = rd_u32(payload, 0x10) as usize;
+                let avail_param_len = payload.len().saturating_sub(24);
+                let param_len = declared_param_len.min(avail_param_len);
                 let host_class = Self::map_class(&mut self.stats, guest_class);
+                if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
+                    && declared_param_len > avail_param_len
+                {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
                 if host_class == rm_class::FERMI_VASPACE_A && param_len >= 32 {
                     // Repack `alloc_object_FERMI_VASPACE_A_v2B_04` (40 B) -> SDK `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B).
                     let wire = &mut payload[24..24 + param_len];
@@ -2960,7 +2990,8 @@ impl VgpuSession {
                         wr_u64(wire, 0x18, rd_u64(&sdk_vas, 0x28));
                     }
                     st
-                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && param_len == 12 {
+                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && declared_param_len == 12
+                {
                     // Repack `param_KEPLER_CHANNEL_GROUP_A` (12 B: hObjectError, hVASpace, engineType;
                     // `rpc.c:2852-2861`) -> SDK `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (32 B on R620;
                     // `vf_alloc_params_for_firmware` truncates the zeroed tail to 20 B on R580).
@@ -7728,5 +7759,118 @@ mod tests {
                 (req_id, rpc_result::INVALID_ARGUMENT)
             );
         }
+    }
+
+    #[test]
+    fn owner_free_clearing_latch_preserves_owed_control_error_when_both_acks_fail() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let (h_client, h_ch) = (0xc1d0_0001u32, 0x0000_0042u32);
+        backend.control_publication_error = -5;
+        backend.control_status = rpc_result::INVALID_STATE;
+        backend.fail_write_gpa = Some(RESP_GPA);
+
+        // 1. CONTROL returns an error while leaving the PF publication latch set, and its
+        //    responseId write fails so the error reply stays owed.
+        let mut ctrl = [0u8; RPC_HEADER_BYTES + 0x28];
+        let mut chdr = RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28, 1, 1);
+        chdr.rpc_result = rpc_result::RPC_PENDING;
+        chdr.rpc_result_private = rpc_result::RPC_PENDING;
+        chdr.encode(&mut ctrl[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut ctrl, RPC_HEADER_BYTES, h_client);
+        wr_u32(&mut ctrl, RPC_HEADER_BYTES + 4, h_ch);
+        wr_u32(&mut ctrl, RPC_HEADER_BYTES + 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        assert_eq!(ring(&mut session, &mut backend, Some(&ctrl), 400), Err(-14));
+        assert_eq!(backend.control_count, 1);
+        assert!(backend.control_publication_pending());
+
+        // 2. Owner FREE runs behind the saved CONTROL error, clears the publication latch, and
+        //    its own responseId write also fails.
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        let mut fhdr = RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1);
+        fhdr.rpc_result = rpc_result::RPC_PENDING;
+        fhdr.rpc_result_private = rpc_result::RPC_PENDING;
+        fhdr.encode(&mut free_frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, h_client);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 4, h_client);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, h_ch);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 401),
+            Err(-14)
+        );
+        assert_eq!(backend.free_count, 1);
+        assert!(!backend.control_publication_pending());
+
+        // 3. Guest retries the CONTROL request_id: must return the recorded CONTROL error
+        //    instead of re-reading msgBuf or dispatching again.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 400), Ok(()));
+        assert_eq!(backend.control_count, 1);
+        let (ack_id, resp_hdr) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp_hdr.rpc_result),
+            (400, rpc_result::INVALID_STATE)
+        );
+    }
+
+    #[test]
+    fn truncated_tsg_alloc_object_rejected_before_admission_preserving_owed_reply() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. Create an owed FREE reply by failing responseId write.
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        let mut fhdr = RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 1, 1);
+        fhdr.rpc_result = rpc_result::RPC_PENDING;
+        fhdr.rpc_result_private = rpc_result::RPC_PENDING;
+        fhdr.encode(&mut free_frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 4, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, 0x0000_0080);
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 500),
+            Err(-14)
+        );
+        assert_eq!(backend.free_count, 1);
+
+        // 2. Send a truncated KEPLER_CHANNEL_GROUP_A ALLOC_OBJECT declaring 32 param bytes but
+        //    supplying only 12 bytes.
+        let mut trunc = [0u8; RPC_HEADER_BYTES + 24 + 12];
+        let mut ahdr = RpcHeader::request(vgpu_func::ALLOC_OBJECT, 24 + 12, 2, 1);
+        ahdr.rpc_result = rpc_result::RPC_PENDING;
+        ahdr.rpc_result_private = rpc_result::RPC_PENDING;
+        ahdr.encode(&mut trunc[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut trunc, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut trunc, RPC_HEADER_BYTES + 0x04, 0x0000_0080);
+        wr_u32(&mut trunc, RPC_HEADER_BYTES + 0x08, 0x0000_0090);
+        wr_u32(
+            &mut trunc,
+            RPC_HEADER_BYTES + 0x0c,
+            rm_class::KEPLER_CHANNEL_GROUP_A,
+        );
+        wr_u32(&mut trunc, RPC_HEADER_BYTES + 0x10, 32); // declares 32, only 12 present
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&trunc), 501),
+            Err(-14)
+        );
+        assert_eq!(backend.alloc_count, 0);
+
+        // 3. Both the owed FREE reply and the rejected ALLOC_OBJECT error are intact.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 500), Ok(()));
+        assert_eq!(backend.free_count, 1);
+        assert_eq!(answered(&mut backend).0, 500);
+
+        assert_eq!(ring(&mut session, &mut backend, None, 501), Ok(()));
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.rpc_result),
+            (501, rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+        );
+        assert_eq!(backend.alloc_count, 0);
     }
 }
