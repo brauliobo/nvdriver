@@ -57,6 +57,8 @@ use nv_rs_core::{
 };
 use nv_rs_core::le::idx;
 
+pub(crate) mod ga102_boot;
+
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
 const GSP_SCRATCH_BYTES: usize = 2 * MSG_PAGE_BYTES;
@@ -4437,6 +4439,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     #[cfg(not(nv_rs_edu_guest))]
     if fw_family.boot_mode().is_some() && crate::ga10x::gsp_enabled() {
         return crate::ga10x::open(pci, level);
+    }
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    if fw_family == GspFirmwareChipFamily::Ga10x && gsp_abi() == GspAbiVersion::R620 {
+        return ga102_boot::boot_ga102_r620_diagnostic(lease, boot_id, level);
     }
 
     // A live session already owns this GPU's GSP, so a second open of the node must reuse
