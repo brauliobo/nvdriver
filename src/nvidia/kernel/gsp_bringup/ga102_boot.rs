@@ -3967,6 +3967,7 @@ mod tests {
             1,
         );
         assert_eq!(res, Err((NvStatus(0x65), true)));
+        assert_eq!(queue.rx_read_ptr, 32);
     }
 
     #[test]
