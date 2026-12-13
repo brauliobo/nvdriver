@@ -168,6 +168,8 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+extern bool nv_rs_rmapi_drain_mappers(void *node);
+extern bool nv_rs_rmapi_has_pending_mappers(void *node);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -2008,6 +2010,72 @@ static inline void nv_rs_proc_exit(void) {}
 #define NV_RS_SYSTEM_PERCPU_WQ system_wq
 #endif
 
+static DEFINE_SPINLOCK(nv_rs_mapper_sched_lock);
+static atomic_t nv_rs_mapper_stopping = ATOMIC_INIT(0);
+static atomic_t nv_rs_mapper_delay_jiffies = ATOMIC_INIT(1);
+static void nv_rs_mapper_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_mapper_work, nv_rs_mapper_work_fn);
+
+static void nv_rs_mapper_schedule(bool immediate)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+    if (!atomic_read(&nv_rs_mapper_stopping)) {
+        if (immediate) {
+            atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_mapper_work, 0);
+        } else {
+            unsigned long cur = (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies);
+            unsigned long max_delay = max(1UL, (unsigned long)(HZ / 10));
+            schedule_delayed_work(&nv_rs_mapper_work, clamp(cur, 1UL, max_delay));
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+}
+
+static void nv_rs_mapper_work_fn(struct work_struct *work)
+{
+    bool pending = false;
+    int iter;
+    (void)work;
+
+    for (iter = 0; iter < 64 && !atomic_read(&nv_rs_mapper_stopping); iter++) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        pending = (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+                      ? nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state)
+                      : false;
+        mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+        {
+            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
+            nv_rs_gpu_dispatch_pending_kcbs();
+        }
+#endif
+        if (!pending) {
+            atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+            break;
+        }
+        usleep_range(50, 150);
+    }
+    if (pending) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        if (!atomic_read(&nv_rs_mapper_stopping)) {
+            unsigned long cur = (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies);
+            unsigned long max_delay = max(1UL, (unsigned long)(HZ / 10));
+            unsigned long next_delay;
+
+            cur = clamp(cur, 1UL, max_delay);
+            next_delay = min(cur * 2UL, max_delay);
+            atomic_set(&nv_rs_mapper_delay_jiffies, (int)next_delay);
+            schedule_delayed_work(&nv_rs_mapper_work, cur);
+        }
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+}
+
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
 {
     u32 count, i;
@@ -2533,8 +2601,10 @@ static void nv_rs_rmapi_pending_unmap_wake(bool kick_events)
 {
     wake_up_all(&nv_rs_rmapi_pending_unmap_wq);
 #ifndef NV_RS_PCI_TEST_EDU
-    if (kick_events && !smp_load_acquire(&nv_rs_rmapi_events_stopping) && nv_rs_rmapi_state)
+    if (kick_events && !smp_load_acquire(&nv_rs_rmapi_events_stopping) && nv_rs_rmapi_state) {
         nv_rs_rmapi_engine_events_later();
+        nv_rs_mapper_schedule(true);
+    }
 #else
     (void)kick_events;
 #endif
@@ -9232,26 +9302,39 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
-                                 gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count, &build_major);
-    /* Reserve storage before userspace can see a successful version reply. */
-    if (build_major) {
-        build_reservation = nv_rs_rmapi_reserve_build_version();
-        if (build_reservation == SIZE_MAX)
-            result = -ENOMEM;
-    }
     {
-        bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
-                             nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-        mutex_unlock(&nv_rs_rmapi_lock);
-#ifndef NV_RS_PCI_TEST_EDU
-        {
-            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-            nv_rs_gpu_dispatch_pending_kcbs();
+        bool had_pending_mappers = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
+        bool mapper_activity = request.command == 0x29;
+        bool schedule_mapper = false;
+        if (request.command == 0x2a && request.size >= 12) {
+            u32 ctrl_cls = (*(const u32 *)(top + 8)) >> 16;
+            if (ctrl_cls == 0x00feu || ctrl_cls == 0x00dau)
+                mapper_activity = true;
         }
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     nested, nested_len, writes, &write_count, &build_major);
+        /* Reserve storage before userspace can see a successful version reply. */
+        if (build_major) {
+            build_reservation = nv_rs_rmapi_reserve_build_version();
+            if (build_reservation == SIZE_MAX)
+                result = -ENOMEM;
+        }
+        {
+            bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
+                                 nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+            schedule_mapper = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
+            mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+            {
+                extern void nv_rs_gpu_dispatch_pending_kcbs(void);
+                nv_rs_gpu_dispatch_pending_kcbs();
+            }
 #endif
-        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+            nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+            if (schedule_mapper)
+                nv_rs_mapper_schedule(!had_pending_mappers || mapper_activity);
+        }
     }
     if (build_major && result)
         goto out;
@@ -11017,6 +11100,13 @@ int nv_rs_rmapi_node_init(void)
     }
     {
         unsigned long flags;
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        atomic_set(&nv_rs_mapper_stopping, 0);
+        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+    {
+        unsigned long flags;
         spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
         atomic_set(&nv_rs_gpu_nice_stopping, 0);
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
@@ -11213,6 +11303,13 @@ void nv_rs_rmapi_node_exit(void)
     if (!nv_rs_rmapi_state)
         return;
     smp_store_release(&nv_rs_std_major_ready, false);
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        atomic_set(&nv_rs_mapper_stopping, 1);
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+    cancel_delayed_work_sync(&nv_rs_mapper_work);
 #ifndef NV_RS_PCI_TEST_EDU
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */

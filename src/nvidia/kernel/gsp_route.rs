@@ -5043,6 +5043,27 @@ fn pump_all_mem_mappers(
     result
 }
 
+/// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) instance has queued operations or a
+/// deferred failure notification awaiting delivery.
+pub(crate) fn has_pending_mem_mappers() -> bool {
+    mem_mappers()
+        .iter()
+        .any(|mm| mm.used && (mm.queue.q_head != 0 || mm.notification_pending))
+}
+
+/// Drains ready queued operations on all `NV_MEMORY_MAPPER` (`0x00fe`) instances, wakes any
+/// semaphore surface waiters unblocked by `SEMAPHORE_SIGNAL` ops, and re-arms wait thresholds.
+/// Returns `true` if any memory mapper still has pending work.
+#[inline(never)]
+pub(crate) fn drain_mem_mappers(node: &mut Node, engine: &mut dyn Engine) -> bool {
+    if !has_pending_mem_mappers() {
+        return false;
+    }
+    let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    let _ = poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+    has_pending_mem_mappers()
+}
+
 /// Handles host-side `NV_MEMORY_MAPPER` (`0x00fe`) controls:
 /// - `0x00fe_0102` (`NV00FE_CTRL_CMD_RESIZE_QUEUE`, 4 B)
 /// - `0x00fe_0101` (`NV00FE_CTRL_CMD_SUBMIT_OPERATIONS`, 229,392 B = `0x3_8010`)
@@ -9253,6 +9274,78 @@ mod tests {
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
         assert_eq!(*mm_pending_count(), 0);
         mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+    }
+
+    #[test]
+    fn mem_mapper_async_workqueue_ffi_reports_and_drains_pending_work() {
+        let idx = 0usize;
+        for slot in mem_mappers().iter_mut() {
+            *slot = EMPTY_MEM_MAPPER;
+        }
+        assert!(!has_pending_mem_mappers());
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(
+                core::ptr::null_mut()
+            ));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+                core::ptr::null_mut()
+            ));
+        }
+
+        let mut node = Box::new(Node::new());
+        let node_ptr: *mut Node = &mut *node;
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr));
+        }
+
+        // Active mapper with empty queue and no deferred notification is not pending.
+        mem_mappers()[idx] = MemMapper {
+            used: true,
+            client: 0xc1d0_0001,
+            object: 0x00fe_0001,
+            queue: MemMapperQueue::with_max_size(4),
+            ..EMPTY_MEM_MAPPER
+        };
+        assert!(!has_pending_mem_mappers());
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+        }
+
+        // Pending deferred failure notification marks the mapper pending until published/cleared.
+        mem_mappers()[idx].queue.failed_status = ST_INVALID_OBJECT_HANDLE;
+        mem_mappers()[idx].notification_pending = true;
+        mem_mappers()[idx].notification = MemMapperNotification {
+            handle: 0xdead_beef,
+            instance: 1,
+            offset: 0,
+        };
+        assert!(has_pending_mem_mappers());
+        unsafe {
+            assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            // Missing notification handle is terminal (ST_INVALID_OBJECT_HANDLE != ST_BUSY_RETRY),
+            // so drain_mappers clears notification_pending and reports no remaining pending work.
+            assert!(!crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+        }
+        assert!(!mem_mappers()[idx].notification_pending);
+
+        // Queued op also marks the mapper pending.
+        mem_mappers()[idx].queue = MemMapperQueue::with_max_size(4);
+        assert!(mm_push(
+            idx,
+            MemMapperNode {
+                op_type: 4,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        assert!(has_pending_mem_mappers());
+        unsafe {
+            assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+        }
+        mm_clear_queue(idx);
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        assert!(!has_pending_mem_mappers());
     }
 
     #[test]

@@ -7558,3 +7558,47 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         }
     }
 }
+
+/// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
+/// completed. Returns `true` if any operations or failure notifications remain pending.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            with_live_engines_locked(|engine| {
+                crate::gsp_route::drain_mem_mappers(&mut *node, engine)
+            })
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            false
+        }
+    }
+}
+
+/// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) object has pending queued operations or
+/// a deferred failure notification awaiting delivery.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_has_pending_mappers(node: *mut Node) -> bool {
+    if !valid(node) {
+        return false;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_route::has_pending_mem_mappers()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
