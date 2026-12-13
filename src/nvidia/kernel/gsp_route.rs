@@ -1100,7 +1100,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     wr(p, 0, client);
     wr(p, 4, u32::MAX);
     fw::copy(&mut p[8..17], b"nvidia_rs");
-    let r = g.rm_alloc(client, 0, client, CLASS_ROOT, p);
+    let r = g.rm_alloc_staged(client, 0, client, CLASS_ROOT, p).map_err(|(e, _)| e);
     trace(
         b"alloc client (client, status)\0",
         client,
@@ -1539,11 +1539,6 @@ pub(crate) fn pre(
             && node.classes.find(client, object).is_none()
             && remove_host_only_modeset_ctx(client, object)
         {
-            if let Some(root) = find_root_by_client(client) {
-                if let Some(g) = ga10x::get(root.gpu) {
-                    disp_instmem_unbind_all(g, client, object);
-                }
-            }
             wr(top, 12, 0);
             return Some(0);
         }
@@ -3633,12 +3628,12 @@ pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
         if let Some(g) = ga10x::get(gpu_id) {
             disp_instmem_unbind_client(g, root);
         }
-        purge_modeset_client(root);
+        purge_modeset_client(Some(gpu_id), root);
     } else if let Some(g) = ga10x::get(gpu_id) {
         disp_instmem_unbind_all(g, root, object);
-        purge_and_unbind_modeset(Some(g), root, object);
+        purge_and_unbind_modeset(Some(g), Some(gpu_id), root, object);
     } else {
-        purge_and_unbind_modeset(None, root, object);
+        purge_and_unbind_modeset(None, Some(gpu_id), root, object);
     }
 }
 
@@ -3747,7 +3742,6 @@ pub(crate) fn post(
                 let device = find(root, object).is_some_and(|m| m.is_device());
                 if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true)
                     && device
-                    && leaves_retired(r)
                 {
                     wr(top, 12, status(r));
                 }
@@ -6069,11 +6063,7 @@ fn rm_free_object(
         ga10x::each_active(|g| {
             disp_instmem_unbind_all(g, root, object);
         });
-        if let Some(root_m) = find_root_by_client(root) {
-            purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
-        } else {
-            purge_and_unbind_modeset(None, root, object);
-        }
+        purge_and_unbind_modeset(None, None, root, object);
         return None;
     };
     let Some(g) = ga10x::get(m.gpu) else {
@@ -6110,7 +6100,7 @@ fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10
 /// Unbinds `m`, ends each mirror of its tree with `drop`, deepest first, and frees a device's channel groups.
 fn release_tree(g: &mut Ga10xGpu, m: Mirror, mut drop: impl FnMut(&mut Ga10xGpu, usize, Mirror)) {
     disp_instmem_unbind_all(g, m.client, m.object);
-    purge_and_unbind_modeset(Some(g), m.client, m.object);
+    purge_and_unbind_modeset(Some(g), Some(m.gpu), m.client, m.object);
     each_deepest_first(m, |i, e| drop(g, i, e));
     if m.is_device() {
         objs::device_tsgs_free(g, m.client, m.object);
@@ -6119,13 +6109,16 @@ fn release_tree(g: &mut Ga10xGpu, m: Mirror, mut drop: impl FnMut(&mut Ga10xGpu,
 
 /// GSP-RM created client `client` of `g` anew, which it refuses while a client of that handle exists, so the client
 /// of each retired tree of `client` on `g` is gone with all its objects. Those trees go with their kernel-side state
-/// before a new object takes any of their handles; their host-only state went at their retirement.
+/// before a new object takes any of their handles; their host-only state went at their retirement. Any remaining
+/// kernel-side `objs` state for the old `client` (e.g., device TSGs retained after a terminal `INVALID_STATE` refusal
+/// of `free_device` whose mirrors were already cleared) is also released via `objs::client_free`.
 pub(crate) fn release_retired_trees_of(g: &mut Ga10xGpu, client: u32) {
     let gpu = g.gpu_id;
     let retired = |m: &&Mirror| m.used && m.gpu == gpu && m.client == client && m.retired.is_some() && m.is_device();
     while let Some(m) = mirrors()[..mirror_hi()].iter().find(retired).copied() {
         release_tree(g, m, |g, i, e| end_mirror_slot(Some(g), true, i, client, e));
     }
+    objs::client_free(g, client);
 }
 
 /// A first device FREE that reached GSP-RM without a confirmed answer: its device stays, retired.
@@ -6167,8 +6160,10 @@ fn owned_retired_device(owner: u64, client: u32, object: u32) -> Option<Mirror> 
 /// GSP-RM's FREE of device `m`, whose native object is gone. Every answer ends the device's tree, as stock
 /// `clientFreeResource` frees the resource whatever its FREE RPC returned: answered gone (freed, or not found, as after
 /// an unconfirmed attempt), the tree goes with its kernel-side state; refused, its mirrors go and the kernel-side state
-/// GSP-RM may still use stays. Only a FREE without a definite answer retires the tree with its saved identity, for a
-/// retry. Returns GSP-RM's answer, as stock does.
+/// GSP-RM may still use stays until GSP-RM confirms the client is gone (`free_client` -> `objs::client_free`, client
+/// recreation via `release_retired_trees_of` -> `objs::client_free`, or GPU teardown via `objs::release_all`). Only a
+/// FREE without a definite answer retires the tree with its saved identity, for a retry. Returns GSP-RM's answer, as
+/// stock does.
 fn free_device(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) -> Result<u32, i32> {
     let r = g.rm_free_confirmed(m.client, m.parent, m.object).map_err(|(error, _)| error);
     trace(b"free device (client, object, retry, status)\0", m.client, m.object, m.retired.is_some() as u32, err(r));
@@ -7005,7 +7000,7 @@ fn set_disp_channel_pushbuf(
                     }
                     _ => return ST_INVALID_STATE,
                 }
-            } else if let Some(res) = lookup_modeset_ctxdma(client, h_ctxdma) {
+            } else if let Some(res) = lookup_modeset_ctxdma(g.gpu_id, client, h_ctxdma) {
                 let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
                     Ok(v) => v,
                     Err(st) => return st,
@@ -7521,7 +7516,7 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
                 g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
             }
             disp_instmem_unbind_client(g, client);
-            purge_modeset_client(client);
+            purge_modeset_client(Some(gpu), client);
             let r = g.rm_free(client, 0, client);
             trace(
                 b"free client (client, gpu, status)\0",
@@ -8622,6 +8617,7 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
 #[derive(Clone, Copy)]
 struct ModesetMemRec {
     used: bool,
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_mem: u32,
@@ -8634,6 +8630,7 @@ struct ModesetMemRec {
 impl ModesetMemRec {
     const EMPTY: Self = Self {
         used: false,
+        gpu: 0,
         client: 0,
         h_device: 0,
         h_mem: 0,
@@ -8647,6 +8644,7 @@ impl ModesetMemRec {
 #[derive(Clone, Copy)]
 struct ModesetCtxRec {
     used: bool,
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_ctxdma: u32,
@@ -8659,6 +8657,7 @@ struct ModesetCtxRec {
 impl ModesetCtxRec {
     const EMPTY: Self = Self {
         used: false,
+        gpu: 0,
         client: 0,
         h_device: 0,
         h_ctxdma: 0,
@@ -8689,23 +8688,25 @@ fn has_mirror_capacity() -> bool {
     has_mirror_slots(1)
 }
 
-fn has_modeset_mem_capacity(client: u32, h_mem: u32) -> bool {
+fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_MEMS);
         tbl.iter()
-            .any(|m| !m.used || (m.client == client && m.h_mem == h_mem))
+            .any(|m| !m.used || (m.gpu == gpu && m.client == client && m.h_mem == h_mem))
     }
 }
 
-fn has_modeset_ctx_capacity(client: u32, h_ctxdma: u32) -> bool {
+fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_CTXS);
         tbl.iter()
-            .any(|c| !c.used || (c.client == client && c.h_ctxdma == h_ctxdma))
+            .any(|c| !c.used || (c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_modeset_mem(
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_mem: u32,
@@ -8718,11 +8719,12 @@ fn record_modeset_mem(
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let idx = tbl
             .iter()
-            .position(|m| m.used && m.client == client && m.h_mem == h_mem)
+            .position(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
             .or_else(|| tbl.iter().position(|m| !m.used));
         if let Some(i) = idx {
             tbl[i] = ModesetMemRec {
                 used: true,
+                gpu,
                 client,
                 h_device,
                 h_mem,
@@ -8738,7 +8740,9 @@ fn record_modeset_mem(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_modeset_ctx(
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_ctxdma: u32,
@@ -8751,11 +8755,12 @@ fn record_modeset_ctx(
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         let idx = tbl
             .iter()
-            .position(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)
+            .position(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
             .or_else(|| tbl.iter().position(|c| !c.used));
         if let Some(i) = idx {
             tbl[i] = ModesetCtxRec {
                 used: true,
+                gpu,
                 client,
                 h_device,
                 h_ctxdma,
@@ -8772,6 +8777,7 @@ fn record_modeset_ctx(
 }
 
 fn lookup_modeset_ctxdma(
+    gpu: u32,
     client: u32,
     h_ctxdma: u32,
 ) -> Option<Result<(bool, u64, u64, u32, u32), u32>> {
@@ -8780,10 +8786,10 @@ fn lookup_modeset_ctxdma(
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
         let c = ctxs
             .iter()
-            .find(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)?;
+            .find(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)?;
         let m = mems
             .iter()
-            .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)?;
+            .find(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == c.h_mem)?;
         if m.size == 0 || c.offset >= m.size {
             return Some(Err(ST_INVALID_ARGUMENT));
         }
@@ -8805,8 +8811,12 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
     unsafe {
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
             if c.used && c.client == client && c.h_ctxdma == object {
+                let gpu = c.gpu;
                 c.used = false;
                 removed = true;
+                if let Some(g) = ga10x::get(gpu) {
+                    disp_instmem_unbind_all(g, client, object);
+                }
             }
         }
     }
@@ -8814,34 +8824,59 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
 }
 
 /// Purges modeset bookkeeping for `object` (a ContextDma, backing memory, or owning device
-/// handle) and unbinds every cleared ContextDma from display instance memory.
-fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) {
+/// handle) scoped to `gpu_id` (when known) and unbinds every cleared ContextDma from its
+/// owning GPU's display instance memory.
+fn purge_and_unbind_modeset(
+    g: Option<&mut Ga10xGpu>,
+    gpu_id: Option<u32>,
+    client: u32,
+    object: u32,
+) {
+    let target_gpu = gpu_id.or_else(|| g.as_ref().map(|gpu| gpu.gpu_id));
     let mut g = g;
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
-        // Clear any memory entries matching `object` directly or owned by device `object`.
+        // Clear any memory entries matching `object` directly or owned by device `object` on `target_gpu`.
         for m in mems.iter_mut() {
-            if m.used && m.client == client && (m.h_mem == object || m.h_device == object) {
+            if m.used
+                && target_gpu.is_none_or(|id| m.gpu == id)
+                && m.client == client
+                && (m.h_mem == object || m.h_device == object)
+            {
+                let m_gpu = m.gpu;
                 let freed_mem = m.h_mem;
                 m.used = false;
                 for c in ctxs.iter_mut() {
-                    if c.used && c.client == client && c.h_mem == freed_mem {
+                    if c.used && c.gpu == m_gpu && c.client == client && c.h_mem == freed_mem {
                         let h_ctx = c.h_ctxdma;
                         c.used = false;
                         if let Some(gpu) = g.as_deref_mut() {
+                            if gpu.gpu_id == m_gpu {
+                                disp_instmem_unbind_all(gpu, client, h_ctx);
+                            }
+                        } else if let Some(gpu) = ga10x::get(m_gpu) {
                             disp_instmem_unbind_all(gpu, client, h_ctx);
                         }
                     }
                 }
             }
         }
-        // Clear any ContextDma entries matching `object` directly or owned by device `object`.
+        // Clear any ContextDma entries matching `object` directly or owned by device `object` on `target_gpu`.
         for c in ctxs.iter_mut() {
-            if c.used && c.client == client && (c.h_ctxdma == object || c.h_device == object) {
+            if c.used
+                && target_gpu.is_none_or(|id| c.gpu == id)
+                && c.client == client
+                && (c.h_ctxdma == object || c.h_device == object)
+            {
+                let c_gpu = c.gpu;
                 let h_ctx = c.h_ctxdma;
                 c.used = false;
                 if let Some(gpu) = g.as_deref_mut() {
+                    if gpu.gpu_id == c_gpu {
+                        disp_instmem_unbind_all(gpu, client, h_ctx);
+                    }
+                } else if let Some(gpu) = ga10x::get(c_gpu) {
                     disp_instmem_unbind_all(gpu, client, h_ctx);
                 }
             }
@@ -8858,15 +8893,15 @@ fn find_root_by_client(client: u32) -> Option<Mirror> {
     }
 }
 
-fn purge_modeset_client(client: u32) {
+fn purge_modeset_client(gpu_id: Option<u32>, client: u32) {
     unsafe {
         for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
-            if m.used && m.client == client {
+            if m.used && gpu_id.is_none_or(|id| m.gpu == id) && m.client == client {
                 m.used = false;
             }
         }
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
-            if c.used && c.client == client {
+            if c.used && gpu_id.is_none_or(|id| c.gpu == id) && c.client == client {
                 c.used = false;
             }
         }
@@ -8910,6 +8945,7 @@ pub(crate) fn modeset_gsp_register_mem(
     };
     if find(h_client, h_memory).is_some() {
         if !record_modeset_mem(
+            gpu_id,
             h_client,
             h_device,
             h_memory,
@@ -8922,7 +8958,7 @@ pub(crate) fn modeset_gsp_register_mem(
         }
         return 0;
     }
-    if !has_modeset_mem_capacity(h_client, h_memory) || !has_mirror_capacity() {
+    if !has_modeset_mem_capacity(gpu_id, h_client, h_memory) || !has_mirror_capacity() {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
@@ -8963,6 +8999,7 @@ pub(crate) fn modeset_gsp_register_mem(
         return status(r);
     }
     if !record_modeset_mem(
+        gpu_id,
         h_client,
         h_device,
         h_memory,
@@ -9029,13 +9066,13 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     // (`0x2080_0a58`) always resolves `hObjectBuffer` on Blackwell CA (`0xca7d`/`0xca7e`) even
     // when display instance memory hash binding is unused.
     let _ = (g, h_subdevice);
-    if !has_modeset_ctx_capacity(h_client, h_ctxdma) {
+    if !has_modeset_ctx_capacity(gpu_id, h_client, h_ctxdma) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let mut has_mem = unsafe {
         (*core::ptr::addr_of!(MODESET_MEMS))
             .iter()
-            .any(|m| m.used && m.client == h_client && m.h_mem == h_memory)
+            .any(|m| m.used && m.gpu == gpu_id && m.client == h_client && m.h_mem == h_memory)
     };
     if !has_mem {
         let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
@@ -9043,6 +9080,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
             && info.size != 0
         {
             if !record_modeset_mem(
+                gpu_id,
                 h_client,
                 h_device,
                 h_memory,
@@ -9059,7 +9097,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if !has_mem {
         return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
     }
-    if !record_modeset_ctx(h_client, h_device, h_ctxdma, h_memory, flags, offset, limit) {
+    if !record_modeset_ctx(gpu_id, h_client, h_device, h_ctxdma, h_memory, flags, offset, limit) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     0
@@ -9085,7 +9123,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
         return ST_INVALID_ARGUMENT;
     }
     if g.disp_instmem_pa != 0 {
-        if let Some(res) = lookup_modeset_ctxdma(h_client, h_ctxdma) {
+        if let Some(res) = lookup_modeset_ctxdma(gpu_id, h_client, h_ctxdma) {
             let (is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags) = match res {
                 Ok(v) => v,
                 Err(st) => return st,
@@ -10855,5 +10893,244 @@ mod tests {
         assert_eq!(chan_res, Some(ST_NO_MEMORY));
         assert_eq!(share_cnt, 0);
         assert_eq!(chan_cnt, 0);
+    }
+
+    #[test]
+    fn ensure_client_rejects_short_zero_status_reply_without_releasing_retired_trees() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_0041);
+        // Short reply (0 bytes < RM_ALLOC_HEADER_BYTES) with status 0 must fail `rm_alloc_staged`
+        // and leave retired trees and their kernel-side state intact.
+        let replies = [(func::GSP_RM_ALLOC, 0u32, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                ga10x::get(gpu).unwrap().objs.test_seed_chan(0, client, 4, 5, 8);
+                mark_retiring(&mut node.gpu_nice, None, find(client, 3).unwrap());
+
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), client, owner + 1));
+                assert!(retired_devices_holding(client, 5).next().is_some());
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_chan(client, 5), 1);
+                clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn post_device_free_copies_back_definite_firmware_status_to_escape_buffer() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_0042);
+        for (answer, kernel_side_left, retired) in [
+            (objs::ST_OBJECT_NOT_FOUND, 0, false),
+            (ST_INVALID_STATE, 1, false),
+            (ST_TIMEOUT, 1, true),
+        ] {
+            let replies = [(func::FREE, answer, &[][..])];
+            crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    add_device_tree(gpu, owner, client, [3, 4, 5]);
+                    ga10x::get(gpu).unwrap().objs.test_seed_chan(0, client, 4, 5, 8);
+
+                    let mut top = [0u8; 16];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, client);
+                    wr(&mut top, 8, 3);
+                    wr(&mut top, 12, 0);
+                    post(
+                        &mut node,
+                        &mut nv_rs_core::rmapi::memory::NoOs,
+                        &mut NoEngine,
+                        0x29,
+                        &mut top,
+                        &mut [],
+                        owner,
+                        0,
+                    );
+                    assert_eq!(rd(&top, 12), answer);
+                    assert!(find(client, 3).is_none() && find(client, 5).is_none());
+                    assert_eq!(retired_devices_holding(client, 5).next().is_some(), retired);
+                    assert_eq!(
+                        ga10x::get(gpu).unwrap().objs.test_count_chan(client, 5),
+                        kernel_side_left
+                    );
+                    clear_client_mirrors(client);
+                });
+            });
+        }
+
+        // Native failure (`top[12..16] != 0`) must return early without calling GSP-RM or touching mirrors.
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                let mut top = [0u8; 16];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, client);
+                wr(&mut top, 8, 3);
+                wr(&mut top, 12, ST_INVALID_ARGUMENT);
+                post(
+                    &mut node,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                assert_eq!(rd(&top, 12), ST_INVALID_ARGUMENT);
+                assert!(find(client, 3).is_some());
+                clear_client_mirrors(client);
+            });
+        });
+
+        // Non-device FREE must keep escape status 0 even when firmware returns an error.
+        let replies = [(func::FREE, objs::ST_OBJECT_NOT_FOUND, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                let mut top = [0u8; 16];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, 4);
+                wr(&mut top, 8, 5);
+                wr(&mut top, 12, 0);
+                post(
+                    &mut node,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                assert_eq!(rd(&top, 12), 0);
+                assert!(find(client, 5).is_none());
+                clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn refused_device_free_retains_tsg_until_client_teardown_or_recreation() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, func};
+
+        let (gpu, owner, client) = (7, 1, 0xc1d0_0043);
+        let tsg_handle = 0xa06c_0001u32;
+
+        // Path A: timed-out device FREE -> terminal INVALID_STATE retry -> confirmed client teardown frees TSG.
+        let freed = [0u8; 16];
+        let replies = [
+            (func::FREE, ST_TIMEOUT, &[][..]),
+            (func::FREE, ST_INVALID_STATE, &[][..]),
+            (func::FREE, 0, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                ga10x::get(gpu).unwrap().objs.test_seed_tsg(0, client, 3, tsg_handle);
+
+                assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, 3, true), Some(Ok(ST_TIMEOUT)));
+                assert!(retired_devices_holding(client, 5).next().is_some());
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_tsg(client, tsg_handle), 1);
+
+                let st = retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 5));
+                assert_eq!(st, Some(ST_INVALID_STATE));
+                // Terminal refusal: device mirrors are gone, TSG stays until client teardown.
+                assert!(retired_devices_holding(client, 5).next().is_none());
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_tsg(client, tsg_handle), 1);
+
+                free_client(&mut node.gpu_nice, client);
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_tsg(client, tsg_handle), 0);
+                clear_client_mirrors(client);
+            });
+        });
+
+        // Path B: timed-out device FREE -> terminal INVALID_STATE retry -> client recreation via
+        // `ensure_client` (`release_retired_trees_of`) frees the retained TSG.
+        let created = [0u8; RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [
+            (func::FREE, ST_TIMEOUT, &[][..]),
+            (func::FREE, ST_INVALID_STATE, &[][..]),
+            (func::GSP_RM_ALLOC, 0, &created[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                clear_client_mirrors(client);
+                add_device_tree(gpu, owner, client, [3, 4, 5]);
+                ga10x::get(gpu).unwrap().objs.test_seed_tsg(0, client, 3, tsg_handle);
+
+                assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, 3, true), Some(Ok(ST_TIMEOUT)));
+                let st = retry_retired(&mut node.gpu_nice, || owned_retired_device(owner, client, 5));
+                assert_eq!(st, Some(ST_INVALID_STATE));
+                assert!(retired_devices_holding(client, 5).next().is_none());
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_tsg(client, tsg_handle), 1);
+
+                assert!(ensure_client(ga10x::get(gpu).unwrap(), client, owner + 1));
+                assert_eq!(ga10x::get(gpu).unwrap().objs.test_count_tsg(client, tsg_handle), 0);
+                clear_client_mirrors(client);
+            });
+        });
+    }
+
+    #[test]
+    fn release_retired_tree_on_gpu_a_preserves_gpu_b_modeset_records() {
+        let (gpu_a, gpu_b, owner, client) = (7, 8, 1, 0xc1d0_0044);
+        let (h_dev, h_mem, h_ctx) = (0x8000_0001u32, 0x8000_0002u32, 0x8000_0003u32);
+        let empty: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&empty, |gsp_a| {
+            crate::ga10x_gsp::with_test_rpc_replies(&empty, |gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    let mut node = Node::new();
+                    clear_client_mirrors(client);
+                    purge_modeset_client(None, client);
+
+                    // Seed a retired device `h_dev` on GPU A with its own modeset records.
+                    add_device_tree(gpu_a, owner, client, [h_dev, 0x8000_0010, 0x8000_0011]);
+                    assert!(record_modeset_mem(gpu_a, client, h_dev, h_mem, true, 0x10_0000, 0x1000, 0));
+                    assert!(record_modeset_ctx(gpu_a, client, h_dev, h_ctx, h_mem, 0, 0, 0xfff));
+                    mark_retiring(&mut node.gpu_nice, None, find(client, h_dev).unwrap());
+
+                    // Seed live modeset memory and ContextDMA records under the same `(client, h_dev)` on GPU B.
+                    assert!(record_modeset_mem(gpu_b, client, h_dev, h_mem, true, 0x20_0000, 0x2000, 0));
+                    assert!(record_modeset_ctx(gpu_b, client, h_dev, h_ctx, h_mem, 0, 0, 0x1fff));
+
+                    // Releasing GPU A's retired tree must purge GPU A's records without touching GPU B's.
+                    release_retired_trees_of(ga10x::get(gpu_a).unwrap(), client);
+
+                    assert!(lookup_modeset_ctxdma(gpu_a, client, h_ctx).is_none());
+                    assert_eq!(
+                        lookup_modeset_ctxdma(gpu_b, client, h_ctx),
+                        Some(Ok((true, 0x20_0000, 0x1fff, 0, 0)))
+                    );
+
+                    purge_modeset_client(None, client);
+                    clear_client_mirrors(client);
+                });
+            });
+        });
     }
 }

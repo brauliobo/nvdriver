@@ -2630,6 +2630,9 @@ impl VgpuSession {
                         VGPU_MAX_RPC_FRAME_BYTES
                     };
                     if total <= max_allowed {
+                        if self.large_rpc_active {
+                            return Err(-16);
+                        }
                         self.large_rpc_active = true;
                         self.large_rpc_frame = self.staging;
                         self.large_rpc_hdr = rpc;
@@ -7058,5 +7061,67 @@ mod tests {
             .unwrap();
         assert_eq!(fb.retire_count, 2);
         assert_eq!(fb.retire_events[1], (1, true));
+    }
+
+    #[test]
+    fn competing_fragmented_first_fragment_returns_ebusy_without_replacing_active_continuation() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // Start a fragmented ALLOC_MEMORY at sequence 10.
+        let (first_10, rest_10) = alloc_memory_fragments(10);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&first_10), 100),
+            Ok(())
+        );
+        let active = continuation(&session);
+        assert!(active.0);
+        assert_eq!(active.3, 11);
+
+        // Send a competing fragmented ALLOC_MEMORY first fragment at sequence 20.
+        // Must return -16 without replacing the active continuation record.
+        let (first_20, _rest_20) = alloc_memory_fragments(20);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&first_20), 101),
+            Err(-16)
+        );
+        assert_eq!(continuation(&session), active);
+
+        // The original continuation record at sequence 11 still completes cleanly.
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&rest_10), 102),
+            Ok(())
+        );
+        assert_eq!(
+            (backend.alloc_mem_count, backend.last_alloc_mem_ptes),
+            (1, PTES)
+        );
+        assert_eq!(answered(&mut backend).0, 102);
+
+        // A fully validated non-fragmented replacement request still supersedes an active continuation.
+        let (first_30, _rest_30) = alloc_memory_fragments(30);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&first_30), 103),
+            Ok(())
+        );
+        assert!(continuation(&session).0);
+
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        let mut hdr = RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 40, 1);
+        hdr.rpc_result = rpc_result::RPC_PENDING;
+        hdr.rpc_result_private = rpc_result::RPC_PENDING;
+        hdr.encode(&mut free_frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 4, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, 0x0000_0080);
+
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 104),
+            Ok(())
+        );
+        assert!(!continuation(&session).0);
+        assert_eq!(backend.free_count, 1);
+        assert_eq!(answered(&mut backend).0, 104);
     }
 }

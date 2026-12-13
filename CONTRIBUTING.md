@@ -67,6 +67,12 @@ in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
 `tools/validate_all.sh` runs this check first and stops on failure.
 
+To see what a regenerated ledger actually changes, compare the two JSON files
+with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
+It needs no stock inputs. It reports rows whose only change is a moved source
+line (`location_drift`, exit 0) separately from added or removed rows and from
+changed status, verification or evidence (`semantic`, exit 5).
+
 ## Hardware Testing Safety
 
 - Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.

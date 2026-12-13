@@ -458,6 +458,22 @@ impl Objects {
             .filter(|s| s.handle == handle && s.client == client)
             .count()
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_tsg(&mut self, slot: usize, client: u32, parent: u32, handle: u32) {
+        self.tsg[slot].client = client;
+        self.tsg[slot].parent = parent;
+        self.tsg[slot].handle = handle;
+        self.tsg[slot].implicit = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_count_tsg(&self, client: u32, handle: u32) -> usize {
+        self.tsg
+            .iter()
+            .filter(|t| t.handle == handle && t.client == client)
+            .count()
+    }
 }
 
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
