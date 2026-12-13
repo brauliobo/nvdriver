@@ -28,8 +28,8 @@ static bool cancel_delayed_work(struct delayed_work *dw)
 #include "../../kernel-open/vfio_vgpu/nv_rs_vfio_irqs.h"
 #include "../../kernel-open/vfio_vgpu/nv_rs_vfio_retirement.h"
 
-static unsigned int checks, detaches, settles;
-static bool detach_fails, mediator_attached;
+static unsigned int checks, detaches, settles, fences;
+static bool detach_fails, fence_fails, mediator_attached;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 
 void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
@@ -49,7 +49,12 @@ int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf)
 	return 0;
 }
 int nv_rs_vgpu_settle_vf(struct nv_rs_vgpu *vf) { assert(vf == &mediator); settles++; return 0; }
-int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf) { (void)vf; return 0; }
+int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
+{
+	(void)vf;
+	fences++;
+	return fence_fails ? -EIO : 0;
+}
 
 int main(void)
 {
@@ -89,6 +94,18 @@ int main(void)
 	detach_fails = false;
 	owner.work.fn(&owner.work.work);
 	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE);
+
+	/* Type1 (no retained IOMMUFD binding) must still confirm hardware DMA containment before
+	 * settling or clearing the pending retirement action; otherwise retry stays queued. */
+	owner.action = NV_RS_VFIO_RETIRE_MEDIATOR;
+	fence_fails = true;
+	mutex_lock(&lock);
+	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == 0);
+	mutex_unlock(&lock);
+	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && settles == 2 && fences == 3);
+	fence_fails = false;
+	owner.work.fn(&owner.work.work);
+	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 3 && fences == 4);
 
 	/* SET_IRQS decodes as vfio_pci_set_irqs_ioctl() dispatches MSI and MSI-X: only a lone TRIGGER action acts. */
 	const u32 trigger = VFIO_IRQ_SET_ACTION_TRIGGER;
