@@ -2130,12 +2130,16 @@ pub(crate) unsafe fn bind_channel_context(
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
     handle: u32,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     immediate: bool,
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if let Some(stop) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
+        if let Some(stop) =
+            crate::gsp_route::ga10x_stop_channel(client, handle, gpu_id, instance_id, immediate)
+        {
             return stop;
         }
         let ptr = RMAPI_NODE_PTR;
