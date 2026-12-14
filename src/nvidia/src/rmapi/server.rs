@@ -1483,6 +1483,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             slots[secured] = next;
             secured += 1;
         }
+        if secured < slots.len() {
+            for (idx, entry) in self.resources.as_slice()[..first].iter().enumerate() {
+                if secured == slots.len() {
+                    break;
+                }
+                if entry.is_none() && !slots[..secured].contains(&idx) {
+                    slots[secured] = idx;
+                    secured += 1;
+                }
+            }
+        }
         if !self.order.reserve_total(self.resources.len()) {
             return status::INSUFFICIENT_RESOURCES;
         }

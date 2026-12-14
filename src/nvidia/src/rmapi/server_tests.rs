@@ -1161,3 +1161,90 @@ fn constructors_get_internal_handles_only_for_slots_secured_before_they_run() {
     assert!(server.resource_meta(root, 0x100).is_none());
     assert!(server.resource_meta(root, objects.granted[0]).is_none());
 }
+
+/// Class `0xa06c` (channel group) asks for two internal `0x9067` children; can also fail on demand.
+struct GroupTwoInternal {
+    fail_next: usize,
+    granted: Vec<u32>,
+}
+impl Objects for GroupTwoInternal {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if self.fail_next > 0 {
+            self.fail_next -= 1;
+            return status::INVALID_ARGUMENT;
+        }
+        if object.class != 0xa06c {
+            return status::OK;
+        }
+        for _ in 0..2 {
+            match (scope.internal)(object.handle, 0x9067) {
+                Some(handle) => self.granted.push(handle),
+                None => return status::INSUFFICIENT_RESOURCES,
+            }
+        }
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+}
+
+#[test]
+fn group_allocation_reserves_free_child_slots_below_primary_at_slab_limit() {
+    let mut server = Server::<2, 4>::new();
+    let mut objects = GroupTwoInternal {
+        fail_next: 0,
+        granted: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    // Slot 0: device.
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x100, 0x80),
+        status::OK
+    );
+    // Fill slots 1..=3 so the slab reaches its limit (CAP = 4), then free them.
+    for handle in [0x110, 0x111, 0x112] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, 0x100, handle, 0x90f1),
+            status::OK
+        );
+    }
+    for handle in [0x110, 0x111, 0x112] {
+        assert_eq!(
+            server.free(&CALLER, root, handle, &mut objects).status,
+            status::OK
+        );
+    }
+    // Two failed allocations advance the slab's free_hint from 1 -> 2 -> 3 while leaving
+    // slots 1..=3 free at the slab limit.
+    objects.fail_next = 2;
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x120, 0x90f1),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x121, 0x90f1),
+        status::INVALID_ARGUMENT
+    );
+    // Primary group allocates at slot 3; its two internal children must wrap around to slots 1..=2.
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x200, 0xa06c),
+        status::OK
+    );
+    assert_eq!(objects.granted.len(), 2);
+    assert!(server.resource_meta(root, 0x200).is_some());
+    assert!(server.resource_meta(root, objects.granted[0]).is_some());
+    assert!(server.resource_meta(root, objects.granted[1]).is_some());
+    // Slab is now completely full (4/4): another allocation fails with INSUFFICIENT_RESOURCES.
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x201, 0x90f1),
+        status::INSUFFICIENT_RESOURCES
+    );
+}
