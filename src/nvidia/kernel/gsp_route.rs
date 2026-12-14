@@ -1785,33 +1785,59 @@ fn owns_client(node: &Node, owner: u64, client: u32) -> bool {
         || find_owned_retired_root_any(client, owner).is_some()
 }
 
+static RETAINED_TSG_RETRY_CURSOR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 fn reconcile_retained_tsg(
     owner: u64,
     client: u32,
     object: u32,
     target_gpu: Option<u32>,
 ) -> Option<u32> {
-    let mut result = None;
-    let mut timed_out = false;
-    ga10x::each_active(|g| {
-        if timed_out {
-            return;
+    if let Some(gpu_id) = target_gpu {
+        let g = ga10x::get(gpu_id)?;
+        if !find_root(gpu_id, client).is_some_and(|root| root.owner == owner) {
+            return None;
         }
-        if (target_gpu.is_none() || result.is_none())
-            && target_gpu.is_none_or(|id| id == g.gpu_id)
-            && find_root(g.gpu_id, client).is_some_and(|root| root.owner == owner)
-            && let Some(r) = objs::retry_tsg_free(g, client, object)
-        {
-            let is_timeout = is_root_free_timeout(r);
-            let st = if is_timeout { ST_TIMEOUT } else { status(r) };
-            if is_timeout {
-                timed_out = true;
-            }
-            if result.is_none() || (result == Some(0) && st != 0) || is_timeout {
-                result = Some(st);
-            }
+        let r = objs::retry_tsg_free(g, client, object)?;
+        return Some(if is_root_free_timeout(r) { ST_TIMEOUT } else { status(r) });
+    }
+    let mut active = [0u32; ga10x::MAX_GPUS];
+    let mut count = 0usize;
+    ga10x::each_active(|g| {
+        if count < active.len() {
+            active[count] = g.gpu_id;
+            count += 1;
         }
     });
+    if count == 0 {
+        return None;
+    }
+    let start = RETAINED_TSG_RETRY_CURSOR.load(core::sync::atomic::Ordering::Relaxed) % count;
+    let mut result = None;
+    for offset in 0..count {
+        let idx = (start + offset) % count;
+        let gpu_id = active[idx];
+        let Some(g) = ga10x::get(gpu_id) else {
+            continue;
+        };
+        if !find_root(gpu_id, client).is_some_and(|root| root.owner == owner) {
+            continue;
+        }
+        let Some(r) = objs::retry_tsg_free(g, client, object) else {
+            continue;
+        };
+        let is_timeout = is_root_free_timeout(r);
+        let st = if is_timeout { ST_TIMEOUT } else { status(r) };
+        if result.is_none() || (result == Some(0) && st != 0) || is_timeout {
+            result = Some(st);
+        }
+        if is_timeout {
+            RETAINED_TSG_RETRY_CURSOR
+                .store((idx + 1) % count, core::sync::atomic::Ordering::Relaxed);
+            break;
+        }
+    }
     result
 }
 
@@ -12920,6 +12946,7 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::func;
         use nv_rs_core::rmapi::status;
 
+        RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
         let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004e, 0x8000_009a);
         let freed = [0u8; 16];
         let replies_a = [
@@ -12975,22 +13002,24 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::func;
         use nv_rs_core::rmapi::status;
 
+        RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
         let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004f, 0x8000_009b);
         let freed = [0u8; 16];
         let replies_a = [
             // Initial `free_tsg` times out, leaving GPU A's TSG slot retained.
             (func::FREE, status::TIMEOUT.0, &[][..]),
-            // First unscoped sweep hits GPU A and times out: must stop before GPU B.
+            // First unscoped sweep hits GPU A and times out: must stop before GPU B and advance cursor.
             (func::FREE, status::TIMEOUT.0, &[][..]),
-            // Second unscoped sweep hits GPU A with a prompt non-timeout error: must continue to GPU B.
-            (func::FREE, status::BUSY_RETRY.0, &[][..]),
+            // Second unscoped sweep starts at GPU B (retiring it), then wraps to GPU A which still times out.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
             // Third unscoped sweep succeeds on GPU A.
             (func::FREE, 0u32, &freed[..]),
         ];
         let replies_b = [
             // Initial `free_tsg` times out, leaving GPU B's TSG slot retained.
             (func::FREE, status::TIMEOUT.0, &[][..]),
-            // GPU B is NOT called during the first sweep; it is retired during the second sweep.
+            // GPU B is NOT called during the first sweep; it is retired during the second sweep
+            // even though GPU A continues timing out.
             (func::FREE, 0u32, &freed[..]),
         ];
         crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
@@ -13016,11 +13045,11 @@ mod tests {
                     );
                     assert_eq!(ga10x::get(gpu_b).unwrap().test_gsp().test_rpc_seq(), seq_b_before);
 
-                    // Second unscoped sweep gets a prompt error from GPU A, so it continues to GPU B
-                    // and retires GPU B while preserving GPU A's non-zero status.
+                    // Second unscoped sweep starts at GPU B (cursor advanced past A), retires GPU B,
+                    // then wraps to GPU A which still times out and preserves TIMEOUT.
                     assert_eq!(
                         reconcile_retained_tsg(owner, client, h_tsg, None),
-                        Some(status::BUSY_RETRY.0)
+                        Some(status::TIMEOUT.0)
                     );
                     assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_b)), None);
 

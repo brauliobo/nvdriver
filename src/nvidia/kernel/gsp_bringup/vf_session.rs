@@ -113,6 +113,7 @@ struct VfPageDirectoryHold {
     all_channels: bool,
     ch_id: u32,
     late_reply: Option<crate::ga10x_gsp::StaleMark>,
+    free_pending: bool,
 }
 
 impl VfPageDirectoryHold {
@@ -1254,7 +1255,22 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
     }
     let reply = gpu.rm_free_confirmed(client, parent, object);
     let st = gpu.vf.confirm_free(i, object, reply);
-    if st != NvStatus::OK {
+    let held_vas_free = gpu.vf.slots[owner.gfid]
+        .page_directory_hold
+        .is_some_and(|hold| hold.client == client && hold.vaspace != 0 && object == hold.vaspace);
+    let held_vas_absent = held_vas_free
+        && gpu.vf.slots[owner.gfid].page_directory_hold.is_some_and(|hold| hold.free_pending)
+        && matches!(
+            reply,
+            Ok(x) if x == status::OBJECT_NOT_FOUND.0 || x == status::INVALID_OBJECT_HANDLE.0
+        );
+    if held_vas_free
+        && ga10x::is_ga10x_ambiguous_staged(reply)
+        && let Some(hold) = gpu.vf.slots[owner.gfid].page_directory_hold.as_mut()
+    {
+        hold.free_pending = true;
+    }
+    if st != NvStatus::OK && !held_vas_absent {
         return st;
     }
     release_vf_subtree_channels(gpu, client, object);
@@ -1290,7 +1306,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         }
         ga10x_objects::obj_free(gpu, client, object);
     }
-    NvStatus::OK
+    st
 }
 
 fn free_vf_clients(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
@@ -1992,6 +2008,7 @@ fn hold_unconfirmed_page_directory(
         all_channels,
         ch_id,
         late_reply,
+        free_pending: false,
     });
 }
 
@@ -5443,6 +5460,7 @@ mod tests {
                         all_channels: false,
                         ch_id: 0,
                         late_reply: None,
+                        free_pending: false,
                     })
                 );
                 assert!(gpu.vf.slots[G1].pdb_flush_pending);
@@ -5516,6 +5534,7 @@ mod tests {
                         all_channels: true,
                         ch_id: 0,
                         late_reply: None,
+                        free_pending: false,
                     })
                 );
 
@@ -5703,6 +5722,161 @@ mod tests {
                     Some(VfEscapeOutcome::Complete(NvStatus::OK))
                 );
                 assert_eq!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold, None);
+            });
+        });
+    }
+
+    #[test]
+    fn retried_held_vaspace_free_confirmed_absence_clears_page_directory_hold() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const DEVICE: u32 = 0xcaf0_0010;
+        const VASPACE: u32 = 0xcaf0_0040;
+        const OTHER_OBJ: u32 = 0xcaf0_0050;
+
+        let alloc_reply = [0u8; RM_ALLOC_HEADER_BYTES + 120];
+        let mut timeout_ctrl = [0u8; RM_CONTROL_HEADER_BYTES];
+        wr32(&mut timeout_ctrl, 12, status::TIMEOUT.0);
+        let mut not_found_free = [0u8; 16];
+        wr32(&mut not_found_free, 12, status::OBJECT_NOT_FOUND.0);
+        let mut timeout_free = [0u8; 16];
+        wr32(&mut timeout_free, 12, status::TIMEOUT.0);
+
+        let replies = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &timeout_ctrl[..]),
+            // 1. First FREE of VASPACE returning OBJECT_NOT_FOUND (no prior ambiguous FREE) keeps hold.
+            (func::FREE, 0u32, &not_found_free[..]),
+            // 2. Ambiguous FREE of VASPACE (timeout) arms free_pending while keeping hold.
+            (func::FREE, 0u32, &timeout_free[..]),
+            // 3. Unrelated FREE returning OBJECT_NOT_FOUND while free_pending is set keeps hold.
+            (func::FREE, 0u32, &not_found_free[..]),
+            // 4. Retried FREE of VASPACE returning OBJECT_NOT_FOUND confirms absence and clears hold.
+            (func::FREE, 0u32, &not_found_free[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let firmware = ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).unwrap();
+
+                let mut top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut set_params = [0u8; 32];
+                wr64(&mut set_params, 0x00, 0x1000);
+                wr32(&mut set_params, 0x10, VASPACE);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut set_params),
+                    Some(VfEscapeOutcome::Complete(status::TIMEOUT))
+                );
+                assert_eq!(
+                    ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold,
+                    Some(VfPageDirectoryHold {
+                        client: firmware,
+                        device: DEVICE,
+                        vaspace: VASPACE,
+                        all_channels: false,
+                        ch_id: 0,
+                        late_reply: None,
+                        free_pending: false,
+                    })
+                );
+
+                let mut free_other = [0u8; 0x10];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, OTHER_OBJ)] {
+                    wr32(&mut free_other, off, value);
+                }
+                let mut free_vas = [0u8; 0x10];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, VASPACE)] {
+                    wr32(&mut free_vas, off, value);
+                }
+
+                // 1. First FREE of VASPACE returning OBJECT_NOT_FOUND without prior ambiguous FREE keeps hold.
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::OBJECT_NOT_FOUND))
+                );
+                assert!(!ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.unwrap().free_pending);
+
+                // 2. Ambiguous FREE of VASPACE arms free_pending while keeping hold.
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::TIMEOUT))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.unwrap().free_pending);
+
+                // 3. Unrelated OBJECT_NOT_FOUND still does not clear hold.
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_other, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::OBJECT_NOT_FOUND))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.unwrap().free_pending);
+
+                // 4. Retried FREE of VASPACE returning OBJECT_NOT_FOUND confirms absence: clears hold
+                // and keeps pdb_flush_pending set.
+                ga10x::get(GPU).unwrap().vf.slots[G1].pdb_flush_pending = false;
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::OBJECT_NOT_FOUND))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.slots[G1].page_directory_hold, None);
+                assert!(gpu.vf.slots[G1].pdb_flush_pending);
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Ok(()));
+            });
+        });
+
+        // Unconfirmed retry reply (TIMEOUT) on held VASpace must NOT clear the hold.
+        let replies_unconfirmed = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::FREE, 0u32, &timeout_free[..]),
+            (func::FREE, 0u32, &timeout_free[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_unconfirmed, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
+                hold_unconfirmed_page_directory(gpu, G1, firmware, DEVICE, VASPACE, false, 0);
+
+                let mut free_vas = [0u8; 0x10];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, VASPACE)] {
+                    wr32(&mut free_vas, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::TIMEOUT))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.unwrap().free_pending);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::TIMEOUT))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.unwrap().free_pending);
             });
         });
     }
