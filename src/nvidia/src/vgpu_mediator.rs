@@ -2199,9 +2199,11 @@ impl VgpuSession {
     }
 
     /// A well-formed FREE behind a saved reply whose control publication is still pending at the PF runs in `frame`,
-    /// which then keeps its whole declared reply. It ends any partly read continuation, as any other request does.
-    /// If the PF reports that publication cleared (the FREE retired its channel), the saved reply goes; otherwise it
-    /// stays for a retry of its own request. Every older owed reply stays until the guest has this one.
+    /// which holds neither an owed reply nor an active continuation, and then keeps its whole declared reply. It ends
+    /// any partly read continuation only after reading the complete FREE payload, so a payload read failure leaves
+    /// the continuation intact. If the PF reports that publication cleared (the FREE retired its channel), the saved
+    /// reply goes; otherwise it stays for a retry of its own request. Every older owed reply stays until the guest
+    /// has this one.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn free_behind_saved_reply<B: VgpuHostBackend>(
@@ -2216,9 +2218,9 @@ impl VgpuSession {
         resp_gpa: u64,
         backend: &mut B,
     ) -> Result<(), i32> {
-        self.large_rpc_active = false;
         let reply_len = rpc.length as usize;
-        // The whole declared frame is read, as the dispatcher reads it, before anything is freed.
+        // The whole declared frame is read, as the dispatcher reads it, before clearing any
+        // continuation or freeing anything.
         Self::read_buf_at(
             msg_ap,
             msg_gpa,
@@ -2228,6 +2230,7 @@ impl VgpuSession {
             RPC_HEADER_BYTES as u64,
             &mut self.frames[frame][RPC_HEADER_BYTES..reply_len],
         )?;
+        self.large_rpc_active = false;
         let channel_pub_was_pending = backend.channel_publication_pending();
         let (header, params) = self.frames[frame].split_at_mut(RPC_HEADER_BYTES);
         let status = backend.rm_free(rd_u32(params, 0), rd_u32(params, 4), rd_u32(params, 8));
@@ -2310,9 +2313,9 @@ impl VgpuSession {
 
     /// A FREE arriving behind a saved reply whose control publication the PF still holds. Its whole frame is the
     /// header and `NVOS00_PARAMETERS_v03_00` (`rpc_free_v03_00`), so a header declaring exactly that length describes
-    /// a complete FREE. It runs here whenever the owed replies have room for its reply and any frame to keep it in,
-    /// the last spare one included; otherwise it waits for the publication like any request. Returns its header and
-    /// that frame.
+    /// a complete FREE. It runs here whenever the owed replies have room for its reply and a spare frame that does
+    /// not hold an active continuation; otherwise it falls through to staging (which returns `-16` if no non-continuation
+    /// frame is available, preserving the continuation). Returns its header and that frame.
     fn free_behind_pending_publication<B: VgpuHostBackend>(
         &self,
         hdr: &[u8],
@@ -2322,7 +2325,11 @@ impl VgpuSession {
         let free = RpcHeader::decode(hdr).ok().filter(|h| {
             h.function == vgpu_func::FREE && free_frame_valid(h.length as usize, msg_buf_bytes)
         })?;
-        let frame = self.replies.spare_frames().next()?;
+        let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
+        let frame = self
+            .replies
+            .spare_frames()
+            .find(|&f| Some(f) != continuation)?;
         (self.replies.has_room()
             && self.replies.saved().is_some()
             && backend.control_publication_pending())
@@ -3947,7 +3954,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             }
             if self.page_directory_hold.is_some_and(|hold| {
                 hold.client == client
-                    && (object == client || object == hold.device || object == hold.vaspace)
+                    && (object == client
+                        || object == hold.device
+                        || (hold.vaspace != 0 && object == hold.vaspace))
             }) {
                 self.page_directory_hold = None;
             }
@@ -8890,5 +8899,93 @@ mod tests {
             Err(-16)
         );
         assert_eq!(backend.control_count, 2);
+    }
+
+    #[test]
+    fn bypass_free_payload_read_failure_preserves_active_continuation() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. Create a saved reply with pending control publication (frame 0).
+        backend.control_publication_error = -5;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 950),
+            Err(-5)
+        );
+        assert!(session.has_pending_rpc_reply());
+
+        // 2. Seed an active large-RPC continuation in frame 1 (spare frame 2 remains free).
+        let cont_frame = session
+            .replies
+            .spare_frames()
+            .next()
+            .expect("spare frame for continuation");
+        session.large_rpc_active = true;
+        session.large_rpc_frame = cont_frame;
+        session.frames[cont_frame][..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        // 3. Send a bypass FREE whose header is readable (at offset 0) but whose payload read
+        //    fails (at offset RPC_HEADER_BYTES).
+        let mut free_rpc = [0u8; RPC_HEADER_BYTES + 16];
+        RpcHeader::request(vgpu_func::FREE, 16, 2, 1)
+            .encode(&mut free_rpc[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut free_rpc, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut free_rpc, RPC_HEADER_BYTES + 4, 0x22);
+        wr_u32(&mut free_rpc, RPC_HEADER_BYTES + 8, 0x33);
+        backend.write_guest_mem(MSG_GPA, &free_rpc).unwrap();
+        backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
+
+        assert_eq!(ring(&mut session, &mut backend, None, 951), Err(-14));
+        assert_eq!(backend.free_count, 0);
+        // The active continuation and its bytes must remain intact.
+        assert!(session.large_rpc_active);
+        assert_eq!(session.large_rpc_frame, cont_frame);
+        assert_eq!(&session.frames[cont_frame][..4], &[0xde, 0xad, 0xbe, 0xef]);
+
+        // 4. When all non-continuation frames are held by owed replies, a bypass FREE must
+        //    return -16 and preserve the continuation rather than overwriting its frame.
+        backend.fail_read_gpa = None;
+        let last_spare = session
+            .replies
+            .spare_frames()
+            .find(|&f| f != cont_frame)
+            .expect("second spare frame");
+        let extra = PendingRpcReply {
+            request_id: 952,
+            reply_len: RPC_HEADER_BYTES,
+            stat_func: vgpu_func::FREE,
+            stat_seq: 99,
+            status: rpc_result::SUCCESS,
+        };
+        session
+            .replies
+            .record(extra, ReplyBody::Free(last_spare))
+            .unwrap();
+        assert_eq!(ring(&mut session, &mut backend, None, 953), Err(-16));
+        assert_eq!(backend.free_count, 0);
+        assert!(session.large_rpc_active);
+        assert_eq!(session.large_rpc_frame, cont_frame);
+        assert_eq!(&session.frames[cont_frame][..4], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn mock_zero_free_does_not_clear_zero_vaspace_page_directory_hold() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        backend.page_directory_hold = Some(MockPageDirectoryHold {
+            client: 0x11,
+            device: 0x22,
+            vaspace: 0,
+            ch_id: 0,
+            all_channels: false,
+        });
+        assert_eq!(backend.rm_free(0x11, 0, 0), rpc_result::SUCCESS);
+        assert!(backend.page_directory_hold.is_some());
+
+        // Freeing the device or client still clears the hold.
+        assert_eq!(backend.rm_free(0x11, 0x11, 0x22), rpc_result::SUCCESS);
+        assert!(backend.page_directory_hold.is_none());
     }
 }
