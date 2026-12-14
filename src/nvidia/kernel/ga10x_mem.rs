@@ -287,17 +287,28 @@ impl Ga10xMem {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr_while_operational(0x7_0000, 1)?;
-        for _ in 0..1000 {
-            let status = self.regs.rd(0x7_0000);
-            if nv_rs_core::gpu::gr_golden::is_pri_error(status) {
-                return Err(EIO);
-            }
-            if status & 3 == 0 {
-                return Ok(());
-            }
+        self.regs.wr_while_operational(fw::UFLUSH_FB_FLUSH, 1)?;
+        let mut pri_error = false;
+        let ok = fw::fb_flush_wait(
+            || {
+                let status = self.regs.rd(fw::UFLUSH_FB_FLUSH);
+                if nv_rs_core::gpu::gr_golden::is_pri_error(status) {
+                    pri_error = true;
+                    0
+                } else {
+                    status
+                }
+            },
+            crate::ga10x_gsp::now_ns,
+            || crate::ga10x_gsp::busy_us(1),
+        );
+        if pri_error {
+            Err(EIO)
+        } else if ok {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
         }
-        Err(ETIMEDOUT)
     }
 
     pub fn publish_va_edits(&self, root: u64) -> Result<(), i32> {

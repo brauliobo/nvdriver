@@ -51,7 +51,10 @@
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
 use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
-use crate::gpu::{chip_arch::ArchFamily, cpu_rm_info};
+use crate::gpu::{
+    chip_arch::{ArchFamily, MmuFormat},
+    cpu_rm_info,
+};
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -3153,6 +3156,26 @@ impl GpuFacts {
         let implementation = boot0 >> 20 & 0xf;
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
+    }
+    /// GMMU format of the chip's architecture; an architecture `chip_arch` does not list
+    /// answers as version 2, which is what this module assumed for every chip before.
+    pub fn mmu_format(&self) -> MmuFormat {
+        ArchFamily::from_boot42_arch(self.arch()[0] >> 4)
+            .map_or(MmuFormat::Ver2, ArchFamily::mmu_format)
+    }
+    /// Big page size of a space that names none on this chip (`vaspace::default_big_page`).
+    /// GM10x (arch 0x11: GM107, GM108) is the family whose instance block has no
+    /// per-space big page bit (`ChipProfile::supports_per_vas_big_page`).
+    pub fn default_big_page(&self) -> u32 {
+        let family = ArchFamily::from_boot42_arch(self.arch()[0] >> 4);
+        vaspace::default_big_page(
+            self.mmu_format(),
+            !matches!(family, Some(ArchFamily::Maxwell1)),
+        )
+    }
+    /// The space a device of VA mode 0 or 1 is constructed with on this chip.
+    pub fn default_space(&self) -> VaSpace {
+        VaSpace::device_default(self.mmu_format(), self.default_big_page())
     }
     /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
     /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
@@ -6635,8 +6658,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| match entry.space {
-                Constructed::New(space) => space,
-                Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
+                Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             })
     }
     /// Whether the entries slab can accept another object entry.
@@ -6840,7 +6862,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .find(|entry| entry.client == client && entry.handle == va_space_handle)
                 .copied();
             match space_entry.map(|entry| (entry.space_id, entry.space)) {
-                Some((space_id, Constructed::DeviceDefault)) => {
+                Some((space_id, Constructed::DeviceDefault(_))) => {
                     let alias_dev = self.ancestor_device(client, va_space_handle);
                     if let Some(caller_dev) = device_default {
                         if space_id != caller_dev.default_space_id
@@ -7862,6 +7884,9 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
+                    // The channel classes read only the limit of this, for the instance
+                    // block; it stays the version 2 one until the instance block has a
+                    // version 1 form (see `Bound::default_space` for the client's view).
                     space: VaSpace::DEVICE_DEFAULT,
                     directory: None,
                 }),
@@ -7881,6 +7906,18 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         if entry.kind != Kind::VaSpace {
             return Err(status::INVALID_OBJECT_HANDLE);
         }
+        // A space of another GPU of the client is refused. Stock's lookup
+        // (`vaspaceGetByHandleOrDeviceDefault`) does not compare GPUs; the first per-GPU
+        // read of the space (`gvaspaceGetGpuState`) asserts for a GPU outside its
+        // `gpuMask` and returns NULL, which `gvaspaceGetPageDirBase` then dereferences
+        // for a space that is not externally owned. INVALID_STATE is the status
+        // `kctxshareInitCommon` gives a space with no page directory for the GPU.
+        if self
+            .device
+            .is_some_and(|device| device.gpu_id != entry.gpu_id)
+        {
+            return Err(status::INVALID_STATE);
+        }
         let entry = self
             .spaces
             .iter()
@@ -7890,8 +7927,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         Ok(SpaceInfo {
             handle,
             space: match entry.space {
-                Constructed::New(space) => space,
-                Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
+                Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
             directory: entry.directory,
         })
@@ -8078,22 +8114,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
+        let Some((format, default_space)) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.boot0 != 0)
-        {
+            .filter(|facts| facts.boot0 != 0)
+            .map(|facts| (facts.mmu_format(), facts.default_space()))
+        else {
             return status::NOT_SUPPORTED;
-        }
-        let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
+        };
+        let default = (device.va_mode != 2 && device.va_plain).then_some(default_space);
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
         }
-        let space = match vaspace::construct(params, device.va_mode, default.as_ref()) {
+        let space = match vaspace::construct(
+            params,
+            device.va_mode,
+            default.as_ref(),
+            format,
+            default_space.big_page,
+        ) {
             Ok(space) => space,
             Err(status) => return status,
         };
-        let space_id = if matches!(space, Constructed::DeviceDefault) {
+        let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
         } else {
             self.classes.alloc_space_id()
@@ -8231,27 +8274,43 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x801806 on a device: the space named by the handle at +164, or the device's own.
+    /// The format is that of the space's own GPU, as `gvaspaceGetVasInfo` takes it from the
+    /// primary GPU of the space's `gpuMask`, not from the device the control names.
     fn va_caps(&self, device: &Entry, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 164);
-        let space = if handle == 0 {
+        let (space, gpu_id) = if handle == 0 {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
             if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
-            VaSpace::DEVICE_DEFAULT
+            (self.default_space(device), device.gpu_id)
         } else {
             match self.classes.find(device.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,
                 Some(entry) if entry.kind != Kind::VaSpace => return status::INVALID_OBJECT_HANDLE,
-                Some(_) => match self.classes.space(device.client, handle) {
-                    Some(space) => space,
+                Some(entry) => match self.classes.space(device.client, handle) {
+                    Some(space) => (space, entry.gpu_id),
                     None => return status::INVALID_STATE,
                 },
             }
         };
-        vaspace::va_caps(&space, params)
+        vaspace::va_caps(&space, self.mmu_format(gpu_id), params)
+    }
+
+    /// GMMU format of the chip with this GPU id.
+    fn mmu_format(&self, gpu_id: u32) -> MmuFormat {
+        self.gpus
+            .facts(gpu_id)
+            .map_or(MmuFormat::Ver2, GpuFacts::mmu_format)
+    }
+
+    /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format.
+    fn default_space(&self, device: &Entry) -> VaSpace {
+        self.gpus
+            .facts(device.gpu_id)
+            .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
     }
 
     /// The device above the parent of a new object, with the GPU id.
@@ -8626,7 +8685,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
-            VaSpace::DEVICE_DEFAULT
+            self.default_space(&device)
         } else {
             match self.classes.find(object.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,
@@ -11797,16 +11856,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
                     let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
-                    let (flags, freq, src, res) = match dom {
-                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
-                        0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
-                        0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
-                        0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b, gpu.live_mclk_khz), // MCLK
-                        0x0000_0020 => (0x0, 0x0008_b678, 0x15, 0x0000_0000), // HOSTCLK 571 MHz
-                        0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz
-                        0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60), // PWRCLK 540 MHz
-                        0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
+                    // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
+                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
+                    // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
+                    // `(targetFreq * resultFreq) / actualFreq`, so leaving +0x14 zero yields 0 MHz.
+                    let (flags, freq, src) = match dom {
+                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00),
+                        0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
+                        0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00), // XBARCLK
+                        0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00), // SYSCLK
+                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b), // MCLK
+                        0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
+                        0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
+                        0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
+                        0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00), // NVDCLK
                         0x0020_0000 => {
                             let pcie_gen = gpu
                                 .pcie_link_caps
@@ -11815,15 +11878,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     (1..=6).contains(&g).then_some(g)
                                 })
                                 .unwrap_or(3);
-                            (0x0, pcie_gen, 0x00, pcie_gen) // PCIEGENCLK
+                            (0x0, pcie_gen, 0x00) // PCIEGENCLK
                         }
-                        _ => (0, 0, 0, 0),
+                        _ => (0, 0, 0),
                     };
                     put(params, base, flags);
                     put(params, base + 0x08, freq);
                     put(params, base + 0x0c, freq);
                     put(params, base + 0x10, src);
-                    put(params, base + 0x14, res);
+                    put(params, base + 0x14, freq);
                 }
                 status::OK
             }

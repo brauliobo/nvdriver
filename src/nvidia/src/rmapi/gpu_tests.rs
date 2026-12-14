@@ -480,6 +480,487 @@ fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
     }
 }
 
+/// What a client sees of the address spaces of one chip.
+#[derive(Debug, PartialEq, Eq)]
+struct VaReplies {
+    /// 0x801806 on the device default space: vaBitCount, pdeCoverageBitCount, the big and
+    /// the 4 KiB page-table format (bytes, coverage), compressionPageSize and
+    /// supportedPageSizeMask.
+    default_caps: (u32, u32, [u32; 4], u32, u64),
+    /// vaBitCount through a 0x90f1 index-3 alias of the default space.
+    alias_bits: u32,
+    /// vaSize a 0x90f1 space gets when it asks for the whole space from 1 MiB.
+    whole_size: u64,
+    /// Status of a 0x90f1 space whose limit is bit 40.
+    past_bit_39: u32,
+    /// Last address of a grows-down 64 KiB virtual range in the default space, and of
+    /// one in the index-3 alias of it.
+    top_range_last: [u64; 2],
+    /// The big page geometry ([`BigPageCaps`]) of the device default space, of its
+    /// index-3 alias, and of new 0x90f1 spaces that ask for `bigPageSize` 0, 64 KiB and
+    /// 128 KiB.
+    big_page_caps: [BigPageCaps; 5],
+}
+
+/// From a 0x801806 reply: bigPageSize, pdeCoverageBitCount, idealVRAMPageSize, the big
+/// and the 4 KiB page-table format (bytes, coverage) and supportedPageSizeMask.
+type BigPageCaps = (u32, u32, u32, [u32; 4], u64);
+
+fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gsp_gpu(0, 0xb300, device_id, boot0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let mut device_params = [0u8; 56];
+    device_params[4..8].copy_from_slice(&client.to_le_bytes());
+    let (status, device) = alloc_for_client(
+        &mut node,
+        &who,
+        client,
+        client,
+        CLASS_DEVICE,
+        &device_params,
+    );
+    assert_eq!(status, 0, "device on {boot0:#x}");
+    let va_caps = |node: &mut Node, space: u32| {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        caps[164..168].copy_from_slice(&space.to_le_bytes());
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!((rc, word(&reply, 28)), (0, 0), "va caps on {boot0:#x}");
+        caps
+    };
+    let space_of = |node: &mut Node, index: u32, size: u64, big_page: u32| {
+        let mut params = [0u8; super::vaspace::PARAMS_BYTES];
+        params[0..4].copy_from_slice(&index.to_le_bytes());
+        params[8..16].copy_from_slice(&size.to_le_bytes());
+        params[32..36].copy_from_slice(&big_page.to_le_bytes());
+        params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut request = [0u8; 0x30];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut block = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &request, &mut block);
+        assert_eq!(rc, 0);
+        (
+            word(&top, 40),
+            word(&top, 8),
+            u64::from_le_bytes(block[8..16].try_into().unwrap()),
+        )
+    };
+    let space = |node: &mut Node, index: u32, size: u64| space_of(node, index, size, 0);
+    let big_page_of = |caps: &[u8]| -> BigPageCaps {
+        (
+            word(caps, 12),
+            word(caps, 4),
+            word(caps, 24),
+            [
+                word(caps, 28),
+                word(caps, 32),
+                word(caps, 36),
+                word(caps, 40),
+            ],
+            u64::from_le_bytes(caps[184..192].try_into().unwrap()),
+        )
+    };
+    let caps = va_caps(&mut node, 0);
+    let default_caps = (
+        word(&caps, 0),
+        word(&caps, 4),
+        [
+            word(&caps, 28),
+            word(&caps, 32),
+            word(&caps, 36),
+            word(&caps, 40),
+        ],
+        word(&caps, 16),
+        u64::from_le_bytes(caps[184..192].try_into().unwrap()),
+    );
+    let (status, alias, _) = space(&mut node, 3, 0);
+    assert_eq!(status, 0, "alias on {boot0:#x}");
+    let alias_caps = va_caps(&mut node, alias);
+    let alias_bits = word(&alias_caps, 0);
+    let (status, _, whole_size) = space(&mut node, 0, 0);
+    assert_eq!(status, 0, "whole space on {boot0:#x}");
+    // Base 1 MiB and this size put the limit exactly on bit 40.
+    let (past_bit_39, _, _) = space(&mut node, 0, (1 << 40) - 0x10_0000 + 1);
+    let mut top_of = |space: u32| {
+        let mut virt = [0u8; super::memory::PARAMS];
+        virt[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt[8..12].copy_from_slice(
+            &(super::memory::FLAG_VIRTUAL
+                | super::memory::FLAG_LAZY
+                | super::memory::FLAG_GROWS_DOWN)
+                .to_le_bytes(),
+        );
+        virt[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        virt[108..112].copy_from_slice(&space.to_le_bytes());
+        let (status, range) = alloc_for_client(
+            &mut node,
+            &who,
+            client,
+            device,
+            super::memory::CLASS_VIRTUAL,
+            &virt,
+        );
+        assert_eq!(status, 0, "virtual range on {boot0:#x}");
+        match node.classes.memory.find(client, range).unwrap().backing {
+            super::memory::Backing::Virtual {
+                range: Some(range), ..
+            } => range.last,
+            other => panic!("expected a placed virtual range, got {other:?}"),
+        }
+    };
+    let top_range_last = [top_of(0), top_of(alias)];
+    let mut new_space_caps = |big_page: u32| {
+        let (status, handle, _) = space_of(&mut node, 0, 0, big_page);
+        assert_eq!(status, 0, "space with big page {big_page:#x} on {boot0:#x}");
+        big_page_of(&va_caps(&mut node, handle))
+    };
+    let big_page_caps = [
+        big_page_of(&caps),
+        big_page_of(&alias_caps),
+        new_space_caps(0),
+        new_space_caps(0x1_0000),
+        new_space_caps(0x2_0000),
+    ];
+    VaReplies {
+        default_caps,
+        alias_bits,
+        whole_size,
+        past_bit_39,
+        top_range_last,
+        big_page_caps,
+    }
+}
+
+/// 0x801806 geometry of a version 1 space with 64 KiB and with 128 KiB big pages.
+const V1_BIG_64K: BigPageCaps = (
+    0x1_0000,
+    26,
+    0x1_0000,
+    [0x2000, 0x400_0000, 0x2_0000, 0x400_0000],
+    0x1_1000,
+);
+const V1_BIG_128K: BigPageCaps = (
+    0x2_0000,
+    27,
+    0x2_0000,
+    [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+    0x2_1000,
+);
+
+/// GM10x and GM20x (arch 0x110 / 0x120) have the 40-bit version 1 GMMU format; stock
+/// `_nv034588rm` and `_nv034563rm` read the width from the root level `_nv040761rm` fills.
+/// Before this the GV100 numbers were given out on every chip, which is the wrong reply
+/// for the format: a version 1 page table holds nothing above bit 39.
+///
+/// The big page size of a space that names none differs inside the family. GM20x keeps
+/// 64 KiB (not measured on silicon; its instance block selects the size per space,
+/// `ChipProfile::supports_per_vas_big_page`). GM10x is in
+/// `gm10x_spaces_that_name_no_big_page_get_128k`.
+#[test]
+fn maxwell_va_spaces_are_40_bits_wide() {
+    for (boot0, device_id, default_big) in [
+        (0x1170_00a2, 0x1380, V1_BIG_128K), // GM107, GTX 750 Ti
+        (0x1180_00a1, 0x1340, V1_BIG_128K), // GM108
+        (0x1200_00a1, 0x17c8, V1_BIG_64K),  // GM200, GTX 980 Ti
+        (0x1240_00a1, 0x13c2, V1_BIG_64K),  // GM204, GTX 970
+        (0x1260_00a1, 0x1401, V1_BIG_64K),  // GM206, GTX 960
+    ] {
+        let (_, pde_bits, _, tables, page_sizes) = default_big;
+        assert_eq!(
+            va_replies(boot0, device_id),
+            VaReplies {
+                default_caps: (40, pde_bits, tables, 0x2_0000, page_sizes),
+                alias_bits: 40,
+                whole_size: 0xff_fff0_0000,
+                past_bit_39: status::INVALID_ARGUMENT.0,
+                // The two ranges share one space: the second sits under the first.
+                top_range_last: [0xff_ffff_ffff, 0xff_fffe_ffff],
+                // An explicit size is reported as asked on both kinds of chip.
+                big_page_caps: [
+                    default_big,
+                    default_big,
+                    default_big,
+                    V1_BIG_64K,
+                    V1_BIG_128K
+                ],
+            },
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
+/// 0x801806 answers with the format of the named space's own GPU, not of the device the
+/// control is sent to: `gvaspaceGetVasInfo` takes its GPU from the space's `gpuMask`
+/// (`gpumgrGetDefaultPrimaryGpu`). A client with a GM107 and a GV100 device that names
+/// its GM107 space on the GV100 device gets the 40-bit version 1 geometry, and the
+/// GV100 device's own default space still gets 49 bits.
+#[test]
+fn va_caps_uses_the_named_spaces_gpu() {
+    let mut node = Box::new(Node::new());
+    // GPU 0 is a GM107 (GTX 750 Ti), GPU 1 a GV100 (Tesla V100).
+    let (gm107_gpu, gv100_gpu) = (
+        gsp_gpu(0, 0xb300, 0x1380, 0x1170_00a2),
+        gsp_gpu(1, 0xb400, 0x1db5, 0x1400_00a1),
+    );
+    node.gpus.add(gm107_gpu).unwrap();
+    node.gpus.add(gv100_gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(0, false, 3);
+    let client = root(&mut node, &who);
+    let device_on = |node: &mut Node, device_id: u32| {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&device_id.to_le_bytes());
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        let (status, device) = alloc_for_client(node, &who, client, client, CLASS_DEVICE, &params);
+        assert_eq!(status, 0, "device {device_id}");
+        device
+    };
+    let gm107 = device_on(&mut node, 0);
+    let gv100 = device_on(&mut node, 1);
+    let mut space_params = [0u8; super::vaspace::PARAMS_BYTES];
+    space_params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let (status, gm107_space) = alloc_for_client(
+        &mut node,
+        &who,
+        client,
+        gm107,
+        super::vaspace::CLASS_VASPACE,
+        &space_params,
+    );
+    assert_eq!(status, 0, "space on the GM107 device");
+    let va_bits = |node: &mut Node, device: u32, space: u32| {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        caps[164..168].copy_from_slice(&space.to_le_bytes());
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!((rc, word(&reply, 28)), (0, 0), "va caps");
+        word(&caps, 0)
+    };
+    assert_eq!(va_bits(&mut node, gm107, gm107_space), 40);
+    assert_eq!(va_bits(&mut node, gv100, gm107_space), 40);
+    assert_eq!(va_bits(&mut node, gv100, 0), 49);
+}
+
+/// A channel group names an address space of another GPU of the same client: the GV100
+/// device is refused the GM107 device's space with INVALID_STATE, so the channel never
+/// takes the GM107 space's 40-bit limit (#1185). A space of its own GPU passes the lookup.
+#[test]
+fn channel_group_refuses_a_space_of_another_gpu() {
+    let mut node = Box::new(Node::new());
+    let (gm107_gpu, gv100_gpu) = (
+        gsp_gpu(0, 0xb300, 0x1380, 0x1170_00a2),
+        gsp_gpu(1, 0xb400, 0x1db5, 0x1400_00a1),
+    );
+    node.gpus.add(gm107_gpu).unwrap();
+    node.gpus.add(gv100_gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(0, false, 3);
+    let client = root(&mut node, &who);
+    let device_on = |node: &mut Node, device_id: u32| {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&device_id.to_le_bytes());
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        let (status, device) = alloc_for_client(node, &who, client, client, CLASS_DEVICE, &params);
+        assert_eq!(status, 0, "device {device_id}");
+        device
+    };
+    let gm107 = device_on(&mut node, 0);
+    let gv100 = device_on(&mut node, 1);
+    let space_on = |node: &mut Node, device: u32| {
+        let mut params = [0u8; super::vaspace::PARAMS_BYTES];
+        params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let (status, space) = alloc_for_client(
+            node,
+            &who,
+            client,
+            device,
+            super::vaspace::CLASS_VASPACE,
+            &params,
+        );
+        assert_eq!(status, 0, "space");
+        space
+    };
+    let gm107_space = space_on(&mut node, gm107);
+    let gv100_space = space_on(&mut node, gv100);
+    let group_with = |node: &mut Node, space: u32| {
+        let mut params = [0u8; 20];
+        params[8..12].copy_from_slice(&space.to_le_bytes());
+        alloc_for_client(node, &who, client, gv100, 0xa06c, &params).0
+    };
+    assert_eq!(group_with(&mut node, gm107_space), status::INVALID_STATE.0);
+    // Its own space passes the lookup and the group stops at the next step: this test GPU
+    // has no FIFO engine (`Engine::present` in `channel.rs`), NOT_SUPPORTED.
+    assert_eq!(group_with(&mut node, gv100_space), status::NOT_SUPPORTED.0);
+}
+
+/// Stock 580.178.04 on bare metal, four Tesla M10 dies and a Quadro K1200 (all GM107),
+/// 0x801806 asked by a small RM client (#1185): the device default space (`hVASpace` 0)
+/// and a new `FERMI_VASPACE_A` with `bigPageSize` 0 answer with 128 KiB big pages, 27
+/// coverage bits, a 0x2000-byte big table and a 0x4_0000-byte 4 KiB table over
+/// 0x800_0000, `idealVRAMPageSize` 0x2_0000 and `supportedPageSizeMask` 0x2_1000. An
+/// explicit 64 KiB request is accepted and answered with the 64 KiB geometry, an
+/// explicit 128 KiB one with the default's.
+///
+/// GM108 is the same HAL family (arch 0x11, no per-space big page bit) and follows GM107;
+/// it was not measured.
+#[test]
+fn gm10x_spaces_that_name_no_big_page_get_128k() {
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x13bd), // GM107, Tesla M10
+        (0x1170_00a2, 0x13bc), // GM107, Quadro K1200
+        (0x1180_00a1, 0x1340), // GM108
+    ] {
+        let replies = va_replies(boot0, device_id);
+        // vaBitCount, coverage, table formats, compressionPageSize, page size mask.
+        assert_eq!(
+            replies.default_caps,
+            (
+                40,
+                27,
+                [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+                0x2_0000,
+                0x2_1000
+            ),
+            "boot0 {boot0:#x}"
+        );
+        let stock_128k = (
+            0x2_0000, // bigPageSize
+            27,       // pdeCoverageBitCount
+            0x2_0000, // idealVRAMPageSize
+            [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+            0x2_1000, // supportedPageSizeMask
+        );
+        let stock_64k = (
+            0x1_0000,
+            26,
+            0x1_0000,
+            [0x2000, 0x400_0000, 0x2_0000, 0x400_0000],
+            0x1_1000,
+        );
+        // Device default, its index-3 alias, then bigPageSize 0, 64 KiB, 128 KiB.
+        assert_eq!(
+            replies.big_page_caps,
+            [stock_128k, stock_128k, stock_128k, stock_64k, stock_128k],
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
+/// The default big page rule and `ChipProfile` agree on which chips have the per-space
+/// big page bit: 128 KiB by default exactly where the profile says there is none.
+#[test]
+fn default_big_page_follows_the_per_space_big_page_profile() {
+    use crate::gpu::legacy_hal::chip::profile_for_arch_impl;
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a1, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1300_00a1, 0x15f8),
+        (0x1320_00a1, 0x1b06),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gsp_gpu(0, 0xb300, device_id, boot0)).unwrap();
+        let facts = node.gpus.facts(0xb300).unwrap();
+        let [arch, implementation, _] = facts.arch();
+        let profile = profile_for_arch_impl((arch >> 4) as u8, implementation as u8)
+            .unwrap_or_else(|| panic!("no profile for {boot0:#x}"));
+        let expected = if profile.supports_per_vas_big_page {
+            0x1_0000
+        } else {
+            0x2_0000
+        };
+        assert_eq!(facts.default_big_page(), expected, "boot0 {boot0:#x}");
+        assert_eq!(facts.default_space().big_page, expected, "boot0 {boot0:#x}");
+    }
+}
+
+/// 0x801806 geometry of a 49-bit space with 64 KiB and with 128 KiB big pages.
+const V2_BIG_64K: BigPageCaps = (
+    0x1_0000,
+    21,
+    0x1_0000,
+    [0x100, 0x20_0000, 0x1000, 0x20_0000],
+    0x21_1000,
+);
+const V2_BIG_128K: BigPageCaps = (
+    0x2_0000,
+    21,
+    0x2_0000,
+    [0x80, 0x20_0000, 0x1000, 0x20_0000],
+    0x22_1000,
+);
+
+/// Pascal, Volta and the GSP-RM families answer exactly as before.
+#[test]
+fn va_spaces_of_other_families_keep_the_49_bit_replies() {
+    for (boot0, device_id) in [
+        (0x1300_00a1, 0x15f8), // GP100, Tesla P100
+        (0x1320_00a1, 0x1b06), // GP102, GTX 1080 Ti
+        (0x1340_00a1, 0x1b80), // GP104
+        (0x1400_00a1, 0x1db5), // GV100, Tesla V100
+        (0x1620_00a1, 0x1e04), // TU102
+        (0x1720_00a1, 0x2204), // GA102
+        (0x1800_00a1, 0x2330), // GH100
+        (0x1920_00a1, 0x2684), // AD102
+        (0x1a00_00a1, 0x2901), // GB100
+        (0x1b20_00a1, 0x2b85), // GB202
+    ] {
+        assert_eq!(
+            va_replies(boot0, device_id),
+            VaReplies {
+                default_caps: (
+                    49,
+                    21,
+                    [0x100, 0x20_0000, 0x1000, 0x20_0000],
+                    0x1_0000,
+                    0x21_1000
+                ),
+                alias_bits: 49,
+                whole_size: 0x1_ffff_fff0_0000,
+                past_bit_39: status::OK.0,
+                top_range_last: [0x1_ffff_ffff_ffff, 0x1_ffff_fffe_ffff],
+                big_page_caps: [V2_BIG_64K, V2_BIG_64K, V2_BIG_64K, V2_BIG_64K, V2_BIG_128K],
+            },
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
 #[test]
 fn device_default_va_caps_with_pte_retry() {
     let mut node = Box::new(Node::new());
@@ -23938,4 +24419,55 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 16), 1);
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
+}
+
+/// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),
+/// targetFreq (+0x0c), and resultFreq (+0x14), matching `_nv057542rm` (`0x188eb0..0x188ebb`)
+/// so pre-Volta NVML `(targetFreq * resultFreq) / actualFreq` does not collapse to 0 MHz.
+#[test]
+fn clk_get_info_v2_populates_result_freq_for_all_domains() {
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    {
+        let facts = sub.facts();
+        facts.live_gpc_khz = 1_126_500;
+        facts.live_xbar_khz = 1_080_000;
+        facts.live_sys_khz = 1_080_000;
+        facts.live_mclk_khz = 405_000;
+        facts.live_nvd_khz = 540_000;
+    }
+    let domains: [(u32, u32); 6] = [
+        (0x0000_0001, 1_126_500),
+        (0x0000_0002, 1_080_000),
+        (0x0000_0004, 1_080_000),
+        (0x0000_0010, 405_000),
+        (0x0000_0020, 0x0008_b678),
+        (0x0010_0000, 540_000),
+    ];
+    let mut p = std::vec![0u8; 1544];
+    p[4] = domains.len() as u8;
+    for (i, &(dom, _)) in domains.iter().enumerate() {
+        p[12 + 48 * i..16 + 48 * i].copy_from_slice(&dom.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut p), 0);
+    for (i, &(dom, want)) in domains.iter().enumerate() {
+        let base = 8 + 48 * i;
+        assert_eq!(word(&p, base + 0x08), want, "actualFreq dom {dom:#x}");
+        assert_eq!(word(&p, base + 0x0c), want, "targetFreq dom {dom:#x}");
+        assert_eq!(word(&p, base + 0x14), want, "resultFreq dom {dom:#x}");
+    }
+
+    // GP100 doubled domains (GPC2CLK / SYS2CLK) also populate resultFreq (+0x14).
+    let mut p100 = Gp100Subdevice::new();
+    {
+        let facts = p100.facts();
+        facts.live_gpc_khz = 1_189_500;
+        facts.live_sys_khz = 1_075_000;
+    }
+    let mut p2 = std::vec![0u8; 1544];
+    p2[4] = 2;
+    p2[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    p2[60..64].copy_from_slice(&0x8000u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut p2), 0);
+    assert_eq!(word(&p2, 8 + 0x14), 2_379_000);
+    assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
 }
