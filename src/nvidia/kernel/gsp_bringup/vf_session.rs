@@ -2283,7 +2283,8 @@ fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, ha
 /// wrote, so the runlist is patched with it. A USERD successfully read as outside the VF or not
 /// in video memory (or a channel with no instance backing) marks it lost: the control fails and
 /// the channel's publication stays pending until the channel is freed. A transient MMIO read
-/// failure returns `Err(EIO)` so publication stays pending and the RAMFC read is retried.
+/// failure (including an all-ones `u32::MAX` / `u64::MAX` readback) returns `Err(EIO)` so
+/// publication stays pending and the RAMFC read is retried.
 fn follow_vf_userd_with(
     gpu: &mut Ga10xGpu,
     slot: VfVmmuSlot,
@@ -2298,6 +2299,9 @@ fn follow_vf_userd_with(
     let userd = match ch.instance.address(RAMFC_USERD, 8) {
         Some(addr) => {
             let ramfc = read_ramfc(&gpu.mem, addr)?;
+            if ramfc as u32 == u32::MAX || (ramfc >> 32) as u32 == u32::MAX {
+                return Err(EIO);
+            }
             ramfc_userd(slot, ramfc)
         }
         None => None,
@@ -3230,6 +3234,22 @@ fn read_runlist_submit(ram: &impl ChannelRam, pri: u32) -> Result<(u32, u32, u32
     Ok((lo, hi, submit))
 }
 
+/// Rejects an all-ones (`0xffffffff`) runlist entry word readback as an unreadable MMIO read so
+/// an unreadable runlist entry can never pass the GFID/USERD patch scan unpatched.
+fn check_runlist_word(word: Result<u32, i32>) -> Result<u32, i32> {
+    match word {
+        Ok(u32::MAX) => Err(EIO),
+        other => other,
+    }
+}
+
+fn read_runlist_pair(mem: &crate::ga10x_mem::Ga10xMem, addr: u64) -> Result<(u32, u32), i32> {
+    let pair = mem.rd64_checked(addr)?;
+    let lo = check_runlist_word(Ok(pair as u32))?;
+    let hi = check_runlist_word(Ok((pair >> 32) as u32))?;
+    Ok((lo, hi))
+}
+
 /// Patches and resubmits `runlist` for its VF channels. A channel whose hold stays unconfirmed refuses it.
 #[inline(never)]
 fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
@@ -3261,15 +3281,16 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     let mut changed = false;
     for i in 0..count {
         let addr = base + i * 16;
-        let head = gpu.mem.rd64_checked(addr)?;
-        let (e0, e1) = (head as u32, (head >> 32) as u32);
+        let (e0, e1) = read_runlist_pair(&gpu.mem, addr)?;
         if e0 & 1 != 0 {
             let n = u64::from(e1 & 0xff).min(count - i - 1);
             let mut member = None;
             for j in 1..=n {
                 let entry = addr + j * 16;
-                if gpu.mem.rd64_checked(entry)? & 1 == 0 {
-                    member = lookup(gpu.mem.rd64_checked(entry + 8)? as u32 & 0xfff);
+                let (m0, _) = read_runlist_pair(&gpu.mem, entry)?;
+                if m0 & 1 == 0 {
+                    let (m2, _) = read_runlist_pair(&gpu.mem, entry + 8)?;
+                    member = lookup(m2 & 0xfff);
                     if member.is_some() {
                         break;
                     }
@@ -3284,8 +3305,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             }
             continue;
         }
-        let tail = gpu.mem.rd64_checked(addr + 8)?;
-        let (e2, e3) = (tail as u32, (tail >> 32) as u32);
+        let (e2, e3) = read_runlist_pair(&gpu.mem, addr + 8)?;
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
@@ -3423,7 +3443,10 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
             }
         }
         let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
-        if ch.userd_lost || ch.userd_update != UserdUpdate::Followed {
+        if ch.userd_lost {
+            return Err(nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS);
+        }
+        if ch.userd_update != UserdUpdate::Followed {
             return Err(EIO);
         }
         publish_followed_channel(gpu, ch)?;
@@ -3461,7 +3484,7 @@ fn submit_vf_doorbell_locked(
     if gpu.vf.pending_pde_copies[gfid].active() {
         return Err(EIO);
     }
-    complete_vf_control_publication_locked(gpu, gfid)?;
+    complete_vf_control_publication_locked(gpu, gfid).map_err(|_| EIO)?;
     let i = gpu.vf.channel_for_token(gfid, guest_token).ok_or(EIO)?;
     let ch = gpu.vf.channels[i];
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
@@ -6246,7 +6269,10 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 assert!(gpu.vf.channels[0].userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
-                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                assert_eq!(
+                    complete_vf_control_publication_locked(gpu, G1),
+                    Err(nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS)
+                );
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
                 gpu.vf.slots[G1].control_publication = None;
@@ -6303,8 +6329,11 @@ mod tests {
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
 
                 // Completing the publication reads RAMFC again before the runlist is patched; a USERD the record
-                // cannot follow keeps the publication pending.
-                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                // cannot follow keeps the channel fenced and signals INVALID_ADDRESS for the owed reply.
+                assert_eq!(
+                    complete_vf_control_publication_locked(gpu, G1),
+                    Err(nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS)
+                );
                 let ch = gpu.vf.channels[0];
                 assert!(ch.userd_update == UserdUpdate::Followed && ch.userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
@@ -8130,16 +8159,24 @@ mod tests {
                 };
                 gpu.vf.slots[G1].control_publication = Some((ROOT, CHANNEL));
 
-                // 1. A transient RAMFC read failure returns Err(EIO) without marking `userd_lost`
-                //    or advancing `userd_update` to `Followed`, keeping publication retryable.
-                assert_eq!(
-                    follow_vf_userd_with(gpu, slot, G1, ROOT, CHANNEL, |_, _| Err(EIO)).err(),
-                    Some(EIO)
-                );
-                let ch = gpu.vf.channels[0];
-                assert_eq!(ch.userd_update, UserdUpdate::Unconfirmed);
-                assert!(!ch.userd_lost);
-                assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                // 1. A transient RAMFC read failure (explicit error or all-ones 32/64-bit readback)
+                //    returns Err(EIO) without marking `userd_lost` or advancing `userd_update` to
+                //    `Followed`, keeping publication retryable.
+                for unreadable in [
+                    Err(EIO),
+                    Ok(u64::MAX),
+                    Ok(u64::from(u32::MAX)),
+                    Ok(u64::from(u32::MAX) << 32),
+                ] {
+                    assert_eq!(
+                        follow_vf_userd_with(gpu, slot, G1, ROOT, CHANNEL, |_, _| unreadable).err(),
+                        Some(EIO)
+                    );
+                    let ch = gpu.vf.channels[0];
+                    assert_eq!(ch.userd_update, UserdUpdate::Unconfirmed);
+                    assert!(!ch.userd_lost);
+                    assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                }
 
                 // 2. Once MMIO recovers, retrying reads the new valid VF USERD from RAMFC,
                 //    updates `ch.userd`, and advances to `Followed` without `userd_lost`.
@@ -8295,5 +8332,14 @@ mod tests {
                 gpu.vf.clients[0].handle = 0;
             });
         });
+    }
+
+    #[test]
+    fn check_runlist_word_rejects_all_ones_and_io_errors() {
+        assert_eq!(check_runlist_word(Ok(0)), Ok(0));
+        assert_eq!(check_runlist_word(Ok(0x0000_0001)), Ok(0x0000_0001));
+        assert_eq!(check_runlist_word(Ok(0xffff_fffe)), Ok(0xffff_fffe));
+        assert_eq!(check_runlist_word(Ok(u32::MAX)), Err(EIO));
+        assert_eq!(check_runlist_word(Err(-19)), Err(-19));
     }
 }
