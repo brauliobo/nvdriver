@@ -3945,6 +3945,29 @@ pub enum MockPageDirectoryOutcome {
     PostPublicationWaitFailure,
 }
 
+/// A live channel tracked by `MockVgpuHostBackend` (64-slot capacity per GFID matching PF
+/// `VF_CHANNELS_PER_GFID`), storing both its device and optional TSG parent plus runlist/CHID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MockLiveChannel {
+    client: u32,
+    device: u32,
+    tsg: u32,
+    handle: u32,
+    runlist: u32,
+    guest_chid: u32,
+}
+
+impl MockLiveChannel {
+    const EMPTY: Self = Self {
+        client: 0,
+        device: 0,
+        tsg: 0,
+        handle: 0,
+        runlist: 0,
+        guest_chid: 0,
+    };
+}
+
 /// Pure-Rust in-memory mock backend for unit testing the complete vGPU protocol offline.
 pub struct MockVgpuHostBackend {
     pub guest_mem: [u8; 32 * 1024],
@@ -4003,9 +4026,9 @@ pub struct MockVgpuHostBackend {
     /// Live `(client, parent, object)` TSG handles allocated via `KEPLER_CHANNEL_GROUP_A`
     /// (`0xa06c`), matching the PF's `MAX_TRACKED_TSGS` (256) tracking capacity.
     promoted_tsgs: [(u32, u32, u32); crate::gpu_nice::MAX_TRACKED_TSGS],
-    /// Live `(client, device, channel)` handles allocated via `rm_alloc_channel_dma`
+    /// Live channel handles allocated via `rm_alloc_channel_dma`
     /// (64-slot capacity per GFID matching PF `VF_CHANNELS_PER_GFID`).
-    live_channels: [(u32, u32, u32); 64],
+    live_channels: [MockLiveChannel; 64],
     /// Guest clients allocated via `NV01_ROOT` or `NV01_ROOT_CLIENT` (16-slot capacity matching PF).
     registered_clients: [u32; 16],
     /// When set, non-root allocs and controls enforce client registration before dispatch,
@@ -4062,7 +4085,7 @@ impl MockVgpuHostBackend {
             last_hw_doorbell_val: 0,
             sysinfo_ext_count: 0,
             promoted_tsgs: [(0, 0, 0); crate::gpu_nice::MAX_TRACKED_TSGS],
-            live_channels: [(0, 0, 0); 64],
+            live_channels: [MockLiveChannel::EMPTY; 64],
             registered_clients: [0; 16],
             enforce_registered_clients: false,
             enforce_live_channels: false,
@@ -4234,11 +4257,18 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 && self.publication_owner.0 == client
                 && (object == self.publication_owner.1 || object == client);
             for slot in &mut self.live_channels {
-                if slot.0 == client && (slot.2 == object || slot.1 == object || object == client) {
-                    if self.publication_pending && self.publication_owner == (slot.0, slot.2) {
+                if slot.client == client
+                    && (slot.handle == object
+                        || slot.device == object
+                        || (slot.tsg != 0 && slot.tsg == object)
+                        || object == client)
+                {
+                    if self.publication_pending
+                        && self.publication_owner == (slot.client, slot.handle)
+                    {
                         retires_publication = true;
                     }
-                    *slot = (0, 0, 0);
+                    *slot = MockLiveChannel::EMPTY;
                 }
             }
             if retires_publication {
@@ -4309,7 +4339,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) {
         self.registered_clients = [0; 16];
         self.promoted_tsgs = [(0, 0, 0); crate::gpu_nice::MAX_TRACKED_TSGS];
-        self.live_channels = [(0, 0, 0); 64];
+        self.live_channels = [MockLiveChannel::EMPTY; 64];
         self.publication_pending = false;
         self.userd_lost = false;
         self.retired_control_publication_invalid_address = false;
@@ -4475,24 +4505,28 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 return crate::rmapi::status::INVALID_CLIENT.0;
             }
             if self.enforce_registered_clients || self.enforce_live_channels {
+                if self.enforce_registered_clients && params.len() >= 4 {
+                    let ch_client = rd_u32(params, 0);
+                    if ch_client != 0 && !self.registered_clients.contains(&ch_client) {
+                        return crate::rmapi::status::INVALID_CLIENT.0;
+                    }
+                }
                 if params.len() < 8 {
                     return rpc_result::INVALID_PARAM_STRUCT;
                 }
                 let (ch_client, ch_handle) = (rd_u32(params, 0), rd_u32(params, 4));
-                if self.enforce_registered_clients
-                    && (ch_client == 0 || !self.registered_clients.contains(&ch_client))
-                {
-                    return crate::rmapi::status::INVALID_CLIENT.0;
-                }
                 if self.enforce_live_channels
                     && (ch_client == 0
                         || ch_handle == 0
                         || !self
                             .live_channels
                             .iter()
-                            .any(|&(c, _, h)| c == ch_client && h == ch_handle))
+                            .any(|ch| ch.client == ch_client && ch.handle == ch_handle))
                 {
                     return crate::rmapi::status::INVALID_CHANNEL.0;
+                }
+                if self.enforce_registered_clients && ch_client == 0 {
+                    return crate::rmapi::status::INVALID_CLIENT.0;
                 }
             }
         }
@@ -4621,24 +4655,82 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         if self.enforce_live_channels && params_v1f_04.len() < 0xd8 {
             return rpc_result::INVALID_ARGUMENT;
         }
+        let tsg = if params_v1f_04.len() >= 0x9c {
+            rd_u32(params_v1f_04, 0x98)
+        } else {
+            0
+        };
+        let runlist = if params_v1f_04.len() >= 0x34 {
+            rd_u32(params_v1f_04, 0x30)
+        } else {
+            0
+        };
+        let assigned_chid = if self.enforce_live_channels {
+            const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
+            let requested_chid = *chid_out;
+            if channel != 0
+                && self
+                    .live_channels
+                    .iter()
+                    .any(|ch| ch.client == client && ch.handle == channel)
+            {
+                return crate::rmapi::status::INVALID_STATE.0;
+            }
+            if channel != 0 && !self.live_channels.iter().any(|ch| ch.client == 0) {
+                return crate::rmapi::status::NO_FREE_FIFOS.0;
+            }
+            let chid = if requested_chid != u32::MAX {
+                if requested_chid > VF_DOORBELL_CHID_MASK {
+                    return rpc_result::INVALID_ARGUMENT;
+                }
+                if self.live_channels.iter().any(|ch| {
+                    ch.client != 0 && ch.runlist == runlist && ch.guest_chid == requested_chid
+                }) {
+                    return crate::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                }
+                requested_chid
+            } else {
+                let Some(auto_chid) = (0..256u32).find(|&cand| {
+                    !self
+                        .live_channels
+                        .iter()
+                        .any(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == cand)
+                }) else {
+                    return crate::rmapi::status::NO_FREE_FIFOS.0;
+                };
+                auto_chid
+            };
+            if rd_u64(params_v1f_04, 0x40) == 0 {
+                return crate::rmapi::status::INVALID_ADDRESS.0;
+            }
+            chid
+        } else {
+            7
+        };
         if channel != 0 {
             if self
                 .live_channels
                 .iter()
-                .any(|&(c, _, h)| c == client && h == channel)
+                .any(|ch| ch.client == client && ch.handle == channel)
             {
                 if self.enforce_live_channels {
                     return crate::rmapi::status::INVALID_STATE.0;
                 }
-            } else if let Some(slot) = self.live_channels.iter_mut().find(|&&mut s| s == (0, 0, 0))
-            {
-                *slot = (client, device, channel);
+            } else if let Some(slot) = self.live_channels.iter_mut().find(|s| s.client == 0) {
+                *slot = MockLiveChannel {
+                    client,
+                    device,
+                    tsg,
+                    handle: channel,
+                    runlist,
+                    guest_chid: assigned_chid,
+                };
             } else {
                 return crate::rmapi::status::NO_FREE_FIFOS.0;
             }
         }
-        *chid_out = 7;
-        self.last_chan_chid = 7;
+        *chid_out = assigned_chid;
+        self.last_chan_chid = assigned_chid;
         rpc_result::SUCCESS
     }
 
@@ -9678,11 +9770,15 @@ mod tests {
         );
         assert!(!backend.channel_publication_pending());
 
-        // Allocate channel 0x34 under (0x11, 0x22) with a valid NV_CHANNEL_ALLOC_PARAMS block;
-        // now FIFO_UPDATE_CHANNEL_INFO succeeds in firmware and latches hardware publication.
+        // Allocate channel 0x34 under (0x11, 0x22) with a valid NV_CHANNEL_ALLOC_PARAMS block
+        // (including nonzero FB instance backing at +0x38..+0x4c); now FIFO_UPDATE_CHANNEL_INFO
+        // succeeds in firmware and latches hardware publication.
         let mut chid = 0u32;
         let mut ch_alloc_params = [0u8; 0xd8];
         wr_u32(&mut ch_alloc_params, 0x30, 1);
+        wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
+        wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
+        wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
         assert_eq!(
             backend.rm_alloc_channel_dma(
                 0x11,
@@ -9695,6 +9791,7 @@ mod tests {
             ),
             rpc_result::SUCCESS
         );
+        assert_eq!(chid, 0);
         assert_eq!(
             ring(&mut session, &mut backend, Some(&ch_update), 940),
             Err(-5)
@@ -11370,6 +11467,26 @@ mod tests {
 
         let mut ch_alloc_params = [0u8; 0xd8];
         wr_u32(&mut ch_alloc_params, 0x30, 1);
+        // Missing instance backing (zero instance size at +0x40) must fail with INVALID_ADDRESS
+        // before taking a slot or mutating chid_out.
+        let mut no_inst_chid = 0u32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut no_inst_chid,
+            ),
+            crate::rmapi::status::INVALID_ADDRESS.0
+        );
+        assert_eq!(no_inst_chid, 0);
+        wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
+        wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
+        wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
+
         // Short channel alloc params must fail before taking a slot.
         let mut chid = 0xdead_beefu32;
         assert_eq!(
@@ -11386,10 +11503,11 @@ mod tests {
         );
         assert_eq!(chid, 0xdead_beef);
 
-        // Fill all 64 per-VF channel tracking slots; the 65th must return NO_FREE_FIFOS without
-        // writing chid_out.
+        // Fill all 64 per-VF channel tracking slots with distinct requested guest CHIDs; a
+        // duplicate CHID on the same runlist must return INSERT_DUPLICATE_NAME without consuming
+        // a slot, and the 65th must return NO_FREE_FIFOS without writing chid_out.
         for i in 0..64u32 {
-            let mut out_chid = 0u32;
+            let mut out_chid = i;
             assert_eq!(
                 backend.rm_alloc_channel_dma(
                     0x11,
@@ -11402,9 +11520,25 @@ mod tests {
                 ),
                 rpc_result::SUCCESS
             );
-            assert_eq!(out_chid, 7);
+            assert_eq!(out_chid, i);
+            if i == 0 {
+                let mut dup_chid = 0u32;
+                assert_eq!(
+                    backend.rm_alloc_channel_dma(
+                        0x11,
+                        0x22,
+                        0x900,
+                        rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                        0,
+                        &mut ch_alloc_params,
+                        &mut dup_chid,
+                    ),
+                    crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+                );
+                assert_eq!(dup_chid, 0);
+            }
         }
-        let mut overflow_chid = 0xdead_beefu32;
+        let mut overflow_chid = 64u32;
         assert_eq!(
             backend.rm_alloc_channel_dma(
                 0x11,
@@ -11417,11 +11551,12 @@ mod tests {
             ),
             crate::rmapi::status::NO_FREE_FIFOS.0
         );
-        assert_eq!(overflow_chid, 0xdead_beef);
+        assert_eq!(overflow_chid, 64);
 
-        // Free one channel and confirm a new allocation succeeds and passes FIFO_UPDATE_CHANNEL_INFO.
+        // Free one channel and confirm its CHID (63) becomes reusable and passes
+        // FIFO_UPDATE_CHANNEL_INFO.
         assert_eq!(backend.rm_free(0x11, 0x22, 0x34 + 63), rpc_result::SUCCESS);
-        let mut reused_chid = 0u32;
+        let mut reused_chid = 63u32;
         assert_eq!(
             backend.rm_alloc_channel_dma(
                 0x11,
@@ -11434,11 +11569,37 @@ mod tests {
             ),
             rpc_result::SUCCESS
         );
-        assert_eq!(reused_chid, 7);
+        assert_eq!(reused_chid, 63);
 
         // Validate both FIFO_UPDATE_CHANNEL_INFO clients in PF order (outer client first, then
-        // embedded client, then live channel), leaving publication unlatched on refusal.
+        // embedded client whenever its word is present, then channel word / live channel), leaving
+        // publication unlatched on every refusal.
         backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+        let mut update_short_unreg = [0u8; 4];
+        wr_u32(&mut update_short_unreg, 0, 0x99);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_short_unreg
+            ),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+        assert!(!backend.channel_publication_pending());
+
+        let mut update_short_reg = [0u8; 4];
+        wr_u32(&mut update_short_reg, 0, 0x11);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_short_reg
+            ),
+            rpc_result::INVALID_PARAM_STRUCT
+        );
+        assert!(!backend.channel_publication_pending());
         let mut update_live = [0u8; 0x20];
         wr_u32(&mut update_live, 0, 0x11);
         wr_u32(&mut update_live, 4, 0x34 + 64);
@@ -11525,5 +11686,73 @@ mod tests {
             ),
             crate::rmapi::status::INVALID_CHANNEL.0
         );
+
+        // Confirmed TSG FREE also removes child channels, clears publication latch, preserves
+        // terminal INVALID_ADDRESS from lost USERD, and releases the channel's CHID for reuse.
+        assert_eq!(
+            backend.rm_alloc(0x11, 0x22, 0x25, rm_class::KEPLER_CHANNEL_GROUP_A, &mut []),
+            rpc_result::SUCCESS
+        );
+        let mut tsg_ch_params = ch_alloc_params;
+        wr_u32(&mut tsg_ch_params, 0x98, 0x25);
+        let mut tsg_chid = 100u32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x400,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut tsg_ch_params,
+                &mut tsg_chid,
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(tsg_chid, 100);
+        let mut update_tsg_ch = [0u8; 0x20];
+        wr_u32(&mut update_tsg_ch, 0, 0x11);
+        wr_u32(&mut update_tsg_ch, 4, 0x400);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_tsg_ch
+            ),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.channel_publication_pending());
+        assert_eq!(
+            backend.complete_control_publication(),
+            Err(CONTROL_PUBLICATION_INVALID_ADDRESS)
+        );
+        assert!(backend.userd_lost);
+        assert_eq!(backend.rm_free(0x11, 0x22, 0x25), rpc_result::SUCCESS);
+        assert!(!backend.channel_publication_pending());
+        assert!(backend.take_retired_control_publication_invalid_address());
+        assert_eq!(backend.complete_control_publication(), Ok(()));
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_tsg_ch
+            ),
+            crate::rmapi::status::INVALID_CHANNEL.0
+        );
+        let mut reused_tsg_chid = 100u32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x401,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut reused_tsg_chid,
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(reused_tsg_chid, 100);
     }
 }

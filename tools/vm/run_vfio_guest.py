@@ -127,26 +127,54 @@ def privileged_exists(path: Path) -> bool:
     return subprocess.run(cmd, check=False).returncode == 0
 
 
+def host_kernel_image_candidates(kver: str, root: Path = Path("/")) -> Tuple[Path, ...]:
+    """Candidate host kernel images for `kver`, in preference order."""
+    return (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+
+
 def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
     """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
-    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    images = host_kernel_image_candidates(kver, root=root)
     image = next((image for image in images if exists(image)), None)
     if image is None:
         raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
     return image
 
 
-def guest_vmlinuz(kver: str) -> Path:
+def guest_vmlinuz(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
     """The host kernel's image staged for the guest, one per release, so a host kernel change stages its own."""
     staged = ROOT / f"target/vm/vmlinuz-{kver}"
     if not (staged.is_file() and staged.stat().st_size > 0):
         staged.parent.mkdir(parents=True, exist_ok=True)
+        primary = (
+            host_kernel_image(kver)
+            if root == Path("/") and exists is privileged_exists
+            else host_kernel_image(kver, root=root, exists=exists)
+        )
         with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
             partial = Path(tmp) / staged.name
-            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
-            if not (partial.is_file() and partial.stat().st_size > 0):
-                raise RuntimeError(f"Staged kernel image for {kver} is empty")
-            partial.replace(staged)
+
+            def _try_stage(image: Path) -> Exception | None:
+                partial.unlink(missing_ok=True)
+                try:
+                    sh(f"sudo -n cat {shlex.quote(str(image))} > {shlex.quote(str(partial))}")
+                except (subprocess.CalledProcessError, RuntimeError) as exc:
+                    return exc
+                if partial.is_file() and partial.stat().st_size > 0:
+                    partial.replace(staged)
+                    return None
+                return RuntimeError(f"Staged kernel image for {kver} from {image} is empty")
+
+            last_err = _try_stage(primary)
+            if last_err is not None:
+                for alt in host_kernel_image_candidates(kver, root=root):
+                    if alt == primary or not exists(alt):
+                        continue
+                    last_err = _try_stage(alt)
+                    if last_err is None:
+                        break
+            if last_err is not None:
+                raise last_err
     return staged
 
 
