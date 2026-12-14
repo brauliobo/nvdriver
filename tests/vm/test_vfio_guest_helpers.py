@@ -964,6 +964,40 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 mock_sh.assert_not_called()
 
 
+    @staticmethod
+    def _pid_is_live_non_zombie(pid: int, proc_root: Path = Path("/proc")) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        stat_path = proc_root / str(pid) / "stat"
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except OSError:
+            return True
+        after_comm = stat_text.rsplit(")", 1)
+        if len(after_comm) == 2:
+            fields = after_comm[1].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+        return True
+
+    def test_pid_is_live_non_zombie_treats_zombie_as_terminated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td)
+            (proc_root / "101").mkdir()
+            (proc_root / "101" / "stat").write_text("101 (python (3)) Z 1 1 1 0\n")
+            (proc_root / "102").mkdir()
+            (proc_root / "102" / "stat").write_text("102 (python3) S 1 1 1 0\n")
+            with mock.patch.object(os, "kill", return_value=None):
+                self.assertFalse(self._pid_is_live_non_zombie(101, proc_root=proc_root))
+                self.assertTrue(self._pid_is_live_non_zombie(102, proc_root=proc_root))
+                self.assertFalse(self._pid_is_live_non_zombie(103, proc_root=proc_root))
+            with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+                self.assertFalse(self._pid_is_live_non_zombie(102, proc_root=proc_root))
+
     def test_run_qemu_streaming_timeout_kills_process_group_descendants(self) -> None:
         # Simulate a wrapper (like `sudo`) and a child (like QEMU) that both ignore
         # SIGTERM and keep stdout open; cleanup must kill the whole process group so
@@ -989,13 +1023,12 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             self.assertIsNone(rc)
             if pid_file.exists():
                 child_pid = int(pid_file.read_text().strip())
-                # Give kernel a brief moment to reap the killed grandchild.
+                # Give kernel a brief moment to terminate the killed grandchild; an
+                # unreaped zombie ('Z') is already terminated and must not fail the test.
                 deadline = vfio.time.monotonic() + 2.0
                 alive = True
                 while vfio.time.monotonic() < deadline:
-                    try:
-                        os.kill(child_pid, 0)
-                    except ProcessLookupError:
+                    if not self._pid_is_live_non_zombie(child_pid):
                         alive = False
                         break
                     vfio.time.sleep(0.05)
