@@ -123,6 +123,7 @@ struct PendingPdeCopy {
     confirmed_status: u32,
     confirmed: bool,
     published: bool,
+    free_pending: bool,
     response: [u8; 0x28],
 }
 
@@ -163,6 +164,7 @@ impl PendingPdeCopy {
         self.handle = handle;
         copy(&mut self.request, request);
         self.pre_entries = pre_entries;
+        self.free_pending = false;
     }
 
     fn confirm(&mut self, status: u32, block: &[u8]) {
@@ -175,6 +177,7 @@ impl PendingPdeCopy {
         self.client = 0;
         self.confirmed = false;
         self.published = false;
+        self.free_pending = false;
     }
 }
 
@@ -1359,22 +1362,35 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
     }
     let reply = gpu.rm_free_confirmed(client, parent, object);
     let st = gpu.vf.confirm_free(i, object, reply);
+    let absent = matches!(
+        reply,
+        Ok(x) if x == status::OBJECT_NOT_FOUND.0 || x == status::INVALID_OBJECT_HANDLE.0
+    );
+    let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
     let held_vas_free = gpu.vf.slots[owner.gfid]
         .page_directory_hold
         .is_some_and(|hold| hold.client == client && hold.vaspace != 0 && object == hold.vaspace);
     let held_vas_absent = held_vas_free
-        && gpu.vf.slots[owner.gfid].page_directory_hold.is_some_and(|hold| hold.free_pending)
-        && matches!(
-            reply,
-            Ok(x) if x == status::OBJECT_NOT_FOUND.0 || x == status::INVALID_OBJECT_HANDLE.0
-        );
+        && gpu.vf.slots[owner.gfid]
+            .page_directory_hold
+            .is_some_and(|hold| hold.free_pending)
+        && absent;
     if held_vas_free
-        && ga10x::is_ga10x_ambiguous_staged(reply)
+        && ambiguous
         && let Some(hold) = gpu.vf.slots[owner.gfid].page_directory_hold.as_mut()
     {
         hold.free_pending = true;
     }
-    if st != NvStatus::OK && !held_vas_absent {
+    let copy_vas_free = {
+        let pending = &gpu.vf.pending_pde_copies[owner.gfid];
+        pending.active() && pending.client == client && pending.object != 0 && object == pending.handle
+    };
+    let copy_vas_absent =
+        copy_vas_free && gpu.vf.pending_pde_copies[owner.gfid].free_pending && absent;
+    if copy_vas_free && ambiguous {
+        gpu.vf.pending_pde_copies[owner.gfid].free_pending = true;
+    }
+    if st != NvStatus::OK && !held_vas_absent && !copy_vas_absent {
         return st;
     }
     release_vf_subtree_channels(gpu, client, object);
@@ -1410,7 +1426,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         }
         ga10x_objects::obj_free(gpu, client, object);
     }
-    st
+    if copy_vas_absent { NvStatus::OK } else { st }
 }
 
 fn free_vf_clients(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
@@ -8186,5 +8202,98 @@ mod tests {
         assert_eq!(read_runlist_submit(&all_ones, 0x1000), Err(EIO));
         let partial_ones = MockRunlistRam { lo: Ok(0x0010_0000), hi: Ok(0), submit: Ok(u32::MAX) };
         assert_eq!(read_runlist_submit(&partial_ones, 0x1000), Err(EIO));
+    }
+
+    #[test]
+    fn unconfirmed_copy_explicit_vas_free_retry_confirms_absence_and_clears_fence() {
+        const GPU: u32 = 0x710c;
+        const ROOT: u32 = 0x1234_0055;
+        const DEV: u32 = 0x0080_0055;
+        const VAS: u32 = 0x90f1_0055;
+        let replies = [
+            (func::FREE, status::OBJECT_NOT_FOUND.0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::OBJECT_NOT_FOUND.0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[G1] = slot;
+                gpu.vf.clients[0] = VfClient {
+                    gfid: G1,
+                    guest: ROOT,
+                    handle: ROOT,
+                    device: DEV,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    gfid: G1,
+                    client: ROOT,
+                    handle: VAS,
+                    pde3: 0x1000,
+                    ..gpu.vf.va_spaces[0]
+                };
+                let req = [0u8; COPY_PDES_BYTES];
+                gpu.vf.pending_pde_copies[G1].record(ROOT, VAS, VAS, &req, [0; 3]);
+
+                // 1. First FREE returning OBJECT_NOT_FOUND without a prior ambiguous FREE is
+                //    rejected and leaves the COPY fence active.
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, G1, slot, 0, DEV, VAS),
+                    status::OBJECT_NOT_FOUND
+                );
+                assert!(gpu.vf.pending_pde_copies[G1].active());
+                assert!(!gpu.vf.pending_pde_copies[G1].free_pending);
+                assert_eq!(gpu.vf.va_spaces[0].client, ROOT);
+
+                // 2. Ambiguous FREE (timeout) records `free_pending = true` on the pending COPY.
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, G1, slot, 0, DEV, VAS),
+                    status::TIMEOUT
+                );
+                assert!(gpu.vf.pending_pde_copies[G1].active());
+                assert!(gpu.vf.pending_pde_copies[G1].free_pending);
+
+                // 3. Matching retry FREE returning OBJECT_NOT_FOUND confirms absence, returns OK,
+                //    and clears both `free_pending` and the COPY fence.
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, G1, slot, 0, DEV, VAS),
+                    NvStatus::OK
+                );
+                assert!(!gpu.vf.pending_pde_copies[G1].active());
+                assert!(!gpu.vf.pending_pde_copies[G1].free_pending);
+                assert_eq!(gpu.vf.va_spaces[0].client, 0);
+
+                // 4. Repeat for INVALID_OBJECT_HANDLE on retry.
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    gfid: G1,
+                    client: ROOT,
+                    handle: VAS,
+                    pde3: 0x1000,
+                    ..gpu.vf.va_spaces[0]
+                };
+                gpu.vf.pending_pde_copies[G1].record(ROOT, VAS, VAS, &req, [0; 3]);
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, G1, slot, 0, DEV, VAS),
+                    status::TIMEOUT
+                );
+                assert!(gpu.vf.pending_pde_copies[G1].free_pending);
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, G1, slot, 0, DEV, VAS),
+                    NvStatus::OK
+                );
+                assert!(!gpu.vf.pending_pde_copies[G1].active());
+                assert!(!gpu.vf.pending_pde_copies[G1].free_pending);
+                assert_eq!(gpu.vf.va_spaces[0].client, 0);
+
+                gpu.vf.clients[0].handle = 0;
+            });
+        });
     }
 }
