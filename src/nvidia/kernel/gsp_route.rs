@@ -16037,6 +16037,91 @@ mod tests {
     }
 
     #[test]
+    fn sync_gpu_replaces_zero_budget_untried_only_slot_after_progress() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 95);
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+
+        let mut node = Node::new();
+
+        // Simulate a zero-budget, untried-only active slot with 8 previously tried orphaned roots
+        // (1 attempt each) plus 1 untried orphaned root.
+        let mut tried_clients = [0u32; 8];
+        for (i, slot_client) in tried_clients.iter_mut().enumerate() {
+            let client = 0xc1d0_0ca0 + i as u32;
+            *slot_client = client;
+            assert!(record_pending_root(gpu, client, owner, false));
+            let idx = find_pending_root(gpu, client).unwrap();
+            pending_roots()[idx].orphaned = true;
+            pending_roots()[idx].deferred_retries = 1;
+        }
+        let untried_client = 0xc1d0_0cb0;
+        assert!(record_pending_root(gpu, untried_client, owner, false));
+        let untried_idx = find_pending_root(gpu, untried_client).unwrap();
+        pending_roots()[untried_idx].orphaned = true;
+        pending_roots()[untried_idx].deferred_retries = 0;
+
+        assert!(arm_deferred_root_retry(gpu));
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let active = slots.iter_mut().find(|s| s.used && s.gpu == gpu).unwrap();
+            active.remaining = 0;
+            active.cursor = untried_idx;
+            active.probe = false;
+        }
+        // Re-apply 1 prior attempt on the 8 tried roots after arm_deferred_root_retry reset them.
+        for &client in &tried_clients {
+            let idx = find_pending_root(gpu, client).unwrap();
+            pending_roots()[idx].deferred_retries = 1;
+        }
+
+        // Firmware recovers: last close confirms the untried root's FREE and stops after 1 RPC.
+        let sync_replies = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&sync_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(find_pending_root(gpu, untried_client).is_none());
+        assert!(DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+
+        // The deferred worker must have a non-zero retry budget and drain all 8 surviving roots
+        // instead of disarming immediately on an untried-only slot.
+        let worker_replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        for batch in 0..2 {
+            crate::ga10x_gsp::with_test_rpc_replies(&worker_replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for step in 0..4 {
+                        let expected_more = !(batch == 1 && step == 3);
+                        assert_eq!(
+                            retry_orphaned_roots_locked(Some(&mut node.gpu_nice)),
+                            expected_more
+                        );
+                    }
+                });
+            });
+        }
+        for &client in &tried_clients {
+            assert!(find_pending_root(gpu, client).is_none());
+        }
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
     fn v1_pointer_controls_never_forward_flat_on_wrong_class_or_size() {
         use nv_rs_core::rmapi::channel::NoEngine;
 
