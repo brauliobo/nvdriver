@@ -10212,7 +10212,7 @@ void nv_rs_rmapi_file_post(u64 owner)
     if (!test_bit(0, &context->events) && !test_and_set_bit(0, &context->events)) {
         smp_mb__after_atomic();
         if (waitqueue_active(&context->wait))
-            wake_up_interruptible(&context->wait);
+            wake_up_interruptible_poll(&context->wait, EPOLLPRI | EPOLLIN);
     }
 }
 
@@ -10379,23 +10379,55 @@ struct nv_rs_fast_nonstall_gpu {
     u32 fallback_mask;
 };
 
+struct nv_rs_fast_nonstall_unposted {
+    u32 gpu_id;
+    u32 mask;
+};
+
 static DEFINE_SPINLOCK(nv_rs_fast_nonstall_lock);
 static struct nv_rs_fast_nonstall_entry nv_rs_fast_nonstall_entries[NV_RS_FAST_NONSTALL_MAX];
 static struct nv_rs_fast_nonstall_gpu nv_rs_fast_nonstall_gpus[NV_RS_RMAPI_MAX_GPUS];
 static u32 nv_rs_fast_nonstall_count;
 static u32 nv_rs_fast_nonstall_gpu_count;
+static bool nv_rs_fast_nonstall_has_async;
 static bool nv_rs_fast_nonstall_overflow;
 static bool nv_rs_fast_nonstall_ready;
+static struct nv_rs_fast_nonstall_unposted nv_rs_fast_nonstall_unposted[NV_RS_RMAPI_MAX_GPUS];
+static u32 nv_rs_fast_nonstall_unposted_count;
+static u32 nv_rs_fast_nonstall_unposted_all;
+
+static void nv_rs_fast_nonstall_mark_unposted_locked(u32 gpu_id, u32 mask)
+{
+    u32 i;
+
+    if (!mask)
+        return;
+    for (i = 0; i < nv_rs_fast_nonstall_unposted_count; i++) {
+        if (nv_rs_fast_nonstall_unposted[i].gpu_id == gpu_id) {
+            nv_rs_fast_nonstall_unposted[i].mask |= mask;
+            return;
+        }
+    }
+    if (nv_rs_fast_nonstall_unposted_count < NV_RS_RMAPI_MAX_GPUS) {
+        nv_rs_fast_nonstall_unposted[nv_rs_fast_nonstall_unposted_count].gpu_id = gpu_id;
+        nv_rs_fast_nonstall_unposted[nv_rs_fast_nonstall_unposted_count].mask = mask;
+        nv_rs_fast_nonstall_unposted_count++;
+    } else {
+        nv_rs_fast_nonstall_unposted_all |= mask;
+    }
+}
 
 void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
                                     u32 count,
                                     const struct nv_rs_fast_nonstall_gpu *gpus,
                                     u32 gpu_count,
+                                    bool has_async,
                                     bool overflow);
 void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
                                     u32 count,
                                     const struct nv_rs_fast_nonstall_gpu *gpus,
                                     u32 gpu_count,
+                                    bool has_async,
                                     bool overflow)
 {
     unsigned long flags;
@@ -10403,6 +10435,7 @@ void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entr
     u32 n_gpu = gpu_count > NV_RS_RMAPI_MAX_GPUS ? NV_RS_RMAPI_MAX_GPUS : gpu_count;
 
     spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    nv_rs_fast_nonstall_has_async = has_async;
     if (overflow || count > NV_RS_FAST_NONSTALL_MAX || gpu_count > NV_RS_RMAPI_MAX_GPUS) {
         nv_rs_fast_nonstall_overflow = true;
         nv_rs_fast_nonstall_count = 0;
@@ -10446,8 +10479,11 @@ static void nv_rs_rmapi_fast_nonstall_reset(void)
     spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
     nv_rs_fast_nonstall_count = 0;
     nv_rs_fast_nonstall_gpu_count = 0;
+    nv_rs_fast_nonstall_has_async = false;
     nv_rs_fast_nonstall_overflow = false;
     nv_rs_fast_nonstall_ready = false;
+    nv_rs_fast_nonstall_unposted_count = 0;
+    nv_rs_fast_nonstall_unposted_all = 0;
     spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
 }
 
@@ -10464,40 +10500,44 @@ void nv_rs_rmapi_nonstall_fast_invalidate(void)
 }
 
 /* Lockless hardirq-safe fast non-stall posting (mirroring stock `unix_intr.c:312-318`).
- * Returns the subset of `mask` bits that still require IRQ-thread fallback. */
+ * Always posts matching OS-event files in hardirq for the full fired `mask` unless the
+ * table is unready/overflowed, returning only the subset of `mask` bits that still
+ * require IRQ-thread work (async SEMSURF/MemMapper waiters, KCBs, or overflow). */
 u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask);
 u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
 {
     u64 owners[NV_RS_FAST_NONSTALL_MAX];
     unsigned long flags;
-    u32 i, remaining = 0, fast_mask, n_post = 0;
+    u32 i, remaining = 0, n_post = 0;
 
     if (!mask)
         return 0;
     /* Pin any matched `nv_rs_rmapi_file` contexts via RCU so we can drop the global
-     * snapshot spinlock before calling `wake_up_interruptible`, avoiding cross-GPU
+     * snapshot spinlock before calling `wake_up_interruptible_poll`, avoiding cross-GPU
      * lock contention while waiters are woken. `nv_rs_rmapi_release` purges
      * `context->owner` under `nv_rs_fast_nonstall_lock` before `kfree_rcu`. */
     rcu_read_lock();
     spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
     if (unlikely(!nv_rs_fast_nonstall_ready || nv_rs_fast_nonstall_overflow)) {
+        nv_rs_fast_nonstall_mark_unposted_locked(gpu_id, mask);
         spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
         rcu_read_unlock();
         return mask;
     }
-    for (i = 0; i < nv_rs_fast_nonstall_gpu_count; i++) {
-        if (nv_rs_fast_nonstall_gpus[i].gpu_id == gpu_id) {
-            remaining = mask & nv_rs_fast_nonstall_gpus[i].fallback_mask;
-            break;
+    for (i = 0; i < nv_rs_fast_nonstall_count; i++) {
+        if (nv_rs_fast_nonstall_entries[i].gpu_id == gpu_id &&
+            (nv_rs_fast_nonstall_entries[i].slot_mask & mask) != 0 &&
+            n_post < NV_RS_FAST_NONSTALL_MAX) {
+            owners[n_post++] = nv_rs_fast_nonstall_entries[i].owner;
         }
     }
-    fast_mask = mask & ~remaining;
-    if (fast_mask) {
-        for (i = 0; i < nv_rs_fast_nonstall_count; i++) {
-            if (nv_rs_fast_nonstall_entries[i].gpu_id == gpu_id &&
-                (nv_rs_fast_nonstall_entries[i].slot_mask & fast_mask) != 0 &&
-                n_post < NV_RS_FAST_NONSTALL_MAX) {
-                owners[n_post++] = nv_rs_fast_nonstall_entries[i].owner;
+    if (nv_rs_fast_nonstall_has_async) {
+        remaining = mask;
+    } else {
+        for (i = 0; i < nv_rs_fast_nonstall_gpu_count; i++) {
+            if (nv_rs_fast_nonstall_gpus[i].gpu_id == gpu_id) {
+                remaining = mask & nv_rs_fast_nonstall_gpus[i].fallback_mask;
+                break;
             }
         }
     }
@@ -10506,6 +10546,37 @@ u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
         nv_rs_rmapi_file_post(owners[i]);
     rcu_read_unlock();
     return remaining;
+}
+
+/* Returns and clears the subset of `mask` slots on `gpu_id` whose OS-events were NOT
+ * fast-posted in hardirq, preventing both double-posting and lost wakeups across
+ * unready/overflow -> ready transitions. */
+u32 nv_rs_rmapi_nonstall_fast_take_unposted(u32 gpu_id, u32 mask);
+u32 nv_rs_rmapi_nonstall_fast_take_unposted(u32 gpu_id, u32 mask)
+{
+    unsigned long flags;
+    u32 i, unposted = 0;
+
+    if (!mask)
+        return 0;
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    if (unlikely(nv_rs_fast_nonstall_unposted_all != 0)) {
+        unposted |= nv_rs_fast_nonstall_unposted_all & mask;
+        nv_rs_fast_nonstall_unposted_all &= ~mask;
+    }
+    for (i = 0; i < nv_rs_fast_nonstall_unposted_count; i++) {
+        if (nv_rs_fast_nonstall_unposted[i].gpu_id == gpu_id) {
+            unposted |= nv_rs_fast_nonstall_unposted[i].mask & mask;
+            nv_rs_fast_nonstall_unposted[i].mask &= ~mask;
+            if (nv_rs_fast_nonstall_unposted[i].mask == 0) {
+                nv_rs_fast_nonstall_unposted[i] =
+                    nv_rs_fast_nonstall_unposted[--nv_rs_fast_nonstall_unposted_count];
+            }
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+    return unposted;
 }
 #endif
 

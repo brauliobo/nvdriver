@@ -56,7 +56,7 @@ unsafe extern "C" {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     unsafe extern "C" {
         fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
     }
@@ -64,7 +64,7 @@ fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
     mask
 }
 
@@ -1652,7 +1652,13 @@ impl Gv100 {
             self.stuck.fetch_or(stuck, Ordering::AcqRel);
         }
         if got != 0 {
-            self.pending.fetch_or(got, Ordering::AcqRel);
+            let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
+            if rem != got {
+                self.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem != 0 {
+                self.pending.fetch_or(rem, Ordering::AcqRel);
+            }
         }
         true
     }
