@@ -6575,6 +6575,7 @@ mod tests {
                 };
                 gpu.mem.regs = Regs((&raw mut pramin).cast());
                 gpu.vf.slots[G1] = ready_slot();
+                assert_eq!(gpu.vf.record_client_alloc(0, G1, 1, 1, Ok(0)), Ok(0));
                 gpu.vf.runlists[1].chram = 0x4000;
                 let instance = VfChannelBacking { gpa: 0x1000, spa: 0x10_0000, bytes: 0x1000 };
                 gpu.vf.channels[0] = VfChannel {
@@ -6595,6 +6596,7 @@ mod tests {
                 gpu.vf.runlists[1].chram = 0;
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((1, 2)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.clients[0].handle = 0;
                 gpu.vf.slots[G1].control_publication = None;
                 gpu.mem.regs = Regs(core::ptr::null_mut());
             });
