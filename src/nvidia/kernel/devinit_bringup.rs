@@ -360,7 +360,8 @@ pub(crate) fn cold_post_if_needed(
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
         return;
     };
-    if post_reg & vbios_devinit::DEVINIT_COMPLETED_BIT != 0 {
+    // Only launch cold-POST Devinit when `0x2240c` is a valid non-PRI-error word with bit 1 clear.
+    if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
         return;
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };

@@ -103,6 +103,13 @@ unsafe extern "C" {
         lock_us: u32,
         reason_mask: u32,
     );
+    fn nv_rs_ecc_dbe_xid_log(
+        gpu_id: u32,
+        delta_dbe: u64,
+        total_dbe: u64,
+        total_sbe: u64,
+        active_ndiv: u32,
+    );
     fn nv_rs_hbm_clock_outcome_log(
         outcome: u32,
         requested_ndiv: u32,
@@ -3257,8 +3264,18 @@ fn run_runtime_engines(
                                     // SBE/DBE queues adaptive HBM2 stability backoff.
                                     let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
                                     if ecc_dbe > tick_aux.prev_ecc_dbe {
+                                        let delta_dbe = ecc_dbe - tick_aux.prev_ecc_dbe;
                                         tick_aux.prev_ecc_dbe = ecc_dbe;
                                         tick_aux.prev_ecc_sbe = tick_aux.prev_ecc_sbe.max(ecc_sbe);
+                                        unsafe {
+                                            nv_rs_ecc_dbe_xid_log(
+                                                this_gpu_id,
+                                                delta_dbe,
+                                                ecc_dbe,
+                                                ecc_sbe,
+                                                u32::from(tick_aux.hbm_session.backoff.active_ndiv),
+                                            );
+                                        }
                                         crate::rmapi_node::signal_hbm_instability(
                                             this_gpu_id,
                                             nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccDbe,
@@ -3309,6 +3326,13 @@ fn run_runtime_engines(
                                             hw_idle_sample,
                                             hbm_activity_seen,
                                         );
+                                    if !hbm_quiescent {
+                                        tick_aux.hbm_deferred.observe_busy_tick();
+                                    }
+                                    let active_quiesce = !hbm_quiescent
+                                        && tick_aux
+                                            .hbm_deferred
+                                            .needs_active_quiesce(&tick_aux.hbm_session);
                                     let inherited_clock_unknown =
                                         crate::rmapi_node::hbm_clock_unknown(this_gpu_id);
                                     if inherited_clock_unknown
@@ -3351,7 +3375,7 @@ fn run_runtime_engines(
                                         .has_pending_hw_step(&tick_aux.hbm_session)
                                     {
                                         if can_start_hw_step
-                                            && hbm_quiescent
+                                            && (hbm_quiescent || active_quiesce)
                                             && crate::rmapi_node::reserve_hbm_instability_slot(
                                                 this_gpu_id,
                                             )
@@ -3399,7 +3423,38 @@ fn run_runtime_engines(
                                             } else {
                                                 false
                                             };
-                                            let out = if paused {
+                                            let drained = if paused && active_quiesce {
+                                                // Under sustained load (#1538), wait with PFIFO
+                                                // runlists paused for in-flight GR work to drain
+                                                // (up to 250 ms on urgent DBE, 50 ms on SBE), then
+                                                // reset PMU idle counters so `is_gv100_pre_write_quiescent`
+                                                // verifies silence before touching the HBM PLL.
+                                                let max_polls: u32 =
+                                                    if tick_aux.hbm_deferred.dbe_urgent {
+                                                        2500
+                                                    } else {
+                                                        500
+                                                    };
+                                                let mut ok = false;
+                                                for _ in 0..max_polls {
+                                                    if regs
+                                                        .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
+                                                        == Ok(0)
+                                                    {
+                                                        ok = true;
+                                                        break;
+                                                    }
+                                                    unsafe { nv_rs_os_busy_us(100) };
+                                                }
+                                                if ok {
+                                                    pmu_pmgr::reset_hw_idle_counters(regs);
+                                                    unsafe { nv_rs_os_busy_us(100) };
+                                                }
+                                                ok
+                                            } else {
+                                                paused
+                                            };
+                                            let out = if drained {
                                                 tick_aux.hbm_deferred.poll_and_apply_quiesced(
                                                     &mut tick_aux.hbm_session,
                                                     regs,
