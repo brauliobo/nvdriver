@@ -287,13 +287,16 @@ impl Ga10xMem {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr(0x7_0000, 1);
-        for _ in 0..1000 {
-            if self.regs.rd(0x7_0000) & 3 == 0 {
-                return Ok(());
-            }
+        self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+        if fw::fb_flush_wait(
+            || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+            crate::ga10x_gsp::now_ns,
+            || crate::ga10x_gsp::busy_us(1),
+        ) {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
         }
-        Err(ETIMEDOUT)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {

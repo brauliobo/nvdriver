@@ -945,20 +945,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_FB_INFO_V1 && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::FB_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == 0x80_1104 && params.len() == 16 {
             // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }, up to the interface's
@@ -1019,11 +1025,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BIOS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 32 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BIOS_INFO_MAX_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == memory::CMD_MEM_SURFACE_INFO && params.len() == 16 {
             let count = word(params, 0);

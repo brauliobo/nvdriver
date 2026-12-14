@@ -56,6 +56,10 @@ impl DisplayOutput {
     pub const fn is_lvds(&self) -> bool {
         matches!(self.entry.device_type(), Some(DcbDeviceType::Lvds))
     }
+
+    pub const fn is_wfd(&self) -> bool {
+        matches!(self.entry.device_type(), Some(DcbDeviceType::Wfd))
+    }
 }
 
 /// Complete set of physical display outputs enumerated from a board's VBIOS DCB table.
@@ -1558,5 +1562,312 @@ mod tests {
         }
         assert_eq!(info.aux_port_mask(), 0x0f);
         assert!(info.hpd_gpios[4..].iter().all(|pin| !pin.valid));
+    }
+
+    /// Real VBIOS DCB slice from a GeForce GTX 1080 Founders Edition (GP104, `10de:1b80`,
+    /// subsystem `10de:119e`, VBIOS 86.04.17.00.01), a desktop board with DVI-D, HDMI and
+    /// three DisplayPort outputs. The slice is bytes `0x546d..0x568d` of a 131,584-byte ROM
+    /// and keeps its absolute offsets: DCB 4.1 header (35 bytes, 16 entries of 8 bytes),
+    /// eight device entries and eight `0x0f` unused entries, then the CCB, spread-spectrum,
+    /// I2C-device and connector tables. It is the first desktop DCB 4.1 fixture here, and the
+    /// first with a DVI-D (`0x31`) connector; each DisplayPort connector exposes both a DP
+    /// and a TMDS (DP++) device entry.
+    #[test]
+    fn enumerates_real_gp104_1080fe_desktop_dcb() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gp104-1080fe-dcb.bin");
+        const DCB_OFFSET: usize = 0x546d;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GP104 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 8);
+        assert_eq!(board.connector_count(), 5);
+
+        // (dev_type, connector_index, connector_type, location, hotplug_mask, i2c_port, or_mask)
+        // Device types: 2 = TMDS, 6 = DP. Connector types: 0x31 = DVI-D, 0x61 = HDMI-A,
+        // 0x46 = DisplayPort.
+        let expected: [(u8, u8, u8, u8, u8, u8, u8); 8] = [
+            (2, 0, 0x31, 0, 0x01, 4, 0x1),
+            (6, 1, 0x46, 1, 0x20, 9, 0x4),
+            (2, 1, 0x46, 1, 0x20, 9, 0x4),
+            (6, 2, 0x46, 2, 0x10, 8, 0x4),
+            (2, 2, 0x46, 2, 0x10, 8, 0x4),
+            (2, 3, 0x61, 3, 0x04, 6, 0x2),
+            (6, 4, 0x46, 4, 0x08, 7, 0x2),
+            (2, 4, 0x46, 4, 0x08, 7, 0x2),
+        ];
+        for (i, &(dev, conn_idx, conn_type, loc, hp, i2c, or_mask)) in expected.iter().enumerate() {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, i2c, "output {i} I2C port");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(8).is_none());
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Pascal)),
+            Ok(())
+        );
+    }
+
+    /// Real VBIOS display-table slice from a Zotac GeForce GTX 1070 AMP Extreme (GP104,
+    /// `10de:1b81`, subsystem `19da:1435`, VBIOS `86.04.50.00.98`), a Pascal desktop board
+    /// with DVI-D, 3x DisplayPort, and HDMI-A.
+    ///
+    /// The 2,562-byte slice covers bytes `0x4c46..0x5648` of the logical VBIOS image at its
+    /// native offsets: GPIO 4.1 (`0x4c46`, 32 x 5 B entries), DCB 4.1 (`0x5446`, 35-byte
+    /// header + 16 x 8 B entries with a mid-table `0x0003000f` skip at slot 5 and trailing
+    /// `0x0f` entries with no `0x0e` EOL), CCB 4.1 (`0x54e9`, 15 x 4 B entries), and the
+    /// connector table (`0x5603`, 16 x 4 B entries). Exercises all five SOR protocols
+    /// (dual/single TMDS A/B, DP A/B), CCB 4.1 AUX ports `0..=3` + `5`, and GPIO 4.1 HPD pins.
+    #[test]
+    fn enumerates_real_gp104_zotac_1070_dcb() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gp104-zotac-1070-dcb.bin");
+        const SLICE_OFFSET: usize = 0x4c46;
+        const DCB_OFFSET: usize = 0x5446;
+
+        let mut rom = [0u8; SLICE_OFFSET + SLICE.len()];
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
+        rom[SLICE_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GP104 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 8);
+        assert_eq!(board.connector_count(), 5);
+
+        // (dev_type, conn_idx, conn_type, loc, hpd_mask, dcb_i2c, or_mask, aux, pmgr_i2c, hpd_pin, sor_proto)
+        let expected: [(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u32); 8] = [
+            (
+                2,
+                0,
+                0x31,
+                0,
+                0x01,
+                4,
+                0x1,
+                5,
+                4,
+                14,
+                SOR_PROTOCOL_DUAL_TMDS,
+            ),
+            (6, 1, 0x46, 1, 0x20, 9, 0x4, 3, 9, 24, SOR_PROTOCOL_DP_B),
+            (
+                2,
+                1,
+                0x46,
+                1,
+                0x20,
+                9,
+                0x4,
+                3,
+                9,
+                24,
+                SOR_PROTOCOL_SINGLE_TMDS_B,
+            ),
+            (6, 2, 0x46, 2, 0x10, 8, 0x4, 2, 8, 18, SOR_PROTOCOL_DP_A),
+            (
+                2,
+                2,
+                0x46,
+                2,
+                0x10,
+                8,
+                0x4,
+                2,
+                8,
+                18,
+                SOR_PROTOCOL_SINGLE_TMDS_A,
+            ),
+            (
+                2,
+                3,
+                0x61,
+                3,
+                0x04,
+                6,
+                0x2,
+                0,
+                6,
+                27,
+                SOR_PROTOCOL_SINGLE_TMDS_A,
+            ),
+            (6, 4, 0x46, 4, 0x08, 7, 0x2, 1, 7, 17, SOR_PROTOCOL_DP_B),
+            (
+                2,
+                4,
+                0x46,
+                4,
+                0x08,
+                7,
+                0x2,
+                1,
+                7,
+                17,
+                SOR_PROTOCOL_SINGLE_TMDS_B,
+            ),
+        ];
+
+        for (i, &(dev, conn_idx, conn_type, loc, hp, i2c, or_mask, ..)) in
+            expected.iter().enumerate()
+        {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, i2c, "output {i} DCB I2C slot");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(8).is_none());
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Pascal)),
+            Ok(())
+        );
+
+        let info = read_prom_dcb_board_info(|addr| {
+            let Some(off) = addr.checked_sub(PROM_BASE) else {
+                return 0;
+            };
+            let off = off as usize;
+            if off + 4 <= rom.len() {
+                u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]])
+            } else {
+                0
+            }
+        })
+        .expect("valid GP104 DCB/CCB/GPIO from PROM reader");
+
+        assert_eq!(info.outputs, board);
+        assert!(info.ccb_present);
+        assert_eq!(info.supported_display_mask(), 0xff);
+        assert_eq!(info.ddc_display_mask(), 0xff);
+        // Physical AUX ports 0, 1, 2, 3, 5 -> 0b0010_1111 = 0x2f.
+        assert_eq!(info.aux_port_mask(), 0x2f);
+        for (i, &(_, _, _, _, _, _, _, aux, pmgr_i2c, hpd_pin, proto)) in
+            expected.iter().enumerate()
+        {
+            assert_eq!(info.aux_port_for_output(i), Some(aux), "output {i} AUX");
+            assert_eq!(
+                info.pmgr_i2c_port_for_output(i),
+                Some(pmgr_i2c),
+                "output {i} PMGR I2C"
+            );
+            let hpd = info
+                .hpd_gpio_for_output(i)
+                .unwrap_or_else(|| panic!("output {i} missing HPD GPIO"));
+            assert_eq!(hpd.pin, hpd_pin, "output {i} HPD GPIO pin");
+            assert_eq!(
+                info.or_protocol_for_output(i),
+                proto,
+                "output {i} SOR proto"
+            );
+        }
+    }
+
+    /// Real VBIOS DCB 4.1 slice from an MSI GeForce GTX 980 Ti (GM200, `10de:17c8`, subsystem
+    /// `1462:3232`, VBIOS 84.00.36.00.07), a desktop board with DVI-I (TMDS + CRT), three
+    /// DisplayPort (DP + TMDS), HDMI-A, and a WFD (`dev_type = 8`, connector `0x70`) writeback
+    /// entry, with a mid-table `0x0f` skip at entry 6. The slice is bytes `0x5075..0x526c`
+    /// (503 bytes) of the 208,384-byte ROM and keeps its absolute offsets: DCB 4.1 header
+    /// (27 bytes, 16 entries of 8 bytes), CCB 4.1 table at `0x5110`, and connector table at
+    /// `0x5227`.
+    #[test]
+    fn enumerates_real_gm200_980ti_desktop_dcb() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5075;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 10);
+        assert_eq!(board.connector_count(), 6);
+
+        // (dev_type, connector_index, connector_type, location, hotplug_mask, i2c_port, or_mask)
+        // Device types: 0 = CRT, 2 = TMDS, 6 = DP, 8 = WFD. Connector types: 0x30 = DVI-I,
+        // 0x46 = DisplayPort, 0x61 = HDMI-A, 0x70 = WFD.
+        let expected: [(u8, u8, u8, u8, u8, u8, u8); 10] = [
+            (2, 0, 0x30, 0, 0x01, 0, 0x1),
+            (0, 0, 0x30, 0, 0x01, 0, 0x2),
+            (6, 2, 0x46, 2, 0x20, 9, 0x4),
+            (2, 2, 0x46, 2, 0x20, 9, 0x4),
+            (6, 1, 0x46, 1, 0x10, 8, 0x4),
+            (2, 1, 0x46, 1, 0x10, 8, 0x4),
+            (2, 3, 0x61, 3, 0x04, 6, 0x2),
+            (6, 4, 0x46, 4, 0x08, 7, 0x2),
+            (2, 4, 0x46, 4, 0x08, 7, 0x2),
+            (8, 5, 0x70, 5, 0x00, 15, 0x1),
+        ];
+        for (i, &(dev, conn_idx, conn_type, loc, hp, i2c, or_mask)) in expected.iter().enumerate() {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.is_wfd(), dev == 8, "output {i} WFD flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, i2c, "output {i} I2C port");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(10).is_none());
+        assert_eq!(
+            board.get(9).unwrap().device_type(),
+            Some(DcbDeviceType::Wfd)
+        );
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell2)),
+            Ok(())
+        );
+    }
+
+    /// Real VBIOS DCB slice from a GeForce GTX 850M (GM107M, `10de:1391`, VBIOS
+    /// 82.07.47.00.05), a muxless Optimus laptop part whose panel is driven by the iGPU.
+    /// The slice is bytes `0x5782..0x5940` of the 102,912-byte ROM and keeps its absolute
+    /// offsets: DCB 4.0 header (27 bytes, device entry count 0, entry size 8), sixteen
+    /// `0x0e` terminator entries, then the CCB and connector tables. No device entry
+    /// describes an output, so the board enumerates as headless.
+    #[test]
+    fn enumerates_real_gm107m_850m_muxless_dcb_as_headless() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm107m-850m-dcb.bin");
+        const DCB_OFFSET: usize = 0x5782;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM107M DCB");
+        assert!(board.is_headless());
+        assert_eq!(board.output_count(), 0);
+        assert_eq!(board.connector_count(), 0);
+        assert!(board.get(0).is_none());
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell1)),
+            Ok(())
+        );
     }
 }
