@@ -3807,9 +3807,6 @@ pub fn forward_escape(
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
         return None;
     }
-    if top.len() >= 4 && idx::u32(top, 0) == ce_scrub::SCRUB_CE_CLIENT {
-        return None;
-    }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let session = pool.by_gpu_mut(gpu_id)?;
     if !session.is_active() || session.pci.is_null() || session.workspace.is_null() {

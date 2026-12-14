@@ -12206,6 +12206,9 @@ impl Engine for LiveEnginePool {
         pte_kind: u8,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        if bytes == 0 {
+            return status::OK;
+        }
         let clear_cbc = nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind);
         #[cfg(not(nv_rs_edu_guest))]
         if !clear_cbc {
@@ -12228,7 +12231,7 @@ impl Engine for LiveEnginePool {
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
-            None => status::OK,
+            None => status::INVALID_STATE,
         }
     }
 
@@ -22885,5 +22888,43 @@ mod tests {
         for eng in pool.engines.iter_mut() {
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn scrub_video_memory_for_kind_fails_closed_without_provider() {
+        let mut pool = LiveEnginePool::new();
+        let runlists = nv_rs_core::rmapi::channel::Table::new();
+        const UNREGISTERED_GPU: u32 = 0x00fa_0001;
+
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(&mut pool, UNREGISTERED_GPU, 0x1000, 0, 0, &runlists),
+            status::OK
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0,
+                &runlists
+            ),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory(&mut pool, UNREGISTERED_GPU, 0x1000, 0x1000, &runlists),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0x08,
+                &runlists
+            ),
+            status::NOT_SUPPORTED
+        );
     }
 }

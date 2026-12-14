@@ -56,7 +56,6 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut core::ffi::c_void, bytes: *mut u64) -> i32;
     fn nv_rs_pci_bar1_zero_wc(pci: *mut core::ffi::c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_gsp_log(pci: *mut core::ffi::c_void, stage: u32, a: u32, b: u32);
-    fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
@@ -1237,8 +1236,20 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
         }
         None => {}
     }
-    let overlap_pending = ws.async_scrubs.overlapping_pending_seq(offset, bytes, done_seq);
-    ws.async_scrubs.remove_range(offset, bytes);
+    let mut overlap_pending = ws.async_scrubs.overlapping_pending_seq(offset, bytes, done_seq);
+    if !ws.async_scrubs.remove_range(offset, bytes) {
+        // Splitting an overlapping pending extent at full tracker capacity could not retain
+        // both fragments; wait synchronously for the overlapping fence (or retire on failure)
+        // with no fallback so no pending fragment can become untracked.
+        let wait_seq = overlap_pending.unwrap_or(state.scrub_ce.seq);
+        match gsp_ce_scrub_wait_with(state, ws, io, wait_seq, 2_000_000) {
+            GspCeScrubOutcome::Done => {
+                ws.async_scrubs.retire_completed(wait_seq);
+                overlap_pending = None;
+            }
+            other => return other,
+        }
+    }
     let mut cur = offset;
     let mut rem = bytes;
     while rem > 0 {
@@ -1341,8 +1352,22 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
     }
     if final_seq != 0 && covered_total != 0 {
         if let Some(done_seq) = io.read_sem() {
-            ws.async_scrubs
-                .insert(offset, covered_total, final_seq, done_seq);
+            if !ws
+                .async_scrubs
+                .insert(offset, covered_total, final_seq, done_seq)
+            {
+                // Tracker is full of pending extents; wait synchronously for `final_seq`
+                // with no untracked fallback (retiring the channel if waiting fails) so
+                // `overlapping_pending_seq` can never miss an in-flight CE clear.
+                if gsp_ce_scrub_wait_with(state, ws, io, final_seq, 2_000_000)
+                    == GspCeScrubOutcome::Done
+                {
+                    ws.async_scrubs.retire_completed(final_seq);
+                    let _ = ws
+                        .async_scrubs
+                        .insert(offset, covered_total, final_seq, final_seq);
+                }
+            }
         } else {
             // Work was already rung to hardware but completion cannot be read; disable
             // submissions and defer firmware retirement immediately so the background
@@ -1501,7 +1526,7 @@ impl ScrubCeIo for LiveScrubCeIo<'_> {
     }
 
     fn busy_us(&mut self, us: u32) {
-        unsafe { nv_rs_os_busy_us(us) };
+        unsafe { super::nv_rs_os_busy_us(us) };
     }
 
     fn schedule_tick(&mut self) {
@@ -2630,6 +2655,69 @@ mod tests {
         assert!(!state2.scrub_ce.active);
         assert!(state2.scrub_ce.retire_pending);
         assert_eq!(io2.retire_calls, 0);
+        assert!(ws2.async_scrubs.is_empty());
+    }
+
+    #[test]
+    fn async_scrub_enqueue_waits_for_fence_when_tracker_is_full() {
+        let cap = nv_rs_core::gpu::gv100_ce_scrub::ASYNC_SCRUB_CAPACITY;
+
+        // 1. Tracker full of pending extents + fence completes during wait -> waits for
+        //    `final_seq`, retires all completed fences, and never drops an untracked pending
+        //    extent.
+        let mut state = GspBar1CeScrubState::empty();
+        state.scrub_ce.active = true;
+        state.scrub_ce.client = SCRUB_CE_CLIENT;
+        state.scrub_ce.vram_limit = 0x4000_0000;
+        let mut ws = new_ws();
+        for i in 0..cap {
+            assert!(ws
+                .async_scrubs
+                .insert(((i as u64) + 1) * 0x20_0000, 0x1_0000, 1, 0));
+        }
+        assert_eq!(ws.async_scrubs.len(), cap);
+        state.scrub_ce.seq = 1;
+
+        let mut io = MockScrubIo::new();
+        io.sem = Some(0);
+        io.sem_after_schedule_ticks = Some((1, 2)); // seq 2 completes after 1 tick
+
+        let extra_off = ((cap as u64) + 2) * 0x20_0000;
+        async_scrub_enqueue_with(&mut state, &mut ws, &mut io, extra_off, 0x1_0000);
+        assert_eq!(state.scrub_ce.seq, 2);
+        assert_eq!(io.doorbell_rings.len(), 1);
+        assert_eq!(io.schedule_tick_calls, 1);
+        assert_eq!(io.retire_calls, 0);
+        assert!(state.scrub_ce.active);
+        assert_eq!(
+            ws.async_scrubs.take_covering(extra_off, 0x1_0000, 2),
+            Some(ScrubCoverage::Completed)
+        );
+
+        // 2. Tracker full of pending extents + fence times out and FREE fails -> retires /
+        //    sets `retire_pending` instead of leaving an untracked pending extent behind.
+        let mut state2 = GspBar1CeScrubState::empty();
+        state2.scrub_ce.active = true;
+        state2.scrub_ce.client = SCRUB_CE_CLIENT;
+        state2.scrub_ce.vram_limit = 0x4000_0000;
+        let mut ws2 = new_ws();
+        for i in 0..cap {
+            assert!(ws2
+                .async_scrubs
+                .insert(((i as u64) + 1) * 0x20_0000, 0x1_0000, 1, 0));
+        }
+        state2.scrub_ce.seq = 1;
+
+        let mut io2 = MockScrubIo::new();
+        io2.sem = Some(0);
+        io2.host_schedule_tick_ns = 500_000_000;
+        io2.retire_status = NvStatus(0x65);
+
+        async_scrub_enqueue_with(&mut state2, &mut ws2, &mut io2, extra_off, 0x1_0000);
+        assert!(!state2.scrub_ce.active);
+        assert!(state2.scrub_ce.retire_pending);
+        assert_eq!(io2.retire_calls, 1);
+        assert_eq!(io2.errors, std::vec![(0xdead_0001, 2)]);
         assert!(ws2.async_scrubs.is_empty());
     }
 }
