@@ -602,15 +602,19 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
 
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
+#[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
     TuringBar1(u64),
+    AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
-    /// Turing sets the VRAM PDB before triggering a BAR1 downgrade invalidate
-    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm, _nv040664rm).
+    /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
+    /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
+    /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
+    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm/_nv040944rm, _nv040664rm).
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
@@ -620,11 +624,14 @@ impl VfTlbInvalidate {
         const UPPER_PDB: u32 = 0xb8_30a4;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
+        const HUBTLB_ONLY: u32 = 1 << 2;
+        const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, command) = match self {
             Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
             Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -636,6 +643,156 @@ impl VfTlbInvalidate {
         wait()
     }
 }
+
+/// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
+/// `Ga10xMem` stays on the generic invalidate.
+///
+/// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
+/// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
+/// family stay generic. The root write rebinds only for `Ampere`
+/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1Invalidate {
+    AllPdbs = 0,
+    Turing = 1,
+    Ampere = 2,
+}
+
+type Bar1Result = core::result::Result<(), i32>;
+
+impl Bar1Invalidate {
+    /// One arch dispatch for the root write and any later BAR1 invalidate.
+    pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match chip.arch_family() {
+            Some(ArchFamily::Turing) => Self::Turing,
+            // GA100 (implementation 0) keeps the generic invalidate. GA10x does not.
+            Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
+            _ => Self::AllPdbs,
+        }
+    }
+
+    /// Invalidates BAR1 translations without rebinding the instance block.
+    pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
+        let command = match self {
+            Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
+            Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+        };
+        command.issue(
+            || io.invalidate_wait(),
+            |reg, value| io.write_reg(reg, value),
+        )
+    }
+
+    /// Reject a saved Turing or GA10x root if either DWORD reads as all ones.
+    pub const fn root_entry_readable(self, entry: u64) -> bool {
+        match self {
+            Self::AllPdbs => true,
+            Self::Turing | Self::Ampere => {
+                entry as u32 != u32::MAX && (entry >> 32) as u32 != u32::MAX
+            }
+        }
+    }
+
+    fn update_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        entry: u64,
+        fb_len: u64,
+    ) -> Bar1Result {
+        io.write_root(root, entry);
+        // Drain the PRAMIN writes before rebinding or invalidating.
+        if self == Self::AllPdbs {
+            let _ = io.read_fb32(root);
+        } else if io.read_root(root) != entry {
+            return Err(EIO);
+        }
+        if matches!(self, Self::Ampere) {
+            rebind_bar1(io, root, fb_len)?;
+        }
+        self.issue(io, root)
+    }
+
+    /// Restore the old root if either installation or verification fails.
+    /// Return the original error and the rollback result separately.
+    pub fn replace_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        old: u64,
+        new: u64,
+        fb_len: u64,
+        verify: impl FnOnce() -> Bar1Result,
+    ) -> core::result::Result<(), (i32, Bar1Result)> {
+        if let Err(e) = self
+            .update_bar1_root(io, root, new, fb_len)
+            .and_then(|()| verify())
+        {
+            return Err((e, self.update_bar1_root(io, root, old, fb_len)));
+        }
+        Ok(())
+    }
+}
+
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
+/// Re-fetch the enabled video-memory instance block, which must name this PDB.
+fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
+    const BLOCK: u32 = 0xb8_0f40;
+    let value = io.read_reg(BLOCK);
+    let block = u64::from(value & 0x0fff_ffff) << 12;
+    if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
+        return Err(EIO);
+    }
+    let pdb = (u64::from(io.read_fb32(block + 0x204)) << 32)
+        | u64::from(io.read_fb32(block + 0x200) & 0xffff_f000);
+    if pdb != root {
+        return Err(EIO);
+    }
+    // A prior timed-out bind may still be pending when rollback gets here.
+    wait_bind_idle(io)?;
+    io.write_reg(BLOCK, value);
+    io.flush_writes();
+    wait_bind_idle(io)
+}
+
+fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
+    const STATUS: u32 = 0xb8_0f50;
+    let mut pri = false;
+    let done = io.poll_bind(|| {
+        let status = io.read_reg(STATUS);
+        pri = crate::gpu::gr_golden::is_pri_error(status);
+        pri || status & 3 == 0
+    });
+    if pri {
+        Err(EIO)
+    } else if done {
+        Ok(())
+    } else {
+        Err(ETIMEDOUT)
+    }
+}
+
+/// Mockable BAR1 root write, instance-block bind, and invalidate.
+pub trait Bar1RootIo {
+    fn read_reg(&self, reg: u32) -> u32;
+    fn write_reg(&self, reg: u32, value: u32);
+    /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
+    fn flush_writes(&self);
+    fn read_fb32(&self, addr: u64) -> u32;
+    fn read_root(&self, addr: u64) -> u64;
+    fn write_root(&self, addr: u64, entry: u64);
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
+    fn invalidate_wait(&self) -> Bar1Result;
+}
+
+#[cfg(test)]
+#[path = "ga10x_gsp_bar1_tests.rs"]
+mod bar1_tests;
 
 /// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
 /// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
@@ -4257,31 +4414,49 @@ mod tests {
     }
 
     #[test]
-    fn turing_bar1_invalidate_matches_stock_register_order() {
+    fn bar1_invalidate_matches_stock_register_order() {
         use core::cell::RefCell;
 
-        // The VRAM root reported by the RTX 2080 Ti in #771. Expected order
-        // from the closed R580 TU102 invalidate path in the instruction oracle.
-        let trace = RefCell::new(std::vec::Vec::new());
-        VfTlbInvalidate::TuringBar1(0x2_b735_1000)
-            .issue(
-                || {
-                    trace.borrow_mut().push((0xb8_30b0, None));
-                    Ok::<(), ()>(())
-                },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
-            )
-            .unwrap();
-        assert_eq!(
-            trace.into_inner(),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30a0, Some(0x02b7_3510)),
-                (0xb8_30a4, Some(0)),
-                (0xb8_30b0, Some(0x8000_00c5)),
-                (0xb8_30b0, None),
-            ]
-        );
+        // Original R580 instruction oracle, BAR flags=1 and PTE_DOWNGRADE=1:
+        // TU102 (chip HAL 0x25) adds membar/ACK; GA106 (0x2e) uses
+        // NON_LINK_TLBS (scope=2), as the BAR1 caller requests.
+        for (command, encoded_pdb, trigger) in [
+            (
+                VfTlbInvalidate::TuringBar1(0x2_b735_1000),
+                0x02b7_3510,
+                0x8000_00c5,
+            ),
+            (
+                VfTlbInvalidate::AmpereBar1(0x2_f1ca_c000),
+                0x02f1_cac0,
+                0x8001_0005,
+            ),
+        ] {
+            let trace = RefCell::new(std::vec::Vec::new());
+            command
+                .issue(
+                    || {
+                        trace.borrow_mut().push((0xb8_30b0, None));
+                        Ok::<(), ()>(())
+                    },
+                    |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                )
+                .unwrap();
+            assert_eq!(
+                trace.into_inner(),
+                [
+                    (0xb8_30b0, None),
+                    (0xb8_30a0, Some(encoded_pdb)),
+                    (0xb8_30a4, Some(0)),
+                    (0xb8_30b0, Some(trigger)),
+                    (0xb8_30b0, None),
+                ]
+            );
+            assert_eq!(
+                command.issue(|| Err(-110), |_, _| panic!("write before idle")),
+                Err(-110)
+            );
+        }
     }
 
     #[test]

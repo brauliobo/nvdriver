@@ -9,8 +9,8 @@
  *      - nvEncGetEncodePresetConfig (H.264 + NV_ENC_PRESET_DEFAULT_GUID)
  *      - nvEncInitializeEncoder (256x256, NV12, 4 deterministic frames, I+P, IDR/SPS/PPS)
  *      - nvEncCreateInputBuffer / nvEncLockInputBuffer / nvEncUnlockInputBuffer
- *      - nvEncCreateBitstreamBuffer / nvEncEncodePicture / nvEncLockBitstream / nvEncUnlockBitstream
- *      - Flush EOS + concatenate Annex-B H.264 bitstream + FNV-1a 64-bit hash
+ *      - nvEncCreateBitstreamBuffer / nvEncEncodePicture / flush EOS
+ *      - nvEncLockBitstream / nvEncUnlockBitstream + concatenate and hash Annex-B output
  *   3. Unmodified libnvcuvid.so.1 (NVDEC hardware H.264 decode):
  *      - cuvidCtxLockCreate
  *      - cuvidCreateVideoParser (H.264) -> cuvidParseVideoData (real NVENC H.264 bitstream)
@@ -99,6 +99,9 @@ static const NV_GUID GUID_PRESET_DEFAULT = {
 #define NVENC_STRUCT_VER(sv) (NVENC_API_VER | ((sv) << 16) | (0x7u << 28))
 
 enum {
+    NV_ENC_ERR_INVALID_PARAM = 8,
+    NV_ENC_ERR_OUT_OF_MEMORY = 10,
+    NV_ENC_ERR_NEED_MORE_INPUT = 17,
     NV_ENC_DEVICE_TYPE_CUDA = 1,
     NV_ENC_BUFFER_FORMAT_NV12 = 0x00000001,
     NV_ENC_PIC_STRUCT_FRAME = 0x01,
@@ -288,6 +291,38 @@ typedef NVENCSTATUS (*PNVENCUNLOCKBITSTREAM)(void *, void *);
 typedef NVENCSTATUS (*PNVENCLOCKINPUTBUFFER)(void *, NV_ENC_LOCK_INPUT_BUFFER_L *);
 typedef NVENCSTATUS (*PNVENCUNLOCKINPUTBUFFER)(void *, void *);
 typedef NVENCSTATUS (*PNVENCDESTROYENCODER)(void *);
+
+static NVENCSTATUS store_created_buffer(NVENCSTATUS status, void *buffer, void **slot) {
+    if (status) return status;
+    if (!buffer) return NV_ENC_ERR_INVALID_PARAM;
+    *slot = buffer;
+    return 0;
+}
+
+/* Finish pending cleanup even when an earlier operation failed. */
+static NVENCSTATUS first_nvenc_error(NVENCSTATUS previous, NVENCSTATUS current) {
+    return previous ? previous : current;
+}
+
+/* Copy while the bitstream is locked. The caller commits the byte count and
+ * hash only after a successful unlock, including when the allocation grew. */
+static NVENCSTATUS copy_locked_picture(const NV_ENC_LOCK_BITSTREAM_L *locked, uint8_t **data,
+                                      size_t used, size_t *capacity) {
+    if (locked->hwEncodeStatus) return locked->hwEncodeStatus;
+    size_t chunk = locked->bitstreamSizeInBytes;
+    if (!chunk || !locked->bitstreamBufferPtr) return NV_ENC_ERR_INVALID_PARAM;
+    if (chunk > SIZE_MAX - used) return NV_ENC_ERR_OUT_OF_MEMORY;
+    size_t needed = used + chunk;
+    if (needed > *capacity) {
+        size_t new_cap = needed <= SIZE_MAX / 2u ? needed * 2u : needed;
+        uint8_t *grown = realloc(*data, new_cap);
+        if (!grown) return NV_ENC_ERR_OUT_OF_MEMORY;
+        *data = grown;
+        *capacity = new_cap;
+    }
+    memcpy(*data + used, locked->bitstreamBufferPtr, chunk);
+    return 0;
+}
 
 /* ---------------- Minimal CUVID (libnvcuvid.so.1) ABI ---------------- */
 typedef void *CUvideodecoder;
@@ -792,34 +827,40 @@ int main(int argc, char **argv) {
                     enc_init_rc = p_init(enc, &ip);
                 }
                 if (enc_init_rc == 0) {
-                    NV_ENC_CREATE_INPUT_BUFFER_L cib;
-                    memset(&cib, 0, sizeof(cib));
-                    cib.version = NVENC_STRUCT_VER(1);
-                    cib.width = FRAME_W;
-                    cib.height = FRAME_H;
-                    cib.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
-                    enc_inbuf_rc = p_createIn(enc, &cib);
+                    /* NVENC 11.1 requires at least four buffer pairs with no B
+                     * frames. Keep one per picture for this four-frame probe. */
+                    void *inputs[NUM_FRAMES] = {0}, *outputs[NUM_FRAMES] = {0};
+                    for (uint32_t i = 0; i < NUM_FRAMES; ++i) {
+                        NV_ENC_CREATE_INPUT_BUFFER_L cib = {
+                            .version = NVENC_STRUCT_VER(1), .width = FRAME_W, .height = FRAME_H,
+                            .bufferFmt = NV_ENC_BUFFER_FORMAT_NV12,
+                        };
+                        NVENCSTATUS st = p_createIn(enc, &cib);
+                        enc_inbuf_rc = store_created_buffer(st, cib.inputBuffer, &inputs[i]);
+                        if (enc_inbuf_rc) break;
 
-                    NV_ENC_CREATE_BITSTREAM_BUFFER_L cbb;
-                    memset(&cbb, 0, sizeof(cbb));
-                    cbb.version = NVENC_STRUCT_VER(1);
-                    enc_bsbuf_rc = p_createBs(enc, &cbb);
+                        NV_ENC_CREATE_BITSTREAM_BUFFER_L cbb = {.version = NVENC_STRUCT_VER(1)};
+                        st = p_createBs(enc, &cbb);
+                        enc_bsbuf_rc = store_created_buffer(st, cbb.bitstreamBuffer, &outputs[i]);
+                        if (enc_bsbuf_rc) break;
+                    }
 
-                    if (enc_inbuf_rc == 0 && enc_bsbuf_rc == 0) {
+                    int ready = enc_inbuf_rc == 0 && enc_bsbuf_rc == 0;
+                    if (ready) {
                         for (uint32_t i = 0; i < NUM_FRAMES; i++) {
                             NV_ENC_LOCK_INPUT_BUFFER_L lib;
                             memset(&lib, 0, sizeof(lib));
                             lib.version = NVENC_STRUCT_VER(1);
-                            lib.inputBuffer = cib.inputBuffer;
+                            lib.inputBuffer = inputs[i];
                             NVENCSTATUS st = p_lockIn(enc, &lib);
                             if (st != 0) { enc_err_rc = st; break; }
                             if (!lib.bufferDataPtr || lib.pitch < FRAME_W) {
-                                (void)p_unlockIn(enc, cib.inputBuffer);
-                                enc_err_rc = 8; /* NV_ENC_ERR_INVALID_PARAM */
+                                (void)p_unlockIn(enc, inputs[i]);
+                                enc_err_rc = NV_ENC_ERR_INVALID_PARAM;
                                 break;
                             }
                             fill_synthetic_nv12((uint8_t *)lib.bufferDataPtr, lib.pitch, FRAME_W, FRAME_H, i);
-                            st = p_unlockIn(enc, cib.inputBuffer);
+                            st = p_unlockIn(enc, inputs[i]);
                             if (st != 0) { enc_err_rc = st; break; }
 
                             NV_ENC_PIC_PARAMS_L pp;
@@ -831,57 +872,43 @@ int main(int argc, char **argv) {
                             pp.encodePicFlags = (i == 0) ? NV_ENC_PIC_FLAG_FORCEIDR : 0;
                             pp.frameIdx = i;
                             pp.inputTimeStamp = i;
-                            pp.inputBuffer = cib.inputBuffer;
-                            pp.outputBitstream = cbb.bitstreamBuffer;
+                            pp.inputBuffer = inputs[i];
+                            pp.outputBitstream = outputs[i];
                             pp.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
                             pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
                             st = p_encode(enc, &pp);
-                            if (st != 0) { enc_err_rc = st; break; }
+                            if (st != 0 && st != NV_ENC_ERR_NEED_MORE_INPUT) { enc_err_rc = st; break; }
+                        }
+                    }
 
-                            NV_ENC_LOCK_BITSTREAM_L lbs;
-                            memset(&lbs, 0, sizeof(lbs));
-                            lbs.version = NVENC_STRUCT_VER(1);
-                            lbs.outputBitstream = cbb.bitstreamBuffer;
-                            st = p_lockBs(enc, &lbs);
-                            if (st != 0) { enc_err_rc = st; break; }
-
-                            if (lbs.bitstreamSizeInBytes > 0 && lbs.bitstreamBufferPtr) {
-                                size_t chunk = (size_t)lbs.bitstreamSizeInBytes;
-                                if (chunk > SIZE_MAX - bs_len) {
-                                    p_unlockBs(enc, cbb.bitstreamBuffer);
-                                    enc_err_rc = 10; /* NV_ENC_ERR_OUT_OF_MEMORY */
-                                    break;
-                                }
-                                size_t needed = bs_len + chunk;
-                                if (needed > bs_cap) {
-                                    size_t new_cap = (needed <= SIZE_MAX / 2u) ? (needed * 2u) : needed;
-                                    uint8_t *grown = (uint8_t *)realloc(bs_data, new_cap);
-                                    if (!grown) {
-                                        p_unlockBs(enc, cbb.bitstreamBuffer);
-                                        enc_err_rc = 10; /* NV_ENC_ERR_OUT_OF_MEMORY */
-                                        break;
-                                    }
-                                    bs_data = grown;
-                                    bs_cap = new_cap;
-                                }
-                                memcpy(bs_data + bs_len, lbs.bitstreamBufferPtr, chunk);
-                                bs_len += chunk;
-                                bs_hash = fnv1a_update(bs_hash, lbs.bitstreamBufferPtr, chunk);
-                            }
-                            p_unlockBs(enc, cbb.bitstreamBuffer);
+                    /* Synchronous NVENC can buffer input. Flush before locking
+                     * any deferred pictures, then read in submission order. */
+                    NV_ENC_PIC_PARAMS_L eos = {
+                        .version = NVENC_STRUCT_VER(4) | (1u << 31),
+                        .encodePicFlags = NV_ENC_PIC_FLAG_EOS,
+                    };
+                    enc_err_rc = first_nvenc_error(enc_err_rc, p_encode(enc, &eos));
+                    if (ready && !enc_err_rc) {
+                        for (uint32_t i = 0; i < NUM_FRAMES; ++i) {
+                            NV_ENC_LOCK_BITSTREAM_L lbs = {
+                                .version = NVENC_STRUCT_VER(1), .outputBitstream = outputs[i],
+                            };
+                            enc_err_rc = p_lockBs(enc, &lbs);
+                            if (enc_err_rc) break;
+                            enc_err_rc = copy_locked_picture(&lbs, &bs_data, bs_len, &bs_cap);
+                            enc_err_rc = first_nvenc_error(enc_err_rc, p_unlockBs(enc, outputs[i]));
+                            if (enc_err_rc) break;
+                            bs_hash = fnv1a_update(bs_hash, bs_data + bs_len, lbs.bitstreamSizeInBytes);
+                            bs_len += lbs.bitstreamSizeInBytes;
                             enc_frames++;
                         }
-                        /* EOS flush */
-                        NV_ENC_PIC_PARAMS_L eos;
-                        memset(&eos, 0, sizeof(eos));
-                        eos.version = NVENC_STRUCT_VER(4) | (1u << 31);
-                        eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-                        (void)p_encode(enc, &eos);
                     }
-                    if (enc_bsbuf_rc == 0) p_destroyBs(enc, cbb.bitstreamBuffer);
-                    if (enc_inbuf_rc == 0) p_destroyIn(enc, cib.inputBuffer);
+                    for (uint32_t i = 0; i < NUM_FRAMES; ++i) {
+                        if (outputs[i]) enc_err_rc = first_nvenc_error(enc_err_rc, p_destroyBs(enc, outputs[i]));
+                        if (inputs[i]) enc_err_rc = first_nvenc_error(enc_err_rc, p_destroyIn(enc, inputs[i]));
+                    }
                 }
-                p_destroy(enc);
+                enc_err_rc = first_nvenc_error(enc_err_rc, p_destroy(enc));
             }
         }
     }
