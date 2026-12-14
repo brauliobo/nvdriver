@@ -124,6 +124,7 @@ pub enum DcbDeviceType {
     Lvds = 3,
     Sdi = 5,
     Dp = 6,
+    Wfd = 8,
     Eol = 0xe,
     Skip = 0xf,
 }
@@ -137,6 +138,7 @@ impl DcbDeviceType {
             3 => Some(Self::Lvds),
             5 => Some(Self::Sdi),
             6 => Some(Self::Dp),
+            8 => Some(Self::Wfd),
             0xe => Some(Self::Eol),
             0xf => Some(Self::Skip),
             _ => None,
