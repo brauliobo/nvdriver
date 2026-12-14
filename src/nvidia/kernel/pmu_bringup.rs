@@ -3101,41 +3101,8 @@ fn run_runtime_engines(
                                 // Keep `applied_gpc_ndiv` at 0 if initial boost failed so the
                                 // 1 Hz tick retries once VID0_PWM becomes readable.
                                 let mut applied_gpc_ndiv = gpc_step.applied;
-                                let init_hbm_snap =
-                                    effective_v100_hbm_ndiv(io.registers.pci_token());
-                                let (mut hbm_session, init_hbm_st) =
-                                    nv_rs_core::gpu::hbm_clock::HbmSession::begin(
-                                        io.registers,
-                                        init_hbm_snap.ndiv,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
-                                if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                    from,
-                                    to,
-                                    lock_us,
-                                } = init_hbm_st
-                                {
-                                    unsafe {
-                                        nv_rs_hbm_clock_log(
-                                            from.khz(),
-                                            to.khz(),
-                                            u32::from(from.ndiv()),
-                                            u32::from(to.ndiv()),
-                                            lock_us,
-                                        );
-                                    }
-                                } else {
-                                    // Every other start outcome used to be silent (#399).
-                                    log_hbm_outcome(
-                                        &hbm_session,
-                                        hbm_session.outcome(init_hbm_st),
-                                        init_hbm_snap.ndiv,
-                                    );
-                                }
-                                let mut hbm_write_tracker =
-                                    nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(
-                                        init_hbm_snap,
-                                    );
+                                let (mut hbm_session, mut hbm_write_tracker) =
+                                    init_runtime_hbm_session(io.registers);
                                 let (init_ecc_sbe, init_ecc_dbe) =
                                     poll_and_publish_ecc(io.registers);
                                 let init_power_mw = ina3221_loc
@@ -4839,41 +4806,7 @@ fn run_runtime_engines(
                                         c6,
                                     );
                                 }
-                                let teardown_gpu_id =
-                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                                let inherited_clock_unknown =
-                                    crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
-                                let hbm_verified = if let Some(base) = hbm_session.baseline {
-                                    let restored = hbm_session.restore(io.registers, |us| unsafe {
-                                        nv_rs_os_busy_us(us)
-                                    });
-                                    if !restored {
-                                        log_hbm_outcome(
-                                            &hbm_session,
-                                            nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
-                                            base.ndiv(),
-                                        );
-                                    }
-                                    restored
-                                } else {
-                                    hbm_session.is_clock_verified(inherited_clock_unknown)
-                                };
-                                crate::rmapi_node::set_hbm_clock_unknown(
-                                    teardown_gpu_id,
-                                    !hbm_verified,
-                                );
-                                if hbm_verified
-                                    && crate::rmapi_node::hbm_sched_held_mask(teardown_gpu_id) != 0
-                                    && unsafe { nv_rs_rmapi_node_trylock() } != 0
-                                {
-                                    restore_hbm_pfifo_sched(
-                                        io.registers,
-                                        io.registers.pci_token(),
-                                        teardown_gpu_id,
-                                        4,
-                                    );
-                                    unsafe { nv_rs_rmapi_node_unlock() };
-                                }
+                                teardown_runtime_hbm_session(io.registers, &mut hbm_session);
                                 #[cfg(not(nv_rs_edu_guest))]
                                 crate::rmapi_node::set_live_pstate_low_power(
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
@@ -4894,6 +4827,78 @@ fn run_runtime_engines(
                                     pmu_volt_loaded,
                                 );
                                 runtime_video_unload(io.registers, io.parts.records);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_runtime_hbm_session(
+    regs: &mut LockedGpuRegisters,
+) -> (
+    nv_rs_core::gpu::hbm_clock::HbmSession,
+    nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
+) {
+    let init_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
+    let (hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
+        regs,
+        init_hbm_snap.ndiv,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+        from,
+        to,
+        lock_us,
+    } = init_hbm_st
+    {
+        unsafe {
+            nv_rs_hbm_clock_log(
+                from.khz(),
+                to.khz(),
+                u32::from(from.ndiv()),
+                u32::from(to.ndiv()),
+                lock_us,
+            );
+        }
+    } else {
+        // Every other start outcome used to be silent (#399).
+        log_hbm_outcome(
+            &hbm_session,
+            hbm_session.outcome(init_hbm_st),
+            init_hbm_snap.ndiv,
+        );
+    }
+    let hbm_write_tracker = nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(init_hbm_snap);
+    (hbm_session, hbm_write_tracker)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_runtime_hbm_session(
+    regs: &mut LockedGpuRegisters,
+    hbm_session: &mut nv_rs_core::gpu::hbm_clock::HbmSession,
+) {
+    let teardown_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+    let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
+    let hbm_verified = if let Some(base) = hbm_session.baseline {
+        let restored = hbm_session.restore(regs, |us| unsafe { nv_rs_os_busy_us(us) });
+        if !restored {
+            log_hbm_outcome(
+                hbm_session,
+                nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
+                base.ndiv(),
+            );
+        }
+        restored
+    } else {
+        hbm_session.is_clock_verified(inherited_clock_unknown)
+    };
+    crate::rmapi_node::set_hbm_clock_unknown(teardown_gpu_id, !hbm_verified);
+    if hbm_verified
+        && crate::rmapi_node::hbm_sched_held_mask(teardown_gpu_id) != 0
+        && unsafe { nv_rs_rmapi_node_trylock() } != 0
+    {
+        restore_hbm_pfifo_sched(regs, regs.pci_token(), teardown_gpu_id, 4);
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5632,6 +5637,7 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 /// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn log_hbm_outcome(
     session: &nv_rs_core::gpu::hbm_clock::HbmSession,
     outcome: nv_rs_core::gpu::hbm_clock::HbmOutcome,
@@ -5775,6 +5781,7 @@ fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
     }
 }
 
+#[inline(never)]
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
     // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
