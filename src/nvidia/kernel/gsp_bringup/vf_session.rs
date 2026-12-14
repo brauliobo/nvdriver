@@ -1830,7 +1830,23 @@ fn forward_vf_control(
         vf_answer_license_control(cmd, st, p.bytes())
     };
     let channel = match named {
-        Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
+        Some((client, handle)) if st == NvStatus::OK => {
+            match follow_vf_userd_update(gpu, slot, gfid, client, handle) {
+                Ok(ch) => ch,
+                Err(_) => {
+                    // A transient RAMFC MMIO read failure must not permanently mark `userd_lost`
+                    // or `Followed`: keep the channel fenced and publication pending so the next
+                    // attempt retries the RAMFC read without resending the control.
+                    if let Some(i) = gpu.vf.channel_index(gfid, client, handle) {
+                        gpu.vf.channels[i].userd_update = UserdUpdate::Unconfirmed;
+                    }
+                    let regs = gpu.mem.regs;
+                    gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
+                    gpu.vf.slots[gfid].control_publication = Some((client, handle));
+                    return st;
+                }
+            }
+        }
         _ => channel,
     };
     if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
@@ -2050,20 +2066,40 @@ fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, ha
 /// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
 /// rebuilds that channel's USERD descriptor once GSP-RM accepts the control
 /// (`subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL`); the VF record follows the RAMFC USERD GSP-RM
-/// wrote, so the runlist is patched with it. A USERD the record cannot follow (outside the VF,
-/// not in video memory, or unreadable) marks it lost: the control fails and the channel's
-/// publication stays pending until the channel is freed.
+/// wrote, so the runlist is patched with it. A USERD successfully read as outside the VF or not
+/// in video memory (or a channel with no instance backing) marks it lost: the control fails and
+/// the channel's publication stays pending until the channel is freed. A transient MMIO read
+/// failure returns `Err(EIO)` so publication stays pending and the RAMFC read is retried.
+fn follow_vf_userd_with(
+    gpu: &mut Ga10xGpu,
+    slot: VfVmmuSlot,
+    gfid: Gfid,
+    client: u32,
+    handle: u32,
+    read_ramfc: impl FnOnce(&crate::ga10x_mem::Ga10xMem, u64) -> Result<u64, i32>,
+) -> Result<Option<VfChannel>, i32> {
+    let Some(ch) = gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle) else {
+        return Ok(None);
+    };
+    let userd = match ch.instance.address(RAMFC_USERD, 8) {
+        Some(addr) => {
+            let ramfc = read_ramfc(&gpu.mem, addr)?;
+            ramfc_userd(slot, ramfc)
+        }
+        None => None,
+    };
+    let regs = gpu.mem.regs;
+    Ok(gpu.vf.follow_userd(&regs, gfid, client, handle, userd))
+}
+
 fn follow_vf_userd_update(
     gpu: &mut Ga10xGpu,
     slot: VfVmmuSlot,
     gfid: Gfid,
     client: u32,
     handle: u32,
-) -> Option<VfChannel> {
-    let ch = gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle)?;
-    let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
-    let regs = gpu.mem.regs;
-    gpu.vf.follow_userd(&regs, gfid, client, handle, ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)))
+) -> Result<Option<VfChannel>, i32> {
+    follow_vf_userd_with(gpu, slot, gfid, client, handle, |mem, addr| mem.rd64_checked(addr))
 }
 
 /// `NV_CHRAM_CHANNEL`: `ENABLE` (bit 1), and the `UPDATE` values that clear or set it (published ga100
@@ -2789,6 +2825,19 @@ fn confirm_runlist_holds(vf: &mut VfSession, ram: &impl ChannelRam, runlist: u32
     !vf.channels.0.iter().any(unconfirmed)
 }
 
+/// Reads the runlist submit registers (`BASE_LO`, `BASE_HI`, `SUBMIT`) using checked MMIO reads
+/// and rejects an unavailable-device all-ones readback (`u32::MAX`) while keeping a valid empty
+/// runlist (`base == 0`, `count == 0`) distinct from a read failure.
+fn read_runlist_submit(ram: &impl ChannelRam, pri: u32) -> Result<(u32, u32, u32), i32> {
+    let lo = ram.read(pri + 0x80).map_err(|_| EIO)?;
+    let hi = ram.read(pri + 0x84).map_err(|_| EIO)?;
+    let submit = ram.read(pri + 0x88).map_err(|_| EIO)?;
+    if lo == u32::MAX || hi == u32::MAX || submit == u32::MAX {
+        return Err(EIO);
+    }
+    Ok((lo, hi, submit))
+}
+
 /// Patches and resubmits `runlist` for its VF channels. A channel whose hold stays unconfirmed refuses it.
 #[inline(never)]
 fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
@@ -2798,9 +2847,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     }
     let state = &mut gpu.vf.runlists[runlist as usize];
     let r = state.pri;
-    let lo = regs.rd(r + 0x80);
-    let hi = regs.rd(r + 0x84);
-    let submit = regs.rd(r + 0x88);
+    let (lo, hi, submit) = read_runlist_submit(&regs, r)?;
     let base = (u64::from(hi & 0xff) << 32) | u64::from(lo & !0xfff);
     let count = u64::from(submit & 0xffff);
     if base == 0 {
@@ -2822,16 +2869,22 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     let mut changed = false;
     for i in 0..count {
         let addr = base + i * 16;
-        let e0 = gpu.mem.rd32(addr);
-        let e1 = gpu.mem.rd32(addr + 4);
+        let e0 = gpu.mem.rd32_checked(addr)?;
+        let e1 = gpu.mem.rd32_checked(addr + 4)?;
         if e0 & 1 != 0 {
             let n = u64::from(e1 & 0xff).min(count - i - 1);
-            if let Some(ch) = (1..=n).find_map(|j| {
-                let addr = addr + j * 16;
-                (gpu.mem.rd32(addr) & 1 == 0)
-                    .then(|| lookup(gpu.mem.rd32(addr + 8) & 0xfff))
-                    .flatten()
-            }) {
+            let mut found = None;
+            for j in 1..=n {
+                let entry_addr = addr + j * 16;
+                if gpu.mem.rd32_checked(entry_addr)? & 1 == 0 {
+                    let chid = gpu.mem.rd32_checked(entry_addr + 8)? & 0xfff;
+                    if let Some(ch) = lookup(chid) {
+                        found = Some(ch);
+                        break;
+                    }
+                }
+            }
+            if let Some(ch) = found {
                 let header = encode_tsg_gfid(e0, ch.gfid.get() as u8);
                 if header != e0 {
                     preempt_vf_runlist(regs, state, &mut changed)?;
@@ -2840,8 +2893,8 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             }
             continue;
         }
-        let e2 = gpu.mem.rd32(addr + 8);
-        let e3 = gpu.mem.rd32(addr + 12);
+        let e2 = gpu.mem.rd32_checked(addr + 8)?;
+        let e3 = gpu.mem.rd32_checked(addr + 12)?;
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
@@ -2959,8 +3012,11 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
             update => {
                 if let UserdUpdate::AwaitingReply(mark) = update {
                     gpu.release_late_reply(mark);
+                    if let Some(i) = gpu.vf.channel_index(gfid, client, handle) {
+                        gpu.vf.channels[i].userd_update = UserdUpdate::Unconfirmed;
+                    }
                 }
-                follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?;
+                follow_vf_userd_update(gpu, slot, gfid, client, handle)?.ok_or(ENODEV)?;
             }
         }
         let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
@@ -6924,5 +6980,104 @@ mod tests {
                 assert_eq!(gpu.gr_global_size[9], 0);
             });
         });
+    }
+
+    #[test]
+    fn unreadable_ramfc_userd_keeps_publication_pending_and_retryable() {
+        const GPU: u32 = 0x710b;
+        const ROOT: u32 = 0x1234_0011;
+        const CHANNEL: u32 = 0xcaf0_0040;
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[G1] = slot;
+                let userd = VfChannelBacking { gpa: 0x1000, spa: slot.base + 0x1000, bytes: VF_CHANNEL_USERD_BYTES };
+                let instance = VfChannelBacking { gpa: 0x2000, spa: slot.base + 0x2000, bytes: 0x1000 };
+                gpu.vf.channels[0] = VfChannel {
+                    gfid: G1,
+                    client: ROOT,
+                    handle: CHANNEL,
+                    userd,
+                    instance,
+                    userd_update: UserdUpdate::Unconfirmed,
+                    userd_lost: false,
+                    ..gpu.vf.channels[0]
+                };
+                gpu.vf.slots[G1].control_publication = Some((ROOT, CHANNEL));
+
+                // 1. A transient RAMFC read failure returns Err(EIO) without marking `userd_lost`
+                //    or advancing `userd_update` to `Followed`, keeping publication retryable.
+                assert_eq!(
+                    follow_vf_userd_with(gpu, slot, G1, ROOT, CHANNEL, |_, _| Err(EIO)).err(),
+                    Some(EIO)
+                );
+                let ch = gpu.vf.channels[0];
+                assert_eq!(ch.userd_update, UserdUpdate::Unconfirmed);
+                assert!(!ch.userd_lost);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+
+                // 2. Once MMIO recovers, retrying reads the new valid VF USERD from RAMFC,
+                //    updates `ch.userd`, and advances to `Followed` without `userd_lost`.
+                let new_userd_spa = slot.base + 0x1800;
+                let updated = follow_vf_userd_with(gpu, slot, G1, ROOT, CHANNEL, |_, _| Ok(new_userd_spa))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(updated.userd_update, UserdUpdate::Followed);
+                assert!(!updated.userd_lost);
+                assert_eq!(updated.userd.spa, new_userd_spa);
+
+                // 3. A successfully read USERD outside the VF still marks `userd_lost` and `Followed`.
+                let lost = follow_vf_userd_with(gpu, slot, G1, ROOT, CHANNEL, |_, _| Ok(0x00ff_ffff_fe00))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lost.userd_update, UserdUpdate::Followed);
+                assert!(lost.userd_lost);
+
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
+            });
+        });
+    }
+
+    #[test]
+    fn read_runlist_submit_rejects_errors_and_all_ones_while_allowing_empty_runlist() {
+        struct MockRunlistRam {
+            lo: Result<u32, i32>,
+            hi: Result<u32, i32>,
+            submit: Result<u32, i32>,
+        }
+        impl ChannelRam for MockRunlistRam {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                match reg {
+                    0x1080 => self.lo,
+                    0x1084 => self.hi,
+                    0x1088 => self.submit,
+                    _ => Err(EIO),
+                }
+            }
+            fn write(&self, _reg: u32, _value: u32) -> Result<(), i32> {
+                Ok(())
+            }
+        }
+
+        // Valid empty runlist (base == 0, count == 0) is accepted.
+        let empty = MockRunlistRam { lo: Ok(0), hi: Ok(0), submit: Ok(0) };
+        assert_eq!(read_runlist_submit(&empty, 0x1000), Ok((0, 0, 0)));
+
+        // Valid populated runlist is accepted.
+        let populated = MockRunlistRam { lo: Ok(0x0010_0001), hi: Ok(0x1), submit: Ok(4) };
+        assert_eq!(read_runlist_submit(&populated, 0x1000), Ok((0x0010_0001, 0x1, 4)));
+
+        // Checked MMIO read error is rejected.
+        let io_err = MockRunlistRam { lo: Err(-19), hi: Ok(0), submit: Ok(0) };
+        assert_eq!(read_runlist_submit(&io_err, 0x1000), Err(EIO));
+
+        // Unavailable-device all-ones readback is rejected before scanning.
+        let all_ones = MockRunlistRam { lo: Ok(u32::MAX), hi: Ok(u32::MAX), submit: Ok(u32::MAX) };
+        assert_eq!(read_runlist_submit(&all_ones, 0x1000), Err(EIO));
+        let partial_ones = MockRunlistRam { lo: Ok(0x0010_0000), hi: Ok(0), submit: Ok(u32::MAX) };
+        assert_eq!(read_runlist_submit(&partial_ones, 0x1000), Err(EIO));
     }
 }

@@ -1104,6 +1104,23 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 }
 
 #[inline(never)]
+fn detach_tsg_ctx_maps_for_root(g: &mut Ga10xGpu, root: u64) {
+    for t in 0..MAX_TSG {
+        if g.objs.tsg[t].handle != 0 && g.objs.tsg[t].ctx_map_root == root {
+            let va = g.objs.tsg[t].ctx_map_va;
+            let len = g.objs.tsg[t].ctx_map_len;
+            unmap_ctx_bufs(g, root, &va, &len);
+            let tsg = &mut g.objs.tsg[t];
+            tsg.ctx_map_root = 0;
+            for k in 0..3 {
+                tsg.ctx_map_va[k] = core::hint::black_box(0);
+                tsg.ctx_map_len[k] = core::hint::black_box(0);
+            }
+        }
+    }
+}
+
+#[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
@@ -1117,6 +1134,10 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         space_id: 0,
     };
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
+        // Unmap and detach any leftover TSG context-buffer mappings pointing at `root`
+        // before the page tables are flushed, invalidated, and returned to `g.mem`, so a
+        // later `device_tsgs_free` / `tsg_release` cannot write zeroed PTEs into freed pages.
+        detach_tsg_ctx_maps_for_root(g, root);
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
@@ -1227,7 +1248,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if ctx_map_root != 0 {
+    if ctx_map_root != 0 && g.objs.vas.iter().any(|v| v.handle != 0 && v.root == ctx_map_root) {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
     if ctx_promoted {
@@ -3370,5 +3391,61 @@ mod tests {
                 assert_eq!(g.gr_global_size[9], 0);
             });
         });
+    }
+
+    #[test]
+    fn vas_release_detaches_leftover_tsg_ctx_map_root_before_device_tsgs_free() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+        }
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        let pci = unsafe { fixture_pci_create() };
+        unsafe { fixture_mmio_enable() };
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(9, gsp, || {
+                let g = crate::ga10x::get(9).unwrap();
+                g.pci = pci;
+                g.mem.regs = crate::ga10x_gsp::Regs(pci);
+                const CLIENT: u32 = 0xc1d0_9911;
+                const DEV: u32 = 0x0002_0001;
+                const TSG: u32 = 0x8000_0077;
+                const ROOT_PA: u64 = 0x0010_0000;
+
+                // Seed a device default VA root and a leftover non-implicit TSG whose context
+                // buffers were mapped into that root.
+                g.objs.vas[0] = Vas {
+                    client: CLIENT,
+                    parent: CLIENT,
+                    handle: DEV,
+                    gsp_handle: DEV,
+                    retained: false,
+                    root: ROOT_PA,
+                    space_id: 1,
+                };
+                g.objs.test_seed_tsg(0, CLIENT, DEV, TSG);
+                g.objs.tsg[0].ctx_map_root = ROOT_PA;
+                g.objs.tsg[0].ctx_map_va[0] = 0;
+                g.objs.tsg[0].ctx_map_len[0] = 0;
+
+                // Releasing the device VA root must detach `ctx_map_root` from the leftover TSG
+                // before `device_tsgs_free` -> `tsg_release` runs.
+                release_kernel_vas(g, CLIENT, DEV);
+                assert_eq!(g.objs.vas[0].handle, 0);
+                assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
+
+                // Even if a stale `ctx_map_root` remained without a live `Vas`, `device_tsgs_free`
+                // must clear the TSG cleanly without walking an unowned root.
+                device_tsgs_free(g, CLIENT, DEV);
+                assert_eq!(g.objs.tsg[0].handle, 0);
+                assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
+            });
+        });
+        unsafe {
+            fixture_mmio_disable();
+            let _ = fixture_pci_close(pci);
+        }
     }
 }
