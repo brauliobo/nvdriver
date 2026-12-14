@@ -1123,7 +1123,13 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
+    // The handler bodies below include PRIVILEGED, kernel-only and INTERNAL commands; an
+    // in-kernel client reaches all of them past the control prologue
+    // (`control_privilege_prologue_through_the_node` covers the user side).
+    let who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, false, 1)
+    };
     let client = root(&mut node, &who);
     let block = device_block(client);
     let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
@@ -2059,6 +2065,70 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn attach_temperature_comes_from_the_chips_die_sensor() {
+    use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
+    use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
+    let open = |boot: u32| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(boot, 0x1380_10de, 0x10de, 0xa2));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        node
+    };
+    // Each chip reads one sensor register, the one stock reads; every other entry is the list's.
+    for (boot, sensor) in [
+        (0x1170_00a2, DieSensor::Single.register()), // GM107: 0x200f8
+        (0x1340_00a1, DieSensor::Indexed.register()), // GP104: 0x20460
+        (0x1400_00a1, I2CS_SENSOR),                  // GV100: 0x20400 as before
+    ] {
+        let node = open(boot);
+        let read: Vec<u32> = (0..ATTACH_REGISTERS.len())
+            .map(|index| node.gpu_attach_register(0, index).unwrap())
+            .collect();
+        for (index, &register) in read.iter().enumerate() {
+            let expected = if index == ATTACH_TEMPERATURE {
+                sensor
+            } else {
+                ATTACH_REGISTERS[index]
+            };
+            assert_eq!(register, expected, "{boot:#x} index {index}");
+        }
+        let sensors = [
+            I2CS_SENSOR,
+            DieSensor::Single.register(),
+            DieSensor::Indexed.register(),
+        ];
+        assert_eq!(read.iter().filter(|r| sensors.contains(r)).count(), 1);
+        assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
+        assert_eq!(node.gpu_attach_register(1, 0), None);
+    }
+    let attach = |boot: u32, word: u32| {
+        let mut node = open(boot);
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
+        values[ATTACH_TEMPERATURE] = word;
+        node.gpu_attach_registers(0, &values).unwrap();
+        node.gpus.facts(0xb300).unwrap().temp_celsius
+    };
+    // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
+    assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
+    assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
+    assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
+    // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
+    // clear) is unknown (0), not the earlier value and not a low temperature.
+    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
+    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
+    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
+    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // Only a failed temperature read leaves the rest of the snapshot publishable.
+    for index in 0..ATTACH_REGISTERS.len() {
+        assert_eq!(attach_register_optional(index), index == ATTACH_TEMPERATURE);
+    }
+    assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
 }
 
 #[test]
@@ -3398,10 +3468,10 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     // 1. Device controls (0x0080xxxx)
     let mut bif = [0xAAu8; 12];
     assert_eq!(
-        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR, &mut bif),
+        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK, &mut bif),
         Some(status::OK)
     );
-    assert_eq!(bif, [0u8; 12]);
+    assert_eq!(bif, [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let mut vsw = [0u8; 12];
     assert_eq!(
@@ -3583,6 +3653,75 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     assert_eq!(ctrl_ext::dispatch(0xDEAD_BEEF, &mut []), None);
 }
 
+include!("dma_caps_vectors.rs");
+
+/// `0x0080180d` (`_nv022162rm`): the cap byte follows the chip index. The vectors are the 580
+/// instructions of `_nv005860rm` then `_nv022162rm` under Unicorn for chip indices 0..=127
+/// (`tools/generate_dma_caps_oracle.py`).
+#[test]
+fn dma_get_caps_follows_the_chip_index() {
+    use super::ctrl_ext;
+
+    assert_eq!(DMA_CAPS_VECTORS.len(), 0x80);
+    for &(index, original_status, table, flags) in DMA_CAPS_VECTORS {
+        let mut params = [0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let st = ctrl_ext::dev_dma_get_caps(&mut params, ctrl_ext::dma_caps(index));
+        assert_eq!(st.0, original_status, "chip index {index:#x}");
+        assert_eq!(params[4..], table, "chip index {index:#x}");
+        // The handler reads exactly +0x12d, +0x12a, +0x12b and +0x12f.
+        let from_flags = u8::from(flags[5] != 0)
+            | u8::from(flags[2] != 0) << 2
+            | u8::from(flags[3] != 0) << 3
+            | u8::from(flags[7] != 0) << 4;
+        assert_eq!(table[0], from_flags, "chip index {index:#x}");
+    }
+    // The fallback chip index is GV100's, which keeps the earlier reply.
+    assert_eq!(
+        ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+        0x19
+    );
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (boot0, caps) in [
+        (0x1170_00a2, 0x15), // GM107
+        (0x1180_00a1, 0x15), // GM108
+        (0x1200_00a1, 0x1d), // GM200
+        (0x1240_00a1, 0x1d), // GM204
+        (0x1260_00a1, 0x1d), // GM206
+        (0x1300_00a1, 0x19), // GP100
+        (0x1340_00a1, 0x19), // GP104
+        (0x1380_00a1, 0x19), // GP108
+        (0x1400_00a1, 0x19), // GV100
+        (0x12b0_00a1, 0x19), // GM20B (Tegra): not resolved
+        (0x1640_00a1, 0x19), // TU104: not resolved
+    ] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&ctrl_ext::CMD_DEV_DMA_GET_CAPS.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(params[4..], [caps, 0, 0, 0, 0, 0, 0, 0], "boot0 {boot0:#x}");
+    }
+}
+
 #[test]
 fn ctrl_ext2_rea_verified_handlers() {
     use crate::rmapi::ctrl_ext2;
@@ -3709,6 +3848,82 @@ fn ctrl_ext2_rea_verified_handlers() {
         Some(status::INSUFFICIENT_RESOURCES)
     );
     assert_eq!(ctrl_ext2::dispatch(0xDEAD_BEEF, &mut []), None);
+}
+
+include!("pcie_power_control_vectors.rs");
+
+/// `0x00800106` (`_nv022143rm`): the reply is what OBJBIF StateInitLocked (`_nv017792rm`) leaves
+/// when no `PCIEPowerControl` or `RMSbiosEnableASPMDT` key is found. The vectors are the 580
+/// instructions of `_nv017792rm` then `_nv022143rm` under Unicorn
+/// (`tools/generate_pcie_power_control_oracle.py`).
+#[test]
+fn pcie_power_control_mask_is_the_no_key_reply() {
+    use super::ctrl_ext;
+
+    let (label, original_status, none) = PCIE_POWER_CONTROL_VECTORS[0];
+    assert_eq!(label, "none");
+    let mut params = [0xaau8; 12];
+    let st = ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut params);
+    assert_eq!(st.0, original_status);
+    for (i, word) in none.iter().enumerate() {
+        assert_eq!(
+            u32::from_le_bytes(params[4 * i..4 * i + 4].try_into().unwrap()),
+            *word
+        );
+    }
+    // Every found key gives a different reply: the value, and non-zero name and source codes.
+    for &(label, status, reply) in &PCIE_POWER_CONTROL_VECTORS[1..] {
+        assert_eq!(status, 0, "{label}");
+        assert_ne!(reply, none, "{label}");
+        assert!(reply[1] != 0 && reply[2] != 0, "{label}");
+    }
+    // Three key names, each from four sources, then the SBIOS key.
+    assert_eq!(
+        PCIE_POWER_CONTROL_QUERIES
+            .iter()
+            .filter(|(_, key)| key.starts_with("PCIEPowerControl"))
+            .count(),
+        12
+    );
+    // Too short a parameter block is refused before anything is written.
+    let mut short = [0xaau8; 11];
+    assert_eq!(
+        ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 11]);
+
+    // The Device control path gives the same reply on every chip nvdriver runs natively.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for boot0 in [0x1170_00a2u32, 0x1240_00a1, 0x1340_00a1, 0x1400_00a1] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12]
+            .copy_from_slice(&ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(
+            params[..],
+            [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0],
+            "boot0 {boot0:#x}"
+        );
+    }
 }
 
 #[test]
@@ -11082,6 +11297,70 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
         assert_eq!(other.facts().power_limit_mw, 300_000);
         assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
         assert_eq!(other.control(set, &mut request(300_000)), 0);
+    }
+}
+
+/// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
+/// a user caller without and with administrator rights on Maxwell, Pascal and Volta.
+#[test]
+fn control_privilege_prologue_through_the_node() {
+    let limit = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    // GM107 (GTX 750 Ti), GP100 (Tesla P100), GV100 (Tesla V100).
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let before = sub.facts().power_limit_mw;
+        let target = before - 10_000;
+        // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
+        sub.who.admin = false;
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, before, "boot0 {boot0:#x}");
+        // Kernel-only (0x2080182c, flags 0x1000): refused to an administrator from user space.
+        // INTERNAL (0x20804002, flags 0xc0): NOT_SUPPORTED. NON_PRIVILEGED (0x2080a61f, 0x48): runs.
+        for admin in [false, true] {
+            sub.who.admin = admin;
+            assert_eq!(
+                sub.control(CMD_BUS_SET_KBIF_PCIE_GEN, &mut std::vec![1u8; 1]),
+                status::INSUFFICIENT_PERMISSIONS.0
+            );
+            assert_eq!(
+                sub.control(0x2080_4002, &mut std::vec![0u8; 4]),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(
+                sub.control(
+                    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
+                    &mut std::vec![0u8; 8]
+                ),
+                0
+            );
+        }
+        // The same request from an administrator runs the handler.
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, target, "boot0 {boot0:#x}");
     }
 }
 

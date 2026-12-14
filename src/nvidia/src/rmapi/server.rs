@@ -14,6 +14,7 @@
 use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
+use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
@@ -66,6 +67,15 @@ impl Caller {
     /// True when the request originates from an in-kernel RM client (`RS_PRIV_LEVEL_KERNEL`).
     pub const fn is_kernel(&self) -> bool {
         self.owner == KERNEL_MODESET_OWNER
+    }
+
+    /// The privilege level the control prologue checks the caller at (`API_SECURITY_INFO.privLevel`).
+    pub const fn priv_level(&self) -> PrivLevel {
+        if self.is_kernel() {
+            PrivLevel::Kernel
+        } else {
+            PrivLevel::of_user(self.admin)
+        }
     }
 }
 
@@ -2095,6 +2105,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
+        let mut converted = false;
         // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
@@ -2134,6 +2145,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
             // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
             // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
+            converted = true;
             synth = ControlMethod {
                 class: object.internal_class,
                 id: request.cmd,
@@ -2152,11 +2164,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        if request.cmd == crate::rmapi::gpu::CMD_PERF_LIMITS_SET_STATUS_V2
-            && !caller.admin
-            && !caller.is_kernel()
-        {
-            return status::INSUFFICIENT_PERMISSIONS;
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL and the
+        // privilege flags of the exported method. The deprecated v1 converters above have no
+        // exported method of their own; they keep their synthetic descriptor's answer.
+        if !converted {
+            if let Err(status) = method.caller_check(caller.priv_level()) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);

@@ -21,6 +21,7 @@ cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia -I "$TASK_OUT" \
 "$TASK_OUT/aer-recovery-fixture"
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_semsurf_budget.py
+python3 tests/offline/test_rmapi_attach_registers.py
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
 "$TASK_OUT/rebar-fixture-video"
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"

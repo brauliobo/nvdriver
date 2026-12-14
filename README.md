@@ -450,6 +450,18 @@ with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nv
 1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
 allocation is `89.5 µs` vs `162 µs` stock).
 
+### GeForce GTX 1650 (TU117, 4 GiB, 256 MiB BAR1), VFIO guest, Ubuntu 24.04 kernel 6.8 (`580.178.04` & `580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-gtx1650-tu117-vfio.md)
+
+Single card in a Proxmox VFIO guest on bare `master` `c27a1d48` (no PRs stacked), compared against the stock open
+kernel module on the same VM and card for both GSP-RM releases. Cold and warm bring-up, 10/10 warm reloads, hard-stop
+recovery via FLR, and clean `rmmod` every time. **`25/25`** CUDA Parity Suite digests match stock on both releases,
+H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth are at parity with launch latency
+`7–10%` higher. Rough edges: CPU maps above the 256 MiB BAR1 window are refused (`RM_MAP_MEMORY` `0x1f`), which
+fails a 3rd `cuCtxCreate` in one process, and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` runs about
+`14 s/GiB` under the global RM lock (`44 s` for 3 GiB, stalling other clients), and the `#932` CE scrubber cuts
+that to `60 ms` (stock `53 ms`) with clean zero checks; injected MMU faults produce no stock-format `NVRM: Xid`
+line; and `total_mem` is `123.75 MiB` above stock.
+
 ---
 
 ## Documentation
