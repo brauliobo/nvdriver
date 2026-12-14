@@ -350,6 +350,10 @@ impl VgpuHostBackend for KernelVgpuBackend {
         crate::gsp_bringup::vf_control_publication_pending(self.pf_gpu_id, self.gfid)
     }
 
+    fn vgpu_hws_command(&mut self, _header: u32, _payload: u32) -> u32 {
+        rpc_result::NOT_SUPPORTED
+    }
+
     fn channel_publication_pending(&self) -> bool {
         crate::gsp_bringup::vf_channel_publication_pending(self.pf_gpu_id, self.gfid)
     }
@@ -651,6 +655,24 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_check_ioas_replacement(vf_handle: i32) -
     unsafe { &*slot.session }.check_ioas_replacement().err().unwrap_or(0)
 }
 
+/// Validates VF BAR0 access alignment and width before touching any register:
+/// - `size` must be `1`, `2`, `4`, or `8` bytes;
+/// - `offset` must be naturally aligned to `size` (preventing dword-boundary crossings for
+///   sub-dword accesses and unaligned multi-byte accesses);
+/// - for `8`-byte accesses, `offset + 4` must not overflow.
+#[inline]
+fn validate_bar0_access(offset: u64, size: u32) -> Result<(), i32> {
+    match size {
+        1 => Ok(()),
+        2 => ((offset & 1) == 0).then_some(()).ok_or(EINVAL),
+        4 => ((offset & 3) == 0).then_some(()).ok_or(EINVAL),
+        8 => ((offset & 7) == 0 && offset.checked_add(4).is_some())
+            .then_some(())
+            .ok_or(EINVAL),
+        _ => Err(EINVAL),
+    }
+}
+
 /// Traps a VF BAR0 read of `size` bytes (`1`, `2`, `4`, or `8`) at `offset`.
 ///
 /// # Safety
@@ -668,6 +690,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
     let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
         return ENODEV;
     };
+    if let Err(rc) = validate_bar0_access(offset, size) {
+        return rc;
+    }
     let session = unsafe { &mut *slot.session };
     let Some(mut backend) = KernelVgpuBackend::new(slot) else {
         return ENODEV;
@@ -704,6 +729,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
     let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
         return ENODEV;
     };
+    if let Err(rc) = validate_bar0_access(offset, size) {
+        return rc;
+    }
     let session = unsafe { &mut *slot.session };
     let Some(mut backend) = KernelVgpuBackend::new(slot) else {
         return ENODEV;
@@ -926,6 +954,77 @@ mod tests {
                 crate::gsp_bringup::hold_vf_control_publication_for_test(GPU, gfid, None);
                 assert_eq!(ring(&guest, MSG, &nop[..RPC_HEADER], Some(3), doorbell_handle::VF_RPC_MESSAGE), 3);
                 assert_eq!(unsafe { nv_rs_vgpu_ffi_detach_vf(HANDLE) }, 0);
+            });
+        });
+    }
+
+    #[test]
+    fn bar0_read_and_write_reject_unaligned_and_unsupported_widths_before_access() {
+        let mut memory = std::vec![0u8; GUEST_BYTES];
+        let mut guest = Guest { mem: memory.as_mut_ptr(), len: memory.len() };
+        let ctx = (&raw mut guest).cast::<c_void>();
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                assert_eq!(unsafe { nv_rs_vgpu_ffi_attach_vf(HANDLE, GPU, 1, 256 << 20, 256 << 20, 0, ctx) }, 0);
+                let scratch0 = bar0_reg::VF_SCRATCH_GUEST_RPC_LO;
+                unsafe {
+                    // Seed scratch[0] and scratch[1] with known values via aligned 8-byte write.
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0, 8, 0x8877_6655_4433_2211), 0);
+
+                    // Unaligned 2-byte (including dword-crossing offset+3), 4-byte, 8-byte, and
+                    // invalid widths must be rejected with EINVAL without mutating registers.
+                    let mut out = 0u64;
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 1, 2, &mut out), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 3, 2, &mut out), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 2, 4, &mut out), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 4, 8, &mut out), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0, 3, &mut out), EINVAL);
+
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0 + 1, 2, 0xaaaa), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0 + 3, 2, 0xbbbb), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0 + 2, 4, 0xcccc_cccc), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0 + 4, 8, 0xdddd_dddd_dddd_dddd), EINVAL);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch0, 3, 0), EINVAL);
+
+                    // Aligned 8-byte, 4-byte, 2-byte, and 1-byte reads still see the original untouched value.
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0, 8, &mut out), 0);
+                    assert_eq!(out, 0x8877_6655_4433_2211);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 2, 2, &mut out), 0);
+                    assert_eq!(out, 0x4433);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch0 + 3, 1, &mut out), 0);
+                    assert_eq!(out, 0x44);
+
+                    assert_eq!(nv_rs_vgpu_ffi_detach_vf(HANDLE), 0);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn hws_doorbell_returns_not_supported_and_marks_header_done() {
+        let mut memory = std::vec![0u8; GUEST_BYTES];
+        let mut guest = Guest { mem: memory.as_mut_ptr(), len: memory.len() };
+        let ctx = (&raw mut guest).cast::<c_void>();
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                assert_eq!(unsafe { nv_rs_vgpu_ffi_attach_vf(HANDLE, GPU, 1, 256 << 20, 256 << 20, 0, ctx) }, 0);
+                let scratch4 = bar0_reg::VF_SCRATCH_VGPU_HWS_HEADER;
+                let scratch5 = bar0_reg::VF_SCRATCH_VGPU_HWS_PAYLOAD;
+                unsafe {
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch4, 4, 0x0000_0001), 0);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_write(HANDLE, scratch5, 4, 0x1234_5678), 0);
+                    assert_eq!(nv_rs_vgpu_ffi_handle_doorbell(HANDLE, doorbell_handle::VF_VGPU_HWS), 0);
+
+                    let mut hdr = 0u64;
+                    let mut st = 0u64;
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch4, 4, &mut hdr), 0);
+                    assert_eq!(nv_rs_vgpu_ffi_bar0_read(HANDLE, scratch5, 4, &mut st), 0);
+                    // Header STATUS bits 26:25 must be DONE (2), and scratch[5] must hold NOT_SUPPORTED.
+                    assert_eq!((hdr as u32 >> 25) & 0x3, 0x2);
+                    assert_eq!(st as u32, rpc_result::NOT_SUPPORTED);
+
+                    assert_eq!(nv_rs_vgpu_ffi_detach_vf(HANDLE), 0);
+                }
             });
         });
     }
