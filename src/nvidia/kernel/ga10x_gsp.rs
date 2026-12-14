@@ -261,10 +261,25 @@ impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo<'_> {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        let result = if self.boot_aer_aborted.is_some() {
-            crate::gsp_bringup::pci_write32_checked(self.pci, offset, value, None, ptr::null_mut(), true, u64::MAX)
+        let write = || {
+            if self.boot_aer_aborted.is_some() {
+                crate::gsp_bringup::pci_write32_checked(
+                    self.pci,
+                    offset,
+                    value,
+                    None,
+                    ptr::null_mut(),
+                    true,
+                    u64::MAX,
+                )
+            } else {
+                Regs(self.pci).wr_unless_revoked(offset, value)
+            }
+        };
+        let result = if let Some(boot) = self.gmc_status_boot {
+            boot.commit(write)
         } else {
-            Regs(self.pci).wr_unless_revoked(offset, value)
+            write()
         };
         if let Err(rc) = result {
             self.record_write_failure(rc);
@@ -2868,6 +2883,9 @@ impl Ga10xGsp {
                     }
                     continue;
                 }
+                if now_ns() > end {
+                    return Err(ETIMEDOUT);
+                }
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let c = n.min(rx.len());
                 fw::copy(
@@ -4568,8 +4586,7 @@ impl Ga10xGsp {
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
             let mut io = RevocationCheckedPciRegIo::new(self.pci);
-            self.launch_reached = true;
-            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
+            self.fmc_reset_gsp_falcon()?;
             let args = nv_rs_core::gpu::gsp_boot::GspRiscvBootstrapArgs {
                 class: nv_rs_core::gpu::gsp_boot::GspBootstrapClass::Gh100Blackwell,
                 wpr_meta_dma: meta_dma,
@@ -4809,6 +4826,22 @@ impl Ga10xGsp {
         );
     }
 
+    #[inline(never)]
+    fn fmc_reset_gsp_falcon(&mut self) -> Result<(), i32> {
+        let mut reset_io = RevocationCheckedPciRegIo {
+            boot_aer_aborted: Some(&self.boot_aer_aborted),
+            gmc_status_boot: Some(self.boot_transport()),
+            ..RevocationCheckedPciRegIo::new(self.pci)
+        };
+        let res = nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut reset_io);
+        let writes = reset_io.writes_succeeded();
+        let err = reset_io.errno(EIO);
+        if writes > 0 {
+            self.launch_reached = true;
+        }
+        res.map_err(|_| err)
+    }
+
     // ---- unload ----
 
     /// GSP-RM unload, FWSEC-SB, Booter Unload; then both falcons are reset. Returns whether the falcons are known
@@ -4818,10 +4851,16 @@ impl Ga10xGsp {
         if self.aer_recovering() {
             return self.confirm_stopped_without_dma();
         }
-        if self.rd(0) == u32::MAX {
-            self.error(b"unload: BAR0 reads all-ones (device gone)\0", 0, 0, 0, 0);
+        if self.read_bar0_checked(0).is_err() {
+            self.error(
+                b"unload: invalid BAR0 read (cannot confirm firmware stopped)\0",
+                0,
+                0,
+                0,
+                0,
+            );
             self.running = false;
-            return true;
+            return false;
         }
         if self.ga100_hbm_baseline != 0 {
             let mut io = RevocationCheckedPciRegIo::tracking(self.pci, self.teardown_writes());
@@ -10543,5 +10582,138 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn unload_invalid_initial_bar0_read_reports_unconfirmed_stop() {
+        use crate::ga10x::reset_slots_for_test;
+        use crate::gsp_bringup::{
+            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_register_writes,
+        };
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 0x11b);
+        gsp.fw_family = GspFirmwareChipFamily::Tu10x;
+        gsp.launch_reached = true;
+        gsp.frts_started = true;
+        gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.unwrap();
+        gsp.dma_open = true;
+        gsp.sysmem_flush.alloc_into(&mut gsp.dma, 4096).unwrap();
+        gsp.sysmem_flush_programmed = true;
+
+        let mut status = None;
+        test_with_pci_register_writes(pci, [(0, u32::MAX)], None, || {
+            status = Some(gsp.fini());
+        });
+        let status = status.unwrap();
+        assert!(!status.dma_closed);
+        assert!(gsp.dma_open);
+        assert!(gsp.sysmem_flush.live);
+
+        gsp.sysmem_flush.free(&mut gsp.dma);
+        assert!(gsp.dma.close_in_place().is_ok());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn fmc_reset_gsp_falcon_gates_writes_on_aer_and_slot_loss() {
+        use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{
+            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_register_writes,
+        };
+        use nv_rs_core::gpu::gsp_boot::riscv_reg;
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x11c;
+
+        // 1. AER active blocks ENGINE assert write before it reaches BAR0.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = boot_gen;
+        gsp.fw_family = GspFirmwareChipFamily::Gh100;
+        unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        let mut res = Ok(());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [
+                (riscv_reg::NV_PGSP_FALCON_HWCFG2, riscv_reg::FALCON_HWCFG2_RESET_READY),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            ],
+            None,
+            || {
+                res = gsp.fmc_reset_gsp_falcon();
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.is_empty());
+        assert!(gsp.boot_aer_aborted.get());
+        assert!(!gsp.launch_reached);
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // 2. Orderly slot loss blocks ENGINE assert write before it reaches BAR0.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = boot_gen;
+        gsp.fw_family = GspFirmwareChipFamily::Gh100;
+        assert_eq!(end(gpu_id, true), Err(EIO));
+        let mut res = Ok(());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [
+                (riscv_reg::NV_PGSP_FALCON_HWCFG2, riscv_reg::FALCON_HWCFG2_RESET_READY),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            ],
+            None,
+            || {
+                res = gsp.fmc_reset_gsp_falcon();
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.is_empty());
+        assert!(gsp.boot_cancelled.get());
+        assert!(!gsp.launch_reached);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn legacy_wait_rejects_reply_retired_after_deadline() {
+        with_legacy_queues(|gsp, queues| {
+            let function = function::EVENT_GSP_INIT_DONE;
+            let mut record = [0u8; GSP_PAGE as usize];
+            let payload = [0x5au8; 16];
+            let len = fw::frame_element_abi(&mut record, function, &payload, 0, 0, RPC_ABI).unwrap();
+            let hdr = fw::element_header_bytes(RPC_ABI);
+            fw::wr32(&mut record, hdr + 16, 0).unwrap();
+            assert_eq!(fw::element_pages(&record, RPC_ABI), Ok(1));
+            gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
+            gsp.store_queue_word(queues.msgq_write_ptr(), 1, false).unwrap();
+
+            BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusCommit, |_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            })));
+            let mut rx = [0u8; 16];
+            let res = gsp.wait(function, u32::MAX, &mut rx, 1);
+            BOOT_HOOK.set(None);
+            assert_eq!(res, Err(ETIMEDOUT));
+            assert_eq!(rx, [0u8; 16]);
+            assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 1);
+        });
     }
 }

@@ -262,6 +262,19 @@ impl Slot {
         DETACHED_HBM_BASELINES.get(index.wrapping_sub(1))
     }
 
+    fn refresh_dsn_for_pending_hbm(&self, pci: *mut c_void, dma_leaked: bool, pending_hbm: u32) {
+        if !dma_leaked
+            && pending_hbm != 0
+            && !pci.is_null()
+            && self.dsn.load(Ordering::Relaxed) == 0
+        {
+            let refreshed = valid_dsn(unsafe { nv_rs_pci_dsn(pci) });
+            if refreshed != 0 {
+                self.dsn.store(refreshed, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn finish_teardown(&self, gpu_id: u32, dma_leaked: bool, pending_hbm: u32) {
         let next = if dma_leaked {
             QUARANTINED_PERMANENT
@@ -401,6 +414,7 @@ impl Slot {
         if pending_hbm != 0 && ga10x_gsp::retry_ga100_hbm_baseline_restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
+        self.refresh_dsn_for_pending_hbm(pci, false, pending_hbm);
         if gmc {
             gmc_rearm(
                 gpu_id,
@@ -3224,6 +3238,7 @@ fn finish_boot_failure(
     if (!firmware_started || cancelled_cleanly) && !dma_leaked {
         gmc_rearm(gpu_id, cur_dsn, cur_identity);
     }
+    slot.refresh_dsn_for_pending_hbm(pci, dma_leaked, pending_hbm);
     slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
     if (cancellation_requested && (!cancelled_cleanly || pending_hbm != 0))
         || (dma_leaked && pci_invalidated && e == EIO)
@@ -3336,6 +3351,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
                         0,
                     );
                 }
+                slot.refresh_dsn_for_pending_hbm(pci, dma_leaked, pending_hbm);
                 slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
                 return Err(e);
             }
@@ -3696,12 +3712,7 @@ fn finish_active_teardown(
         if pending_hbm != 0 && restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
-        if pending_hbm != 0 && !pci.is_null() && slot.dsn.load(Ordering::Relaxed) == 0 {
-            let refreshed = valid_dsn(unsafe { nv_rs_pci_dsn(pci) });
-            if refreshed != 0 {
-                slot.dsn.store(refreshed, Ordering::Relaxed);
-            }
-        }
+        slot.refresh_dsn_for_pending_hbm(pci, false, pending_hbm);
         if gmc {
             gmc_rearm(
                 gpu_id,
@@ -6702,6 +6713,60 @@ mod tests {
             reserve_boot_slot(replug, first_gpu_id, first_dsn + MAX_GPUS as u64, 2).unwrap();
         replacement.release();
 
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn boot_failure_refreshes_dsn_before_recording_hbm_only_quarantine() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x0004_0100;
+        let recovered_dsn = 0x1122_3344_5566_7788;
+        let identity = 0x20b0_10de_134f_00a1;
+        let pci = unsafe { fixture_pci_create() };
+        unsafe { fixture_pci_set_dsn(pci, 0) };
+
+        let (slot, _) = reserve_boot_slot(pci, gpu_id, 0, identity).unwrap();
+        assert!(slot.reserve_hbm_recovery());
+        assert_eq!(slot.dsn.load(Ordering::Relaxed), 0);
+
+        // PCI config recovers before teardown completes with a pending HBM baseline and closed DMA.
+        unsafe { fixture_pci_set_dsn(pci, recovered_dsn) };
+        let rc = finish_boot_failure(
+            slot,
+            pci,
+            gpu_id,
+            0,
+            identity,
+            0,
+            true,
+            EIO,
+            false,
+            0x0001_0002,
+            false,
+            false,
+        );
+        assert_eq!(rc, EIO);
+        assert_eq!(slot.dsn.load(Ordering::Relaxed), recovered_dsn);
+        assert_eq!(slot.snapshot().kind(), QUARANTINED);
+
+        // Detach into HBM recovery record and verify the refreshed DSN is preserved for replug lookup.
+        finish_remove(gpu_id);
+        let record = detached_hbm_baseline_for_boot(gpu_id, recovered_dsn, identity).unwrap();
+        assert!(record.is_some());
+        assert_eq!(record.unwrap().dsn.load(Ordering::Relaxed), recovered_dsn);
+
+        // Existing valid DSN is preserved even if config space later returns a different value.
+        let (slot2, _) = reserve_boot_slot(pci, gpu_id + 1, recovered_dsn, identity).unwrap();
+        unsafe { fixture_pci_set_dsn(pci, recovered_dsn + 1) };
+        slot2.refresh_dsn_for_pending_hbm(pci, false, 0x0001_0002);
+        assert_eq!(slot2.dsn.load(Ordering::Relaxed), recovered_dsn);
+        slot2.release();
+
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }

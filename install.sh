@@ -160,7 +160,7 @@ check_saved_module_policy() {
     echo "ABORT: cannot read saved nvidia_rs options. Supply them in MODPROBE_ARGS and make the modprobe configuration readable." >&2
     return 1
   fi
-  local runtime_default=0 policy_sets_runtime=0 saved_defaults_runtime=0
+  local runtime_default=0 policy_sets_runtime=0 saved_defaults_runtime=0 managed_driver_version=
   local runtime_default_pattern='; runtime_default=1;'
   [[ -n ${MODPROBE_ARGS:-} || ${explicit_options[runtime_engines]:-0} = 1 ]] || runtime_default=1
   boot_runtime_default=$runtime_default
@@ -188,6 +188,11 @@ check_saved_module_policy() {
     [[ $directive = options && $module = nvidia[_-]rs ]] || continue
     if [[ $module = nvidia_rs && $options = "$managed_options" ]]; then
       managed_options=
+      for arg in "${saved_args[@]}"; do
+        if [[ $(module_option_name "$arg") = driver_version && $arg = *=* ]]; then
+          managed_driver_version=${arg#*=}
+        fi
+      done
       continue
     fi
     if ! parse_module_options "$options"; then
@@ -201,6 +206,7 @@ check_saved_module_policy() {
           [[ $compat_mode = force ]] || effective_compat="uvm_sysfs_compat${arg#"${arg%%=*}"}"
           ;;
         runtime_engines) runtime_default=0; policy_sets_runtime=1 ;;
+        driver_version) [[ $arg = *=* ]] && managed_driver_version=${arg#*=} ;;
       esac
       [[ $name = uvm_sysfs_compat || ${explicit_options[$name]:-0} = 1 ]] || boot_args+=("$arg")
     done
@@ -216,6 +222,21 @@ check_saved_module_policy() {
   [[ $runtime_default = 0 ]] || boot_args+=(runtime_engines=1)
   boot_args+=("${common_args[@]}")
   [[ $effective_compat = none ]] || boot_args+=("$effective_compat")
+  effective_driver_version=
+  if use_managed_modprobe; then
+    effective_driver_version=$managed_driver_version
+    for arg in "${modprobe_args[@]}"; do
+      if [[ $(module_option_name "$arg") = driver_version && $arg = *=* ]]; then
+        effective_driver_version=${arg#*=}
+      fi
+    done
+  else
+    for arg in "${boot_args[@]}"; do
+      if [[ $(module_option_name "$arg") = driver_version && $arg = *=* ]]; then
+        effective_driver_version=${arg#*=}
+      fi
+    done
+  fi
 }
 
 use_managed_modprobe() {
@@ -588,8 +609,10 @@ verify_activation_bindings() {
 }
 
 restore_activation_devices() {
+  local snap_dir
   activation_restore_stock || return
-  if sudo test -f "$restore_dir/no-core"; then
+  snap_dir=$(activation_snapshot_root "$restore_dir") || return
+  if sudo test -f "$snap_dir/no-core"; then
     restart_persistenced
     return
   fi
@@ -702,7 +725,7 @@ sudo rm -rf -- "$configuration_snapshot"
 if [ "$previous_core_instance" != - ] || [ "$preflight_status" = 0 ]; then
   activation_loader --snapshot "$restore_dir" "$INSTALL_DIR" \
     "$stage_dir/nvidia_rs_dma_retention.ko" "$INSTALL_DIR/nvidia_rs.ko"
-  previous_core_instance=$(sudo cat "$restore_dir/core-instance")
+  previous_core_instance=$(sudo cat "$(activation_snapshot_root "$restore_dir")/core-instance")
 fi
 
 echo "== install =="
@@ -812,9 +835,7 @@ check_userspace_version_mismatch() {
     echo "WARN: installed NVIDIA userspace libraries disagree: libcuda=$cuda_ver vs libGLX_nvidia=$glx_ver (#1473)." >&2
     echo "      Align both packages to the same supported version (580/615/620/621) before rebooting." >&2
   fi
-  if [[ "${MODPROBE_ARGS:-}" =~ driver_version=([^[:space:]]+) ]]; then
-    configured_ver="${BASH_REMATCH[1]}"
-  fi
+  configured_ver="${effective_driver_version:-}"
   for ver in "$cuda_ver" "$glx_ver"; do
     [ -n "$ver" ] || continue
     major="${ver%%.*}"
@@ -864,9 +885,17 @@ activate_staged_install() {
   local activation_arg="activation_id=$activation_id"
   echo "== reload =="
   if use_managed_modprobe; then
+    local -a managed_modprobe_args=()
+    local arg
+    for arg in "${modprobe_args[@]}"; do
+      if [[ $arg = *=*[[:space:]]* && $arg != *\"* ]]; then
+        arg="${arg%%=*}=\"${arg#*=}\""
+      fi
+      managed_modprobe_args+=("$arg")
+    done
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${rollback_args[@]}" \
-      "${modprobe_args[@]}" "$activation_arg" ||
+      "${managed_modprobe_args[@]}" "$activation_arg" ||
       rollback_activation "$?"
   else
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${rollback_args[@]}" "${boot_args[@]}" \

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw")
@@ -110,8 +111,18 @@ modprobe() {
                 fi
             done < <(/work/host-tools/modprobe -C /etc/modprobe.d -c)
             if [ -n "$rule" ]; then
-                printf -v cmdline '%q ' "${options[@]}" "${explicit[@]}"
-                [ "${#options[@]}" -gt 0 ] || [ "${#explicit[@]}" -gt 0 ] || cmdline=
+                cmdline=
+                for arg in "${options[@]}" "${explicit[@]}"; do
+                    case "$arg" in
+                        *' '*)
+                            case "$arg" in
+                                *\"*) cmdline="${cmdline:+$cmdline }$arg" ;;
+                                *) cmdline="${cmdline:+$cmdline }\"$arg\"" ;;
+                            esac
+                            ;;
+                        *) cmdline="${cmdline:+$cmdline }$arg" ;;
+                    esac
+                done
                 rule=${rule//\$CMDLINE_OPTS/$cmdline}
                 bash -c "${rule//\/bin\/sh/\/bin\/bash}"
             else
@@ -137,7 +148,7 @@ unbind() {
     if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
         printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
         if [ "${DROP_SAVED_CORE:-}" = 1 ]; then
-            rm /run/nvdriver-core-rollback/nvidia_rs.ko
+            rm -f /run/nvdriver-core-rollback/nvidia_rs.ko /run/nvdriver-core-rollback/current/nvidia_rs.ko
         fi
     fi
 }
@@ -175,7 +186,7 @@ insmod() {
     fi
     printf 'insmod %s\n' "$module" >> /work/module-commands
     if [ "$module" = nvidia_rs ]; then
-        if [ ! -f /run/nvdriver-core-rollback/no-retention ]; then
+        if [ ! -f /run/nvdriver-core-rollback/no-retention ] && [ ! -f /run/nvdriver-core-rollback/current/no-retention ]; then
             [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
         fi
         if [ "${FAIL_NEW_CORE:-0}" = 1 ] && cmp -s "$filename" /work/built.ko; then
@@ -455,7 +466,11 @@ def whitespace_free_path(target: Path):
         return
     for candidate in (Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp"), ROOT):
         if candidate.is_dir() and not any(ch.isspace() for ch in str(candidate)):
-            with tempfile.TemporaryDirectory(dir=candidate) as tmp:
+            try:
+                tmp_dir = tempfile.TemporaryDirectory(dir=candidate)
+            except OSError:
+                continue
+            with tmp_dir as tmp:
                 link = Path(tmp) / "modules"
                 link.symlink_to(target.resolve(), target_is_directory=True)
                 yield link
@@ -885,14 +900,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertTrue((udev_rules / "70-nvdriver.rules").is_file())
                 events = [
                     "udevadm control --reload-rules",
-                    "udevadm trigger --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
+                    "udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
                 ]
                 if settings.get("CHECK_DRM_UDEV"):
                     self.assertIn("insmod nvidia_rs_drm", (work / "module-commands").read_text())
-                    events.append("udevadm trigger --action=add --subsystem-match=drm "
+                    events.append("udevadm trigger --settle --action=add --subsystem-match=drm "
                                   "--parent-match=/sys/bus/pci/devices/0000:01:00.0 "
                                   "--sysname-match=card[0-9]* --sysname-match=renderD[0-9]*")
-                self.assertEqual((work / "udev-events").read_text().splitlines(), [*events, "udevadm settle"])
+                self.assertEqual((work / "udev-events").read_text().splitlines(), events)
                 if settings.get("CHECK_DRM_UDEV"):
                     return proc
             if settings.get("CHECK_DISK_CONFIG") and settings["CHECK_DISK_CONFIG"] != "interrupted":
@@ -1252,7 +1267,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertFalse((work / "module-commands").exists())
                     self.assertTrue(binding.exists())
                 if settings.get("LEGACY_RUNNING_CORE"):
-                    self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
+                    self.assertTrue((work / "run/nvdriver-core-rollback/current/no-retention").is_file())
                 return proc
             if first_activation_failure:
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -1264,7 +1279,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings.get("REPLACEMENT_CLAIMS") == "1":
                     self.assertIn("without a zero reference count", proc.stderr)
                     self.assertTrue(pending.is_file())
-                    self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
+                    self.assertTrue((work / "run/nvdriver-core-rollback/current/no-retention").is_file())
                     self.assertEqual(commands.read_text().splitlines(), expected)
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), retention_note)
                     (retention / "refcnt").write_text("0\n")
@@ -1295,7 +1310,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(pending.exists(), pinned)
                 self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)
                 if pinned:
-                    snapshot = work / "run/nvdriver-core-rollback"
+                    snapshot = work / "run/nvdriver-core-rollback/current"
                     self.assertTrue((snapshot / "no-core").is_file())
                     self.assertEqual((snapshot / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
                     (retention / "refcnt").write_text("0\n")
@@ -1394,7 +1409,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             if interrupted:
                 self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
-                rollback = work / "run/nvdriver-core-rollback"
+                rollback = work / "run/nvdriver-core-rollback/current"
                 self.assertEqual((rollback / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                 self.assertFalse(core_note.exists())
                 self.assertFalse((work / "nvidiactl-mounted").exists())
@@ -1517,7 +1532,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
                 self.assertTrue((work / "service-active").exists())
                 if retry:
-                    rollback_core = work / "run/nvdriver-core-rollback/nvidia_rs.ko"
+                    rollback_core = work / "run/nvdriver-core-rollback/current/nvidia_rs.ko"
                     self.assertEqual(rollback_core.read_bytes(), previous_module.read_bytes())
                     (retention / "refcnt").write_text("1\n")
                     result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
@@ -2377,6 +2392,58 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(loaded, expected)
                 if configure_modprobe == "1":
                     self.assertIn(f"options nvidia_rs {' '.join(expected)}\n", config)
+
+    def test_managed_activation_preserves_tab_separated_dyndbg_through_real_kmod(self):
+        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
+        tab_value = "module\tnvidia_rs\t+p"
+        _, _, loaded, _ = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="0", managed_config=config,
+            MODPROBE_ARGS=f'dyndbg="{tab_value}" runtime_engines=1',
+        )
+        self.assertIn(f'dyndbg="{tab_value}"', loaded)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            conf = tmp_path / "nvdriver.conf"
+            probe = tmp_path / "probe.sh"
+            out = tmp_path / "args.txt"
+            probe.write_text(f'#!/bin/sh\nfor a do printf "%s\\n" "$a"; done > "{out}"\n')
+            probe.chmod(0o755)
+            install_line = next(line for line in config.splitlines() if line.startswith("install nvidia_rs "))
+            rewritten = install_line.replace(
+                'helper=$dir/load_nvdriver_module.sh;',
+                f'helper={probe};',
+            )
+            conf.write_text(rewritten + "\n")
+            res = subprocess.run(
+                [self.modprobe, "-C", str(conf), "nvidia_rs",
+                 f'dyndbg="{tab_value}"', "runtime_engines=1", "activation_id=test-tab"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"dyndbg={tab_value}", out.read_text().splitlines())
+
+    def test_whitespace_free_path_skips_unwritable_candidate_and_propagates_caller_error(self):
+        with tempfile.TemporaryDirectory(prefix="nvdriver space ") as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir()
+            orig_td = tempfile.TemporaryDirectory
+            attempts = []
+
+            def fake_td(*args, dir=None, **kwargs):
+                attempts.append(dir)
+                if len(attempts) == 1:
+                    raise PermissionError("not writable")
+                return orig_td(*args, dir=dir, **kwargs)
+
+            with mock.patch.object(tempfile, "TemporaryDirectory", side_effect=fake_td):
+                with whitespace_free_path(target) as link:
+                    self.assertFalse(any(ch.isspace() for ch in str(link)))
+                    self.assertEqual(link.resolve(), target.resolve())
+                self.assertGreaterEqual(len(attempts), 2)
+
+                with self.assertRaises(RuntimeError):
+                    with whitespace_free_path(target):
+                        raise RuntimeError("caller failure")
 
 
 if __name__ == "__main__":

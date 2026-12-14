@@ -46,6 +46,17 @@ case "$mode" in
         activation_verify_kmod_selection "$tool_dir"
         export NVDRIVER_MODPROBE_LOCKED=1 NVDRIVER_ACTIVATION_SNAPSHOT="$2"
         shift 2
+        count=$#
+        while [ "$count" -gt 0 ]; do
+            arg=$1
+            shift
+            case "$arg" in
+                *\"*) ;;
+                *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+            esac
+            set -- "$@" "$arg"
+            count=$((count - 1))
+        done
         modprobe nvidia_rs "$@"
         ;;
     --verify-kmod)
@@ -61,7 +72,8 @@ case "$mode" in
         activation_restore_pair "$@"
         ;;
     --check-saved-core-options)
-        saved_module_parameters_match "$1" nvidia_rs "${2:-}" "${3:-}"
+        snap=$(activation_snapshot_root "$1")
+        saved_module_parameters_match "$snap" nvidia_rs "${2:-}" "${3:-}"
         ;;
     --restore-desktop)
         restore_saved_desktop_modules "$1"
