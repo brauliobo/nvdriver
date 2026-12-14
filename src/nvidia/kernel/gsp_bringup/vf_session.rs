@@ -2923,7 +2923,9 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
 /// mediator's gate on every request. A PF or slot that is gone reports pending, so completion reports why.
 pub(crate) fn vf_control_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
     let _lock = NodeLockGuard::acquire();
-    pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| slot.control_publication.is_some())
+    pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| {
+        slot.control_publication.is_some() || slot.page_directory_hold.is_some()
+    })
 }
 
 /// Readies `gfid`'s VMMU slot on a test PF and sets its publication latch, as an accepted control whose publication
