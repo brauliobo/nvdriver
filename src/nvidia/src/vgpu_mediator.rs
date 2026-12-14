@@ -1073,7 +1073,7 @@ impl RpcReplies {
     /// large stack copies or `memcpy` emissions in kernel builds), or refuses it when full.
     fn record_short_error(&mut self, reply: PendingRpcReply, bytes: &[u8]) -> Result<usize, i32> {
         let slot = self.owed.iter().position(Option::is_none).ok_or(-16)?;
-        copy_bytes(&mut self.short_errors[slot][..bytes.len()], bytes);
+        crate::le::idx::copy(&mut self.short_errors[slot][..bytes.len()], bytes);
         self.owed[slot] = Some(OwedReply {
             reply,
             body: ReplyBody::ShortError,
@@ -4316,13 +4316,23 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         let head = params.len().min(24);
         self.last_alloc_params_head = [0; 24];
         crate::le::idx::copy(&mut self.last_alloc_params_head[..head], &params[..head]);
-        if matches!(host_class, rm_class::NV01_ROOT | rm_class::NV01_ROOT_CLIENT) && client != 0 {
-            if !self.registered_clients.contains(&client) {
-                if let Some(slot) = self.registered_clients.iter_mut().find(|&&mut c| c == 0) {
-                    *slot = client;
-                } else {
-                    return crate::rmapi::status::NO_MEMORY.0;
-                }
+        if matches!(host_class, rm_class::NV01_ROOT | rm_class::NV01_ROOT_CLIENT) {
+            if object != client {
+                return crate::rmapi::status::INVALID_OBJECT_HANDLE.0;
+            }
+            if client != 0 && self.registered_clients.contains(&client) {
+                return crate::rmapi::status::INSERT_DUPLICATE_NAME.0;
+            }
+            if parent != 0 {
+                return crate::rmapi::status::OBJECT_NOT_FOUND.0;
+            }
+            if client == 0 {
+                return crate::rmapi::status::INVALID_CLIENT.0;
+            }
+            if let Some(slot) = self.registered_clients.iter_mut().find(|&&mut c| c == 0) {
+                *slot = client;
+            } else {
+                return crate::rmapi::status::NO_MEMORY.0;
             }
         } else if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
             self.last_alloc_vas_va_base = rd_u64(params, 0x28);
@@ -11175,5 +11185,69 @@ mod tests {
                 crate::rmapi::status::INVALID_PARAM_STRUCT.0
             );
         }
+    }
+
+    #[test]
+    fn mock_pf_rejects_malformed_and_duplicate_roots_before_registering_client() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        backend.enforce_registered_clients = true;
+        let mut params = [0u8; 32];
+
+        // 1. Mismatched object != client -> INVALID_OBJECT_HANDLE, must not register client.
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x12, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x12, rm_class::NV01_ROOT, &mut []),
+            crate::rmapi::status::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &mut params),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+
+        // 2. Nonzero parent -> OBJECT_NOT_FOUND, must not register client.
+        assert_eq!(
+            backend.rm_alloc(0x11, 0x99, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::OBJECT_NOT_FOUND.0
+        );
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &mut params),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+
+        // 3. Zero client with zero object & zero parent -> INVALID_CLIENT.
+        assert_eq!(
+            backend.rm_alloc(0, 0, 0, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+
+        // 4. Valid root succeeds and registers client; duplicate root returns INSERT_DUPLICATE_NAME
+        //    (even before parent check, matching PF `check_new_root` order).
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(
+            backend.rm_alloc(0x11, 0x99, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT, &mut []),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+
+        // 5. Capacity full for a valid new root returns NO_MEMORY.
+        for c in 0x12u32..(0x12 + 15) {
+            assert_eq!(
+                backend.rm_alloc(c, 0, c, rm_class::NV01_ROOT, &mut []),
+                rpc_result::SUCCESS
+            );
+        }
+        assert_eq!(
+            backend.rm_alloc(0x99, 0, 0x99, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::NO_MEMORY.0
+        );
     }
 }
