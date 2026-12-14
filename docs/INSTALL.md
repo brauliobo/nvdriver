@@ -123,10 +123,23 @@ mokutil --sb-state
 
   Reboot, choose **Enroll MOK** in the blue MokManager screen, and then continue to Step 4.
 
-For a manual load on a kernel that requires signatures, sign both built modules with your enrolled MOK before running the quick loader.
+For a manual load on a kernel that requires signatures, sign both built modules with your enrolled MOK before running the quick loader:
 
 ```sh
 sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
+```
+
+If your MOK is not in the default Ubuntu or DKMS paths, pass `MOK_KEY` and `MOK_CERT` (`tools/sign_modules.sh` reads `MOK_KEY`/`MOK_CERT`, not `./install.sh`'s `MOK_PRIV`/`MOK_DER`). On NixOS (where `/lib/modules/$(uname -r)/build` is unavailable), also point `SIGN_FILE` at the matching kernel build tree:
+
+```sh
+# Custom MOK paths (e.g. the Fedora / portable OpenSSL key above):
+sudo MOK_KEY=/root/mok/MOK.priv MOK_CERT=/etc/nvdriver/MOK.der \
+  sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
+
+# NixOS (using KDEV and KVER resolved in Option C below):
+sudo SIGN_FILE="$KDEV/lib/modules/$KVER/build/scripts/sign-file" \
+  MOK_KEY=/path/to/MOK.priv MOK_CERT=/path/to/MOK.der \
+  sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
 ```
 
 ---
@@ -281,7 +294,7 @@ KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 # KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 ```
 
-For quick non-persistent testing, run `sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module.
+For quick non-persistent testing, run `sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module. The quick loader runs in preserve mode, so `nvidia_rs_dma_retention` must be absent or match the new module pair; if you need to replace a different retention build, use the rollback-aware reload workflow (`tools/dev_reload.sh`) instead.
 
 Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), add `oxalica/rust-overlay` to `nixpkgs.overlays` (e.g. via your flake's `rust-overlay` input) and supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64) in `nativeBuildInputs`.
 
@@ -369,9 +382,11 @@ record, and both helper scripts (`load_nvdriver_module.sh` and
 `dma-retention-install.paired` in `updates/nvdriver` for the target kernel. If
 DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
 `updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run
-`sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory. The
-image must provide `find`, `sha256sum`, `mktemp`, `cp`, `modinfo`,
-`objcopy`, `modprobe`, `insmod`, `awk`, `grep`, `cat`, `tee`, `stat`, `cmp`,
+`sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory (the
+host checksum verifies the module bytes, not these in-image runtime commands).
+The image must provide `/bin/sh`, `uname -r`, `find`, `sha256sum`, `mktemp`,
+`cp`, `modinfo`, `objcopy`, `modprobe` (with working `modprobe -c` support),
+`insmod`, `awk`, `grep`, `cat`, `tee`, `stat`, `cmp`,
 `dirname`, `rm`, `rmmod`, and `sleep`, plus `readlink -f` for a split DKMS install and the matching decompressor
 for each compressed module (`gzip` for `.ko.gz`, `xz` for `.ko.xz`,
 and `zstd` for `.ko.zst`). The loader also needs `flock`, `chmod`, a writable

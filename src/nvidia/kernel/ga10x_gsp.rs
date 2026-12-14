@@ -238,7 +238,7 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
                 Err(EIO)
             } else {
                 match probe(self) {
-                    Ok(Some(_)) if cancelled() => Err(EIO),
+                    Ok(_) if cancelled() => Err(EIO),
                     Ok(value) => Ok(value),
                     Err(_) => Err(self.errno(EIO)),
                 }
@@ -5388,12 +5388,20 @@ struct GspHs<'a> {
 }
 
 impl GspHs<'_> {
-    fn poll_hs(&mut self, mut cond: impl FnMut(&Ga10xGsp) -> Option<bool>) -> Result<(), u32> {
+    fn poll_hs(&mut self, cond: impl FnMut(&Ga10xGsp) -> Option<bool>) -> Result<(), u32> {
+        self.poll_hs_with_timeout(GPU_TIMEOUT_US, cond)
+    }
+
+    fn poll_hs_with_timeout(
+        &mut self,
+        timeout_us: u64,
+        mut cond: impl FnMut(&Ga10xGsp) -> Option<bool>,
+    ) -> Result<(), u32> {
         let mut matched = false;
         let mut pci_failed = false;
         let done = {
             let g = &*self.gsp;
-            poll_sleep(GPU_TIMEOUT_US, || {
+            poll_sleep(timeout_us, || {
                 if g.hs_poll_aborted() {
                     return true;
                 }
@@ -5416,7 +5424,7 @@ impl GspHs<'_> {
         if pci_failed {
             return Err(0x55);
         }
-        if !done {
+        if !done && !self.gsp.hs_poll_aborted() {
             return Err(NV_ERR_TIMEOUT);
         }
         if self.gsp.boot_generation != 0
@@ -7575,7 +7583,24 @@ mod tests {
                 io.poll(0, || gsp.is_boot_cancelled(), fsp::poll_reply).err(),
                 Some(ETIMEDOUT)
             );
+            assert!(!gsp.boot_cancelled.get());
+            test_with_pci_read_hook(
+                pci,
+                tail,
+                0,
+                move || assert_eq!(end(gpu_id, true), Err(EIO)),
+                || {
+                    assert_eq!(
+                        io.poll(0, || gsp.is_boot_cancelled(), fsp::poll_reply).err(),
+                        Some(EIO)
+                    );
+                },
+            );
         });
+        assert!(gsp.boot_cancelled.get());
+        reset_slots_for_test();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = test_reserve_boot_slot(pci, gpu_id);
         let writes = test_with_pci_register_writes(pci, [(head, 0), (tail, 4)], None, || {
             test_with_pci_read_hook(
                 pci,
@@ -9023,6 +9048,47 @@ mod tests {
         assert_eq!(failed.error, EIO);
         assert!(!failed.dma_leaked);
         assert_eq!(failed.pending_hbm, 0);
+        assert!(failed.cancellation_requested);
+        assert!(failed.cancelled_cleanly);
+        assert!(failed.retained.is_none());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Case A3b: Orderly BOOTING_LOST cancellation during the final probe of `poll_hs`
+        // (when the probe returns `Some(false)` after the deadline) must still record orderly
+        // cancellation instead of returning `NV_ERR_TIMEOUT`, while a live boot still times out
+        // and a PCI read failure preserves the PCI-error path.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let _ = stage_exec_hs_binary(state.get());
+        {
+            let mut hs = GspHs { gsp: state.get(), boot_cancelled: false };
+            assert_eq!(hs.poll_hs_with_timeout(0, |_| Some(false)), Err(NV_ERR_TIMEOUT));
+            assert!(!hs.boot_cancelled);
+            assert!(!hs.gsp.boot_cancelled.get());
+            assert_eq!(hs.poll_hs_with_timeout(0, |_| None), Err(0x55));
+            assert!(!hs.boot_cancelled);
+            assert!(!hs.gsp.boot_cancelled.get());
+            let mut probe_calls = 0u32;
+            let res = hs.poll_hs_with_timeout(0, |_| {
+                probe_calls += 1;
+                if probe_calls == 2 {
+                    assert_eq!(end(gpu_id, true), Err(EIO));
+                }
+                Some(false)
+            });
+            assert_eq!(res, Err(0x55));
+            assert!(hs.boot_cancelled);
+            assert!(hs.gsp.boot_cancelled.get());
+        }
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, EIO));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, EIO);
+        assert!(!failed.dma_leaked);
         assert!(failed.cancellation_requested);
         assert!(failed.cancelled_cleanly);
         assert!(failed.retained.is_none());

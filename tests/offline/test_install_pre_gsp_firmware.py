@@ -448,8 +448,9 @@ class InstallGuide(unittest.TestCase):
     def test_initramfs_documents_paired_loader_tools(self):
         guide = (ROOT / "docs/INSTALL.md").read_text()
         early_boot = guide.split("## Step 5", 1)[1].split("\n## ", 1)[0]
-        for tool in ("flock", "chmod", "find", "sha256sum", "mktemp", "cp", "readlink -f",
-                     "modinfo", "objcopy", "gzip", "xz", "zstd", "awk", "grep", "cat", "tee", "stat"):
+        for tool in ("/bin/sh", "uname -r", "modprobe -c", "flock", "chmod", "find", "sha256sum",
+                     "mktemp", "cp", "readlink -f", "modinfo", "objcopy", "gzip", "xz", "zstd",
+                     "awk", "grep", "cat", "tee", "stat"):
             with self.subTest(tool=tool):
                 self.assertIn(f"`{tool}`", early_boot)
 
@@ -485,6 +486,14 @@ class InstallPreGspFirmware(unittest.TestCase):
             cls.has_ro_overlay = overlay_probe.returncode == 0
         if not cls.has_ro_overlay and not (Path("/usr/lib/modules").is_dir() and Path("/usr/lib/firmware").is_dir()):
             raise unittest.SkipTest("requires bwrap --ro-overlay or host /usr/lib/{modules,firmware}")
+        nested_probe = subprocess.run(
+            [*cls.sandbox, "--dev", "/dev", "/bin/bash", "-c",
+             "command -v unshare >/dev/null && unshare -Ur -m /bin/bash -c "
+             "'set -e; touch /dev/nv-probe-a /dev/nv-probe-b; "
+             "mount --bind /dev/full /dev/nv-probe-a; mount --bind /dev/full /dev/nv-probe-b'"],
+            capture_output=True, timeout=15,
+        )
+        cls.has_nested_unshare_bind = nested_probe.returncode == 0
 
     @staticmethod
     def require_binutils():
@@ -1798,6 +1807,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_activation_binds_the_retained_gpu_at_its_new_minor(self):
         for mapping, target in (("sysfs", "0000:01:00.0"), ("legacy", "0000:02:00.0")):
             with self.subTest(mapping=mapping, target=target):
+                if mapping == "sysfs" and not self.has_nested_unshare_bind:
+                    self.skipTest("requires unshare and nested user/mount namespace bind mounts inside bubblewrap")
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS=f"pci_target={target}")
 

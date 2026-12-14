@@ -29,6 +29,8 @@ use nv_rs_core::gpu::gsp_rpc::{
 
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
+    fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -526,68 +528,115 @@ pub(crate) fn pci_identity(pci: *mut c_void) -> u64 {
 /// and DMA confirmed stopped, nothing left to restore, e.g. for suspend or RTD3) is re-armed, so the open after resume
 /// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before
 /// `ga10x_gsp::boot`). Other GPUs keep their own attempt. An entry is a GPU that was tried: its PCI address
-/// ([`GMC_TRIED_ID`], `gpu_id + 1`, 0: free, `u64::MAX`: claiming), its whole PCIe device serial number
-/// ([`GMC_TRIED_DSN`]), and its PCI identity ([`GMC_TRIED_IDENTITY`]), so another card later found at the same address
-/// is a GPU of its own (even when `dsn` is `0`, a distinguishable replacement with a different `pci_identity` claims
-/// its own entry while leaving the prior card's refusal intact; a card without either distinguishing identifier cannot
-/// be told apart and stays refused). Distinguishable cards at the same address hold separate entries so a replacement's
-/// clean stop clears only its own entry without removing the original card's refusal. The table only fills when more
-/// distinct failed attempts than [`GMC_TRIED_ENTRIES`] are active. A free entry is claimed by compare-exchange through
-/// `GMC_TRIED_CLAIMING`, so two GPUs never share one; an entry's serial number and PCI identity are published before
-/// `gpu_id + 1` becomes visible. The slot quarantine is separate and is not touched here.
-static GMC_TRIED_ID: [AtomicU64; GMC_TRIED_ENTRIES] =
-    [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
-static GMC_TRIED_DSN: [AtomicU64; GMC_TRIED_ENTRIES] =
-    [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
-static GMC_TRIED_IDENTITY: [AtomicU64; GMC_TRIED_ENTRIES] =
-    [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
-const GMC_TRIED_ENTRIES: usize = 32;
+/// (`id`, `gpu_id + 1`, 0: free/reusable, `u64::MAX`: claiming), its whole PCIe device serial number (`dsn`), and its
+/// PCI identity (`identity`), so another card later found at the same address is a GPU of its own (even when `dsn` is
+/// `0`, a distinguishable replacement with a different `pci_identity` claims its own entry while leaving the prior
+/// card's refusal intact; a card without either distinguishing identifier cannot be told apart and stays refused).
+/// Distinguishable cards at the same address hold separate entries so a replacement's clean stop clears only its own
+/// entry without removing the original card's refusal. Entries live in a lock-free linked list allocated on demand so
+/// old failed cards never exhaust a fixed table and block a verified replacement; re-armed entries (`id == 0`) are
+/// recycled before allocating new nodes, and storage is released on module shutdown. The slot quarantine is separate
+/// and is not touched here.
+struct GmcTriedEntry {
+    next: AtomicPtr<GmcTriedEntry>,
+    id: AtomicU64,
+    dsn: AtomicU64,
+    identity: AtomicU64,
+}
+
+static GMC_TRIED_HEAD: AtomicPtr<GmcTriedEntry> = AtomicPtr::new(ptr::null_mut());
 const GMC_TRIED_CLAIMING: u64 = u64::MAX;
 
 /// Records the first GMCAPI boot of the GPU at `gpu_id` with serial number `dsn` and PCI identity
-/// `identity`; `true` when the same or an indistinguishable device was tried already (or no entry
-/// is left to record it).
-fn gmc_tried_before(gpu_id: u32, dsn: u64, identity: u64) -> bool {
+/// `identity`; returns `Ok(true)` when the same or an indistinguishable device was tried already,
+/// `Ok(false)` when a new attempt was claimed, or `Err(ENOMEM)` if per-device attempt storage
+/// could not be allocated.
+fn gmc_try_claim(gpu_id: u32, dsn: u64, identity: u64) -> Result<bool, i32> {
     let id = u64::from(gpu_id) + 1;
     let dsn = valid_dsn(dsn);
-    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
-        if t.load(Ordering::Acquire) == id
+    let mut cur = GMC_TRIED_HEAD.load(Ordering::Acquire);
+    while let Some(entry) = unsafe { cur.as_ref() } {
+        if entry.id.load(Ordering::Acquire) == id
             && !is_different_device(
-                GMC_TRIED_DSN[i].load(Ordering::Acquire),
-                GMC_TRIED_IDENTITY[i].load(Ordering::Acquire),
+                entry.dsn.load(Ordering::Acquire),
+                entry.identity.load(Ordering::Acquire),
                 dsn,
                 identity,
             )
         {
-            return true;
+            return Ok(true);
         }
+        cur = entry.next.load(Ordering::Acquire);
     }
-    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
-        if t.compare_exchange(0, GMC_TRIED_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
+    let mut cur = GMC_TRIED_HEAD.load(Ordering::Acquire);
+    while let Some(entry) = unsafe { cur.as_ref() } {
+        if entry
+            .id
+            .compare_exchange(0, GMC_TRIED_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            GMC_TRIED_DSN[i].store(dsn, Ordering::Relaxed);
-            GMC_TRIED_IDENTITY[i].store(identity, Ordering::Relaxed);
-            t.store(id, Ordering::Release);
-            return false;
+            entry.dsn.store(dsn, Ordering::Relaxed);
+            entry.identity.store(identity, Ordering::Relaxed);
+            entry.id.store(id, Ordering::Release);
+            return Ok(false);
+        }
+        cur = entry.next.load(Ordering::Acquire);
+    }
+    let raw = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<GmcTriedEntry>()) }
+        .cast::<GmcTriedEntry>();
+    let Some(entry_ptr) = core::ptr::NonNull::new(raw) else {
+        return Err(ENOMEM);
+    };
+    unsafe {
+        entry_ptr.as_ptr().write(GmcTriedEntry {
+            next: AtomicPtr::new(ptr::null_mut()),
+            id: AtomicU64::new(id),
+            dsn: AtomicU64::new(dsn),
+            identity: AtomicU64::new(identity),
+        });
+    }
+    let entry = unsafe { entry_ptr.as_ref() };
+    let mut head = GMC_TRIED_HEAD.load(Ordering::Acquire);
+    loop {
+        entry.next.store(head, Ordering::Relaxed);
+        match GMC_TRIED_HEAD.compare_exchange(head, raw, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(false),
+            Err(current) => head = current,
         }
     }
-    true
+}
+
+#[cfg(test)]
+fn gmc_tried_before(gpu_id: u32, dsn: u64, identity: u64) -> bool {
+    gmc_try_claim(gpu_id, dsn, identity).expect("gmc attempt storage allocation failed")
 }
 
 /// A clean stop of the GMCAPI GSP-RM of the card at `gpu_id` with serial number `dsn` and PCI
-/// identity `identity` (see [`GMC_TRIED_ID`]): its next open may boot it again. Only that card's
-/// entry is cleared; another card's failed attempt at the same address stays.
+/// identity `identity`: its next open may boot it again. Only that card's entry is cleared;
+/// another card's failed attempt at the same address stays.
 fn gmc_rearm(gpu_id: u32, dsn: u64, identity: u64) {
     let id = u64::from(gpu_id) + 1;
     let dsn = valid_dsn(dsn);
-    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
-        if t.load(Ordering::Acquire) == id
-            && GMC_TRIED_DSN[i].load(Ordering::Acquire) == dsn
-            && GMC_TRIED_IDENTITY[i].load(Ordering::Acquire) == identity
+    let mut cur = GMC_TRIED_HEAD.load(Ordering::Acquire);
+    while let Some(entry) = unsafe { cur.as_ref() } {
+        if entry.id.load(Ordering::Acquire) == id
+            && entry.dsn.load(Ordering::Acquire) == dsn
+            && entry.identity.load(Ordering::Acquire) == identity
         {
-            t.store(0, Ordering::Release);
+            entry.id.store(0, Ordering::Release);
         }
+        cur = entry.next.load(Ordering::Acquire);
+    }
+}
+
+// Only module shutdown or the exclusive test fixture may free attempt-record storage.
+#[cfg(any(test, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn release_gmc_tried_storage() {
+    let mut head = GMC_TRIED_HEAD.swap(ptr::null_mut(), Ordering::AcqRel);
+    while let Some(entry) = unsafe { head.as_ref() } {
+        let next = entry.next.load(Ordering::Relaxed);
+        let _ = unsafe { nv_rs_clock_store_free(head.cast()) };
+        head = next;
     }
 }
 
@@ -3140,7 +3189,7 @@ fn reserve_boot_slot(
         .find(|s| s.snapshot().kind() == FREE)
         .ok_or(-28)?;
     let stop = GspStopReservation::new(gpu_id, dsn, identity)?;
-    if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, dsn, identity) {
+    if ga10x_gsp::gmc_active() && gmc_try_claim(gpu_id, dsn, identity)? {
         ga10x_gsp::note(
             pci,
             b"gmc: GSP-RM boot on this GPU failed or was not confirmed stopped in this module load: open refused without booting again (gpu)\0",
@@ -3871,6 +3920,7 @@ pub(crate) fn reset_slots_for_test() {
     for record in detached_records() {
         record.key.store(0, Ordering::Relaxed);
     }
+    unsafe { release_gmc_tried_storage() };
 }
 
 #[cfg(test)]
@@ -5612,6 +5662,39 @@ mod tests {
         gmc_rearm(gpu_id, 0, 0);
         assert!(!gmc_tried_before(gpu_id, 0, 0));
         gmc_rearm(gpu_id, 0, 0);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn gmc_retry_record_admits_replacement_past_32_failed_cards_and_keeps_old_refusals() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x114;
+        let id = 0x10de_2684_0001_a100u64;
+        // 32 distinct GMC cards at the same BDF fail after launch and leave active attempt records.
+        for dsn in 1u64..=32 {
+            assert!(!gmc_tried_before(gpu_id, dsn, id));
+            assert!(gmc_tried_before(gpu_id, dsn, id));
+        }
+
+        // A 33rd card with a different valid DSN at the same BDF must still be admitted,
+        // while every earlier failed card remains refused.
+        let replacement_dsn = 33u64;
+        assert!(!gmc_tried_before(gpu_id, replacement_dsn, id));
+        assert!(gmc_tried_before(gpu_id, replacement_dsn, id));
+        for old_dsn in 1u64..=32 {
+            assert!(gmc_tried_before(gpu_id, old_dsn, id));
+        }
+
+        // Clean stop of the 33rd card re-arms only the 33rd card and leaves old refusals intact.
+        gmc_rearm(gpu_id, replacement_dsn, id);
+        assert!(gmc_tried_before(gpu_id, 1, id));
+        assert!(gmc_tried_before(gpu_id, 32, id));
+        assert!(!gmc_tried_before(gpu_id, replacement_dsn, id));
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
