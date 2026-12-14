@@ -1247,10 +1247,13 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            if pre_devinit.unwrap_or(0)
-                & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
-                == 0
-            {
+            let needs_cold_post = matches!(
+                pre_devinit
+                    .ok()
+                    .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word),
+                Some(false)
+            );
+            if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
             }
@@ -1330,12 +1333,22 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3
-            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
-        {
-            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() } {
+            // CEs were left disabled with another PCE2LCE map (warm handoff, #134): bond the
+            // bring-up record (#500) before they run. If it does not read back, stop here,
+            // before the engine reset releases the CEs; teardown restores the saved
+            // NV_PMC_ENABLE, which has every CE bit clear, so they stay held.
+            // With nvlink=0 it still repairs a half-written map left by an earlier failed step.
+            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard, unsafe {
+                nv_rs_nvlink_enabled()
+            }) {
+                Ok(false) => {}
+                Ok(true) => unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) },
+                Err(status) => {
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 2) };
+                    return Err(status);
+                }
+            }
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
@@ -1447,7 +1460,7 @@ impl<'a> StageOwner<'a> {
         );
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
-            Some(firmware) if outcome == Ok(NvStatus::OK) => {
+            Some(firmware) if self.level >= 5 && outcome == Ok(NvStatus::OK) => {
                 Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
@@ -1510,6 +1523,15 @@ impl<'a> StageOwner<'a> {
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(mut guard) => {
+                // A failed CE map step leaves CE0..CE8 held on a map that may be half written
+                // (#500). Do not release them here unless the map reads back as the default or
+                // a stock record. Another chip, and a GV100 with no CE held, write `saved` as
+                // before.
+                let saved = if self.level >= 3 {
+                    nv_rs_core::gpu::nvlink_gv100::gv100_ce_teardown_pmc_enable(&mut guard, saved)
+                } else {
+                    saved
+                };
                 let pmc = guard.write(mc_load::PMC_ENABLE, saved);
                 unsafe { nv_rs_os_busy_us(2) };
                 let bus = if self.mc_reset_status.is_some() {
@@ -1784,9 +1806,10 @@ fn run_first_open_stages(
             );
         }
     }
-    // Level 5+ needs the firmware container. Request it while the register lock
-    // is not held (`request_firmware` may sleep).
-    let firmware = if level >= 5 {
+    // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
+    // on an un-posted GV100 before BAR2 placement; level 5+ loads ACR/PMU).
+    // Request it while the register lock is not held (`request_firmware` may sleep).
+    let firmware = if level >= 4 {
         let pci = unsafe { lease.lock_register_io() }?.pci_token();
         Some(unsafe { LoadedPack::request_gv100(pci) })
     } else {

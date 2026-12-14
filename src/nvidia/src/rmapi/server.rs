@@ -369,6 +369,28 @@ pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 
+/// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
+/// NON_PRIVILEGED (0x8) with the same parameter block. `0x2080_2a0c` is `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`
+/// (`subdeviceCtrlCmdCeGetLceShimInfo`, 12 bytes): `g_subdevice_nvoc.c` gives it flags 0x145 through 610.57.04
+/// and 0x149 from 615.71.09 on. `libcuda.so` sends it from `cuInit` as any user from those releases on (620.85.02
+/// does, 580.178.04's never does) and reports `CUDA_ERROR_NO_DEVICE` when it is refused.
+pub const fn r615_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
+/// Whether `cmd` may be sent without being an administrator although the active table lists it PRIVILEGED:
+/// under the 580.178.04 interface, the commands of [`r615_unprivileged_control`], for every caller, the way
+/// the R620 parameter sizes are accepted next to the table's ([`extra_control_size_matches`]).
+///
+/// The caller's own release is not asked. It cannot be established: `libcuda.so` never sends
+/// `NV_ESC_CHECK_VERSION_STR`, and what a client does send is its own claim, so a rule keyed on it would not
+/// restrict anyone. This is a deliberate difference from 580.178.04, whose RM refuses these commands to a
+/// caller without administrator rights and whose own userspace never sends them. A GMCAPI-generation interface
+/// has its own exact table, so nothing is added there.
+pub fn unprivileged_since_r615(cmd: u32) -> bool {
+    abi::current() == abi::Abi::R580 && r615_unprivileged_control(cmd)
+}
+
 /// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
 /// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
 /// accepted there.

@@ -1066,8 +1066,14 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// 1 Hz dynamic thermal guard: reads on-die temperature (`0x20400`) and smoothly
-/// adjusts GPC NAFLL & VID0 voltage with hysteresis.
+/// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
+/// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
+/// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
+/// voltage with hysteresis.
+///
+/// When neither sensor returns a valid sample (e.g. `0x20460` bits `[30:29] == 0`
+/// and `0x20400` is `0`, `> 125`, or a PRI/bus error), returns `None` without
+/// modifying `state.tier`, clocks, or voltage (#1469).
 ///
 /// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
 #[inline(never)]
@@ -1076,11 +1082,17 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     state: &mut SavedP0State,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
-    let raw = rd(regs, THERM_TEMP_C);
-    if is_bus_error(raw) {
+    let tsense = rd(
+        regs,
+        super::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+    );
+    let i2cs = rd(regs, THERM_TEMP_C);
+    let temp = super::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)?;
+    let whole_c = temp.whole_celsius();
+    if whole_c <= 0 {
         return None;
     }
-    let temp_c = raw & 0x1ff;
+    let temp_c = whole_c as u32;
     let next_tier = match state.tier {
         ThermalTier::Full => {
             if temp_c >= TEMP_HOT_ENTER_C {
@@ -3240,5 +3252,51 @@ mod tests {
         assert_eq!(ThermalTier::Full.max_gpc_ndiv(), u16::MAX);
         assert_eq!(ThermalTier::Warm.max_gpc_ndiv(), WARM_GPC_NDIV);
         assert_eq!(ThermalTier::Hot.max_gpc_ndiv(), HOT_GPC_NDIV);
+    }
+
+    #[test]
+    fn thermal_tick_ignores_invalid_and_zero_sensor_readings() {
+        let mut regs = MockGv100::new(0x1400_00a1);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut regs, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        saved.tier = ThermalTier::Hot;
+        saved.cur_gpc_ndiv = HOT_GPC_NDIV;
+        saved.cur_vid_duty = vid_duty_for_ndiv(HOT_GPC_NDIV);
+
+        // Invalid 0x20460 (bits 30:29 == 0) + zero 0x20400 must NOT relax Hot -> Full (#1469).
+        for (tsense, i2cs) in [
+            (0x0000_0000u32, 0x0000_0000u32),
+            (0x0000_0000, 0xffff_ffff),
+            (0xbadf_5040, 0x0000_0000),
+            (0x0000_0000, 126),
+        ] {
+            regs.regs.insert(
+                crate::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+                tsense,
+            );
+            regs.regs.insert(THERM_TEMP_C, i2cs);
+            assert_eq!(
+                thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {}),
+                None,
+                "tsense={tsense:#x} i2cs={i2cs:#x} must not change tier"
+            );
+            assert_eq!(saved.tier, ThermalTier::Hot);
+            assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        }
+
+        // Valid 0x20460 TSENSE reading (bits 30:29 = 1, 60 C = 60 << 8 >> 3 = 1920 = 0x780 -> << 3 = 0x3c00)
+        // drives tier transition even when 0x20400 is 0.
+        let tsense_60c = (1u32 << 29) | ((60u32 * 32) << 3);
+        regs.regs.insert(
+            crate::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+            tsense_60c,
+        );
+        regs.regs.insert(THERM_TEMP_C, 0);
+        let res = thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {});
+        assert!(res.is_some());
+        assert_eq!(saved.tier, ThermalTier::Full);
     }
 }

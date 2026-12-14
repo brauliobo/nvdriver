@@ -2851,8 +2851,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
-                let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-                let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
                         return Ok(st);
@@ -2909,24 +2907,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         );
                         return Err(st);
                     }
-                    let pending_rec = crate::rmapi::gpu::DmaMapRecord {
-                        client: pending_client,
-                        dma: pending_dma,
-                        memory: 0,
-                        resolved_mem: 0,
-                        gpu: plan.gpu,
-                        space_pdb: plan.space_pdb,
-                        space_id: plan.space_id,
-                        va: plan.va_aligned,
-                        size: full_span,
-                        phys_gpu: plan.phys_gpu,
-                        phys_size: plan.size,
-                        phys_backing: Some(plan.mem.backing),
-                        pending_cleanup: true,
-                        hw_mapped: engine.has_engine(),
-                        mem_mapper_cleanup: false,
-                        dma_sparse: plan.dma_sparse,
-                    };
+                    let pending_rec =
+                        Self::pending_dma_record(plan, engine, plan.va_aligned, full_span);
                     match self.classes.record_dma_map(pending_rec) {
                         Ok(Some(superseded)) => {
                             self.rollback_dma_va_table_after_pending(
@@ -2980,26 +2962,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         });
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: plan.va_aligned,
-                                size: pending_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            plan.va_aligned,
+                            pending_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3016,26 +2984,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if unconfirmed_len != 0 {
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: unconfirmed_va,
-                                size: unconfirmed_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            unconfirmed_va,
+                            unconfirmed_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3047,6 +3001,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The pending-cleanup record left when a DMA map must stay visible to a
+    /// deferred scrub after the engine mapping was rolled back. `va`/`size`
+    /// describe the range that still needs cleaning; sparse maps retain their
+    /// client/dma so the scrub can find the object.
+    fn pending_dma_record(
+        plan: &DmaMapExecPlan,
+        engine: &dyn Engine,
+        va: u64,
+        size: u64,
+    ) -> crate::rmapi::gpu::DmaMapRecord {
+        crate::rmapi::gpu::DmaMapRecord {
+            client: if plan.dma_sparse { plan.client } else { 0 },
+            dma: if plan.dma_sparse { plan.dma } else { 0 },
+            memory: 0,
+            resolved_mem: 0,
+            gpu: plan.gpu,
+            space_pdb: plan.space_pdb,
+            space_id: plan.space_id,
+            va,
+            size,
+            phys_gpu: plan.phys_gpu,
+            phys_size: plan.size,
+            phys_backing: Some(plan.mem.backing),
+            pending_cleanup: true,
+            hw_mapped: engine.has_engine(),
+            mem_mapper_cleanup: false,
+            dma_sparse: plan.dma_sparse,
+        }
+    }
+
     #[inline(never)]
     fn record_pending_dma_cleanup(
         &mut self,
@@ -3054,33 +3038,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         plan: &DmaMapExecPlan,
     ) {
-        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
         self.classes
             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-        match self
-            .classes
-            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                client: pending_client,
-                dma: pending_dma,
-                memory: 0,
-                resolved_mem: 0,
-                gpu: plan.gpu,
-                space_pdb: plan.space_pdb,
-                space_id: plan.space_id,
-                va: plan.va_aligned,
-                size: plan.map_len_aligned,
-                phys_gpu: plan.phys_gpu,
-                phys_size: plan.size,
-                phys_backing: Some(plan.mem.backing),
-                pending_cleanup: true,
-                hw_mapped: engine.has_engine(),
-                mem_mapper_cleanup: false,
-                dma_sparse: plan.dma_sparse,
-            }) {
+        match self.classes.record_dma_map(Self::pending_dma_record(
+            plan,
+            engine,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        )) {
             Ok(Some(old)) => {
                 self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                 if let Some(old_backing) = old.phys_backing {
@@ -7210,12 +7178,14 @@ mod version_negotiation_tests {
     #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
-        node.configure_version_for_test(false, true, b"580.178.04");
+        node.configure_version_for_test(false, true, b"620.73.04");
         let (smi_fd, probe_fd, main_fd, explicit_580_fd) =
             (0x8201u64, 0x8202u64, 0x8203u64, 0x8204u64);
         let cuda_pid = 4242u32;
 
-        // 1. nvidia-smi negotiates 620.73.04 in auto mode and exits.
+        // 1. nvidia-smi negotiates 620.73.04 in auto mode and exits. Per #1581
+        // this no longer changes what later processes see; the preset fallback
+        // above (the booted default) is what carries R620 to the probe below.
         assert_eq!(
             run_version_ioctl(&mut node, smi_fd, true, 0, b"620.73.04").0,
             0
@@ -7489,10 +7459,10 @@ mod version_negotiation_tests {
         assert_eq!(dec.reply, 1);
         assert_eq!(read_cstr(&dec.version_string), b"570.124.06");
 
-        // Auto fallback tracks the most recently negotiated valid version.
+        // #1581: negotiations are per-file; the global fallback stays the preset.
         let mut global_ver = [0u8; 64];
         let global_len = node.active_version_for_test(&mut global_ver);
-        assert_eq!(&global_ver[..global_len], b"570.124.06");
+        assert_eq!(&global_ver[..global_len], b"620.73.04");
 
         // Each concurrent client still sees its own negotiated version across 0xd2 cmd='2', 0x13e, and 0x101.
         alloc_root(&mut node, owner_580, 0xc100_0001);
@@ -7520,11 +7490,12 @@ mod version_negotiation_tests {
         let (rc, _) = run_version_ioctl(&mut node, owner_580, false, 0, b"580.178.04");
         assert_eq!(rc, EINVAL);
 
-        // Closing one file removes only its per-file state.
+        // Closing one file removes only its per-file state; the closed owner now
+        // reads the global preset fallback (#1581), not another file's negotiation.
         node.close(owner_580);
         let (rc, qdec) = run_version_ioctl(&mut node, owner_580, true, u32::from(b'2'), b"");
         assert_eq!(rc, 0);
-        assert_eq!(read_cstr(&qdec.version_string), b"570.124.06");
+        assert_eq!(read_cstr(&qdec.version_string), b"620.73.04");
         let v2_620 = query_build_version_v2(&mut node, owner_620, 0xc200_0001);
         assert_eq!(read_cstr(&v2_620[..256]), b"620.73.04");
     }
@@ -7659,15 +7630,17 @@ mod version_negotiation_tests {
         assert_eq!(node.check_version_str(0x4003, &mut req3), -12);
         assert_eq!(req3, req3_before);
 
-        // Unnegotiated owner still observes the previous auto fallback (`570.124.06`), not `550.54.14`.
+        // Unnegotiated owner observes the preset fallback (`620.73.04`): a failed
+        // negotiation publishes nothing (#1581), and successful ones are per-file.
         let mut q_unneg = make_req(u32::from(b'2'), b"");
         assert_eq!(node.check_version_str(0x4099, &mut q_unneg), 0);
         assert_eq!(
             read_cstr(&RmApiVersion::decode(&q_unneg).unwrap().version_string),
-            b"570.124.06"
+            b"620.73.04"
         );
 
-        // Freeing one owner allows the retry to succeed and publish `550.54.14` to the auto fallback.
+        // Freeing one owner allows the retry to succeed; `550.54.14` is recorded
+        // per-file (#1581), so the unnegotiated owner still reads the preset.
         node.close(0x4002);
         let mut req3_retry = make_req(0, b"550.54.14");
         assert_eq!(node.check_version_str(0x4003, &mut req3_retry), 0);
@@ -7675,6 +7648,12 @@ mod version_negotiation_tests {
         assert_eq!(node.check_version_str(0x4099, &mut q_after), 0);
         assert_eq!(
             read_cstr(&RmApiVersion::decode(&q_after).unwrap().version_string),
+            b"620.73.04"
+        );
+        let mut q3 = make_req(u32::from(b'2'), b"");
+        assert_eq!(node.check_version_str(0x4003, &mut q3), 0);
+        assert_eq!(
+            read_cstr(&RmApiVersion::decode(&q3).unwrap().version_string),
             b"550.54.14"
         );
 
@@ -7688,7 +7667,7 @@ mod version_negotiation_tests {
     }
 
     #[test]
-    fn build_version_0x101_size_query_survives_auto_version_growth() {
+    fn build_version_0x101_size_query_survives_other_file_negotiation() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
         node.configure_version_for_test(false, true, b"580.178.04");
         let owner_a = 0x5001u64;
@@ -7724,7 +7703,8 @@ mod version_negotiation_tests {
         let (rc, _) = run_version_ioctl(&mut node, owner_b, true, 0, long_ver);
         assert_eq!(rc, 0);
 
-        // owner_a's write call using `reported_size` succeeds with the new 63-byte auto fallback.
+        // owner_a's write call using `reported_size` succeeds; another file's
+        // negotiation does not change owner_a's reported version (#1581).
         let mut write_params = [0u8; 40];
         set_word(&mut write_params, 0, reported_size);
         for index in 0..3 {
@@ -7736,7 +7716,11 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(word(&top, 28), status::OK.0);
-        assert_eq!(read_cstr(writes.text(0)), long_ver);
+        assert_eq!(read_cstr(writes.text(0)), b"580.178.04");
+        // The negotiating file reads its own long version back.
+        let (rc, dec_b) = run_version_ioctl(&mut node, owner_b, true, u32::from(b'2'), b"");
+        assert_eq!(rc, 0);
+        assert_eq!(read_cstr(&dec_b.version_string), long_ver);
     }
 
     #[test]
