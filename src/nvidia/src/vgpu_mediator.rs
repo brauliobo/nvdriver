@@ -3942,6 +3942,9 @@ pub struct MockVgpuHostBackend {
     pub control_count: u32,
     pub control_publication_error: i32,
     pub page_directory_transport_ambiguous: bool,
+    /// When set, a page-directory `NV_ERR_TIMEOUT` (`0x0000_0065`) models a GSP-RM transport
+    /// timeout whose staged late reply is still outstanding (`page_directory_reply_outstanding`).
+    pub page_directory_transport_timeout: bool,
     /// Status every control returns.
     control_status: u32,
     publication_pending: bool,
@@ -4007,6 +4010,7 @@ impl MockVgpuHostBackend {
             control_count: 0,
             control_publication_error: 0,
             page_directory_transport_ambiguous: false,
+            page_directory_transport_timeout: false,
             control_status: rpc_result::SUCCESS,
             publication_pending: false,
             userd_lost: false,
@@ -4169,6 +4173,8 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && object != 0 {
             if let Some(slot) = self.promoted_tsgs.iter_mut().find(|&&mut s| s == (0, 0)) {
                 *slot = (client, object);
+            } else {
+                return crate::rmapi::status::NO_MEMORY.0;
             }
         }
         rpc_result::SUCCESS
@@ -4245,6 +4251,17 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) {
+        self.registered_clients = [0; 16];
+        self.promoted_tsgs = [(0, 0); 8];
+        self.publication_pending = false;
+        self.userd_lost = false;
+        self.retired_control_publication_invalid_address = false;
+        self.publication_owner = (0, 0);
+        self.page_directory_hold = None;
+        self.page_directory_reply_outstanding = false;
+    }
+
     fn take_retired_control_publication_invalid_address(&mut self) -> bool {
         core::mem::take(&mut self.retired_control_publication_invalid_address)
     }
@@ -4254,6 +4271,11 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS {
+            if self.enforce_registered_clients
+                && (client == 0 || !self.registered_clients.contains(&client))
+            {
+                return crate::rmapi::status::INVALID_CLIENT.0;
+            }
             return if object != 0 && self.promoted_tsgs.contains(&(client, object)) {
                 self.control_status
             } else {
@@ -4326,6 +4348,8 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                     return rpc_result::SUCCESS;
                 }
             }
+            let transport_timeout =
+                self.control_status == 0x0000_0065 && self.page_directory_transport_timeout;
             if self.control_status == 0x0000_0065
                 || (self.control_status != rpc_result::SUCCESS
                     && self.page_directory_transport_ambiguous)
@@ -4337,6 +4361,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                     all_channels,
                     ch_id,
                 });
+                self.page_directory_reply_outstanding = transport_timeout;
             }
             return self.control_status;
         }
@@ -5202,8 +5227,21 @@ mod tests {
         assert_eq!(rd_u32(&backend.last_alloc_params_head, 0x0c), 0x0000_0001);
 
         // 3c. CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS (175) after TSG alloc.
+        // Register the guest client and enforce client registration before TSG lookup,
+        // matching PF `_rmapiRmControl` error-ordering parity.
+        assert_eq!(
+            backend.rm_alloc(
+                0xc1d0_0001,
+                0,
+                0xc1d0_0001,
+                rm_class::NV01_ROOT_CLIENT,
+                &mut []
+            ),
+            rpc_result::SUCCESS
+        );
+        backend.enforce_registered_clients = true;
         let mut promote_mthd = [0u8; 8 + 0x58];
-        // Unknown / non-TSG target must be rejected even with valid numValidEntries.
+        // Unregistered client must be rejected with INVALID_CLIENT before TSG lookup.
         wr_u32(&mut promote_mthd, 0x00, 0xdead);
         wr_u32(&mut promote_mthd, 0x04, 0xbeef);
         wr_u32(&mut promote_mthd, 8 + 0x50, 2); // numValidEntries = 2
@@ -5212,6 +5250,24 @@ mod tests {
             &mut backend,
             41,
             31,
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            &promote_mthd,
+        );
+        assert_eq!(h.rpc_result, crate::rmapi::status::INVALID_CLIENT.0);
+        assert_eq!(
+            backend.last_control_cmd,
+            CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
+        );
+
+        // Registered client with unknown / non-TSG target must return INVALID_OBJECT_HANDLE.
+        wr_u32(&mut promote_mthd, 0x00, 0xc1d0_0001);
+        wr_u32(&mut promote_mthd, 0x04, 0xbeef);
+        wr_u32(&mut promote_mthd, 8 + 0x50, 2); // numValidEntries = 2
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            415,
+            315,
             vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
             &promote_mthd,
         );
@@ -9472,7 +9528,7 @@ mod tests {
         //    940 and 941 owed.
         backend.control_publication_error = 0;
         backend.control_status = 0x0000_0065; // NV_ERR_TIMEOUT
-        backend.page_directory_reply_outstanding = true;
+        backend.page_directory_transport_timeout = true;
         backend.fail_write_gpa = Some(RESP_GPA);
         let mut set_rpc = [0u8; RPC_HEADER_BYTES + 0x30];
         RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 5, 1)
@@ -9491,6 +9547,7 @@ mod tests {
         assert!(!backend.channel_publication_pending());
         assert!(backend.control_publication_pending());
         assert!(backend.page_directory_hold.is_some());
+        assert!(backend.page_directory_reply_outstanding);
 
         // 3. Guest memory becomes writable. Retrying 940 delivers the already-published channel
         //    SUCCESS reply without re-dispatching, even though the later page-directory hold
@@ -10695,5 +10752,207 @@ mod tests {
             backend.rm_alloc(0x99, 0, 0x99, rm_class::NV01_ROOT_CLIENT, &mut []),
             crate::rmapi::status::NO_MEMORY.0
         );
+    }
+
+    #[test]
+    fn mock_session_retire_clears_registrations_tsgs_and_publication_state() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        backend.enforce_registered_clients = true;
+        setup_test_session(&mut session, &mut backend);
+
+        // Allocate root 0x11 and a TSG under it, plus record a pending page-directory hold.
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            rpc_result::SUCCESS
+        );
+        // Duplicate before retirement fails.
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(
+            backend.rm_alloc(
+                0x11,
+                0x22,
+                0xa06c_0001,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                &mut []
+            ),
+            rpc_result::SUCCESS
+        );
+        backend.control_status = 0x0000_0065;
+        backend.page_directory_transport_timeout = true;
+        let mut set_params = [0u8; 32];
+        wr_u32(&mut set_params, 0x10, 0x33);
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            0x0000_0065
+        );
+        assert!(backend.control_publication_pending());
+        assert!(backend.page_directory_reply_outstanding);
+
+        // Complete teardown: session retires and clears mock session-owned state.
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, 0, &mut backend)
+            .unwrap();
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 0, &mut backend)
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        assert!(!backend.control_publication_pending());
+        assert!(!backend.page_directory_reply_outstanding);
+        assert!(backend.page_directory_hold.is_none());
+
+        // Fresh setup: the same root handle 0x11 succeeds, while old TSG is gone.
+        setup_test_session(&mut session, &mut backend);
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            rpc_result::SUCCESS
+        );
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0xa06c_0001,
+                CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                &mut []
+            ),
+            rpc_result::INVALID_OBJECT_HANDLE
+        );
+    }
+
+    #[test]
+    fn mock_tsg_alloc_enforces_tracking_capacity_boundary() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        backend.enforce_registered_clients = true;
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            rpc_result::SUCCESS
+        );
+        for i in 0..8u32 {
+            assert_eq!(
+                backend.rm_alloc(
+                    0x11,
+                    0x22,
+                    0xa06c_0001 + i,
+                    rm_class::KEPLER_CHANNEL_GROUP_A,
+                    &mut []
+                ),
+                rpc_result::SUCCESS
+            );
+        }
+        // 9th TSG must fail with NO_MEMORY rather than succeeding untracked.
+        assert_eq!(
+            backend.rm_alloc(
+                0x11,
+                0x22,
+                0xa06c_0009,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                &mut []
+            ),
+            crate::rmapi::status::NO_MEMORY.0
+        );
+        // 8th tracked TSG promotes; rejected 9th does not.
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0xa06c_0008,
+                CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                &mut []
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0xa06c_0009,
+                CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                &mut []
+            ),
+            rpc_result::INVALID_OBJECT_HANDLE
+        );
+        // Freeing one slot allows allocating and promoting a new TSG.
+        assert_eq!(
+            backend.rm_free(0x11, 0x22, 0xa06c_0001),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(
+            backend.rm_alloc(
+                0x11,
+                0x22,
+                0xa06c_0009,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                &mut []
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0xa06c_0009,
+                CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                &mut []
+            ),
+            rpc_result::SUCCESS
+        );
+    }
+
+    #[test]
+    fn mock_page_directory_transport_timeout_vs_ambiguous_result() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        let mut set_params = [0u8; 32];
+        wr_u32(&mut set_params, 0x10, 0x33);
+
+        // 1. Transport timeout marks reply outstanding; covering SET returns BUSY_RETRY until
+        //    the late reply settles, after which the same covering SET succeeds and clears hold.
+        backend.page_directory_transport_timeout = true;
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            0x0000_0065
+        );
+        assert!(backend.page_directory_hold.is_some());
+        assert!(backend.page_directory_reply_outstanding);
+
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            crate::rmapi::status::BUSY_RETRY.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+
+        backend.page_directory_reply_outstanding = false;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.page_directory_hold.is_none());
+
+        // 2. Ambiguous non-SUCCESS result with no reply to await establishes hold without marking
+        //    a reply outstanding, so the next covering SET clears the hold immediately.
+        backend.page_directory_transport_timeout = false;
+        backend.page_directory_transport_ambiguous = true;
+        backend.control_status = crate::rmapi::status::INVALID_STATE.0;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+        assert!(!backend.page_directory_reply_outstanding);
+
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.page_directory_hold.is_none());
     }
 }
