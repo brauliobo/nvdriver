@@ -242,7 +242,7 @@ class GuestVmlinuzTests(unittest.TestCase):
                     mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
                     mock.patch.object(vfio, "sh", side_effect=fake_sh_empty):
                 with self.assertRaises(RuntimeError):
-                    vfio.guest_vmlinuz("6.0-empty")
+                    vfio.guest_vmlinuz("6.0-empty", root=Path(td), exists=lambda _: False)
             self.assertEqual(staged_path.read_bytes(), b"")
 
             def fake_sh_valid(cmd: str):
