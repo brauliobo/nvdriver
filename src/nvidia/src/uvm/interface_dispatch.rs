@@ -854,6 +854,8 @@ struct RetainedChannelSlot {
     va_space_handle: u64,
     user_client: u32,
     user_channel: u32,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     stopped: bool,
     bound_resources: u32,
 }
@@ -2531,6 +2533,36 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .map(|c| (c.va_space_handle, c.user_client, c.user_channel))
     }
 
+    /// Records the resolved `(gpu_id, instance_id)` identity for a retained user channel.
+    pub fn set_retained_channel_identity(
+        &mut self,
+        retained_channel: u64,
+        gpu_id: Option<u32>,
+        instance_id: u64,
+    ) {
+        if let Some(slot) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+        {
+            slot.gpu_id = gpu_id;
+            slot.instance_id = instance_id;
+        }
+    }
+
+    /// Returns `(user_client, user_channel, gpu_id, instance_id)` for a retained user channel.
+    pub fn retained_channel_stop_info(
+        &self,
+        retained_channel: u64,
+    ) -> Option<(u32, u32, Option<u32>, u64)> {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+            .map(|c| (c.user_client, c.user_channel, c.gpu_id, c.instance_id))
+    }
+
     /// Returns the 16-byte GPU UUID for a UVM device handle.
     pub fn device_uuid(&self, device: u64) -> Option<[u8; 16]> {
         self.device_gpu(device).ok().map(|g| g.uuid)
@@ -2661,6 +2693,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     va_space_handle: va_space,
                     user_client,
                     user_channel,
+                    gpu_id: None,
+                    instance_id: 0,
                     stopped: false,
                     bound_resources: 0,
                 });
@@ -5686,5 +5720,28 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn retained_channel_identity_round_trips_through_stop_info() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 << 30))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+        let rch = reg.retain_channel(vas, 0xc1d0_1111, 0xaaaa_2222).unwrap();
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, None, 0))
+        );
+        reg.set_retained_channel_identity(rch, Some(3), 42);
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, Some(3), 42))
+        );
+        assert_eq!(reg.release_channel(rch), NvStatus::OK);
+        assert_eq!(reg.retained_channel_stop_info(rch), None);
     }
 }

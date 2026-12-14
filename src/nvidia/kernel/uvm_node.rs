@@ -2078,10 +2078,17 @@ impl Backend for KernelUvmBackend {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
             };
+        let actual_gpu = match unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) } {
+            Ok(gpu) => gpu,
+            Err(st) => return Ok(st),
+        };
+        if expected_gpu.is_some_and(|gpu| gpu != actual_gpu) {
+            return Ok(status::INVALID_CHANNEL);
+        }
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
-        out.gpu_id = expected_gpu;
+        out.gpu_id = Some(actual_gpu);
         out.instance_id = 0;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
