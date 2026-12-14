@@ -2855,6 +2855,7 @@ fn prepare_runtime_hold_engines(
     true
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_boot_media_and_nvlink(
     io: &mut PmuIo<'_, '_>,
@@ -2887,6 +2888,7 @@ fn read_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
     nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn run_runtime_engines(
     io: &mut PmuIo<'_, '_>,
