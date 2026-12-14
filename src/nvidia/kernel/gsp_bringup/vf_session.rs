@@ -27,9 +27,10 @@ use nv_rs_core::{
     le::idx::{copy, eq, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{gpu::is_gpfifo_class, status},
     vgpu_mediator::{
-        CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
-        CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, CTRL_CMD_GPU_INITIALIZE_CTX,
-        CTRL_CMD_GPU_PROMOTE_CTX, CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB, CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+        CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
+        CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
 };
@@ -177,6 +178,14 @@ impl PendingPdeCopy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VfPageDirectoryHold {
+    client: u32,
+    device: u32,
+    vaspace: u32,
+    late_reply: Option<crate::ga10x_gsp::StaleMark>,
+}
+
 #[derive(Clone, Copy)]
 struct VfVmmuSlot {
     geometry: VmmuGeometry,
@@ -189,6 +198,7 @@ struct VfVmmuSlot {
     ready: bool,
     pdb_flush_pending: bool,
     control_publication: Option<(u32, u32)>,
+    page_directory_hold: Option<VfPageDirectoryHold>,
 }
 
 impl VfVmmuSlot {
@@ -204,6 +214,7 @@ impl VfVmmuSlot {
             ready: false,
             pdb_flush_pending: false,
             control_publication: None,
+            page_directory_hold: None,
         }
     }
 
@@ -1331,6 +1342,16 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         return st;
     }
     release_vf_subtree_channels(gpu, client, object);
+    if let Some(hold) = gpu.vf.slots[owner.gfid].page_directory_hold
+        && hold.client == client
+        && (root || object == hold.device || (hold.vaspace != 0 && object == hold.vaspace))
+    {
+        if let Some(mark) = hold.late_reply {
+            gpu.release_late_reply(mark);
+        }
+        gpu.vf.slots[owner.gfid].page_directory_hold = None;
+        gpu.vf.slots[owner.gfid].pdb_flush_pending = true;
+    }
     for s in gpu
         .vf
         .va_spaces
@@ -1439,12 +1460,13 @@ fn forward_guest_escape(
     params: &mut [u8],
 ) -> NvStatus {
     let creates_root = escape == 0x2b && allocates_root(top);
-    let gates = |gpu: &mut Ga10xGpu, top: &[u8]| {
-        settle_vf_publication(gpu, gfid, escape, top).and_then(|()| admit_vf_escape(gpu, escape, top))
+    let gates = |gpu: &mut Ga10xGpu, top: &[u8], params: &[u8]| {
+        settle_vf_publication(gpu, gfid, escape, top, params)
+            .and_then(|()| admit_vf_escape(gpu, escape, top))
     };
     if creates_root
         && let Err(st) = check_root_shape(top)
-            .and_then(|()| gates(gpu, top))
+            .and_then(|()| gates(gpu, top, params))
             .and_then(|()| check_new_root(gpu, gfid, top))
             .and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
     {
@@ -1454,7 +1476,7 @@ fn forward_guest_escape(
         Ok(guest) => guest,
         Err(st) => return st,
     };
-    if !creates_root && let Err(st) = gates(gpu, top) {
+    if !creates_root && let Err(st) = gates(gpu, top, params) {
         return st;
     }
     guest.apply(top);
@@ -1503,10 +1525,45 @@ fn retry_vf_temporary_vas_frees(gpu: &mut Ga10xGpu, gfid: Gfid) {
     }
 }
 
+fn is_confirming_page_directory_control(
+    gpu: &Ga10xGpu,
+    gfid: Gfid,
+    escape: u32,
+    top: &[u8],
+    params: &[u8],
+) -> bool {
+    if escape != 0x2a || top.len() < 12 {
+        return false;
+    }
+    let Some(hold) = gpu.vf.slots[gfid].page_directory_hold else {
+        return false;
+    };
+    let Ok(client) = gpu.vf.firmware_client(gfid, rd32(top, 0)) else {
+        return false;
+    };
+    let device = rd32(top, 4);
+    let cmd = rd32(top, 8);
+    let vaspace = match cmd {
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY if params.len() >= 32 => rd32(params, 0x10),
+        CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if params.len() >= 8 => rd32(params, 0x00),
+        _ => return false,
+    };
+    hold.client == client && hold.device == device && hold.vaspace == vaspace
+}
+
 /// A VF's unfinished reserved-PDE copy admits only its own retry, and its unpublished channel
-/// control holds every later escape of that VF until it is published. A free goes through:
-/// freeing the channel retires its publication, and the copy is settled by the free itself.
-fn settle_vf_publication(gpu: &mut Ga10xGpu, gfid: Gfid, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+/// control or unconfirmed page-directory update holds later escapes of that VF until it is
+/// settled. A free goes through: freeing the channel or VASpace/device/client retires its hold,
+/// and the copy is settled by the free itself. Once any late reply has arrived, a confirming
+/// SET/UNSET_PAGE_DIRECTORY for the held `(client, device, vaspace)` also goes through so the
+/// guest can re-establish a confirmed page directory state.
+fn settle_vf_publication(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    escape: u32,
+    top: &[u8],
+    params: &[u8],
+) -> Result<(), NvStatus> {
     retry_vf_temporary_vas_frees(gpu, gfid);
     if escape == 0x29 {
         return Ok(());
@@ -1514,6 +1571,12 @@ fn settle_vf_publication(gpu: &mut Ga10xGpu, gfid: Gfid, escape: u32, top: &[u8]
     let copy_retry = escape == 0x2a && rd32(top, 8) == CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES;
     if gpu.vf.pending_pde_copies[gfid].active() && !copy_retry {
         return Err(status::INVALID_STATE);
+    }
+    if gpu.vf.slot(gfid).is_some_and(|slot| {
+        slot.control_publication.is_none() && slot.page_directory_hold.is_some()
+    }) && is_confirming_page_directory_control(gpu, gfid, escape, top, params)
+    {
+        return settle_page_directory_late_reply(gpu, gfid).map_err(|error| rm_status(Err(error)));
     }
     complete_vf_control_publication_locked(gpu, gfid).map_err(|error| rm_status(Err(error)))
 }
@@ -1840,11 +1903,37 @@ fn forward_vf_control(
             Err(st) => return st,
         }
     }
-    let st = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
-        if let Err(st) = validate_set_page_directory(slot, p.bytes()) {
-            return st;
+    let st = if matches!(
+        cmd,
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
+    ) {
+        let vaspace = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
+            if let Err(st) = validate_set_page_directory(slot, p.bytes()) {
+                return st;
+            }
+            rd32(p.bytes(), 0x10)
+        } else {
+            if p.bytes().len() < 8 {
+                return status::INVALID_PARAM_STRUCT;
+            }
+            rd32(p.bytes(), 0x00)
+        };
+        let reply = gpu.rm_page_directory_control(client, object, cmd, p.bytes());
+        if ga10x::is_ga10x_ambiguous_staged(reply) {
+            hold_unconfirmed_page_directory(gpu, gfid, client, object, vaspace);
+        } else if reply == Ok(0)
+            && let Some(hold) = gpu.vf.slots[gfid].page_directory_hold
+            && hold.client == client
+            && hold.device == object
+            && hold.vaspace == vaspace
+        {
+            if let Some(mark) = hold.late_reply {
+                gpu.release_late_reply(mark);
+            }
+            gpu.vf.slots[gfid].page_directory_hold = None;
+            gpu.vf.slots[gfid].pdb_flush_pending = true;
         }
-        rm_status(gpu.rm_control(client, object, cmd, p.bytes()))
+        rm_status(reply.map_err(|(error, _)| error))
     } else if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.bytes().len()) else {
             return status::NO_MEMORY;
@@ -2044,6 +2133,44 @@ fn live_vf_channel(gpu: &Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> Resu
         return Err(status::INVALID_STATE);
     }
     Ok(channel)
+}
+
+fn hold_unconfirmed_page_directory(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    client: u32,
+    device: u32,
+    vaspace: u32,
+) {
+    if let Some(prev) = gpu.vf.slots[gfid].page_directory_hold.take()
+        && let Some(mark) = prev.late_reply
+    {
+        gpu.release_late_reply(mark);
+    }
+    let late_reply = gpu.watch_last_rpc();
+    gpu.vf.slots[gfid].pdb_flush_pending = true;
+    gpu.vf.slots[gfid].page_directory_hold = Some(VfPageDirectoryHold {
+        client,
+        device,
+        vaspace,
+        late_reply,
+    });
+}
+
+fn settle_page_directory_late_reply(gpu: &mut Ga10xGpu, gfid: Gfid) -> Result<(), i32> {
+    let Some(hold) = gpu.vf.slots[gfid].page_directory_hold else {
+        return Ok(());
+    };
+    if let Some(mark) = hold.late_reply {
+        if gpu.awaits_late_reply(mark) {
+            return Err(EBUSY);
+        }
+        gpu.release_late_reply(mark);
+        if let Some(hold) = gpu.vf.slots[gfid].page_directory_hold.as_mut() {
+            hold.late_reply = None;
+        }
+    }
+    Ok(())
 }
 
 /// A FIFO_UPDATE_CHANNEL_INFO whose outcome is unknown may have moved the USERD: the named channel is held, its
@@ -2585,7 +2712,13 @@ pub(crate) fn vf_invalidate_tlb_gsp(
         return Some(status::INVALID_STATE);
     }
     let pdb = match slot.invalidate_pdb(pdb_gpa, reg_val) {
-        Ok(pdb) => pdb,
+        Ok(pdb) => {
+            if slot.page_directory_hold.is_some() {
+                0
+            } else {
+                pdb
+            }
+        }
         Err(st) => return Some(st),
     };
     let st = vf_tlb_invalidate(&gpu.mem, gfid, pdb);
@@ -3144,34 +3277,40 @@ fn complete_vf_pending_page_updates(gpu: &mut Ga10xGpu, gfid: Gfid) -> Result<()
 
 fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Result<(), i32> {
     let slot = gpu.vf.slot(gfid).ok_or(ENODEV)?;
-    let Some((client, handle)) = slot.control_publication else {
-        return Ok(());
-    };
-    if gpu.vf.pending_pde_copies[gfid].active() {
-        return Err(EIO);
-    }
-    let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
-    ch.check_live(&gpu.objs).map_err(|_| EIO)?;
-    if ch.userd_lost || ch.userd_update != UserdUpdate::Followed || matches!(ch.userd_hold, UserdHold::Unconfirmed { .. }) {
-        let regs = gpu.mem.regs;
-        gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
-    }
-    match ch.userd_update {
-        UserdUpdate::Followed => {}
-        UserdUpdate::AwaitingReply(mark) if gpu.awaits_late_reply(mark) => return Err(EBUSY),
-        update => {
-            if let UserdUpdate::AwaitingReply(mark) = update {
-                gpu.release_late_reply(mark);
-            }
-            follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?;
+    if let Some((client, handle)) = slot.control_publication {
+        if gpu.vf.pending_pde_copies[gfid].active() {
+            return Err(EIO);
         }
+        let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
+        ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+        if ch.userd_lost
+            || ch.userd_update != UserdUpdate::Followed
+            || matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
+        {
+            let regs = gpu.mem.regs;
+            gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
+        }
+        match ch.userd_update {
+            UserdUpdate::Followed => {}
+            UserdUpdate::AwaitingReply(mark) if gpu.awaits_late_reply(mark) => return Err(EBUSY),
+            update => {
+                if let UserdUpdate::AwaitingReply(mark) = update {
+                    gpu.release_late_reply(mark);
+                }
+                follow_vf_userd_update(gpu, slot, gfid, client, handle).ok_or(ENODEV)?;
+            }
+        }
+        let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
+        if ch.userd_lost || ch.userd_update != UserdUpdate::Followed {
+            return Err(EIO);
+        }
+        publish_followed_channel(gpu, ch)?;
+        gpu.vf.slots[gfid].control_publication = None;
     }
-    let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
-    if ch.userd_lost || ch.userd_update != UserdUpdate::Followed {
+    if gpu.vf.slots[gfid].page_directory_hold.is_some() {
+        settle_page_directory_late_reply(gpu, gfid)?;
         return Err(EIO);
     }
-    publish_followed_channel(gpu, ch)?;
-    gpu.vf.slots[gfid].control_publication = None;
     Ok(())
 }
 
@@ -6306,6 +6445,233 @@ mod tests {
                 assert_eq!(gpu.vf.slots[G1].control_publication, None);
                 gpu.test_gsp().test_post_replies(1);
                 gpu.drain_gsp_msgq();
+            });
+        });
+    }
+
+    #[test]
+    fn ambiguous_page_directory_controls_hold_vf_state_until_confirmed_or_freed() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const DEVICE: u32 = 0xcaf0_0010;
+        const VASPACE: u32 = 0xcaf0_0040;
+        const OTHER_OBJ: u32 = 0xcaf0_0050;
+
+        let alloc_reply = [0u8; RM_ALLOC_HEADER_BYTES + 120];
+        let mut timeout_reply = [0u8; RM_CONTROL_HEADER_BYTES];
+        wr32(&mut timeout_reply, 12, status::TIMEOUT.0);
+        let ok_reply = [0u8; RM_CONTROL_HEADER_BYTES + 32];
+        let short_reply = [0u8; RM_CONTROL_HEADER_BYTES - 1];
+        let freed = [0u8; 16];
+
+        // Case 1: SET_PAGE_DIRECTORY timeout -> holds VF state, blocks zombie PDB & publication,
+        // then confirming SET_PAGE_DIRECTORY clears the hold.
+        let replies_set = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &timeout_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &ok_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_set, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let firmware = ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).unwrap();
+
+                let mut top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut set_params = [0u8; 32];
+                wr64(&mut set_params, 0x00, 0x1000);
+                wr32(&mut set_params, 0x10, VASPACE);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut set_params),
+                    Some(VfEscapeOutcome::Complete(status::TIMEOUT))
+                );
+
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(
+                    gpu.vf.slots[G1].page_directory_hold,
+                    Some(VfPageDirectoryHold {
+                        client: firmware,
+                        device: DEVICE,
+                        vaspace: VASPACE,
+                        late_reply: None,
+                    })
+                );
+                assert!(gpu.vf.slots[G1].pdb_flush_pending);
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+
+                // Zombie PDB control is blocked while page directory state is unconfirmed.
+                let mut zombie_top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB)] {
+                    wr32(&mut zombie_top, off, value);
+                }
+                let mut zombie_params = [0u8; 24];
+                wr64(&mut zombie_params, 0, 0x1000);
+                wr64(&mut zombie_params, 8, 0x1000);
+                wr32(&mut zombie_params, 16, 2);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut zombie_top, &mut zombie_params),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+
+                // Confirming SET_PAGE_DIRECTORY for the held (client, device, vaspace) settles the hold.
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut set_params),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.slots[G1].page_directory_hold, None);
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Ok(()));
+            });
+        });
+
+        // Case 2: UNSET_PAGE_DIRECTORY with missing status header (EIO -> INVALID_STATE) holds VF
+        // state; freeing an unrelated object keeps the hold, and VAS teardown retires it.
+        let replies_unset = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &short_reply[..]),
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_unset, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let firmware = ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).unwrap();
+
+                let mut top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut unset_params = [0u8; 8];
+                wr32(&mut unset_params, 0x00, VASPACE);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut unset_params),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                assert_eq!(
+                    ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold,
+                    Some(VfPageDirectoryHold {
+                        client: firmware,
+                        device: DEVICE,
+                        vaspace: VASPACE,
+                        late_reply: None,
+                    })
+                );
+
+                // Freeing an unrelated object leaves the hold intact.
+                let mut free_other = [0u8; 0x10];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, OTHER_OBJ)] {
+                    wr32(&mut free_other, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_other, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.is_some());
+
+                // Freeing the held VASpace retires the hold and marks pdb_flush_pending.
+                ga10x::get(GPU).unwrap().vf.slots[G1].pdb_flush_pending = false;
+                let mut free_vas = [0u8; 0x10];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, VASPACE)] {
+                    wr32(&mut free_vas, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x29, &mut free_vas, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.slots[G1].page_directory_hold, None);
+                assert!(gpu.vf.slots[G1].pdb_flush_pending);
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Ok(()));
+            });
+        });
+
+        // Case 3: While awaiting a late reply on SET_PAGE_DIRECTORY, even a confirming
+        // SET_PAGE_DIRECTORY returns BUSY_RETRY without sending a duplicate RPC.
+        let replies_late = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &ok_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &ok_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_late, |gsp| {
+            gsp.test_post_replies(1);
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
+                gpu.test_gsp()
+                    .test_send(func::GSP_RM_CONTROL, &[0; RM_CONTROL_HEADER_BYTES + 32])
+                    .unwrap();
+                hold_unconfirmed_page_directory(gpu, G1, firmware, DEVICE, VASPACE);
+                assert_eq!(gpu.test_gsp().test_watches(), 1);
+
+                let mut top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut set_params = [0u8; 32];
+                wr64(&mut set_params, 0x00, 0x1000);
+                wr32(&mut set_params, 0x10, VASPACE);
+
+                let sent = gpu.test_gsp().test_rpc_seq();
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut set_params),
+                    Some(VfEscapeOutcome::Complete(status::BUSY_RETRY))
+                );
+                assert_eq!(ga10x::get(GPU).unwrap().test_gsp().test_rpc_seq(), sent);
+                assert_eq!(complete_vf_control_publication_locked(ga10x::get(GPU).unwrap(), G1), Err(EBUSY));
+
+                // Late reply arrives: settling drains reply #2 and clears the watch while keeping
+                // the unconfirmed hold until a confirming SET_PAGE_DIRECTORY succeeds.
+                ga10x::get(GPU).unwrap().test_gsp().test_post_replies(2);
+                assert_eq!(complete_vf_control_publication_locked(ga10x::get(GPU).unwrap(), G1), Err(EIO));
+                assert_eq!(ga10x::get(GPU).unwrap().test_gsp().test_watches(), 0);
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.is_some());
+
+                // Now post reply #3 for the confirming SET_PAGE_DIRECTORY and verify it clears the hold.
+                ga10x::get(GPU).unwrap().test_gsp().test_post_replies(3);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut set_params),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.slots[G1].page_directory_hold, None);
+                assert_eq!(gpu.test_gsp().test_watches(), 0);
             });
         });
     }
