@@ -7082,7 +7082,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // client routing or non-stall action masks, keeping IRQ-thread fallback active until
             // Rust teardown and snapshot rebuild complete under the caller's node mutex.
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
-            crate::gsp_route::close(&mut (*node).gpu_nice, owner);
+            let timed_out_gpus = crate::gsp_route::close(&mut (*node).gpu_nice, owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
@@ -7091,8 +7091,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
-            // the RUSD objects of the closed clients drop out of what GSP-RM polls
-            crate::gsp_route::rusd_reconcile(&mut *node);
+            // the RUSD objects of the closed clients drop out of what GSP-RM polls; skip any
+            // GPU whose FREE already timed out in `gsp_route::close` so we do not incur another
+            // synchronous RPC under `nv_rs_rmapi_lock`.
+            crate::gsp_route::rusd_reconcile_except(&mut *node, timed_out_gpus.as_slice());
             drop(fast_sync_guard);
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();
@@ -7681,10 +7683,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 || last_open_gpu == Some(gpu_id) {
                 let sync = crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 released = sync.released;
-                crate::gsp_route::rusd_reconcile_except(
-                    &mut *node,
-                    sync.timed_out.then_some(gpu_id),
-                );
+                let skip = [gpu_id];
+                let skip_gpus: &[u32] = if sync.timed_out { &skip } else { &[] };
+                crate::gsp_route::rusd_reconcile_except(&mut *node, skip_gpus);
             }
             freed > 0 || released
         } else {

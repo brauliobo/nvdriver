@@ -666,20 +666,20 @@ impl<A: RmAlloc> Table<A> {
     /// A failed update stays pending for the GPU (up to [`RECONCILE_RETRIES`] in a row): the objects' owners have
     /// let go of them, so no later request of theirs would repair GSP-RM's poll state.
     pub fn reconcile(&mut self, send: impl FnMut(u32, PollRequest) -> NvStatus) {
-        self.reconcile_except(None, send);
+        self.reconcile_except(&[], send);
     }
 
-    /// Same as [`Self::reconcile`], except any dirty buffer whose `gpu` matches `skip_gpu` is left
+    /// Same as [`Self::reconcile`], except any dirty buffer whose `gpu` is in `skip_gpus` is left
     /// dirty and untouched so a later close can retry it without sending another synchronous RPC
     /// to a GPU that already timed out during this close.
     pub fn reconcile_except(
         &mut self,
-        skip_gpu: Option<u32>,
+        skip_gpus: &[u32],
         mut send: impl FnMut(u32, PollRequest) -> NvStatus,
     ) {
         for i in 0..self.buffers.len() {
             let gpu = match self.buffers.as_mut_slice()[i].as_mut() {
-                Some(b) if b.dirty && skip_gpu != Some(b.gpu) => {
+                Some(b) if b.dirty && !skip_gpus.contains(&b.gpu) => {
                     b.dirty = false;
                     b.gpu
                 }
