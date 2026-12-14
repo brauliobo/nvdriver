@@ -1,6 +1,6 @@
 extern crate std;
 
-use super::{Bar1Invalidate, Bar1RootIo};
+use super::{Bar1Invalidate, Bar1Result, Bar1RootIo};
 use crate::gpu::chip_arch::BootId;
 use core::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -49,6 +49,7 @@ struct Mock {
     pdb: u64,
     root: Cell<u64>,
     drop_new_write: bool,
+    fail_old_write: bool,
 }
 
 impl Mock {
@@ -61,6 +62,7 @@ impl Mock {
             pdb: ROOT,
             root: Cell::new(OLD),
             drop_new_write: false,
+            fail_old_write: false,
         }
     }
 
@@ -107,11 +109,15 @@ impl Bar1RootIo for Mock {
         self.root.get()
     }
 
-    fn write_root(&self, addr: u64, entry: u64) {
+    fn write_root(&self, addr: u64, entry: u64) -> Bar1Result {
         self.log(WriteRoot(addr, entry));
+        if self.fail_old_write && entry == OLD {
+            return Err(-5);
+        }
         if !(self.drop_new_write && entry == NEW) {
             self.root.set(entry);
         }
+        Ok(())
     }
 
     fn poll_bind(&self, mut done: impl FnMut() -> bool) -> bool {
@@ -334,4 +340,23 @@ fn ga102_bar1_root_rejects_all_ones_in_either_word() {
     }
     assert!(ga102().root_entry_readable(OLD));
     assert!(Bar1Invalidate::AllPdbs.root_entry_readable(u64::MAX));
+}
+
+#[test]
+fn all_pdbs_bar1_root_propagates_failed_rollback_write_before_invalidation() {
+    let mut io = Mock::new(&[]);
+    io.fail_old_write = true;
+    assert_eq!(
+        Bar1Invalidate::AllPdbs.replace_bar1_root(&io, ROOT, OLD, NEW, FB_LEN, || {
+            io.log(Check);
+            Err(-5)
+        }),
+        Err((-5, Err(-5)))
+    );
+    assert_eq!(io.root.get(), NEW);
+    // Only the initial install invalidated; the failed rollback write returned before invalidation.
+    assert_eq!(
+        rebind_and_invalidate_writes(&io),
+        [(INVALIDATE, 0x8000_0003)]
+    );
 }

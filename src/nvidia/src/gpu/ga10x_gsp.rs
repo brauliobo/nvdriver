@@ -739,7 +739,7 @@ impl Bar1Invalidate {
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
-        io.write_root(root, entry);
+        io.write_root(root, entry)?;
         // Drain the PRAMIN writes before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
@@ -821,7 +821,7 @@ pub trait Bar1RootIo {
     fn flush_writes(&self);
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
-    fn write_root(&self, addr: u64, entry: u64);
+    fn write_root(&self, addr: u64, entry: u64) -> Bar1Result;
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
     fn invalidate_wait(&self) -> Bar1Result;
 }

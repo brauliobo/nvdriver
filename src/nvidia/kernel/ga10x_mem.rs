@@ -1888,8 +1888,8 @@ impl fw::Bar1RootIo for Ga10xMem {
         self.rd64(addr)
     }
 
-    fn write_root(&self, addr: u64, entry: u64) {
-        let _ = self.wr64(addr, entry);
+    fn write_root(&self, addr: u64, entry: u64) -> Result<(), i32> {
+        self.wr64(addr, entry)
     }
 
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {
