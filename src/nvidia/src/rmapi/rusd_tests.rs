@@ -614,7 +614,7 @@ fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
     assert!(t.needs_reconcile());
 
     let mut sent = std::vec::Vec::new();
-    t.reconcile_except(Some(GPU), |gpu, r| {
+    t.reconcile_except(&[GPU], |gpu, r| {
         sent.push((gpu, r.mask));
         status::OK
     });
@@ -625,7 +625,7 @@ fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
     );
 
     sent.clear();
-    t.reconcile_except(None, |gpu, r| {
+    t.reconcile_except(&[], |gpu, r| {
         sent.push((gpu, r.mask));
         status::OK
     });
