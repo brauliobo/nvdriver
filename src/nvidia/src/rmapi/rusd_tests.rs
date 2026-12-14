@@ -601,3 +601,34 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
 }
+
+#[test]
+fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile());
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_except(Some(GPU), |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(OTHER, 0)]);
+    assert!(
+        t.needs_reconcile(),
+        "skipped GPU buffer must remain dirty for a later close"
+    );
+
+    sent.clear();
+    t.reconcile_except(None, |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile());
+}
