@@ -13,8 +13,10 @@
  * FAKE_VIRTUAL_MS_STEP gives the tool a clock that does not depend on the machine. The test
  * loads this library with LD_PRELOAD as well, so the tool's clock_gettime is the one below.
  * Time then moves only in two ways: 1 microsecond per clock read, and n times the step, in
- * milliseconds, for sweep_read launch number n (from 1). Nothing sleeps, so scheduling cannot
- * change what the tool measures or when its deadline passes. */
+ * milliseconds, for sweep_read launch number n (from 1). FAKE_VIRTUAL_SYNC_MS adds that many
+ * milliseconds to every cuCtxSynchronize, and FAKE_VIRTUAL_ALLOC_MS to every cuMemAlloc of
+ * 1 MiB or more. Nothing sleeps, so scheduling cannot change what
+ * the tool measures or when its deadline passes. */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -86,13 +88,19 @@ int cuCtxDestroy_v2(void *context) {
     contexts--;
     return trace("ctx_destroy", 0, allocated || modules || getenv("FAKE_FAIL_DESTROY") ? 1 : 0);
 }
-int cuCtxSynchronize(void) { return contexts == 1 ? 0 : 1; }
+int cuCtxSynchronize(void) {
+    if (getenv("FAKE_VIRTUAL_MS_STEP"))
+        virtual_ns += env_long("FAKE_VIRTUAL_SYNC_MS", 0) * 1000000ll;
+    return contexts == 1 ? 0 : 1;
+}
 int cuMemGetInfo_v2(size_t *free_bytes, size_t *total) {
     *total = 2ull << 30;
     *free_bytes = (size_t)env_long("FAKE_FREE_BYTES", 2147483647L);
     return 0;
 }
 int cuMemAlloc_v2(uint64_t *pointer, size_t bytes) {
+    if (getenv("FAKE_VIRTUAL_MS_STEP") && bytes >= (1u << 20))
+        virtual_ns += env_long("FAKE_VIRTUAL_ALLOC_MS", 0) * 1000000ll;
     if (bytes > (size_t)env_long("FAKE_FREE_BYTES", 2147483647L))
         return trace("mem_alloc", bytes, 2);
     void *memory = malloc(bytes);

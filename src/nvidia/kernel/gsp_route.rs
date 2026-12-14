@@ -3527,12 +3527,12 @@ fn patch_fb_info_v2_heap(
         (0, 0)
     };
     // HEAP_SIZE: the stock CPU-RM's PMA total for GSP-RM's region table (CUDA's total memory) where the boot decoded
-    // one (615: `fb_heap_gmc::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
+    // one (615: `Ga10xMem::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
     // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
     // caps it as it caps RAM_SIZE and the client region.
     let pma_total = match g.mem.vram_limit_bytes {
-        0 => g.mem.info.pma_total,
-        limit => g.mem.info.pma_total.min(limit),
+        0 => g.mem.pma_total(),
+        limit => g.mem.pma_total().min(limit),
     };
     nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
         params,
@@ -5952,10 +5952,11 @@ fn post_alloc(
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,
         // pure GSP-side objects below a mirrored device / subdevice / display:
-        // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
+        // NV2081_BINAPI, KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
+        // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
-        c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
+        c if c == 0x2081 || c == 0xa080 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
@@ -10822,5 +10823,50 @@ mod tests {
             releaser.join().unwrap();
             assert!(find_owned_root_any(client, owner).is_none());
         });
+    }
+
+    #[test]
+    fn post_alloc_routes_kepler_device_vgpu_a080_to_gsp() {
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let device = 0x0080_0007u32;
+        let vgpu_obj = 0xa080_0007u32;
+
+        // Seed parent device mirror and fill remaining mirror slots so post_alloc
+        // hits the mirror-slot reservation check inside the 0xa080 arm (proving
+        // 0xa080 is routed to GSP-RM rather than returning None / local-only).
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: device,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        for i in 0..MAX_MIRRORS {
+            let obj = 0x7200_0000u32 + (i as u32);
+            let _ = add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: obj,
+                class: 0x0080,
+                ..EMPTY
+            });
+        }
+        assert!(!has_mirror_slots(1));
+
+        let mut node = Node::new();
+        let mut params = [0u8; 4];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                post_alloc(&mut node, client, device, vgpu_obj, 0xa080, &mut params, 1)
+            })
+        });
+
+        drop_client(gpu, client);
+        assert_eq!(res, Some(ST_NO_MEMORY));
     }
 }

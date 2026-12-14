@@ -122,6 +122,21 @@ pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
 /// their owner and must be reused outside this fresh construction function.
 /// Any error publishes no list. N is explicit storage capacity, not a parity cap.
 pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, Error> {
+    match walk_gv100(data, false)? {
+        Walk::Complete(list) => Ok(list),
+        Walk::Tail(_) => Err(SafetyError::Bounds.into()),
+    }
+}
+
+pub(super) enum Walk<const N: usize> {
+    Complete(Descriptors<N>),
+    Tail(usize),
+}
+
+/// During physical acquisition only, stop at a final, identified ISBN image
+/// before fetching its extension. Do not publish a partial descriptor list.
+#[inline(never)]
+pub(super) fn walk_gv100<const N: usize>(data: &[u8], allow_tail: bool) -> Result<Walk<N>, Error> {
     let base = image_base(data)?;
     let mut result = Descriptors {
         image_base: base,
@@ -145,6 +160,25 @@ pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, 
         let last = byte(data, header + 0x15)? >> 7;
         let (next_blocks, last, npde_flags) = npde(data, header, blocks, last)?;
         let code_type = byte(data, header + 0x14)?;
+        if allow_tail && last != 0 && code_type == 0x70 && base == 0 {
+            let end = offset
+                .checked_add(next_blocks * 512)
+                .ok_or(SafetyError::Bounds)? as usize;
+            if end > data.len() {
+                // Only a terminal NPDE with the same declared length in NPDS.
+                // The prefix already covers all previous images and this header.
+                if result.count == 0
+                    || result.count >= N
+                    || next_blocks != blocks
+                    || npde_flags & 4 == 0
+                    || dword(data, header)? != 0x5344504e
+                    || !accepted_signature(data, offset)?
+                {
+                    return Err(SafetyError::Bounds.into());
+                }
+                return Ok(Walk::Tail(end));
+            }
+        }
         if code_type != 3 && npde_flags & 4 == 0 && checksummed_end <= offset {
             let end = offset
                 .checked_add(blocks * 512)
@@ -184,7 +218,7 @@ pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, 
         };
         result.count += 1;
         if last != 0 {
-            return Ok(result);
+            return Ok(Walk::Complete(result));
         }
         let next = offset
             .checked_add(next_blocks * 512)

@@ -78,7 +78,7 @@ use nv_rs_core::{
 };
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, rom_descriptors, RuntimeVariant};
+use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, RuntimeVariant};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -5868,6 +5868,7 @@ const _: () = assert!(gv100_pmu_tables::REQUEST_MAX <= POWER_REQ_BYTES);
 #[cfg(not(nv_rs_edu_guest))]
 struct PmuVbios {
     image: Storage,
+    captured: usize,
     len: usize,
     bit: u32,
     base: u32,
@@ -5878,14 +5879,11 @@ struct PmuVbios {
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
     fn bytes(&self) -> &[u8] {
-        // Exclusively owned and GV100_MAX_BYTES long. Return the full captured PROM
+        // Exclusively owned. Return only the initialized part of the captured PROM
         // (matching `rom_bit::locate(buf, 0)`), not the PDE-truncated `self.len`, so
         // BIT 'P' tokens or tables past the last PDE entry remain readable by `Vbios::new`.
         unsafe {
-            core::slice::from_raw_parts(
-                self.image.pointer.cast::<u8>().as_ptr(),
-                rom::GV100_MAX_BYTES,
-            )
+            core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.captured)
         }
     }
 }
@@ -5908,26 +5906,22 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
     let source =
         rom::PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
             .map_err(|_| 7u32)?;
-    let image = Storage::zeroed(rom::GV100_MAX_BYTES).ok_or(3u32)?;
-    // Exclusively owned, GV100_MAX_BYTES long and zeroed until `image` drops.
-    let buf = unsafe {
-        core::slice::from_raw_parts_mut(image.pointer.cast::<u8>().as_ptr(), rom::GV100_MAX_BYTES)
+    let image = Storage::zeroed(rom::GV100_VBIOS_CAPACITY).ok_or(3u32)?;
+    // The allocation remains exclusively owned until capture is complete.
+    let storage = unsafe {
+        core::slice::from_raw_parts_mut(
+            image.pointer.cast::<u8>().as_ptr(),
+            rom::GV100_VBIOS_CAPACITY,
+        )
     };
-    source.capture(&mut *io.registers, buf).map_err(|_| 4u32)?;
-    let parsed = rom_descriptors::parse_owned_gv100::<7>(buf);
-    let Ok(list) = &parsed else {
-        return Err(5);
-    };
-    let mut end = 0u32;
-    for entry in list.entries() {
-        end = end.max(entry.relative_offset.saturating_add(entry.bytes));
-    }
-    let (expansion, base) = gr_level::vbios_expansion(
-        list.entries()
-            .iter()
-            .map(|e| (e.relative_offset, e.bytes, e.code_type)),
-    );
-    let len = (end as usize).min(rom::GV100_MAX_BYTES);
+    let (buf, list) = source
+        .capture_gv100_vbios::<7>(&mut *io.registers, storage)
+        .map_err(|error| match error {
+            rom::CaptureError::Read(_) => 4u32,
+            _ => 5u32,
+        })?;
+    let (expansion, base) = (list.expansion, list.base);
+    let len = (list.end as usize).min(buf.len());
     // Stock `_nv000892rm` scans the ENTIRE PROM object for the BIT header, not just the
     // image-list span: on boards whose BIT 'P' v2 token or 'P' data lives past the last
     // PDE entry, an image-list-truncated scan finds nothing (stage=2 on V100-PCIe).
@@ -5950,6 +5944,7 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
         }
     }
     Ok(PmuVbios {
+        captured: buf.len(),
         image,
         len,
         bit,

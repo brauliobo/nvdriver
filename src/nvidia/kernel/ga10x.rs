@@ -1114,6 +1114,47 @@ impl Ga10xGpu {
         }
     }
 
+    /// `gpuConstructUserRegisterAccessMap_IMPL` (gpu_register_access_map.c:217, 615.71.09): the size GSP-RM reports
+    /// with `NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP` (0x20800a41, 20492 B, `userRegisterAccessMapSize`
+    /// at 0), rounded up to 4 bytes. The stock CPU-RM reserves it in its heap (`memmgrCalcReservedFbSpaceHal_GM107`),
+    /// so it is part of the heap size it reports. Stock fails the GPU's construction when the control fails
+    /// (gpu.c:2187, `NV_ASSERT_OK_OR_RETURN(gpuConstructUserRegisterAccessMap(pGpu))`); so does this: the error is
+    /// returned to `boot_rm`, whose caller tears the GPU down. Zero is kept only for a successful zero-size reply.
+    #[inline(never)]
+    fn user_register_access_map(&mut self) -> Result<u64, i32> {
+        const CMD: u32 = 0x2080_0a41;
+        const LEN: usize = 20492;
+        match self
+            .scratch_subdev_control_status(CMD, LEN, |_| {})
+            .map(|b| fw::rd32(b, 0).map(|n| u64::from(n).next_multiple_of(4)))
+        {
+            Ok(Ok(size)) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"user register access map (bytes)\0",
+                    size,
+                    0,
+                    0,
+                    0,
+                );
+                Ok(size)
+            }
+            Ok(Err(_)) => Err(EIO),
+            Err(e) => {
+                let transport = matches!(e, SubdevCtrlErr::Transport);
+                ga10x_gsp::error(
+                    self.pci,
+                    b"user register access map: control failed (transport)\0",
+                    u64::from(transport),
+                    0,
+                    0,
+                    0,
+                );
+                Err(if transport { EIO } else { EREMOTEIO })
+            }
+        }
+    }
+
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
     /// array, zero heap allocation). Distinguishes transport failures (e.g. GSP RPC timeout)
     /// from permanent RM unsupported statuses vs transient RM failures.
@@ -1990,6 +2031,9 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        if self.mem.info.pma != Default::default() {
+            self.mem.access_map = self.user_register_access_map()?;
+        }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
             || matches!(
@@ -2008,11 +2052,11 @@ impl Ga10xGpu {
             self.mem.int_floor,
             self.mem.int_top,
         );
-        if self.mem.info.pma_total != 0 {
+        if self.mem.pma_total() != 0 {
             ga10x_gsp::note(
                 self.pci,
                 b"heap split: stock CPU-RM heap size (GMCAPI release)\0",
-                self.mem.info.pma_total,
+                self.mem.pma_total(),
                 0,
                 0,
                 0,
@@ -2872,6 +2916,20 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 let (dma_leaked, pending_hbm) = h.get().teardown();
                 if dma_leaked {
                     slot.retire_gpu(h.into_raw());
+                } else if pending_hbm == 0 {
+                    // GSP-RM and the falcons confirmed stopped and its DMA closed (`teardown`): the same clean stop
+                    // that `end` re-arms after, so the next open boots it again, as stock retries `rm_init_adapter` on
+                    // the next open after a failed one (615 nv.c `nv_start_device`); a stop it cannot confirm stays
+                    // refused and quarantined
+                    gmc_rearm(gpu_id, cur_dsn);
+                    ga10x_gsp::note(
+                        pci,
+                        b"gmc: GSP-RM stopped cleanly after a failed setup; the next open boots it again (gpu)\0",
+                        u64::from(gpu_id),
+                        0,
+                        0,
+                        0,
+                    );
                 }
                 slot.finish_teardown(pci as usize, cur_dsn, dma_leaked, pending_hbm);
                 return Err(e);

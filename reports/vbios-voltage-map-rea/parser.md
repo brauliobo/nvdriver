@@ -88,5 +88,7 @@ extension, the 5-bit mode mask, mode 3 as a 16-bit value, the header-size table 
 ## Not derived
 
 - The meaning of the limits, coefficients and header fields, and the units.
-- `_nv060916rm` and everything after it: how an entry is evaluated, rounding, temperature input.
+- `_nv060916rm` and everything after it: how an entry is evaluated, rounding, temperature input. The evaluation
+  and the rounding are now recorded in `reports/vbios-voltage-map-rea/evaluation.md`; the temperature source is
+  still open.
 - The bounds rule of `_nv060179rm`. The decoder treats a read outside the image as that reader's failure.
