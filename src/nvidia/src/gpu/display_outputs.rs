@@ -1846,4 +1846,28 @@ mod tests {
             Ok(())
         );
     }
+
+    /// Real VBIOS DCB slice from a GeForce GTX 850M (GM107M, `10de:1391`, VBIOS
+    /// 82.07.47.00.05), a muxless Optimus laptop part whose panel is driven by the iGPU.
+    /// The slice is bytes `0x5782..0x5940` of the 102,912-byte ROM and keeps its absolute
+    /// offsets: DCB 4.0 header (27 bytes, device entry count 0, entry size 8), sixteen
+    /// `0x0e` terminator entries, then the CCB and connector tables. No device entry
+    /// describes an output, so the board enumerates as headless.
+    #[test]
+    fn enumerates_real_gm107m_850m_muxless_dcb_as_headless() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm107m-850m-dcb.bin");
+        const DCB_OFFSET: usize = 0x5782;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM107M DCB");
+        assert!(board.is_headless());
+        assert_eq!(board.output_count(), 0);
+        assert_eq!(board.connector_count(), 0);
+        assert!(board.get(0).is_none());
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell1)),
+            Ok(())
+        );
+    }
 }
