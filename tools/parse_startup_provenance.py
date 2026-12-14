@@ -28,6 +28,7 @@ def bounded(value, maximum=(1 << 64) - 1):
 def parse(raw):
     """One module lifetime per input; a duplicate begin is ambiguous."""
     attempts = {}
+    seen_attempt_ids = set()  # module-wide atomic counter
     versions = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
         match = PREFIX.search(line)
@@ -44,8 +45,9 @@ def parse(raw):
             if m := BEGIN.fullmatch(record):
                 attempt, generation = (bounded(int(x)) for x in m.groups())
                 key = (bdf, attempt)
-                if attempt == 0 or key in attempts:
+                if attempt == 0 or attempt in seen_attempt_ids:
                     raise ValueError("zero or duplicate attempt (separate module lifetimes)")
+                seen_attempt_ids.add(attempt)
                 attempts[key] = {"bdf": bdf, "attempt": attempt, "generation": generation,
                                  "firmware": {}, "facts": {}, "format": version, "auxiliary": {}}
                 continue

@@ -759,6 +759,31 @@ impl FanPolicyState {
     }
 }
 
+/// Evaluates whether the GR engine is busy for the BAR0 fallback utilization
+/// sampler when hardware PMU/PERF utilization counters are unavailable.
+///
+/// Mirrors the `_nv033729rm` (`gr_golden::wait_gr_idle`) idle gate: if `PMC_ENABLE`
+/// (`0x200`) has `PGRAPH` (bit 12) disabled or `NV_PGRAPH_PRI_FECS_CURRENT_CTX`
+/// (`0x409b00`) has bit 31 (`VALID`) clear, no GR context is resident and stale
+/// uninitialized status bits (e.g., `0x400700 = 0x00400081` and `0x2640 = 0x80000000`
+/// observed on idle GM200 before GR bring-up) are treated as idle (`false`).
+pub const fn gr_fallback_busy(
+    pmc_enable: u32,
+    gr_cur_ctx: u32,
+    gr_status: u32,
+    eng_status: u32,
+) -> bool {
+    if is_pri_error(pmc_enable) || is_pri_error(gr_cur_ctx) {
+        return false;
+    }
+    if (pmc_enable & (1 << 12)) == 0 || (gr_cur_ctx & 0x8000_0000) == 0 {
+        return false;
+    }
+    let gr_busy = !is_pri_error(gr_status) && (gr_status & 1) != 0;
+    let eng_busy = !is_pri_error(eng_status) && (eng_status & 0x8000_0000) != 0;
+    gr_busy || eng_busy
+}
+
 #[cfg(test)]
 #[path = "therm_sensor_vectors.rs"]
 mod therm_sensor_vectors;
@@ -1084,5 +1109,57 @@ mod tests {
             (175_000..=185_000).contains(&steady_mw),
             "expected steady power in [175, 185] W, got {steady_mw} mW"
         );
+    }
+
+    #[test]
+    fn gr_fallback_busy_treats_no_resident_context_as_idle() {
+        // Physical idle GM200 (MSI GTX 980 Ti) before GR context load:
+        // 0x200 = 0xdc2df1e1, 0x409b00 = 0, 0x400700 = 0x00400081, 0x2640 = 0x80000000.
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x0000_0000,
+            0x0040_0081,
+            0x8000_0000
+        ));
+        // GR disabled in PMC_ENABLE (bit 12 clear) -> idle.
+        assert!(!gr_fallback_busy(
+            0xdc2d_e1e1,
+            0x8000_1234,
+            0x0000_0001,
+            0x8000_0000
+        ));
+        // Resident context + non-STATE_BUSY bit 22 only -> idle.
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0040_0000,
+            0x0000_0000
+        ));
+        // Resident context + STATE_BUSY bit 0 or ENGINE_STATUS bit 31 -> busy.
+        assert!(gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0000_0001,
+            0x0000_0000
+        ));
+        assert!(gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0000_0000,
+            0x8000_0000
+        ));
+        // PRI errors -> idle.
+        assert!(!gr_fallback_busy(
+            0xbadf_5000,
+            0x8000_1234,
+            0x0000_0001,
+            0x8000_0000
+        ));
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0xbadf_1100,
+            u32::MAX
+        ));
     }
 }

@@ -238,7 +238,11 @@ pub(crate) struct PciInfo {
     pub fhb_vendor_id: u16,
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
-    pub pad2: [u8; 6],
+    /// `nv->primary_vga` (nv-pci.c): the ROM resource is the shadowed boot VGA ROM.
+    pub primary_vga: u8,
+    pub pad2: [u8; 5],
+    /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
+    pub console_fb_size: u64,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -1532,6 +1536,10 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
             _ => b"580.178.04",
         }
+    }
+
+    pub(crate) fn provenance_enabled(&self) -> bool {
+        self.provenance_id != 0
     }
 
     fn observe_aux(&self, role: u32, source: u32, bytes: &[u8]) {
@@ -5053,6 +5061,10 @@ impl Ga10xGsp {
             gpu_behind_bridge: info.behind_bridge != 0,
             is_passthru: info.is_passthru != 0,
             is_primary: primary,
+            console_mem_size: gsp_gmc::reserved_console_size(
+                info.console_fb_size,
+                info.primary_vga != 0,
+            ),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &REGISTRY_GMC,
@@ -5396,7 +5408,13 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+fn with_test_transport_inner<T>(
+    running: bool,
+    msgq_writes: u32,
+    expect_cmdq_writes: u32,
+    expect_running_after: bool,
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
     let queues    = fw::Queues::new(3 * GSP_PAGE);
     let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
     let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
@@ -5406,13 +5424,13 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
     gsp.shm_cpu   = shm.as_mut_ptr().cast();
     gsp.shm_bytes = queues.total_bytes() as usize;
     gsp.elem      = elem.as_mut_ptr();
-    gsp.running   = published;
+    gsp.running   = running;
     // A queued zeroed record has no valid RPC header or page count.
-    gsp.shm_wr32(queues.msgq_write_ptr(), u32::from(published)).unwrap();
+    gsp.shm_wr32(queues.msgq_write_ptr(), msgq_writes).unwrap();
 
     let result = run(gsp);
-    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
-    assert!(!gsp.running);
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), expect_cmdq_writes);
+    assert_eq!(gsp.running, expect_running_after);
     result
 }
 
@@ -5457,6 +5475,22 @@ pub(crate) fn with_test_rm_replies<T>(
     let result = run(gsp);
     assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), wptr);
     result
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(
+        published,
+        u32::from(published),
+        u32::from(published),
+        false,
+        run,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(true, 0, 0, true, run)
 }
 
 #[cfg(test)]

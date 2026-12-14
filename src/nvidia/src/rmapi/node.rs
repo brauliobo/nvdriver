@@ -745,16 +745,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
-    /// and a pointer). `None` in the key means the object has no GPU attribute.
-    fn cache_request(
-        &self,
-        caller: &Caller,
-        request: &Control,
-    ) -> Option<(&'static ControlMethod, Option<u8>)> {
+    /// and a pointer). The client need not belong to the calling file: the original answers from the
+    /// cache before any ownership check (oracle case `gpu-control-cache`). `None` in the key means the
+    /// object has no GPU attribute.
+    fn cache_request(&self, request: &Control) -> Option<(&'static ControlMethod, Option<u8>)> {
         if request.cmd & 0x3fff == 0
             || request.flags & 3 != 0
             || request.cmd == client::CMD_BUILD_VERSION
-            || self.server.client_owner(request.client) != Some(caller.owner)
+            || self.server.client_owner(request.client).is_none()
         {
             return None;
         }
@@ -869,7 +867,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(&caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         method.param_size as usize <= MAX_PARAMS
                             && key.is_some_and(|key| self.cache.may_hit(key, method, caller.admin))
@@ -946,20 +944,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_FB_INFO_V1 && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::FB_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == 0x80_1104 && params.len() == 16 {
             // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }, up to the interface's
@@ -1020,11 +1024,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BIOS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 32 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BIOS_INFO_MAX_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == memory::CMD_MEM_SURFACE_INFO && params.len() == 16 {
             let count = word(params, 0);
@@ -4604,7 +4611,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         params.len() == method.param_size as usize
                             && key.is_some_and(|key| {
@@ -4622,7 +4629,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
-                    if let Some((method, Some(key))) = self.cache_request(caller, &request) {
+                    if let Some((method, Some(key))) = self.cache_request(&request) {
                         self.cache.set(key, method, params);
                     }
                 }

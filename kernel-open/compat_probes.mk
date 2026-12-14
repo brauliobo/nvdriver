@@ -13,6 +13,11 @@ ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC
 endif
 
 NV_RS_MM_HEADERS := $(srctree)/include/linux/mm.h $(srctree)/include/linux/mm_types.h
+# Require both the declaration and exported symbol. Kbuild/modpost verify
+# the actual call signature and availability; otherwise keep scalar mmap.
+ifeq ($(shell grep -qs 'int vm_insert_pages' $(NV_RS_MM_HEADERS) && grep -qsw 'vm_insert_pages' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_VM_INSERT_PAGES
+endif
 ifeq ($(shell grep -qs 'vm_flags_set' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VM_FLAGS_SET
 endif

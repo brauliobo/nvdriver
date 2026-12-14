@@ -6045,11 +6045,12 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 /// One live board-power read (mW) for the monitor tick. None until this session's boot
 /// sequence completed.
 ///
-/// A failed read (including a reply timeout, after which the transport refuses every
-/// later command, as the original does: a timed-out request may still act in the
-/// firmware) turns polling off for the rest of the session and is logged once (stage 8:
-/// status, CPUCTL), so the tick never keeps issuing commands to a PMU that stopped
-/// answering. The governor then falls back to its no-sensor behaviour.
+/// A failed read (including a reply timeout) turns polling off for the rest of the
+/// session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
+/// issuing commands to a PMU that stopped answering. The governor then falls back
+/// to its no-sensor behaviour. The transport itself cancels the timed-out sequence
+/// (`_nv028625rm`) and stays usable for later RPCs; a timed-out request may still
+/// act in firmware until its late reply retires the slot.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {

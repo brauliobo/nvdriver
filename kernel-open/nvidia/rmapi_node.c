@@ -28,6 +28,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/pagemap.h>
 #include <linux/pci.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
@@ -9649,6 +9650,23 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 
 #include "rmapi_plat_io.h"
 
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_EDU_FORCE_SCALAR_MMAP)
+#undef NV_RS_HAVE_VM_INSERT_PAGES
+#endif
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_HAVE_VM_INSERT_PAGES)
+/* Guest-only controls. The production build has no runtime toggle. */
+static bool nv_rs_guest_batch_pages = true;
+static bool nv_rs_guest_batch_fail;
+/* Sequential guest fixture only: remember scalar identities and counts,
+ * never a dereferenceable reference to retired backing. */
+static unsigned long nv_rs_guest_batch_retry_owner;
+static u64 nv_rs_guest_batch_retry_index;
+static int nv_rs_guest_batch_retry_refs[8];
+
+module_param_named(rmapi_guest_batch_pages, nv_rs_guest_batch_pages, bool, 0600);
+module_param_named(rmapi_guest_batch_fail, nv_rs_guest_batch_fail, bool, 0600);
+#endif
+
 /* Dynamic BAR1 user VMA tracking and synchronous cookie revocation:
  * prevents stale CPU VMAs or unconsumed mmap contexts from aliasing a
  * recycled BAR1 VA span after NV_ESC_RM_UNMAP_MEMORY / FREE / deactivate. */
@@ -10230,18 +10248,75 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     /* NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706); read by nv_rs_rmapi_area_alloc */
     vma->vm_private_data = alloc;
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    /* Master now batches all ordinary mappings. Preserve that policy on
+     * kernels exporting vm_insert_pages; retain the scalar compatibility
+     * path and the guest-only comparison/fault controls. */
+#ifdef NV_RS_PCI_TEST_EDU
+    if (READ_ONCE(nv_rs_guest_batch_pages)) {
+#else
     {
-        unsigned long remaining = (unsigned long)pages;
-        u64 cur = mapping.page_index;
-        while (remaining > 0) {
-            unsigned long nr = remaining;
-            int rc = vm_insert_pages(vma, address, &alloc->pages[cur], &nr);
-            unsigned long done = remaining - nr;
-            cur += done;
-            address += done * PAGE_SIZE;
-            remaining = nr;
-            if (rc)
+#endif
+        unsigned long remaining = pages;
+        int rc;
+#ifdef NV_RS_PCI_TEST_EDU
+        if (pages >= ARRAY_SIZE(nv_rs_guest_batch_retry_refs) &&
+            READ_ONCE(nv_rs_guest_batch_fail)) {
+            /* Simulate an error after real insertion of a prefix. The
+             * mmap unwind must release those page references, not retry. */
+            unsigned long prefix = 8;
+            unsigned int n;
+            WRITE_ONCE(nv_rs_guest_batch_fail, false);
+            if (nv_rs_guest_batch_retry_owner) {
+                pr_err("NV_RS_VM_FAIL batch retry not consumed\n");
                 return -EAGAIN;
+            }
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n)
+                nv_rs_guest_batch_retry_refs[n] =
+                    page_count(alloc->pages[mapping.page_index + n]);
+            rc = vm_insert_pages(vma, address,
+                                 &alloc->pages[mapping.page_index], &prefix);
+            if (rc || prefix)
+                pr_err("NV_RS_VM_FAIL batch prefix insertion\n");
+            else {
+                nv_rs_guest_batch_retry_index = mapping.page_index;
+                nv_rs_guest_batch_retry_owner = (unsigned long)file;
+                pr_info("NV_RS_VM_BATCH_PARTIAL_FAIL\n");
+            }
+            return -EAGAIN;
+        }
+        if (pages >= ARRAY_SIZE(nv_rs_guest_batch_retry_refs) &&
+            nv_rs_guest_batch_retry_owner == (unsigned long)file &&
+            nv_rs_guest_batch_retry_index == mapping.page_index) {
+            unsigned int n;
+            nv_rs_guest_batch_retry_owner = 0;
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n) {
+                if (page_count(alloc->pages[mapping.page_index + n]) !=
+                    nv_rs_guest_batch_retry_refs[n]) {
+                    pr_err("NV_RS_VM_FAIL batch prefix reference leak\n");
+                    return -EAGAIN;
+                }
+            }
+            pr_info("NV_RS_VM_BATCH_REFS_RESTORED\n");
+        }
+#endif
+        rc = vm_insert_pages(vma, address, &alloc->pages[mapping.page_index],
+                             &remaining);
+        /* The mmap caller tears down any partial insertion. Do not
+         * replay the same address range or release the file's allocation. */
+        if (rc || remaining)
+            return -EAGAIN;
+        return 0;
+    }
+#endif
+    {
+        u64 index;
+
+        for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
+            /* On failure the caller removes the area and with it the pages inserted so far. */
+            if (vm_insert_page(vma, address, alloc->pages[index]))
+                return -EAGAIN;
+            address += PAGE_SIZE;
         }
     }
     return 0;
@@ -10531,15 +10606,22 @@ static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
  * the firmware's screen_info where the kernel exports it (NV_CHECK_EXPORT_SYMBOL(screen_info); sysfb_primary_display
  * .screen on kernels that no longer export screen_info itself, NV_RS_FIRMWARE_SCREEN: a framebuffer console,
  * orig_video_isVGA > 1, whose base is NV_IS_CONSOLE_MAPPED on this GPU, whichever driver now owns it: efifb,
- * simplefb or simpledrm), then the resource tree: a child resource of the FB or IMEM BAR at the console address
+ * simplefb or simpledrm), then the resource tree: the first child resource of the FB or IMEM BAR, at a console address,
  * whose name ends in "fb" (efifb, vesafb, BOOTFB of the simple-framebuffer device). The registered fbdev list
  * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
-static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+bool nv_rs_rmapi_primary_vga(struct pci_dev *pdev)
+{
+    return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW;
+}
+
+/* nv_get_screen_info (615.71.09 nv.c:6484) without its first source: the firmware's screen_info when its console is
+ * NV_IS_CONSOLE_MAPPED on this GPU (size lfb_height * lfb_linelength, returned even when 0), otherwise the first child
+ * resource of the FB or IMEM BAR (615 nv.c:6620ff looks at that one only) that is NV_IS_CONSOLE_MAPPED and whose name
+ * ends in "fb" (resource_size). */
+u64 nv_rs_rmapi_console_size(struct pci_dev *pdev)
 {
     const int bars[2] = { nv_rs_pci_bar_index(pdev, 1), nv_rs_pci_bar_index(pdev, 2) };
     int i;
-    if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
-        return 1;
 #ifdef NV_RS_FIRMWARE_SCREEN
     {
         const struct screen_info *si = NV_RS_FIRMWARE_SCREEN;
@@ -10550,25 +10632,26 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
                 base |= (u64)si->ext_lfb_base << 32;
 #endif
             if (nv_rs_rmapi_console_mapped(pdev, base))
-                return 1;
+                return (u64)si->lfb_height * (u64)si->lfb_linelength;
         }
     }
 #endif
     for (i = 0; i < 2; i++) {
-        struct resource *res;
-        resource_size_t want = pci_resource_start(pdev, bars[i]) + (i == 1 ? 0x1000000 : 0);
-        if (pci_resource_len(pdev, bars[i]) == 0)
+        const struct resource *res = pdev->resource[bars[i]].child;
+        size_t len;
+        if (!res || !res->name || !nv_rs_rmapi_console_mapped(pdev, res->start))
             continue;
-        for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
-            size_t len;
-            if (res->start != want || !res->name)
-                continue;
-            len = strlen(res->name);
-            if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
-                return 1;
-        }
+        len = strlen(res->name);
+        if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
+            return resource_size(res);
     }
     return 0;
+}
+
+/* rm_get_uefi_console_status (osapi.c:5632) is fbSize != 0. */
+static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+{
+    return nv_rs_rmapi_primary_vga(pdev) || nv_rs_rmapi_console_size(pdev) != 0;
 }
 
 /* Lists the GPU on the control node and creates its device node
@@ -10870,6 +10953,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct proc_dir_entry *caps_dir = NULL;
 #endif
     int minor;
+    int stop_err = 0;
     if (!nv_rs_rmapi_state)
         return;
     /* Revoke the dma-bufs over this GPU before the device and BAR1 go, and refuse new ones until
@@ -10932,7 +11016,6 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
 #endif
-    int stop_err = 0;
     if (owner) {
         stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err && dev)
@@ -11754,6 +11837,13 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return -ENOMEM;
     }
+#ifdef NV_RS_PCI_TEST_EDU
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 1\n");
+#else
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 0\n");
+#endif
+#endif
     result = nv_rs_rmapi_init(state);
     if (result) {
         destroy_workqueue(nv_rs_ext_release_wq);
