@@ -29,7 +29,7 @@ HOOKS = r"""
 make() {
     [ "${FAIL_BUILD:-0}" = 0 ] || return 96
     if [ -f /work/policy-during-build ]; then
-        flock /run/nvdriver-dma-retention.lock cp /work/policy-during-build /work/modprobe.d/10-site.conf
+        flock /run/nvdriver-dma-retention.lock cp /work/policy-during-build /etc/modprobe.d/10-site.conf
     fi
 }
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
@@ -333,16 +333,29 @@ sudo() {
             fi ;;
         tee:/lib/modules/*) "$@" ;;
         tee:/etc/modprobe.d/nvdriver.conf)
-            if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then "$@"; else cat > /work/modprobe.conf; fi ;;
+            mkdir -p /etc/modprobe.d
+            printf '%s\n' "write-modprobe" >> /work/order.log
+            if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then
+                "$@"
+            else
+                tee /work/modprobe.conf /etc/modprobe.d/nvdriver.conf > /dev/null
+            fi ;;
         tee:/etc/modules-load.d/nvdriver.conf)
+            mkdir -p /etc/modules-load.d
+            printf '%s\n' "write-autoload" >> /work/order.log
             if [ "${CHECK_DISK_CONFIG:-0}" = interrupted ]; then "$@"; return; fi
             if [ "${CHECK_DISK_CONFIG:-0}" != 0 ]; then
                 printf 'partial update\n' > "$2"
                 return 89
             fi
-            cat >/dev/null ;;
-        tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
+            tee /work/modules-load.conf /etc/modules-load.d/nvdriver.conf > /dev/null ;;
+        tee:/etc/systemd/system/nvdriver-devnodes.service)
+            mkdir -p /etc/systemd/system
+            cat > /etc/systemd/system/nvdriver-devnodes.service ;;
         tee:/etc/udev/rules.d/*) "$@" ;;
+        mkdir:*|rm:/work/*|rm:/etc/modules-load.d/nvdriver.conf)
+            printf '%s\n' "$1 ${!#}" >> /work/order.log
+            "$@" ;;
         udevadm:*)
             printf '%s\n' "$*" >> /work/udev-events
             if [ "${FAIL_GPU_ALIAS_CONFIG:-}" = replace ]; then touch /work/replace-before-resolving; fi
@@ -420,7 +433,8 @@ sudo() {
                 sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events
             fi
             if [ "${INTERRUPT_PUBLISH:-}" = "after depmod" ]; then kill -KILL "$$"; fi ;;
-        install:*|systemctl:*) return 0 ;;
+        systemctl:*) printf '%s\n' "$*" >> /work/systemctl.log; return 0 ;;
+        install:*) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -568,7 +582,7 @@ class InstallPreGspFirmware(unittest.TestCase):
                  missing_note=None, persistenced=False, retry=False, interrupted=None,
                  working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None,
                  mounted_alias=False, matching_retention=False, activation_copy_failure=None,
-                 retry_desktop=False, **settings):
+                 retry_desktop=False, unit_present=False, stale_autoload=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             tmp = work / "tmp"
@@ -578,14 +592,21 @@ class InstallPreGspFirmware(unittest.TestCase):
             if lock_mode is not None:
                 lock.touch()
                 lock.chmod(lock_mode)
-            modprobe_config = work / "modprobe.d"
-            modprobe_config.mkdir()
-            modules_load = work / "modules-load.d"
-            modules_load.mkdir()
-            systemd_units = work / "systemd"
-            systemd_units.mkdir()
-            udev_rules = work / "udev"
-            udev_rules.mkdir()
+            etc = work / "etc"
+            modprobe_config = etc / "modprobe.d"
+            modprobe_config.mkdir(parents=True)
+            modules_load = etc / "modules-load.d"
+            modules_load.mkdir(parents=True)
+            systemd_units = etc / "systemd/system"
+            systemd_units.mkdir(parents=True)
+            udev_rules = etc / "udev/rules.d"
+            udev_rules.mkdir(parents=True)
+            if unit_present:
+                # A unit left behind by an earlier AUTOLOAD=1 install.
+                (systemd_units / "nvdriver-devnodes.service").write_text("[Unit]\nDescription=earlier run\n")
+            if stale_autoload:
+                # The autoload entry an earlier AUTOLOAD=1 install left behind.
+                (modules_load / "nvdriver.conf").write_text("nvidia_rs\n")
             if settings.get("CHECK_DISK_CONFIG"):
                 (modprobe_config / "nvdriver.conf").write_text("# previous modprobe configuration\n")
                 (modules_load / "nvdriver.conf").write_text("# previous autoload configuration\n")
@@ -798,11 +819,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(work / "proc-driver"), "/proc/driver",
                 "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
+                "--bind", str(etc), "/etc",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
-                "--bind", str(work / "run"), "/run", "--bind", str(modprobe_config), "/etc/modprobe.d",
-                "--bind", str(modules_load), "/etc/modules-load.d",
-                "--bind", str(systemd_units), "/etc/systemd/system",
-                "--bind", str(udev_rules), "/etc/udev/rules.d",
+                "--bind", str(work / "run"), "/run",
                 "--bind", str(work), "/work", "--ro-bind", self.modinfo, "/work/host-tools/modinfo",
                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
                 "--ro-bind", self.objcopy, "/work/host-tools/objcopy",
@@ -811,6 +830,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "TMPDIR", "/work/tmp",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
+                "--setenv", "NVDRIVER_POLICY_LOCK", "/work/policy.lock",
                 *options,
             ]
             if alias_mapping:
@@ -1552,14 +1572,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assert_kmod_activation(work, sandbox, boot_case)
             elif boot_case:
                 self.assert_boot_activation(work, sandbox, boot_case, retention_refs, previous_module, supports_compat)
+            log = work / "systemctl.log"
+            self.last_systemctl = log.read_text().splitlines() if log.exists() else []
+            self.last_policy_lock_left = (work / "policy.lock").exists()
+            order = work / "order.log"
+            self.last_order = order.read_text().splitlines() if order.exists() else []
+            self.last_etc = {str(path.relative_to(etc)): path.read_text()
+                             for path in etc.rglob("*") if path.is_file()}
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
             config = work / "modprobe.conf"
             modprobe_args = work / "modprobe-args"
+            autoload = work / "modules-load.conf"
             return (args.read_text().splitlines() if args.exists() else [], installed,
                     modprobe_args.read_text().splitlines() if modprobe_args.exists() else [],
-                    config.read_text() if config.exists() else None)
+                    config.read_text() if config.exists() else None,
+                    autoload.read_text() if autoload.exists() else None)
 
     def assert_refused_activation(self, work, proc, previous, persistenced, restored, mounted_alias=False):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1745,7 +1774,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_kmod_dispatches_the_verified_retention_dependency(self):
         for case in ("kmod complete", "kmod corrupt"):
             with self.subTest(case=case):
-                _, _, args, _ = self.exercise(
+                _, _, args, _, _ = self.exercise(
                     PACKS, boot_case=case, CONFIGURE_MODPROBE="1",
                     MODPROBE_ARGS='dyndbg="+p module fixture" runtime_engines=1',
                 )
@@ -1774,7 +1803,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         saved = 'options nvidia-rs pci_target=0000:01:00.0 unpriv-profiling=0 ga10x_gsp=0 dyndbg="+p fixture"\n'
         for configure in ("0", "1"):
             with self.subTest(configure=configure):
-                _, _, args, _ = self.exercise(PACKS, saved_options=saved, CONFIGURE_MODPROBE=configure)
+                _, _, args, _, _ = self.exercise(PACKS, saved_options=saved, CONFIGURE_MODPROBE=configure)
                 self.assertEqual(args, [
                     "pci_target=0000:01:00.0", "unpriv-profiling=0", "ga10x_gsp=0",
                     'dyndbg="+p fixture"', "runtime_engines=1",
@@ -1812,7 +1841,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, saved_options=f"install {RETENTION} /bin/false\n", ALLOW_MODPROBE_INSTALL_BYPASS="1")
 
     def test_managed_install_rule_does_not_exempt_a_separate_site_rule(self):
-        _, _, _, managed_config = self.exercise(PACKS, CONFIGURE_MODPROBE=None, BIND_DEV_NODES="1")
+        _, _, _, managed_config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE=None, BIND_DEV_NODES="1")
         self.exercise(PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config)
         managed_rule, = (line for line in managed_config.splitlines() if line.startswith("install nvidia_rs "))
         site = "install nvidia_rs /bin/false\n"
@@ -1821,7 +1850,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 result = self.exercise(PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config,
                                        saved_options=rule, refuse_policy=True)
                 self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
-        _, _, args, config = self.exercise(
+        _, _, args, config, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config, saved_options=site,
             ALLOW_MODPROBE_INSTALL_BYPASS="1",
         )
@@ -1829,23 +1858,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIsNotNone(config)
 
     def test_explicit_site_install_rule_bypass_leaves_configuration_untouched(self):
-        _, _, args, config = self.exercise(
+        _, _, args, config, _ = self.exercise(
             PACKS, saved_options="install nvidia_rs /bin/false\n", ALLOW_MODPROBE_INSTALL_BYPASS="1",
         )
         self.assertEqual(args, ["runtime_engines=1"])
         self.assertIsNone(config)
 
     def test_opt_out_activates_through_the_saved_managed_rule(self):
-        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        _, _, _, config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
         self.exercise(PACKS, CONFIGURE_MODPROBE="0", managed_config=config, CHECK_MANAGED_RULE="1",
                       MODPROBE_ARGS="pci_target=0000:02:00.0")
 
     def test_explicit_compat_overrides_only_the_conflicting_saved_value(self):
-        _, _, _, config = self.exercise(
+        _, _, _, config, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="1", MODPROBE_ARGS="uvm_sysfs_compat=1 ga10x_gsp=0",
         )
         config = config.replace("runtime_default=0;", "runtime_default=1;")
-        _, _, args, rewritten = self.exercise(
+        _, _, args, rewritten, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="0", managed_config=config, MODPROBE_ARGS="uvm-sysfs-compat=0",
             saved_options="options nvidia_rs unpriv_profiling=0\n",
         )
@@ -1893,11 +1922,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_failed_deferred_configuration_recovers_files_and_configuration(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
-                      CONFIGURE_MODPROBE="1", CHECK_DISK_CONFIG="1")
+                      CONFIGURE_MODPROBE="1", AUTOLOAD="1", CHECK_DISK_CONFIG="1")
 
     def test_failed_runtime_configuration_recovers_files_and_previous_activation(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
-                      CONFIGURE_MODPROBE="1", CHECK_DISK_CONFIG="runtime")
+                      CONFIGURE_MODPROBE="1", AUTOLOAD="1", CHECK_DISK_CONFIG="runtime")
 
     def test_runtime_install_replays_udev_for_the_already_created_device_nodes(self):
         self.exercise(PACKS, CONFIGURE_UDEV="1")
@@ -2034,13 +2063,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn(message, result.stderr)
 
     def test_explicit_immediate_target_is_passed_to_insmod(self):
-        _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci-target=0000:02:00.0\n",
-                                      MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
+        _, _, args, _, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci-target=0000:02:00.0\n",
+                                         MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
         self.assertEqual(args, ["runtime_engines=1", "pci_target=0000:01:00.0"])
 
     def test_explicit_immediate_profiling_is_passed_to_insmod(self):
-        _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs unpriv_profiling=0\n",
-                                      MODPROBE_ARGS="runtime_engines=1 unpriv-profiling=1")
+        _, _, args, _, _ = self.exercise(PACKS, saved_options="options nvidia_rs unpriv_profiling=0\n",
+                                         MODPROBE_ARGS="runtime_engines=1 unpriv-profiling=1")
         self.assertEqual(args, ["runtime_engines=1", "unpriv-profiling=1"])
 
     def test_persistenced_stays_active_until_deferred_activation_is_retried(self):
@@ -2162,7 +2191,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               INTERRUPT_AFTER_ACTIVATION="1", persistenced=True, mounted_alias=True,
                               BIND_DEV_NODES="1", REPLACED_PCI_FUNCTION=pci_state, CONFIGURE_MODPROBE="1",
-                              CHECK_DISK_CONFIG="interrupted", MODPROBE_ARGS="runtime_engines=1")
+                              AUTOLOAD="1", CHECK_DISK_CONFIG="interrupted", MODPROBE_ARGS="runtime_engines=1")
 
     def test_rollback_does_not_manually_bind_an_unprobed_pci_address(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
@@ -2232,7 +2261,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, lock_mode=0o644)
 
     def assert_extracts_missing_packs(self, staged, families):
-        args, installed, _, _ = self.exercise(staged)
+        args, installed, _, _, _ = self.exercise(staged)
         self.assertEqual(args, [
             f"--rm-object /usr/src/{RM_OBJECT} --family {family}" for family in families
         ])
@@ -2254,12 +2283,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assert_extracts_missing_packs([], ["all"])
 
     def test_skips_extraction_when_all_packs_are_staged(self):
-        args, installed, _, _ = self.exercise(PACKS)
+        args, installed, _, _, _ = self.exercise(PACKS)
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
     def test_extraction_opt_out_still_installs_staged_packs(self):
-        args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
+        args, installed, _, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
@@ -2305,7 +2334,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_paired_load_checks_module_parameter_support(self):
         for supports_compat in (True, False):
             with self.subTest(supports_compat=supports_compat):
-                _, _, loaded, _ = self.exercise(
+                _, _, loaded, _, _ = self.exercise(
                     PACKS, boot_case="paired compat", supports_compat=supports_compat,
                     CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1",
                 )
@@ -2323,7 +2352,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):
-                _, _, loaded, config = self.exercise(
+                _, _, loaded, config, _ = self.exercise(
                     PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
                 )
                 self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
@@ -2346,7 +2375,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         site = "options nvidia_rs unpriv_profiling=0\n"
         for new_options, target in (("", "0000:01:00.0"), ("pci-target=0000:02:00.0", "0000:02:00.0")):
             with self.subTest(new_options=new_options):
-                _, _, args, config = self.exercise(
+                _, _, args, config, _ = self.exercise(
                     PACKS, CONFIGURE_MODPROBE="1", managed_config=managed,
                     saved_options=site, MODPROBE_ARGS=new_options,
                 )
@@ -2358,11 +2387,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_rerun_preserves_forced_compat_and_keeps_site_options_out_of_generated_config(self):
         site = "options nvidia_rs uvm_sysfs_compat=1 unpriv_profiling=1\n"
-        _, _, _, config = self.exercise(
+        _, _, _, config, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="1", saved_options=site,
             MODPROBE_ARGS="uvm_sysfs_compat=0 pci_target=0000:01:00.0",
         )
-        _, _, args, rewritten = self.exercise(
+        _, _, args, rewritten, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="1", managed_config=config,
             saved_options=site.replace("unpriv_profiling=1", "unpriv_profiling=0"),
         )
@@ -2374,8 +2403,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIn("pci_target=0000:01:00.0", args)
 
     def test_rerun_site_compat_overrides_saved_default_without_persisting_the_site_value(self):
-        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
-        _, _, args, rewritten = self.exercise(
+        _, _, _, config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        _, _, args, rewritten, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", managed_config=config,
             saved_options="options nvidia_rs uvm-sysfs-compat=0\n",
         )
@@ -2386,7 +2415,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         expected = ["runtime_engines=1", "pci_target=0000:01:00.0"]
         for configure_modprobe in ("0", "1"):
             with self.subTest(configure_modprobe=configure_modprobe):
-                _, _, loaded, config = self.exercise(
+                _, _, loaded, config, _ = self.exercise(
                     PACKS, CONFIGURE_MODPROBE=configure_modprobe, MODPROBE_ARGS="\n".join(expected),
                 )
                 self.assertEqual(loaded, expected)
@@ -2394,9 +2423,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertIn(f"options nvidia_rs {' '.join(expected)}\n", config)
 
     def test_managed_activation_preserves_tab_separated_dyndbg_through_real_kmod(self):
-        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
+        _, _, _, config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
         tab_value = "module\tnvidia_rs\t+p"
-        _, _, loaded, _ = self.exercise(
+        _, _, loaded, _, _ = self.exercise(
             PACKS, CONFIGURE_MODPROBE="0", managed_config=config,
             MODPROBE_ARGS=f'dyndbg="{tab_value}" runtime_engines=1',
         )
@@ -2444,6 +2473,64 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 with self.assertRaises(RuntimeError):
                     with whitespace_free_path(target):
                         raise RuntimeError("caller failure")
+
+    def test_autoload_is_opt_in(self):
+        # Boot autoload and the stock blacklist go together: leaving them on by default
+        # boots a driver that has no framebuffer yet with nothing behind it.
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        self.assertIsNotNone(config)
+        self.assertNotIn("blacklist", config)
+        self.assertNotIn("install nvidia ", config)
+        self.assertNotIn("/bin/false", config)
+        self.assertNotIn("alias char-major-195-*", config)
+        self.assertIn("install nvidia_rs ", config)
+        self.assertIn("install nvidia_rs_dma_retention ", config)
+        self.assertIsNone(autoload)
+        # Trial mode does not autoload nvidia_rs, so the boot-time binder would wait
+        # for a control node nobody creates and fail; it must stay disabled.
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
+        self.assertIn("blacklist nvidia\n", config)
+        self.assertIn("install nvidia /bin/false\n", config)
+        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit
+        # an earlier opt-in run enabled: at boot it would wait 60 s for a control node
+        # that nothing creates and then delay the services ordered after it.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # A host that manages module loading itself (CONFIGURE_MODPROBE=0) keeps the
+        # binder: nvidia_rs still loads at boot, and only the unit creates the
+        # /dev/nvidia* nodes its workloads open.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="0", BIND_DEV_NODES="1")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # Converting a takeover to trial removes the autoload entry before it drops the
+        # blacklist: an interrupted conversion then boots with stock still blocked and
+        # nothing loading nvidia_rs, which keeps the console. The reverse order would
+        # leave nvidia_rs_drm (fbdev=0) able to claim the display ahead of the stock
+        # driver that trial mode is supposed to bring back.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", stale_autoload=True)
+        self.assertNotIn("modules-load.d/nvdriver.conf", self.last_etc)
+        self.assertNotIn("blacklist", self.last_etc["modprobe.d/nvdriver.conf"])
+        self.assertLess(self.last_order.index("rm /etc/modules-load.d/nvdriver.conf"),
+                        self.last_order.index("write-modprobe"))
+
+        # An all-off rerun writes no configuration file, but the binder reconcile still
+        # touches systemd state, so it has to take the same lock an opt-in install does:
+        # otherwise its disable can land right after that install enabled the unit.
+        self.exercise(PACKS, unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertIn("mkdir /work/policy.lock", self.last_order)
+        self.assertFalse(self.last_policy_lock_left)
 
 
 if __name__ == "__main__":
