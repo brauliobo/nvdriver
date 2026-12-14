@@ -245,10 +245,11 @@ prepare_stage1() {
 }
 
 restore_module() {
-    local mod="$1"
+    local mod="$1" snap_dir
     case "${mod}" in
         nvidia_rs_modeset_bridge|nvidia_rs_drm)
-            restore_saved_module "${RUNNING}/${mod}" "${mod}" "" || return
+            snap_dir=$(activation_snapshot_root "${RUNNING}") || return
+            restore_saved_module "${snap_dir}/${mod}" "${mod}" "" || return
             ;;
         nvidia_modeset)
             insmod "${STOCK_DIR}/nvidia-modeset.ko" || return
@@ -262,7 +263,8 @@ restore_module() {
             insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1 || return
             ;;
         nvidia_rs_modeset)
-            restore_saved_module "${RUNNING}/${mod}" "${mod}" "" || return
+            snap_dir=$(activation_snapshot_root "${RUNNING}") || return
+            restore_saved_module "${snap_dir}/${mod}" "${mod}" "" || return
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi

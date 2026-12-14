@@ -2667,11 +2667,18 @@ impl Ga10xGsp {
         result
     }
 
-    fn retire_legacy_message(&self, next: u32, boot_wait: bool) -> Result<(), i32> {
+    fn retire_legacy_message(
+        &self,
+        next: u32,
+        boot_wait: bool,
+        deadline_ns: Option<u64>,
+    ) -> Result<bool, i32> {
         let boot = !self.tearing_down && (boot_wait || self.boot_generation != 0);
         #[cfg(test)]
         tests::run_boot_checkpoint(self, tests::BootCheckpoint::LegacyStatusCommit);
-        let retire = || {
+        let mut late = false;
+        let mut retire = || {
+            late = deadline_ns.is_some_and(|end| now_ns() > end);
             self.store_queue_word(self.queues.msgq_read_ptr(), next, true)
                 .inspect_err(|&rc| {
                     if boot && rc == EIO && !self.boot_transport().pci_invalidated() {
@@ -2679,7 +2686,10 @@ impl Ga10xGsp {
                     }
                 })
         };
-        if boot { self.with_live_boot(retire) } else { retire() }
+        if boot { self.with_live_boot(retire) } else { retire() }?;
+        #[cfg(test)]
+        tests::run_boot_checkpoint(self, tests::BootCheckpoint::LegacyStatusAfterCommit);
+        Ok(late)
     }
 
     fn msgq_used(&self) -> u32 {
@@ -2705,8 +2715,17 @@ impl Ga10xGsp {
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
     /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
-    #[inline(never)]
     fn recv(&mut self, timeout_us: u64, boot_wait: bool) -> Result<Option<fw::RpcReply>, i32> {
+        Ok(self.recv_with_deadline(timeout_us, boot_wait, None)?.map(|(rpc, _)| rpc))
+    }
+
+    #[inline(never)]
+    fn recv_with_deadline(
+        &mut self,
+        timeout_us: u64,
+        boot_wait: bool,
+        deadline_ns: Option<u64>,
+    ) -> Result<Option<(fw::RpcReply, bool)>, i32> {
         if self.recv_aborted(boot_wait) {
             return Err(EIO);
         }
@@ -2761,15 +2780,20 @@ impl Ga10xGsp {
         if first < len {
             self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
-        self.retire_legacy_message((rptr + pages) % q.count, boot_wait)?;
-        Ok(Some(rpc))
+        let late = self.retire_legacy_message((rptr + pages) % q.count, boot_wait, deadline_ns)?;
+        Ok(Some((rpc, late)))
     }
 
     /// A message whose RPC header is no good (length out of range, or longer than what GSP-RM wrote): skipped by the
     /// page count of its element header when that fits what is in the queue, so the queue keeps moving; otherwise the
     /// transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
-    fn drop_message(&mut self, rptr: u32, head: &[u8], boot_wait: bool) -> Result<Option<fw::RpcReply>, i32> {
+    fn drop_message(
+        &mut self,
+        rptr: u32,
+        head: &[u8],
+        boot_wait: bool,
+    ) -> Result<Option<(fw::RpcReply, bool)>, i32> {
         let abi = RPC_ABI;
         let q = self.queues;
         let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
@@ -2789,7 +2813,7 @@ impl Ga10xGsp {
             self.running = false;
             return Err(ENODEV);
         }
-        self.retire_legacy_message((rptr + elem_pages) % q.count, boot_wait)?;
+        self.retire_legacy_message((rptr + elem_pages) % q.count, boot_wait, None)?;
         self.error(
             b"msgq: bad message dropped (length, function, pages, rptr)\0",
             u64::from(length),
@@ -2852,7 +2876,7 @@ impl Ga10xGsp {
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
-            let m = match self.recv(left, boot_wait) {
+            let (m, late) = match self.recv_with_deadline(left, boot_wait, Some(end)) {
                 Ok(Some(m)) => m,
                 Ok(None) => continue,
                 Err(e) => {
@@ -2883,7 +2907,7 @@ impl Ga10xGsp {
                     }
                     continue;
                 }
-                if now_ns() > end {
+                if late {
                     return Err(ETIMEDOUT);
                 }
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -6945,6 +6969,7 @@ mod tests {
         LegacyCommandCommit,
         LegacyQueueRead,
         LegacyStatusCommit,
+        LegacyStatusAfterCommit,
     }
 
     type BootHook = (BootCheckpoint, fn(&Ga10xGsp));
@@ -10603,10 +10628,10 @@ mod tests {
         gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.unwrap();
         gsp.dma_open = true;
         gsp.sysmem_flush.alloc_into(&mut gsp.dma, 4096).unwrap();
-        gsp.sysmem_flush_programmed = true;
 
         let mut status = None;
         test_with_pci_register_writes(pci, [(0, u32::MAX)], None, || {
+            assert!(!gsp.unload());
             status = Some(gsp.fini());
         });
         let status = status.unwrap();
@@ -10694,6 +10719,9 @@ mod tests {
 
     #[test]
     fn legacy_wait_rejects_reply_retired_after_deadline() {
+        unsafe extern "C" {
+            fn fixture_set_clock_offset_ns(offset: u64);
+        }
         with_legacy_queues(|gsp, queues| {
             let function = function::EVENT_GSP_INIT_DONE;
             let mut record = [0u8; GSP_PAGE as usize];
@@ -10706,13 +10734,43 @@ mod tests {
             gsp.store_queue_word(queues.msgq_write_ptr(), 1, false).unwrap();
 
             BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusCommit, |_| {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                unsafe { fixture_set_clock_offset_ns(2_000_000_000) };
             })));
             let mut rx = [0u8; 16];
-            let res = gsp.wait(function, u32::MAX, &mut rx, 1);
+            let res = gsp.wait(function, u32::MAX, &mut rx, 1_000);
             BOOT_HOOK.set(None);
+            unsafe { fixture_set_clock_offset_ns(0) };
             assert_eq!(res, Err(ETIMEDOUT));
             assert_eq!(rx, [0u8; 16]);
+            assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 1);
+        });
+    }
+
+    #[test]
+    fn legacy_wait_returns_reply_retired_before_deadline_even_if_resumed_late() {
+        unsafe extern "C" {
+            fn fixture_set_clock_offset_ns(offset: u64);
+        }
+        with_legacy_queues(|gsp, queues| {
+            let function = function::EVENT_GSP_INIT_DONE;
+            let mut record = [0u8; GSP_PAGE as usize];
+            let payload = [0x5au8; 16];
+            let len = fw::frame_element_abi(&mut record, function, &payload, 0, 0, RPC_ABI).unwrap();
+            let hdr = fw::element_header_bytes(RPC_ABI);
+            fw::wr32(&mut record, hdr + 16, 0).unwrap();
+            assert_eq!(fw::element_pages(&record, RPC_ABI), Ok(1));
+            gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
+            gsp.store_queue_word(queues.msgq_write_ptr(), 1, false).unwrap();
+
+            BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusAfterCommit, |_| {
+                unsafe { fixture_set_clock_offset_ns(2_000_000_000) };
+            })));
+            let mut rx = [0u8; 16];
+            let res = gsp.wait(function, u32::MAX, &mut rx, 1_000);
+            BOOT_HOOK.set(None);
+            unsafe { fixture_set_clock_offset_ns(0) };
+            assert_eq!(res, Ok((0, 16)));
+            assert_eq!(rx, payload);
             assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 1);
         });
     }

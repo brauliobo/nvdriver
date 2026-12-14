@@ -283,6 +283,59 @@ insmod() {
     def test_stage1_removes_the_recorded_retention_image_before_restoring_the_previous_core(self):
         self.exercise_stage1_retention_rollback(previous_core=True)
 
+    def test_stage1_rollback_restores_companion_modules_from_generation_snapshot(self):
+        script = self.work / "tools/reload_stage1.sh"
+        script.write_text(script.read_text().replace("module_matches_mok() {", "module_matches_mok() {\n    return 0"))
+        images = self.work / "kernel-open"
+        for name in PAIR:
+            image, _ = installer.InstallPreGspFirmware.module_with_build_id(self.work, "new-" + name)
+            shutil.copyfile(image, images / name)
+        binding = self.work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"
+        binding.rmdir()
+
+        expected_notes = {}
+        for mod in ("nvidia_rs", "nvidia_rs_modeset_bridge", "nvidia_rs_modeset"):
+            image, note = installer.InstallPreGspFirmware.module_with_build_id(self.work, "old-" + mod)
+            shutil.copyfile(image, self.installed / f"{mod}.ko")
+            sysfs = self.work / "sys/module" / mod
+            (sysfs / "notes").mkdir(parents=True)
+            (sysfs / "notes" / installer.BUILD_ID).write_bytes(note)
+            (sysfs / "refcnt").write_text("0\n")
+            expected_notes[mod] = note
+
+        with (self.work / "hooks.sh").open("a") as hooks:
+            hooks.write(r'''
+sh() { /bin/bash "$@"; }
+lsof() { return 1; }
+insmod() {
+    local name=${1##*/} module
+    printf 'insmod %s\n' "$1" >> /work/loads
+    if [[ $1 = */replacement/nvidia_rs.ko ]]; then
+        return 87
+    fi
+    module=/sys/module/${name%.ko}
+    mkdir -p "$module/notes"
+    objcopy -j .note.gnu.build-id -O binary "$1" "$module/notes/.note.gnu.build-id"
+    printf '0\n' > "$module/refcnt"
+}
+''')
+        result = self.run_script("/work/tools/reload_stage1.sh")
+        self.assertEqual(result.returncode, 87, result.stdout + result.stderr)
+        self.assertFalse((self.work / "run/nvdriver-activation.pending").exists())
+        for mod, note in expected_notes.items():
+            sysfs = self.work / "sys/module" / mod
+            self.assertTrue(sysfs.is_dir(), f"{mod} was not restored")
+            self.assertEqual((sysfs / "notes" / installer.BUILD_ID).read_bytes(), note)
+        loads = self.loads()
+        self.assertTrue(
+            any("/running/current/nvidia_rs_modeset_bridge/nvidia_rs_modeset_bridge.ko" in line for line in loads),
+            loads,
+        )
+        self.assertTrue(
+            any("/running/current/nvidia_rs_modeset/nvidia_rs_modeset.ko" in line for line in loads),
+            loads,
+        )
+
     def test_complete_build_signs_and_records_the_installed_pair_before_depmod(self):
         self.install()
         for relative in DESKTOP_MODULES:
