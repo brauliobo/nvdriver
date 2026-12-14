@@ -1208,6 +1208,22 @@ fn has_pending_root_slot(gpu: u32, client: u32) -> bool {
     has_free && gpu_used < MAX_PENDING_ROOTS_PER_GPU
 }
 
+fn has_fresh_pending_root_slot(gpu: u32) -> bool {
+    let tbl = pending_roots();
+    let mut gpu_used = 0usize;
+    let mut has_free = false;
+    for e in tbl.iter() {
+        if e.used {
+            if e.gpu == gpu {
+                gpu_used += 1;
+            }
+        } else {
+            has_free = true;
+        }
+    }
+    has_free && gpu_used < MAX_PENDING_ROOTS_PER_GPU
+}
+
 fn record_pending_root(gpu: u32, client: u32, owner: u64, from_free: bool) -> bool {
     let tbl = pending_roots();
     let mut gpu_used = 0usize;
@@ -1786,6 +1802,24 @@ fn owns_client(node: &Node, owner: u64, client: u32) -> bool {
         || find_owned_retired_root_any(client, owner).is_some()
 }
 
+/// The GPU selected by a live `parent` handle of `client`, if `parent` resolves to a GPU-bound
+/// live mirror, native class entry, or RUSD object. Returns `None` for the client root (`parent ==
+/// 0 || parent == client`) or when `parent` does not resolve to any live GPU-bound object.
+fn live_parent_gpu(node: &Node, client: u32, parent: u32) -> Option<u32> {
+    if parent == 0 || parent == client {
+        return None;
+    }
+    find(client, parent)
+        .map(|m| m.gpu)
+        .or_else(|| {
+            node.classes
+                .find(client, parent)
+                .filter(|en| en.gpu_id != 0)
+                .map(|en| en.gpu_id)
+        })
+        .or_else(|| node.classes.rusd.object_gpu(client, parent))
+}
+
 static RETAINED_TSG_RETRY_CURSOR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -1866,13 +1900,17 @@ pub(crate) fn pre(
         // unbinding to `post` so a rejected free leaves live bindings intact.
         let caller_owns_client = owns_client(node, owner, client);
         let accepted = accepted_escape(escape, top, control_node);
+        let parent_gpu = live_parent_gpu(node, client, parent);
         if accepted
             && caller_owns_client
             && node.classes.find(client, object).is_none()
             && node.classes.rusd.object_gpu(client, object).is_none()
             && let Some(st) = retry_retired(&mut node.gpu_nice, || {
-                retired_devices_holding(client, object)
-                    .find(|m| m.owner == owner && m.object == object)
+                retired_devices_holding(client, object).find(|m| {
+                    m.owner == owner
+                        && m.object == object
+                        && parent_gpu.is_none_or(|gpu| m.gpu == gpu)
+                })
             })
         {
             wr(top, 12, st);
@@ -1903,7 +1941,8 @@ pub(crate) fn pre(
                 && caller_owns_client
                 && find(client, object).is_none()
                 && node.classes.find(client, object).is_none()
-                && let Some(st) = reconcile_retained_tsg(owner, client, object, None)
+                && node.classes.rusd.object_gpu(client, object).is_none()
+                && let Some(st) = reconcile_retained_tsg(owner, client, object, parent_gpu)
             {
                 wr(top, 12, st);
                 return Some(0);
@@ -8820,6 +8859,17 @@ fn retry_orphaned_roots_locked(
             slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
             continue;
         };
+        if is_probe && has_fresh_pending_root_slot(gpu) {
+            // A pending-root slot opened before the worker ran; cancel this quota probe without
+            // sending an unnecessary firmware FREE or starting a cooldown.
+            if has_deferred_retryable_orphaned_root_for(g, gpu, None) {
+                record_deferred_root_probe_cooldown(gpu, None, slots[idx].cursor);
+            } else {
+                clear_deferred_root_probe_cooldown(gpu);
+            }
+            slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            continue;
+        }
         let entry_max = if only_untried {
             Some(1)
         } else {
@@ -15082,8 +15132,11 @@ mod tests {
         assert_eq!(cd.cursor, idx_b + 1);
         assert_eq!(idx_c, idx_b + 1);
 
-        // If the next probe's FREE is unconfirmed (non-OK / timeout), the stall cooldown IS
-        // enforced and blocks immediate re-probing until `DEFERRED_ROOT_PROBE_COOLDOWN_NS` elapses.
+        // If the quota refills and the next probe's FREE is unconfirmed (non-OK / timeout), the
+        // stall cooldown IS enforced and blocks immediate re-probing until
+        // `DEFERRED_ROOT_PROBE_COOLDOWN_NS` elapses.
+        let refill_client_2 = 0xc1d0_07fd;
+        assert!(record_pending_root(gpu, refill_client_2, owner, false));
         assert!(arm_deferred_root_retry_probe(gpu));
         crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -16501,6 +16554,212 @@ mod tests {
                 .any(|m| m.used && m.client == client && m.object == reused_handle && m.retired.is_some()),
             "retired device mirror should be cleared once RUSD object is gone"
         );
+
+        clear_client_mirrors(client);
+    }
+
+    #[test]
+    fn queued_quota_probe_cancels_without_rpc_or_cooldown_when_slot_opens() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 0x710b;
+        let owner = 93;
+        let base_client = 0xc1d1_0000;
+
+        clear_deferred_root_probe_cooldown(gpu);
+        for c in base_client..(base_client + MAX_PENDING_ROOTS_PER_GPU as u32) {
+            clear_pending_root_for(gpu, c);
+        }
+
+        // Fill all 64 pending-root slots on `gpu` with orphaned roots.
+        for i in 0..MAX_PENDING_ROOTS_PER_GPU {
+            let c = base_client + i as u32;
+            assert!(record_pending_root(gpu, c, owner, true));
+            let idx = find_pending_root(gpu, c).unwrap();
+            pending_roots()[idx].orphaned = true;
+        }
+        assert!(!has_fresh_pending_root_slot(gpu));
+
+        // Arm a quota probe while the quota is full.
+        set_test_deferred_root_now_ns(10_000_000_000);
+        assert!(arm_deferred_root_retry_probe(gpu));
+        assert!(deferred_root_retry_for(gpu).is_some_and(|s| s.probe));
+
+        // Before the worker runs, another owner confirms a pending root's FREE, freeing one slot.
+        clear_pending_root_for(gpu, base_client);
+        assert!(has_fresh_pending_root_slot(gpu));
+
+        // Worker runs under a no-send transport: must cancel the probe without sending any RPC
+        // and without starting a cooldown.
+        let armed_after = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || retry_orphaned_roots_locked(None))
+        });
+        assert!(!armed_after);
+        assert!(deferred_root_retry_for(gpu).is_none());
+        assert!(!deferred_root_cooldown_active(gpu));
+
+        for c in base_client..(base_client + MAX_PENDING_ROOTS_PER_GPU as u32) {
+            clear_pending_root_for(gpu, c);
+        }
+        clear_deferred_root_probe_cooldown(gpu);
+    }
+
+    #[test]
+    fn explicit_rm_free_scopes_retired_device_retry_to_live_parent_gpu() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu_a, gpu_b, owner) = (0x710c, 0x710d, 94);
+        let client = 0xc1d2_0001;
+        let retired_dev = 0x0000_0051;
+        let parent_on_b = 0x0000_0052;
+        let freed = [0u8; 24];
+
+        clear_client_mirrors(client);
+
+        let mut node = Node::new();
+        let retired = RetiredTree::next(gpu_a);
+        let mut top = [0u8; 16];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, parent_on_b);
+        wr(&mut top, 8, retired_dev);
+        wr(&mut top, 12, ST_BUSY_RETRY);
+
+        // Live parent resolves to `gpu_b`, while `retired_dev` is retired on `gpu_a`.
+        // Explicit RM_FREE must NOT retire `gpu_a`'s device tree when parent resolves to `gpu_b`.
+        let res_cross_gpu = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp_a| {
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu: gpu_a,
+                        owner,
+                        client,
+                        parent: client,
+                        object: retired_dev,
+                        class: 0x0080,
+                        retired: Some(retired),
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu: gpu_b,
+                        owner,
+                        client,
+                        parent: client,
+                        object: parent_on_b,
+                        class: 0x0080,
+                        ..EMPTY
+                    }));
+                    pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut [])
+                })
+            })
+        });
+        assert_eq!(res_cross_gpu, None);
+        assert!(
+            retired_devices_holding(client, retired_dev).any(|m| m.gpu == gpu_a && m.object == retired_dev),
+            "retired device on gpu_a must stay untouched when live parent resolves to gpu_b"
+        );
+
+        // When parent is the client root (unscoped), explicit RM_FREE retries the retired device on `gpu_a`.
+        wr(&mut top, 4, client);
+        let replies = [(func::FREE, 0u32, &freed[..])];
+        let res_unscoped = crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp_a| {
+            ga10x::with_test_control_gpu(gpu_a, gsp_a, || {
+                pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut [])
+            })
+        });
+        assert_eq!(res_unscoped, Some(0));
+        assert_eq!(rd(&top, 12), 0);
+        assert!(retired_devices_holding(client, retired_dev).next().is_none());
+
+        clear_client_mirrors(client);
+    }
+
+    #[test]
+    fn explicit_rm_free_scopes_retained_tsg_retry_to_live_parent_gpu() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::{channel::NoEngine, status};
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu_a, gpu_b, owner) = (0x710e, 0x710f, 95);
+        let client = 0xc1d3_0001;
+        let dev_a = 0x0000_0061;
+        let dev_b = 0x0000_0062;
+        let h_tsg = 0x0000_0063;
+        let freed = [0u8; 24];
+
+        clear_client_mirrors(client);
+
+        let mut node = Node::new();
+        let mut top = [0u8; 16];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, dev_b);
+        wr(&mut top, 8, h_tsg);
+        wr(&mut top, 12, ST_BUSY_RETRY);
+
+        let replies_a = [
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu: gpu_a,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev_a,
+                        class: 0x0080,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu: gpu_b,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev_b,
+                        class: 0x0080,
+                        ..EMPTY
+                    }));
+                    let ga = ga10x::get(gpu_a).unwrap();
+                    ga.objs.test_seed_tsg(0, client, dev_a, h_tsg);
+                    assert_eq!(objs::free_tsg(ga, client, h_tsg), Some(Ok(status::TIMEOUT.0)));
+
+                    // Live parent `dev_b` resolves to `gpu_b`: must NOT retire `h_tsg` on `gpu_a`.
+                    let res_cross = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x29,
+                        &mut top,
+                        &mut [],
+                        &mut [],
+                    );
+                    assert_eq!(res_cross, None);
+
+                    // Live parent `dev_a` resolves to `gpu_a`: retries and retires `h_tsg` on `gpu_a`.
+                    wr(&mut top, 4, dev_a);
+                    let res_same = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x29,
+                        &mut top,
+                        &mut [],
+                        &mut [],
+                    );
+                    assert_eq!(res_same, Some(0));
+                    assert_eq!(rd(&top, 12), 0);
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_a)), None);
+                })
+            })
+        });
 
         clear_client_mirrors(client);
     }
