@@ -605,6 +605,7 @@ pub(crate) struct VfSession {
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
     pending_pde_copies: PerGfid<PendingPdeCopy>,
+    pending_pde_writes: PerGfid<PendingPdbWrite>,
     runlists: [VfRunlist; 16],
     pf_video_last: u64,
     stall_logs: u8,
@@ -1006,6 +1007,7 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
     for (gfid, slot) in vf.slots.iter_mut() {
         if slot.reservation.is_some() {
             vf.pending_pde_copies[gfid].clear();
+            vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
             slot.finish_retirement();
         }
     }
@@ -1123,6 +1125,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
     }
     gpu.vf.vmmu_ownership.complete_retirement(gfid);
     gpu.vf.pending_pde_copies[gfid].clear();
+    gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
         gpu.vf.pf_video_last = 0;
@@ -1487,6 +1490,7 @@ pub(crate) fn retire_vf_guest_session(gpu_id: u32, gfid: Gfid) -> bool {
         return false;
     }
     gpu.vf.pending_pde_copies[gfid].clear();
+    gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
     true
 }
 
@@ -2637,7 +2641,7 @@ fn copy_server_reserved_pdes(
     if retry.is_none() {
         for (entry, addr) in pre_entries.iter_mut().zip(reserved_pde_anchors(virt_lo, &levels)) {
             if let Some(addr) = addr {
-                match gpu.mem.rd64_checked(addr) {
+                match read_vf_reserved_pde_entry(&gpu.mem, addr) {
                     Ok(value) => *entry = value,
                     Err(error) => return rm_status(Err(error)),
                 }
@@ -3298,6 +3302,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
         && convert_vf_reserved_pdes_to_gpa(
             &gpu.mem,
             &mut vf.slots[ch.gfid].pdb_flush_pending,
+            &mut vf.pending_pde_writes[ch.gfid],
             slot,
             space.reserved_va_lo,
             &space.reserved_levels,
@@ -4352,6 +4357,14 @@ const BIG_PDE_ADDRESS: u64 = 0x1fff_ffff << 4;
 const VIDEO_APERTURE: u64 = 0x2;
 const APERTURE: u64 = 0x6;
 
+fn read_vf_reserved_pde_entry(mem: &Ga10xMem, addr: u64) -> Result<u64, i32> {
+    let value = mem.rd64_checked(addr)?;
+    if value == u64::MAX {
+        return Err(EIO);
+    }
+    Ok(value)
+}
+
 fn reconcile_vf_reserved_pdes(
     gpu: &mut Ga10xGpu,
     gfid: Gfid,
@@ -4361,7 +4374,13 @@ fn reconcile_vf_reserved_pdes(
     pre_entries: [u64; 3],
 ) -> Result<(), i32> {
     if convert_vf_reserved_pdes_to_gpa(
-        &gpu.mem, &mut gpu.vf.slots[gfid].pdb_flush_pending, slot, virt_lo, levels, Some(pre_entries),
+        &gpu.mem,
+        &mut gpu.vf.slots[gfid].pdb_flush_pending,
+        &mut gpu.vf.pending_pde_writes[gfid],
+        slot,
+        virt_lo,
+        levels,
+        Some(pre_entries),
     )? {
         trace(gpu, 119, gfid.get(), (virt_lo >> 20) as u32);
     }
@@ -4372,12 +4391,19 @@ fn reconcile_vf_reserved_pdes(
 fn convert_vf_reserved_pdes_to_gpa(
     mem: &Ga10xMem,
     pending: &mut bool,
+    pending_write: &mut PendingPdbWrite,
     slot: VfVmmuSlot,
     virt_lo: u64,
     levels: &ReservedPdeLevels,
     pre_entries: Option<[u64; 3]>,
 ) -> Result<bool, i32> {
     let mut changed = false;
+    if pending_write.active {
+        *pending = true;
+        mem.wr64_confirmed(pending_write.addr, pending_write.value)?;
+        *pending_write = PendingPdbWrite::NONE;
+        changed = true;
+    }
     for &(spa, bytes, shift) in levels {
         if spa == 0 || !matches!(shift, 47 | 38 | 29 | 21) {
             continue;
@@ -4386,15 +4412,31 @@ fn convert_vf_reserved_pdes_to_gpa(
         for i in 0..(bytes / stride).min(512) {
             let addr = spa + i * stride;
             if shift == 21 {
-                let big = mem.rd64_checked(addr)?;
+                let big = read_vf_reserved_pde_entry(mem, addr)?;
                 if matches!(big & 7, 1 | 2) {
-                    changed |= rewrite_vf_pde_address(mem, slot, addr, big, BIG_PDE_ADDRESS, pending)?;
+                    changed |= rewrite_vf_pde_address(
+                        mem,
+                        slot,
+                        addr,
+                        big,
+                        BIG_PDE_ADDRESS,
+                        pending,
+                        pending_write,
+                    )?;
                 }
             }
             let addr = addr + stride - 8;
-            let entry = mem.rd64_checked(addr)?;
+            let entry = read_vf_reserved_pde_entry(mem, addr)?;
             if entry & APERTURE == VIDEO_APERTURE {
-                changed |= rewrite_vf_pde_address(mem, slot, addr, entry, PDE_ADDRESS, pending)?;
+                changed |= rewrite_vf_pde_address(
+                    mem,
+                    slot,
+                    addr,
+                    entry,
+                    PDE_ADDRESS,
+                    pending,
+                    pending_write,
+                )?;
             }
         }
     }
@@ -4404,12 +4446,14 @@ fn convert_vf_reserved_pdes_to_gpa(
                 && entry & APERTURE == VIDEO_APERTURE
                 && (entry & PDE_ADDRESS) << 4 < slot.bytes
             {
-                let current = mem.rd64_checked(addr)?;
+                let current = read_vf_reserved_pde_entry(mem, addr)?;
                 if current & APERTURE != VIDEO_APERTURE
                     || (current & PDE_ADDRESS) << 4 >= slot.bytes
                 {
                     *pending = true;
+                    *pending_write = PendingPdbWrite { addr, value: entry, active: true };
                     mem.wr64_confirmed(addr, entry)?;
+                    *pending_write = PendingPdbWrite::NONE;
                     changed = true;
                 }
             }
@@ -4425,6 +4469,7 @@ fn rewrite_vf_pde_address(
     entry: u64,
     mask: u64,
     pending: &mut bool,
+    pending_write: &mut PendingPdbWrite,
 ) -> Result<bool, i32> {
     let Some(rewritten) =
         nv_rs_core::gpu::sriov_vgpu::reserved_pde_to_gpa(entry, mask, slot.base, slot.bytes)
@@ -4432,7 +4477,9 @@ fn rewrite_vf_pde_address(
         return Ok(false);
     };
     *pending = true;
+    *pending_write = PendingPdbWrite { addr, value: rewritten, active: true };
     mem.wr64_confirmed(addr, rewritten)?;
+    *pending_write = PendingPdbWrite::NONE;
     Ok(true)
 }
 
@@ -5955,11 +6002,23 @@ mod tests {
         let mut levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
         levels[0] = (8, 8, 38);
         let mut pending = false;
-        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Err(EIO));
+        let mut pending_write = PendingPdbWrite::NONE;
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Err(EIO)
+        );
         assert!(pending);
+        assert!(pending_write.active);
         unsafe { (*fixture).drop_writes = false };
-        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Ok(true));
-        assert_eq!(convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, slot, 0, &levels, None), Ok(false));
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Ok(true)
+        );
+        assert!(!pending_write.active);
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Ok(false)
+        );
         assert_eq!(memory[1], (0x1000 >> 4) | VIDEO_APERTURE);
     }
 
@@ -8911,5 +8970,71 @@ mod tests {
                 assert!(gpu.vf.channels.of(G1).iter().all(|ch| ch.client == 0));
             });
         });
+    }
+
+    #[test]
+    fn reserved_pde_scan_and_snapshot_reject_all_ones_read_and_repair_split_write() {
+        use crate::ga10x_mem::PraminFixture;
+
+        let slot = VfVmmuSlot { base: 0x12_0000_0000, bytes: 0x2000, ..ready_slot() };
+        // Unreadable all-ones entry in PDE0 big/small slots and in pre-COPY snapshot must fail with EIO.
+        let mut memory = [0, 0, u64::MAX, 0];
+        let mut pramin = PraminFixture {
+            read_error_at: u32::MAX,
+            memory: memory.as_mut_ptr() as usize,
+            memory_bytes: 32,
+            ..PraminFixture::default()
+        };
+        let fixture = &raw mut pramin;
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.regs = Regs(fixture.cast());
+        assert_eq!(read_vf_reserved_pde_entry(&mem, 16), Err(EIO));
+
+        let mut levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
+        levels[0] = (16, 16, 21);
+        let mut pending = false;
+        let mut pending_write = PendingPdbWrite::NONE;
+        // `big` == u64::MAX fails before PDE format checks.
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Err(EIO)
+        );
+        // Valid non-video `big` (0) is skipped; `entry` == u64::MAX fails before PDE format checks.
+        memory[2] = 0;
+        memory[3] = u64::MAX;
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Err(EIO)
+        );
+        // Valid non-video entries are still skipped cleanly.
+        memory[3] = 0x0000_0004;
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Ok(false)
+        );
+
+        // Split write on SPA >= 64 GiB (0x12_0000_1000 -> GPA 0x1000): low dword lands while
+        // high dword stays stale, leaving a mixed entry outside the VF span. Retry must replay
+        // the intended GPA value from `pending_write` and clear it only once confirmed.
+        let spa_entry = (((slot.base + 0x1000) >> 4) & PDE_ADDRESS) | VIDEO_APERTURE;
+        let gpa_entry = ((0x1000u64 >> 4) & PDE_ADDRESS) | VIDEO_APERTURE;
+        memory[1] = spa_entry;
+        levels[0] = (8, 8, 38);
+        unsafe { (*fixture).drop_writes = true };
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Err(EIO)
+        );
+        assert!(pending);
+        assert_eq!(pending_write, PendingPdbWrite { addr: 8, value: gpa_entry, active: true });
+        // Corrupt the table entry to the mixed low/high half-written word outside slot.base.
+        memory[1] = (spa_entry & 0xffff_ffff_0000_0000) | u64::from(gpa_entry as u32);
+        unsafe { (*fixture).drop_writes = false };
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            Ok(true)
+        );
+        assert!(!pending_write.active);
+        assert_eq!(memory[1], gpa_entry);
     }
 }
