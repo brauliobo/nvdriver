@@ -1006,6 +1006,47 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 self.assertIn("non-NVIDIA device", str(ctx.exception))
                 mock_sh.assert_not_called()
 
+    def test_host_framebuffer_refuses_before_unbind_even_when_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            gpu = self._mkdev(
+                sysfs, "0000:26:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:26:00.0"],
+            )
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(gpu)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                for force in (False, True):
+                    with self.assertRaisesRegex(RuntimeError, "host framebuffer fb0"):
+                        vfio.ensure_vfio_bound("0000:26:00.0", force_unbind=force, sys_root=sysfs)
+                mock_sh.assert_not_called()
+
+    def test_framebuffer_on_another_gpu_does_not_block_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, "0000:26:00.0", "0x10de", "0x030000")
+            other = self._mkdev(sysfs, "0000:27:00.0", "0x10de", "0x030000")
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(other)
+            vfio.check_no_gpu_framebuffer("0000:26:00.0", sys_root=sysfs)
+
+    def test_second_gpu_framebuffer_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            for bdf in ("0000:26:00.0", "0000:27:00.0"):
+                self._mkdev(sysfs, bdf, "0x10de", "0x030000", iommu_members=[bdf])
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(sysfs / "bus/pci/devices/0000:27:00.0")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "host framebuffer fb0"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs
+                    )
+                mock_sh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

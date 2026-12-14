@@ -553,6 +553,32 @@ def validate_not_nvidia_rs_vf(dev: str, sys_root: Path = Path("/sys")) -> None:
         )
 
 
+def check_no_gpu_framebuffer(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
+    """Refuse a host framebuffer, which fuser cannot identify as a GPU client."""
+    graphics = sys_root / "class/graphics"
+    try:
+        frames = list(graphics.iterdir())
+    except FileNotFoundError:
+        return  # A kernel without framebuffer support has no graphics class.
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect host framebuffers: {exc}") from exc
+    try:
+        gpu = (sys_root / "bus/pci/devices" / bdf).resolve(strict=True)
+        for fb in frames:
+            if not re.fullmatch(r"fb\d+", fb.name):
+                continue
+            device = fb / "device"
+            if not device.is_symlink():
+                continue  # Virtual framebuffers need not have a PCI device link.
+            if device.resolve(strict=True) == gpu:
+                raise RuntimeError(
+                    f"refusing to unbind {bdf}: host framebuffer {fb.name} belongs to the GPU; "
+                    "release the host display through a verified recovery procedure first"
+                )
+    except OSError as exc:
+        raise RuntimeError(f"cannot resolve framebuffer or GPU device: {exc}") from exc
+
+
 def validate_vfio_targets(
     bdfs: Sequence[str],
     *,
@@ -583,6 +609,10 @@ def validate_vfio_targets(
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
         for dev in bindable:
             validate_not_nvidia_rs_vf(dev, sys_root=sys_root)
+
+        # Kernel framebuffer clients do not hold /dev/nvidia* and evade fuser.
+        # The force flag only bypasses the userspace-client check, not this guard.
+        check_no_gpu_framebuffer(bdf, sys_root=sys_root)
 
         # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
         if not force_unbind:

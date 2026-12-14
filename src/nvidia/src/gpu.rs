@@ -63,6 +63,7 @@ pub mod engine_construct;
 mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
+pub mod evo_pushbuf;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;
@@ -213,6 +214,7 @@ pub mod timeout;
 pub mod timer;
 pub mod vbios_devinit;
 pub mod vbios_voltage_map;
+pub mod vbios_voltage_map_eval;
 pub mod vf_client_fields;
 pub mod vgpu_bootload;
 pub mod video_falcon;

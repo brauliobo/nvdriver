@@ -1,10 +1,62 @@
 //! Raw PROM acquisition subset of original `_nv059933rm`.
-//! This does not validate, normalize, or choose a VBIOS image source.
-use super::{registers::RegisterIo, RuntimeVariant};
+//! The GR/PMU reader also validates the descriptor chain for an extended final image.
+use super::{
+    registers::RegisterIo,
+    rom_descriptors::{self, Descriptors, Walk},
+    RuntimeVariant,
+};
 use nv_rs_abi::NvStatus;
 
 pub const PROM_BASE: u32 = 0x0030_0000;
 pub const GV100_MAX_BYTES: usize = 0x0008_0000;
+
+/// Hard BAR0 NV_PROM_DATA limit, distinct from the stock initial capture size.
+/// Only capture_gv100_vbios can request more than GV100_MAX_BYTES.
+pub const GV100_VBIOS_CAPACITY: usize = super::inforom_spi::NV_PROM_WINDOW_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    Read(NvStatus),
+    Layout(rom_descriptors::Error),
+    Bounds,
+}
+
+/// Only retain the fields used by GR and PMU. Borrow the descriptor list
+/// in place to avoid a bulk stack copy in the freestanding kernel build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosLayout {
+    pub base: u32,
+    pub expansion: u32,
+    pub end: u32,
+    pub last_extension: u32,
+    pub count: usize,
+}
+impl VbiosLayout {
+    fn from_list<const N: usize>(list: &Descriptors<N>) -> Result<Self, CaptureError> {
+        let entries = list.entries();
+        let last = entries.last().ok_or(CaptureError::Bounds)?;
+        let end = last
+            .relative_offset
+            .checked_add(last.bytes)
+            .ok_or(CaptureError::Bounds)?;
+        let last_extension = last
+            .relative_offset
+            .checked_add(last.extension_offset)
+            .ok_or(CaptureError::Bounds)?;
+        let (expansion, base) = super::gr_level::vbios_expansion(
+            entries
+                .iter()
+                .map(|e| (e.relative_offset, e.bytes, e.code_type)),
+        );
+        Ok(Self {
+            base,
+            expansion,
+            end,
+            last_extension,
+            count: entries.len(),
+        })
+    }
+}
 
 /// Selected physical policy, not proof that PROM is the winning VBIOS source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +123,53 @@ impl PromSelection {
         destination: &mut [u8],
     ) -> Result<(), NvStatus> {
         self.validate_range(offset, destination.len())?;
+        Self::copy_aligned(io, offset, destination)
+    }
+
+    /// Copy the normal GV100 prefix first. Certain 16 GiB boards have a final
+    /// 0x70 image whose ISBN lies outside that prefix. Require a well-formed
+    /// terminal header before extending the read, then run the stock parser
+    /// over the complete snapshot. Never change the PROM window or bank.
+    #[inline(never)]
+    pub fn capture_gv100_vbios<'a, const N: usize>(
+        self,
+        io: &mut impl RegisterIo,
+        buf: &'a mut [u8],
+    ) -> Result<(&'a [u8], VbiosLayout), CaptureError> {
+        if self.max_bytes != GV100_MAX_BYTES {
+            return Err(CaptureError::Bounds);
+        }
+        let prefix = buf.get_mut(..GV100_MAX_BYTES).ok_or(CaptureError::Bounds)?;
+        self.capture(io, prefix).map_err(CaptureError::Read)?;
+        let end = match &rom_descriptors::walk_gv100::<N>(prefix, true) {
+            Ok(Walk::Complete(list)) => {
+                return Ok((&buf[..GV100_MAX_BYTES], VbiosLayout::from_list(list)?))
+            }
+            Ok(Walk::Tail(end)) => *end,
+            Err(e) => return Err(CaptureError::Layout(*e)),
+        };
+        if end > GV100_VBIOS_CAPACITY || !end.is_multiple_of(4) {
+            return Err(CaptureError::Bounds);
+        }
+        let image = buf.get_mut(..end).ok_or(CaptureError::Bounds)?;
+        Self::copy_aligned(io, GV100_MAX_BYTES as u32, &mut image[GV100_MAX_BYTES..])
+            .map_err(CaptureError::Read)?;
+        let layout = match &rom_descriptors::walk_gv100::<N>(image, false) {
+            Ok(Walk::Complete(list)) => VbiosLayout::from_list(list)?,
+            Ok(Walk::Tail(_)) => return Err(CaptureError::Bounds),
+            Err(e) => return Err(CaptureError::Layout(*e)),
+        };
+        if layout.end as usize != end {
+            return Err(CaptureError::Bounds);
+        }
+        Ok((image, layout))
+    }
+
+    fn copy_aligned(
+        io: &mut impl RegisterIo,
+        offset: u32,
+        destination: &mut [u8],
+    ) -> Result<(), NvStatus> {
         for (index, chunk) in destination.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let value = io.read32(PROM_BASE + offset + (index as u32) * 4)?;
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -78,6 +177,10 @@ impl PromSelection {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "gv100_vbios_tail_tests.rs"]
+mod gv100_vbios_tail_tests;
 
 #[cfg(test)]
 mod tests {
