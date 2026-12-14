@@ -22,6 +22,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1116,6 +1117,29 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def _signal_process_group(pid: int, sig: signal.Signals, use_sudo: bool) -> None:
+    """Signal every process in `pid`'s process group, falling back to `sudo -n kill`
+    when the group is root-owned (e.g. QEMU launched through `sudo -n`)."""
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        if use_sudo:
+            try:
+                subprocess.run(
+                    ["sudo", "-n", "kill", f"-{int(sig)}", "--", f"-{pid}"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    except OSError:
+        pass
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
@@ -1127,11 +1151,13 @@ def run_qemu_streaming(
     chunks: List[bytes] = []
     timed_out = False
     deadline = time.monotonic() + timeout
+    use_sudo = bool(cmd) and Path(cmd[0]).name == "sudo"
     with log_out.open("wb", buffering=0) as log_f:
         proc = subprocess.Popen(
             list(cmd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -1168,10 +1194,7 @@ def run_qemu_streaming(
 
         def _stop_and_drain(drain_output: bool) -> None:
             if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+                _signal_process_group(proc.pid, signal.SIGTERM, use_sudo)
                 term_deadline = time.monotonic() + 5.0
                 while proc.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
@@ -1187,14 +1210,14 @@ def run_qemu_streaming(
                             pass
                         break
             if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+            # Ensure no descendant in the process group survived wrapper exit
+            # holding the stdout pipe or VFIO device open.
+            _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
             if drain_output:
                 _drain_available(0.0)
 

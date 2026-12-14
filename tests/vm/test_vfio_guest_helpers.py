@@ -964,5 +964,53 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 mock_sh.assert_not_called()
 
 
+    def test_run_qemu_streaming_timeout_kills_process_group_descendants(self) -> None:
+        # Simulate a wrapper (like `sudo`) and a child (like QEMU) that both ignore
+        # SIGTERM and keep stdout open; cleanup must kill the whole process group so
+        # the reader hits EOF and run_qemu_streaming returns the timeout result promptly.
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            pid_file = Path(td) / "child.pid"
+            child_script = (
+                "import os, signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "p = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print(\"CHILD_READY\", flush=True); time.sleep(60)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                "time.sleep(60)"
+            )
+            out, rc, timed_out = vfio.run_qemu_streaming(
+                [sys.executable, "-c", child_script],
+                log_out,
+                timeout=0.3,
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text().strip())
+                # Give kernel a brief moment to reap the killed grandchild.
+                deadline = vfio.time.monotonic() + 2.0
+                alive = True
+                while vfio.time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    vfio.time.sleep(0.05)
+                self.assertFalse(alive, f"grandchild pid {child_pid} survived timeout cleanup")
+
+    def test_signal_process_group_falls_back_to_sudo_on_permission_error(self) -> None:
+        with (
+            mock.patch.object(vfio.os, "killpg", side_effect=PermissionError("EPERM")),
+            mock.patch.object(vfio.subprocess, "run") as mock_run,
+        ):
+            vfio._signal_process_group(4242, vfio.signal.SIGKILL, use_sudo=True)
+            mock_run.assert_called_once()
+            args = mock_run.call_args[0][0]
+            self.assertEqual(args, ["sudo", "-n", "kill", f"-{int(vfio.signal.SIGKILL)}", "--", "-4242"])
+
+
 if __name__ == "__main__":
     unittest.main()
