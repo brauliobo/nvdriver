@@ -1785,14 +1785,21 @@ fn owns_client(node: &Node, owner: u64, client: u32) -> bool {
         || find_owned_retired_root_any(client, owner).is_some()
 }
 
-fn reconcile_retained_tsg(owner: u64, client: u32, object: u32, gpu: Option<u32>) -> Option<u32> {
+fn reconcile_retained_tsg(
+    owner: u64,
+    client: u32,
+    object: u32,
+    target_gpu: Option<u32>,
+) -> Option<u32> {
     let mut result = None;
     ga10x::each_active(|g| {
-        if result.is_none()
-            && gpu.is_none_or(|id| id == g.gpu_id)
+        if (target_gpu.is_none() || result.is_none())
+            && target_gpu.is_none_or(|id| id == g.gpu_id)
             && find_root(g.gpu_id, client).is_some_and(|root| root.owner == owner)
+            && let Some(st) = objs::retry_tsg_free(g, client, object).map(status)
+            && (result.is_none() || (result == Some(0) && st != 0))
         {
-            result = objs::retry_tsg_free(g, client, object).map(status);
+            result = Some(st);
         }
     });
     result
@@ -12892,6 +12899,61 @@ mod tests {
                         reconcile_retained_tsg(owner, client, h_tsg, None),
                         Some(status::TIMEOUT.0)
                     );
+                    clear_client_mirrors(client);
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn reconcile_retained_tsg_unscoped_retries_all_matching_gpus() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004e, 0x8000_009a);
+        let freed = [0u8; 16];
+        let replies_a = [
+            // Initial `free_tsg` times out, leaving GPU A's TSG slot retained.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // Unscoped FREE retry succeeds on GPU A and retires its slot.
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        let replies_b = [
+            // Initial `free_tsg` times out, leaving GPU B's TSG slot retained.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // First unscoped FREE retry still hits GPU B after GPU A succeeds, and times out.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // Second unscoped FREE retry succeeds on GPU B and retires its slot.
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
+            crate::ga10x_gsp::with_test_rpc_replies(&replies_b, |gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    clear_client_mirrors(client);
+                    assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
+
+                    let g_a = ga10x::get(gpu_a).unwrap();
+                    g_a.objs.test_seed_tsg(0, client, 3, h_tsg);
+                    assert_eq!(objs::free_tsg(g_a, client, h_tsg), Some(Ok(status::TIMEOUT.0)));
+
+                    let g_b = ga10x::get(gpu_b).unwrap();
+                    g_b.objs.test_seed_tsg(0, client, 3, h_tsg);
+                    assert_eq!(objs::free_tsg(g_b, client, h_tsg), Some(Ok(status::TIMEOUT.0)));
+
+                    // GPU A succeeds, but GPU B fails: unscoped FREE must retry both and preserve
+                    // GPU B's nonzero failure status rather than returning NV_OK.
+                    assert_eq!(
+                        reconcile_retained_tsg(owner, client, h_tsg, None),
+                        Some(status::TIMEOUT.0)
+                    );
+                    // GPU A's retained slot is already gone (no further RPC).
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_a)), None);
+
+                    // Retrying again retires GPU B and now returns NV_OK.
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), Some(0));
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_b)), None);
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), None);
                     clear_client_mirrors(client);
                 });
             });
