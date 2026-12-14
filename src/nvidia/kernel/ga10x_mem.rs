@@ -328,13 +328,26 @@ impl Ga10xMem {
         if self.pt_wc {
             self.rd64_checked(self.int_floor)?;
         }
-        self.regs.wr_checked(0x7_0000, 1)?;
-        for _ in 0..1000 {
-            if self.regs.rd_checked(0x7_0000)? & 3 == 0 {
-                return Ok(());
-            }
+        self.regs.wr_checked(fw::UFLUSH_FB_FLUSH, 1)?;
+        let mut rd_err = None;
+        let done = fw::fb_flush_wait(
+            || match self.regs.rd_checked(fw::UFLUSH_FB_FLUSH) {
+                Ok(v) => v,
+                Err(e) => {
+                    rd_err = Some(e);
+                    0
+                }
+            },
+            crate::ga10x_gsp::now_ns,
+            || crate::ga10x_gsp::busy_us(1),
+        );
+        if let Some(e) = rd_err {
+            Err(e)
+        } else if done {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
         }
-        Err(ETIMEDOUT)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {

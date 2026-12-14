@@ -644,6 +644,39 @@ impl VfTlbInvalidate {
     }
 }
 
+/// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
+pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
+const FB_FLUSH_BUSY: u32 = 0b11;
+const FB_FLUSH_FAST_READS: u32 = 1000;
+/// Stock polls the `NV_UFLUSH_*` busy bits until `GPU_TIMEOUT_DEFAULT` (seconds), not for a read count
+/// (`kmemsysDoCacheOp_GM107`).
+const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
+
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
+/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+pub fn fb_flush_wait(
+    mut read: impl FnMut() -> u32,
+    mut now_ns: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> bool {
+    for _ in 0..FB_FLUSH_FAST_READS {
+        if read() & FB_FLUSH_BUSY == 0 {
+            return true;
+        }
+    }
+    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    loop {
+        if read() & FB_FLUSH_BUSY == 0 {
+            return true;
+        }
+        if now_ns() > end {
+            return read() & FB_FLUSH_BUSY == 0;
+        }
+        pause();
+    }
+}
+
 /// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
 /// `Ga10xMem` stays on the generic invalidate.
 ///
@@ -3216,6 +3249,56 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
+    /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
+    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+        use core::cell::Cell;
+        let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
+        let done = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > busy_reads {
+                    0
+                } else {
+                    busy
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn fb_flush_wait_idle_completes_on_first_read() {
+        assert_eq!(run_fb_flush_wait(0, 0b01), (true, 1, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_outlasting_the_fast_reads_still_completes() {
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        assert_eq!(run_fb_flush_wait(n, 0b01), (true, n + 1, 0));
+        // About 5 ms busy completes inside the time bound.
+        assert_eq!(
+            run_fb_flush_wait(n + 5000, 0b01),
+            (true, n + 5001, 5_000_000)
+        );
+    }
+
+    #[test]
+    fn fb_flush_wait_stuck_times_out_after_the_time_bound() {
+        let (done, reads, elapsed) = run_fb_flush_wait(u64::MAX, 0b01);
+        assert!(!done);
+        assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
+        assert!(elapsed <= FB_FLUSH_TIMEOUT_US * 1000 + 1000);
+        assert!(reads > u64::from(FB_FLUSH_FAST_READS) + FB_FLUSH_TIMEOUT_US);
+    }
+
+    #[test]
+    fn fb_flush_wait_treats_bit1_as_busy() {
+        assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
 
     #[test]
     fn ga100_uses_the_turing_falcon_path() {
