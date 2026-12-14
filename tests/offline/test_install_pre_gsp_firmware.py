@@ -409,7 +409,7 @@ def run_dkms_hook(module_tree, kernel, destination, hook):
     return subprocess.run(
         ["bash", "-c", 'set -e\n'
          'override_dest_module_location() {\n'
-         '    test "$#" -eq 1 && test "$1" = "${DEST_MODULE_LOCATION[0]}"\n'
+         '    test "$#" -eq 1 && test "$1" = "${DEST_MODULE_LOCATION[0]}" || return 1\n'
          '    printf "%s\\n" "$destination"\n'
          '}\n'
          '. ./dkms.conf\n'
