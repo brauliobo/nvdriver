@@ -104,23 +104,22 @@ def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str)
     return argv
 
 
-def _stop_guests(guests: Sequence[subprocess.Popen[bytes]]) -> None:
+def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: float = 12.0) -> None:
     """Stop and reap every already-started guest runner.
 
-    Sends SIGINT first so `run_vfio_guest.py` unwinds through its `finally` block and
-    tears down its QEMU process group and VFIO lease, then escalates to SIGTERM/SIGKILL
-    for any runner that does not exit promptly.
+    Sends SIGTERM first (which `run_vfio_guest.py` traps to unwind through its `finally`
+    block and tear down its separate-session QEMU process group and VFIO lease, even when
+    SIGINT is inherited as SIG_IGN), and waits longer than the runner's QEMU SIGTERM+SIGKILL
+    cleanup window before escalating to SIGKILL.
     """
-    for sig, grace_s in ((signal.SIGINT, 5.0), (signal.SIGTERM, 2.0)):
-        running = [guest for guest in guests if guest.poll() is None]
-        if not running:
-            return
+    running = [guest for guest in guests if guest.poll() is None]
+    if running:
         for guest in running:
             try:
-                guest.send_signal(sig)
+                guest.send_signal(signal.SIGTERM)
             except OSError:
                 pass
-        deadline = time.monotonic() + grace_s
+        deadline = time.monotonic() + term_grace_s
         for guest in running:
             if guest.poll() is not None:
                 continue

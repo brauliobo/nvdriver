@@ -1,5 +1,8 @@
+from contextlib import ExitStack
 import json
+import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -15,8 +18,8 @@ from unittest import mock
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
 
-from run_vfio_guest import build_vfio_device_arg, resume_with_profile
-from vgpu_profiles import configure, guest_command, parse_profiles, run_guests
+from run_vfio_guest import build_vfio_device_arg, initramfs_staging_dir, resume_with_profile
+from vgpu_profiles import _stop_guests, configure, guest_command, parse_profiles, run_guests
 
 
 class ProfileTests(unittest.TestCase):
@@ -202,6 +205,72 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNotNone(spawned[0].poll(), "earlier runner was left running after sibling Popen failure")
             self.assertEqual(len(opened_logs), 2)
             self.assertTrue(all(f.closed for f in opened_logs))
+
+    def test_stop_guests_lets_runner_kill_separate_session_child_past_two_seconds(self):
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            runner_code = (
+                "import os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "child = subprocess.Popen(\n"
+                "    [sys.executable, '-c',\n"
+                "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+                "    start_new_session=True,\n"
+                ")\n"
+                f"Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+                "def _on_term(_sig, _frame):\n"
+                "    raise SystemExit(143)\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                "try:\n"
+                "    time.sleep(60)\n"
+                "finally:\n"
+                "    signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "    os.killpg(child.pid, signal.SIGTERM)\n"
+                "    try:\n"
+                "        child.wait(timeout=2.5)\n"
+                "    except subprocess.TimeoutExpired:\n"
+                "        os.killpg(child.pid, signal.SIGKILL)\n"
+                "        child.wait(timeout=5)\n"
+            )
+            runner = subprocess.Popen([sys.executable, "-c", runner_code])
+            child_pid = None
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not pid_file.exists():
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.exists(), "runner failed to record separate-session child pid")
+                child_pid = int(pid_file.read_text().strip())
+                _stop_guests([runner])
+                self.assertIsNotNone(runner.poll())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
+                    runner.wait()
+                if child_pid is not None:
+                    try:
+                        os.killpg(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_mediated_vf_initramfs_staging_dir_isolates_overlapping_launches(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            with ExitStack() as s1, ExitStack() as s2:
+                d1 = initramfs_staging_dir(base, "0000_02_00_0-stock", True, s1)
+                d2 = initramfs_staging_dir(base, "0000_02_00_0-stock", True, s2)
+                self.assertNotEqual(d1, d2)
+                self.assertTrue(d1.is_dir())
+                self.assertTrue(d2.is_dir())
+                (d1 / "initramfs.cpio.gz").write_bytes(b"launch-1")
+                (d2 / "initramfs.cpio.gz").write_bytes(b"launch-2")
+                self.assertEqual((d1 / "initramfs.cpio.gz").read_bytes(), b"launch-1")
+                self.assertEqual((d2 / "initramfs.cpio.gz").read_bytes(), b"launch-2")
+            self.assertFalse(d1.exists())
+            self.assertFalse(d2.exists())
 
 
 if __name__ == "__main__":

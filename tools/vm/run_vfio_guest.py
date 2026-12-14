@@ -28,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -1317,17 +1318,25 @@ def run_qemu_streaming(
                 raise
 
         def _stop() -> None:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                if proc.poll() is not None:
-                    break
-                _signal_process_group(proc.pid, sig, use_sudo)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            # Ensure no surviving descendant (e.g. QEMU under sudo) keeps the stdout
-            # pipe or VFIO device open after the direct wrapper process exits.
-            _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
+            restore_handlers: list[tuple[signal.Signals, object]] = []
+            if threading.current_thread() is threading.main_thread():
+                for handled_sig in (signal.SIGINT, signal.SIGTERM):
+                    restore_handlers.append((handled_sig, signal.signal(handled_sig, signal.SIG_IGN)))
+            try:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    if proc.poll() is not None:
+                        break
+                    _signal_process_group(proc.pid, sig, use_sudo)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                # Ensure no surviving descendant (e.g. QEMU under sudo) keeps the stdout
+                # pipe or VFIO device open after the direct wrapper process exits.
+                _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
+            finally:
+                for handled_sig, previous in restore_handlers:
+                    signal.signal(handled_sig, previous)
 
         output = None
         try:
@@ -1729,6 +1738,20 @@ print("resumed")
     return 0
 
 
+def initramfs_staging_dir(base: Path, tag: str, mediated_vf: bool, stack: ExitStack) -> Path:
+    """Return the per-launch staging directory for initramfs construction.
+
+    Mediated VF launches get an isolated temporary directory so overlapping launches for the
+    same BDF and driver cannot overwrite each other's initramfs before QEMU reads it.
+    """
+    base.mkdir(parents=True, exist_ok=True)
+    if mediated_vf:
+        return Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{tag}-", dir=base)))
+    out_dir = base / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
     ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
@@ -1796,9 +1819,6 @@ def main() -> int:
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    out_dir = OUT / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
-    initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
@@ -1839,33 +1859,36 @@ def main() -> int:
             require_own_iommu_group(bdf)
         except RuntimeError as error:
             ap.error(str(error))
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
-                    stock_series)
-    if not args.mediated_vf:
-        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    with ExitStack() as launch_stack:
+        out_dir = initramfs_staging_dir(OUT, tag, args.mediated_vf, launch_stack)
+        initramfs_path = out_dir / "initramfs.cpio.gz"
+        build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
+                        stock_series)
+        if not args.mediated_vf:
+            ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
-    qemu_cmd = build_qemu_cmd(
-        bdfs,
-        ram_mb=ram_mb,
-        hole64_gb=hole64_gb,
-        root=ROOT,
-        extra_args=extra_args,
-        vmlinuz=vmlinuz,
-        initramfs=initramfs_path,
-        rombar_off=args.rombar_off,
-        romfile=args.romfile,
-        pcie_switch=use_pcie_switch(bdfs),
-        pci_ids=pci_ids,
-    )
+        qemu_cmd = build_qemu_cmd(
+            bdfs,
+            ram_mb=ram_mb,
+            hole64_gb=hole64_gb,
+            root=ROOT,
+            extra_args=extra_args,
+            vmlinuz=vmlinuz,
+            initramfs=initramfs_path,
+            rombar_off=args.rombar_off,
+            romfile=args.romfile,
+            pcie_switch=use_pcie_switch(bdfs),
+            pci_ids=pci_ids,
+        )
 
-    profile = None
-    if args.profile_snapshot:
-        profile = (Path("/sys/bus/pci/devices") / bdfs[0] / "vgpu_active_profile", args.profile_snapshot)
-    t0 = time.monotonic()
-    try:
-        out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), profile=profile)
-    except (OSError, RuntimeError, ValueError) as error:
-        ap.error(str(error))
+        profile = None
+        if args.profile_snapshot:
+            profile = (Path("/sys/bus/pci/devices") / bdfs[0] / "vgpu_active_profile", args.profile_snapshot)
+        t0 = time.monotonic()
+        try:
+            out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), profile=profile)
+        except (OSError, RuntimeError, ValueError) as error:
+            ap.error(str(error))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     suite_json = None
