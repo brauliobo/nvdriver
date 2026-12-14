@@ -4474,11 +4474,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                         ch_id,
                     });
                     self.page_directory_reply_outstanding = false;
-                    return if self.control_status != rpc_result::SUCCESS {
-                        self.control_status
-                    } else {
-                        crate::rmapi::status::INVALID_STATE.0
-                    };
+                    return crate::rmapi::status::INVALID_STATE.0;
                 }
                 MockPageDirectoryOutcome::PostPublicationWaitFailure => {
                     self.page_directory_hold = Some(MockPageDirectoryHold {
@@ -4647,13 +4643,16 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     ) -> u32 {
         self.alloc_chan_count += 1;
         self.last_alloc_host_class = host_class;
+        if self.enforce_live_channels && !crate::rmapi::gpu::is_gpfifo_class(host_class) {
+            return crate::rmapi::status::INVALID_CLASS.0;
+        }
+        if self.enforce_live_channels && params_v1f_04.len() < 0xd8 {
+            return rpc_result::INVALID_ARGUMENT;
+        }
         if self.enforce_registered_clients
             && (client == 0 || !self.registered_clients.contains(&client))
         {
             return crate::rmapi::status::INVALID_CLIENT.0;
-        }
-        if self.enforce_live_channels && params_v1f_04.len() < 0xd8 {
-            return rpc_result::INVALID_ARGUMENT;
         }
         let tsg = if params_v1f_04.len() >= 0x9c {
             rd_u32(params_v1f_04, 0x98)
@@ -11355,15 +11354,16 @@ mod tests {
         assert!(backend.page_directory_hold.is_none());
 
         // 4. Received-but-ambiguous reply (e.g. UNSET_PAGE_DIRECTORY missing RM status header)
-        //    returns INVALID_STATE and records a hold with no late reply outstanding; an unrelated
-        //    request remains fenced, while a covering retry clears the hold without simulating a
-        //    late reply.
+        //    always returns INVALID_STATE (even if control_status holds a prior definite
+        //    rejection) and records a hold with no late reply outstanding; an unrelated request
+        //    remains fenced, while a covering retry clears the hold without simulating a late
+        //    reply.
         let mut unset_params = [0u8; 8];
         wr_u32(&mut unset_params, 0x00, 0x33);
         let mut other_set_params = [0u8; 32];
         wr_u32(&mut other_set_params, 0x10, 0x44);
         backend.page_directory_outcome = MockPageDirectoryOutcome::AmbiguousReceivedReply;
-        backend.control_status = rpc_result::SUCCESS;
+        backend.control_status = rpc_result::INVALID_ARGUMENT;
         assert_eq!(
             backend.rm_control(
                 0x11,
@@ -11486,6 +11486,49 @@ mod tests {
         wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
         wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
         wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
+
+        // Non-GPFIFO classes must be rejected with INVALID_CLASS before checking params length or
+        // reserving a tracking slot, leaving chid_out and live_channels unchanged so the same
+        // handle can subsequently be allocated with a valid GPFIFO class.
+        let mut bad_class_chid = 0xdead_beefu32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                0,
+                &mut [],
+                &mut bad_class_chid,
+            ),
+            crate::rmapi::status::INVALID_CLASS.0
+        );
+        assert_eq!(bad_class_chid, 0xdead_beef);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                0,
+                &mut ch_alloc_params,
+                &mut bad_class_chid,
+            ),
+            crate::rmapi::status::INVALID_CLASS.0
+        );
+        assert_eq!(bad_class_chid, 0xdead_beef);
+        let mut probe_rejected = [0u8; 0x20];
+        wr_u32(&mut probe_rejected, 0, 0x11);
+        wr_u32(&mut probe_rejected, 4, 0x34);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut probe_rejected
+            ),
+            crate::rmapi::status::INVALID_CHANNEL.0
+        );
 
         // Short channel alloc params must fail before taking a slot.
         let mut chid = 0xdead_beefu32;
