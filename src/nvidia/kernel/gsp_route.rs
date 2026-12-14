@@ -6520,17 +6520,45 @@ fn notify_retired_backing_release() {
 /// status, 0 once every one was confirmed, or `None` when `next` named none.
 fn retry_retired(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, next: impl Fn() -> Option<Mirror>) -> Option<u32> {
     let mut device = next()?;
-    let mut released = false;
+    let mut released_gpus = TimedOutGpus::new();
     loop {
+        let gpu = device.gpu;
         let st = retry_device_free(gpu_nice, device);
         if st == 0 {
-            released = true;
+            released_gpus.insert(gpu);
         }
         match next() {
             Some(again) if st == 0 => device = again,
             _ => {
-                if released {
+                if released_gpus.len > 0 {
                     notify_retired_backing_release();
+                    let mut schedule_retry = false;
+                    for &gpu in &released_gpus.gpus[..released_gpus.len] {
+                        let Some(g) = ga10x::get(gpu) else {
+                            continue;
+                        };
+                        if !has_deferred_retryable_orphaned_root_for(
+                            g,
+                            gpu,
+                            Some(DEFERRED_ROOT_RETRY_MAX),
+                        ) {
+                            continue;
+                        }
+                        let armed = if deferred_root_cooldown_active(gpu) {
+                            let ready_at_ns = deferred_root_probe_cooldown_for(gpu)
+                                .and_then(|cd| cd.disarmed_at_ns)
+                                .map_or(0, |t| t.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS));
+                            arm_deferred_root_retry_after(gpu, ready_at_ns)
+                        } else {
+                            arm_deferred_root_retry(gpu)
+                        };
+                        if armed {
+                            schedule_retry = true;
+                        }
+                    }
+                    if schedule_retry {
+                        crate::uvm_interface_ffi::schedule_retirement_retry(true);
+                    }
                 }
                 return Some(st);
             }
@@ -17414,5 +17442,94 @@ mod tests {
         for i in 0..MAX_PENDING_ROOTS_PER_GPU {
             clear_client_mirrors(0xc1d4_0000 + i as u32);
         }
+    }
+
+    #[test]
+    fn retry_retired_arms_and_schedules_unblocked_orphaned_root() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner, other_owner, client) = (7, 106, 107, 0xc1d5_0001);
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_client_mirrors(client);
+
+        let mut node = Node::new();
+        // Owner holds a retired device tree for `client` while `other_owner` leaves an orphaned
+        // pending root for the same `client` (blocked by `has_retired_trees_of`).
+        add_device_tree(gpu, owner, client, [3, 4, 5]);
+        mark_retiring(&mut node.gpu_nice, None, find(client, 3).unwrap());
+        assert!(record_pending_root(gpu, client, other_owner, false));
+        let idx = find_pending_root(gpu, client).unwrap();
+        pending_roots()[idx].orphaned = true;
+
+        let ok_reply = [(func::FREE, 0, &[0; 16][..])];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert_eq!(
+                    retry_retired(&mut node.gpu_nice, || owned_retired_device(
+                        owner,
+                        Some(gpu),
+                        client,
+                        4
+                    )),
+                    Some(0)
+                );
+            });
+        });
+
+        let slot = deferred_root_retry_for(gpu)
+            .expect("confirmed retired device FREE must arm deferred retry for unblocked root");
+        assert!(!slot.probe);
+        assert_eq!(slot.not_before_ns, 0);
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
+
+        // Cooldown variant: when a stall cooldown is active, arm after the cooldown deadline and
+        // still schedule the retirement retry worker.
+        clear_all_deferred_root_retries();
+        let disarmed_at = 1_000_000u64;
+        set_test_deferred_root_now_ns(disarmed_at + 100);
+        record_deferred_root_probe_cooldown(gpu, Some(disarmed_at), 0);
+        assert!(deferred_root_cooldown_active(gpu));
+
+        add_device_tree(gpu, owner, client, [3, 4, 5]);
+        mark_retiring(&mut node.gpu_nice, None, find(client, 3).unwrap());
+        let retries_before_cd =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert_eq!(
+                    retry_retired(&mut node.gpu_nice, || owned_retired_device(
+                        owner,
+                        Some(gpu),
+                        client,
+                        4
+                    )),
+                    Some(0)
+                );
+            });
+        });
+
+        let cd_slot = deferred_root_retry_for(gpu)
+            .expect("confirmed retired device FREE during cooldown must arm delayed retry");
+        assert!(!cd_slot.probe);
+        assert_eq!(
+            cd_slot.not_before_ns,
+            disarmed_at.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS)
+        );
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before_cd + 1
+        );
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_client_mirrors(client);
     }
 }
