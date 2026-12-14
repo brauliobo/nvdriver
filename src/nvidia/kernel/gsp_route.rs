@@ -9323,14 +9323,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
             if armed {
                 crate::uvm_interface_ffi::schedule_retirement_retry(true);
             }
-        } else if let Some(slot) = active_slot {
+        } else if active_slot.is_some() {
             set_deferred_root_cursor(gpu, root_cursor);
-            if !slot.probe
-                || devices_released
-                || has_deferred_retryable_orphaned_overflow_root_for(g, gpu, retry_limit)
-            {
-                let _ = arm_deferred_root_retry(gpu);
-            }
+            let _ = arm_deferred_root_retry(gpu);
             crate::uvm_interface_ffi::schedule_retirement_retry(true);
         } else if deferred_root_cooldown_active(gpu) {
             if devices_released {
@@ -17059,5 +17054,69 @@ mod tests {
         clear_sync_gpu_device_cursor(gpu);
         clear_client_mirrors(client_b);
         clear_client_mirrors(client_c);
+    }
+
+    #[test]
+    fn sync_gpu_promotes_queued_probe_so_open_quota_slot_does_not_cancel_last_close_recovery() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 99);
+        let client_a = 0xc1d3_0030;
+        let client_b = 0xc1d3_0031;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+
+        let mut node = Node::new();
+        assert!(record_pending_root(gpu, client_a, owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+
+        assert!(record_pending_root(gpu, client_b, owner, false));
+        let idx_b = find_pending_root(gpu, client_b).unwrap();
+        pending_roots()[idx_b].orphaned = true;
+
+        // A quota-blocked allocation queued a probe, and an explicit FREE opened a pending-root
+        // slot before the worker ran (so `has_fresh_pending_root_slot(gpu)` is now true).
+        assert!(arm_deferred_root_retry_probe(gpu));
+        set_deferred_root_cursor(gpu, idx_a);
+        assert!(deferred_root_retry_for(gpu).is_some_and(|s| s.probe));
+        assert!(has_fresh_pending_root_slot(gpu));
+
+        // Last close runs with no native devices left: synchronous sweep tries A, times out,
+        // advances cursor to B, and hands off recovery to the queued slot.
+        let timeout_reply = [(func::FREE, ST_TIMEOUT, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&timeout_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+
+        // The probe must have been promoted to a normal bounded retry window preserving cursor B.
+        let promoted = deferred_root_retry_for(gpu).expect("deferred retry slot must stay armed");
+        assert!(!promoted.probe);
+        assert_eq!(promoted.cursor, idx_b);
+
+        // When the worker runs, the open pending-root slot must NOT cancel last-close recovery:
+        // it must attempt and confirm B's FREE from the preserved cursor.
+        let ok_reply = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(find_pending_root(gpu, client_b).is_none());
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
     }
 }
