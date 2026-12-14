@@ -314,7 +314,11 @@ pub struct BitPerfPtrs {
     pub memory_clock_table_ptr: u32,
     pub voltage_table_ptr: u32,
     pub thermal_table_ptr: u32,
+    /// Version 2 data dword 10 (token offset `0x28`): stock's object word `+0x3fc`, read by
+    /// `_nv060083rm` for the power sensor table parser `_nv000252rm`. 0 in version 1.
     pub power_sensors_ptr: u32,
+    /// Version 2 data dword 11 (token offset `0x2c`): stock's object word `+0x400`, read by
+    /// `_nv060081rm` for the Pmgr (GPU+`0x22e8`) table parser `_nv000255rm`. 0 in version 1.
     pub power_capping_ptr: u32,
 }
 
@@ -510,6 +514,10 @@ pub fn parse_bit_bios_data(data: &[u8], tok: &BitTokenEntry) -> Result<BitBiosDa
 /// and version 1 dword 4 and version 2 dword 3 in another (`+0x3b8`)
 /// (`reports/bit-perf-token-rea/voltage-thermal-pointers.md`). On a real version 2 ROM
 /// (GTX 750 Ti) dword 3 points at the voltage table and dword 4 at the thermal table.
+///
+/// Stock copies version 2 dwords 10 and 11 together into `+0x3fc`/`+0x400` and loads no
+/// dword 9 (`reports/bit-perf-token-rea/power-pointers.md`), so the two power pointers are
+/// dwords 10 and 11. A pointer whose dword lies past the end of the token reads as 0.
 pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPtrs, NvStatus> {
     if tok.id != BitTokenId::Perf as u8 {
         return Err(NvStatus(0x40));
@@ -530,8 +538,8 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
             memory_clock_table_ptr: rd_u32(4),
             voltage_table_ptr: rd_u32(12),
             thermal_table_ptr: rd_u32(16),
-            power_sensors_ptr: rd_u32(36),
-            power_capping_ptr: rd_u32(40),
+            power_sensors_ptr: rd_u32(40),
+            power_capping_ptr: rd_u32(44),
         })
     } else {
         Ok(BitPerfPtrs {
@@ -920,7 +928,7 @@ mod tests {
             (0x42, 1, 22, 0x80),
             (0x43, 2, 28, 0xa0),
             (0x4d, 2, 16, 0xc0),
-            (0x50, 2, 44, 0xe0),
+            (0x50, 2, 48, 0xe0),
             (0x55, 1, 8, 0x120),
         ];
         for (i, (id, ver, sz, ptr)) in tokens.iter().enumerate() {
@@ -944,6 +952,7 @@ mod tests {
         rom[0xe0..0xe4].copy_from_slice(&0x4000u32.to_le_bytes());
         rom[0xf0..0xf4].copy_from_slice(&0x5000u32.to_le_bytes());
         rom[0x108..0x10c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom[0x10c..0x110].copy_from_slice(&0x6800u32.to_le_bytes());
         // 'U' DISPLAY at 0x120
         rom[0x120..0x122].copy_from_slice(&0x7000u16.to_le_bytes());
 
@@ -984,7 +993,8 @@ mod tests {
         let p = parse_bit_perf_ptrs(&rom, &tok_p).unwrap();
         assert_eq!(p.perf_table_ptr, 0x4000);
         assert_eq!(p.thermal_table_ptr, 0x5000);
-        assert_eq!(p.power_capping_ptr, 0x6000);
+        assert_eq!(p.power_sensors_ptr, 0x6000);
+        assert_eq!(p.power_capping_ptr, 0x6800);
 
         let tok_u = find_bit_token(&rom, 0x20, BitTokenId::Display)
             .unwrap()
@@ -1516,6 +1526,52 @@ mod tests {
         assert_eq!(p.perf_table_ptr, 0x6d7d);
         assert_eq!(p.voltage_table_ptr, 0x77eb);
         assert_eq!(p.thermal_table_ptr, 0x8c5a);
+        // Dwords 10 and 11: on this ROM both tables are version 0x20.
+        assert_eq!(p.power_sensors_ptr, 0x8429);
+        assert_eq!(p.power_capping_ptr, 0x85fc);
+    }
+
+    /// A version 2 token too short for dword 11 gives 0 for that pointer, not a neighbour.
+    #[test]
+    fn perf_ptrs_v2_power_pointers_past_the_token_read_zero() {
+        let mut data = [0u8; 44];
+        data[36..40].copy_from_slice(&0x1111u32.to_le_bytes());
+        data[40..44].copy_from_slice(&0x2222u32.to_le_bytes());
+        let tok = BitTokenEntry {
+            id: BitTokenId::Perf as u8,
+            data_version: 2,
+            data_size: 44,
+            data_ptr: 0,
+        };
+        let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
+        assert_eq!(p.power_sensors_ptr, 0x2222);
+        assert_eq!(p.power_capping_ptr, 0);
+    }
+
+    /// The token ends at its declared `data_size`, not at the end of the ROM behind it: with
+    /// dwords 10 and 11 present in a longer ROM, each pointer appears only once the declared
+    /// size covers its dword (case from Solarboaters, #1414).
+    #[test]
+    fn perf_ptrs_v2_power_pointers_bounded_by_declared_size_not_rom() {
+        let mut rom = [0u8; 64];
+        rom[47..51].copy_from_slice(&0x2222u32.to_le_bytes());
+        rom[51..55].copy_from_slice(&0x3333u32.to_le_bytes());
+        for data_size in 39..=48u16 {
+            let tok = BitTokenEntry {
+                id: BitTokenId::Perf as u8,
+                data_version: 2,
+                data_size,
+                data_ptr: 7,
+            };
+            let p = parse_bit_perf_ptrs(&rom, &tok).unwrap();
+            let sensors = if data_size >= 44 { 0x2222 } else { 0 };
+            let capping = if data_size >= 48 { 0x3333 } else { 0 };
+            assert_eq!(
+                (p.power_sensors_ptr, p.power_capping_ptr),
+                (sensors, capping),
+                "data_size {data_size}"
+            );
+        }
     }
 
     /// Version 1 has the two pointers the other way round: stock stores dword 3 where it

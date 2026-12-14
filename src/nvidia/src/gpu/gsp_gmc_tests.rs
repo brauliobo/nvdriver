@@ -985,3 +985,16 @@ fn rm_rpc_record_too_short_for_its_header_is_ignored() {
         }
     );
 }
+
+#[test]
+fn reserved_console_size_is_the_stock_console_reservation() {
+    // A firmware console's size wins over the VGA default; the RTX 4090's efifb console (1024x768x32) is 0x300000.
+    assert_eq!(reserved_console_size(0x30_0000, true), 0x30_0000);
+    assert_eq!(reserved_console_size(0x30_0000, false), 0x30_0000);
+    // No firmware console: the boot VGA device keeps the 256 KiB of the VGA text modes, any other GPU nothing.
+    assert_eq!(reserved_console_size(0, true), 0x4_0000);
+    assert_eq!(reserved_console_size(0, false), 0);
+    // Rounded up to 64 KiB.
+    assert_eq!(reserved_console_size(1, false), 0x1_0000);
+    assert_eq!(reserved_console_size(0x1_0001, true), 0x2_0000);
+}

@@ -41,43 +41,6 @@ const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 const TSG_IDS: usize = 512;
 
-/// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
-/// Ampere/Ada default `[0x19_6000, 0x1_1b00, 0x5000]`; scaled cleanly for Hopper/Blackwell.
-const CTX_SIZE: [u64; 3] = [0x19_6000, 0x1_1b00, 0x5000];
-
-/// Returns the GPFIFO channel class for the active GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn channel_class_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> u32 {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => 0xc46f,
-        ArchFamily::Ampere | ArchFamily::Ada => 0xc56f,
-        ArchFamily::Hopper => 0xc86f,
-        ArchFamily::Blackwell1 => 0xc96f,
-        ArchFamily::Blackwell2 | ArchFamily::Rubin => 0xca6f,
-        _ => 0xc56f,
-    }
-}
-
-/// Returns `(main, pm, patch)` GR context buffer sizes for a GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn ctx_sizes_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> [u64; 3] {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => [0x18_0000, 0x1_0000, 0x5000],
-        ArchFamily::Ampere | ArchFamily::Ada => CTX_SIZE,
-        ArchFamily::Hopper => [0x24_0000, 0x2_0000, 0x8000],
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            [0x28_0000, 0x2_0000, 0x8000]
-        }
-        _ => CTX_SIZE,
-    }
-}
-
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
