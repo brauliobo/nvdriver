@@ -2675,6 +2675,23 @@ pub(crate) unsafe fn update_live_telemetry(
                 rd(u64::from(reg))
             })
             .unwrap_or(0);
+        let mut pwm0 = 0u32;
+        let mut pwm1 = 0u32;
+        f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
+            pci,
+            u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+            &mut pwm0,
+        ) == 0
+            && nv_rs_pci_read32(
+                pci,
+                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
+                &mut pwm1,
+            ) == 0
+        {
+            nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
+        } else {
+            None
+        };
         if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;

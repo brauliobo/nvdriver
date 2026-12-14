@@ -6605,7 +6605,13 @@ fn with_test_legacy_pci<T>(gsp: &mut Ga10xGsp, run: impl FnOnce(&mut Ga10xGsp) -
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+fn with_test_transport_inner<T>(
+    running: bool,
+    msgq_writes: u32,
+    expect_cmdq_writes: u32,
+    expect_running_after: bool,
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
     let queues    = fw::Queues::new(3 * GSP_PAGE);
     let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
     let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
@@ -6615,12 +6621,12 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
     gsp.shm_cpu   = shm.as_mut_ptr().cast();
     gsp.shm_bytes = queues.total_bytes() as usize;
     gsp.elem      = elem.as_mut_ptr();
-    gsp.running   = published;
+    gsp.running   = running;
     // A queued zeroed record has no valid RPC header or page count.
-    shm[queues.msgq_write_ptr() as usize / 4] = u32::from(published);
+    shm[queues.msgq_write_ptr() as usize / 4] = msgq_writes;
     let result = with_test_legacy_pci(gsp, run);
-    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
-    assert!(!gsp.running);
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), expect_cmdq_writes);
+    assert_eq!(gsp.running, expect_running_after);
     result
 }
 
@@ -6665,6 +6671,22 @@ pub(crate) fn with_test_rm_replies<T>(
     let result = with_test_legacy_pci(gsp, run);
     assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), wptr);
     result
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(
+        published,
+        u32::from(published),
+        u32::from(published),
+        false,
+        run,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(true, 0, 0, true, run)
 }
 
 #[cfg(test)]

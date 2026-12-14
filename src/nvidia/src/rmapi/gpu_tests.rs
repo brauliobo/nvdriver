@@ -23816,6 +23816,190 @@ mod pr10_tests {
             }
         }
     }
+
+    /// Stock `CONVERT_TO_V2` / `ctrlparamAcquire` boundary table (`rmapi_deprecated_control.c`
+    /// in 580.178.04 & 620.73.04) across BIOS (max 15), BUS (max 0x34 = 52), and FB (max 0x80 = 128).
+    #[test]
+    fn v1_info_list_convert_to_v2_bounds_match_stock() {
+        use crate::rmapi::gpu::{
+            bus_info_v1, bus_info_v2, fb_info_v1_with_usable, v1_info_list_count,
+            v1_info_list_nonzero_count, BIOS_INFO_MAX_SIZE, BUS_INFO_MAX_LIST_SIZE, CMD_BIOS_INFO,
+            CMD_BUS_INFO, CMD_FB_INFO_V1, FB_INFO_MAX_LIST_SIZE,
+        };
+        use crate::rmapi::nvml_ctrl;
+        use crate::rmapi::status;
+
+        let make_v1 = |count: u32, ptr: u64| -> [u8; 16] {
+            let mut p = [0u8; 16];
+            p[0..4].copy_from_slice(&count.to_le_bytes());
+            p[8..16].copy_from_slice(&ptr.to_le_bytes());
+            p
+        };
+
+        // Shared `v1_info_list_count` rules: short params, count=0 bypasses null check,
+        // count > max returns OUT_OF_RANGE before checking null pointer, null ptr -> INVALID_ARGUMENT.
+        assert_eq!(
+            v1_info_list_count(&[0u8; 12], &[], 15),
+            Err(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(v1_info_list_count(&make_v1(0, 0), &[], 15), Ok(0));
+        assert_eq!(v1_info_list_count(&make_v1(0, 0x1000), &[], 15), Ok(0));
+        assert_eq!(
+            v1_info_list_count(&make_v1(16, 0), &[], BIOS_INFO_MAX_SIZE),
+            Err(status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            v1_info_list_count(&make_v1(16, 0x1000), &[0u8; 256], BIOS_INFO_MAX_SIZE),
+            Err(status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            v1_info_list_count(&make_v1(1, 0), &[0u8; 8], BIOS_INFO_MAX_SIZE),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_count(&make_v1(2, 0x1000), &[0u8; 8], BIOS_INFO_MAX_SIZE),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_count(&make_v1(15, 0x1000), &[0u8; 120], BIOS_INFO_MAX_SIZE),
+            Ok(15)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(0, 0), &[], 15),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(0, 0x1000), &[], 15),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(15, 0x1000), &[0u8; 120], BIOS_INFO_MAX_SIZE),
+            Ok(15)
+        );
+
+        // Node::nested_plan caps: BIOS 15, BUS 0x34 (52), FB 0x80 (128).
+        let mut top = [0u8; 0x20];
+        top[8..12].copy_from_slice(&CMD_BIOS_INFO.to_le_bytes());
+        assert!(Node::nested_plan(&top, &make_v1(0, 0x1000)).is_none());
+        assert_eq!(
+            Node::nested_plan(&top, &make_v1(15, 0x1000)).map(|n| n.len),
+            Some(120)
+        );
+        assert!(Node::nested_plan(&top, &make_v1(16, 0x1000)).is_none());
+        assert!(Node::nested_plan(&top, &make_v1(32, 0x1000)).is_none());
+
+        top[8..12].copy_from_slice(&CMD_BUS_INFO.to_le_bytes());
+        assert!(Node::nested_plan(&top, &make_v1(0, 0x1000)).is_none());
+        assert_eq!(
+            Node::nested_plan(&top, &make_v1(BUS_INFO_MAX_LIST_SIZE as u32, 0x1000)).map(|n| n.len),
+            Some(BUS_INFO_MAX_LIST_SIZE * 8)
+        );
+        assert!(
+            Node::nested_plan(&top, &make_v1(BUS_INFO_MAX_LIST_SIZE as u32 + 1, 0x1000)).is_none()
+        );
+
+        top[8..12].copy_from_slice(&CMD_FB_INFO_V1.to_le_bytes());
+        assert_eq!(
+            Node::nested_plan(&top, &make_v1(FB_INFO_MAX_LIST_SIZE as u32, 0x1000)).map(|n| n.len),
+            Some(FB_INFO_MAX_LIST_SIZE * 8)
+        );
+        assert!(
+            Node::nested_plan(&top, &make_v1(FB_INFO_MAX_LIST_SIZE as u32 + 1, 0x1000)).is_none()
+        );
+
+        // Local BIOS v1 handler: 0 -> INVALID_ARGUMENT, 15 -> OK, 16 & 32 -> OUT_OF_RANGE.
+        let mut bios_nested = [0u8; 15 * 8];
+        assert_eq!(
+            nvml_ctrl::bios_info_v1(&make_v1(0, 0), &mut []),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            nvml_ctrl::bios_info_v1(&make_v1(15, 0x1000), &mut bios_nested),
+            status::OK
+        );
+        assert_eq!(
+            nvml_ctrl::bios_info_v1(&make_v1(16, 0x1000), &mut [0u8; 16 * 8]),
+            status::OUT_OF_RANGE
+        );
+        assert_eq!(
+            nvml_ctrl::bios_info_v1(&make_v1(32, 0), &mut []),
+            status::OUT_OF_RANGE
+        );
+
+        // Local BUS v1 & v2 handlers accept the full stock-legal 0x34 (52) entries.
+        let mut bus_nested = [0u8; BUS_INFO_MAX_LIST_SIZE * 8];
+        assert_eq!(
+            bus_info_v1(0x0000_0100, &make_v1(0, 0), &mut []),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            bus_info_v1(
+                0x0000_0100,
+                &make_v1(BUS_INFO_MAX_LIST_SIZE as u32, 0x1000),
+                &mut bus_nested
+            ),
+            status::OK
+        );
+        assert_eq!(
+            bus_info_v1(
+                0x0000_0100,
+                &make_v1(BUS_INFO_MAX_LIST_SIZE as u32 + 1, 0x1000),
+                &mut [0u8; (BUS_INFO_MAX_LIST_SIZE + 1) * 8]
+            ),
+            status::OUT_OF_RANGE
+        );
+
+        let mut bus_v2 = [0u8; 420];
+        bus_v2[0..4].copy_from_slice(&(BUS_INFO_MAX_LIST_SIZE as u32).to_le_bytes());
+        assert_eq!(bus_info_v2(0x0000_0100, &mut bus_v2), status::OK);
+        bus_v2[0..4].copy_from_slice(&(BUS_INFO_MAX_LIST_SIZE as u32 + 1).to_le_bytes());
+        assert_eq!(
+            bus_info_v2(0x0000_0100, &mut bus_v2),
+            status::INVALID_ARGUMENT
+        );
+
+        // Local FB v1 handler: 0 -> INVALID_ARGUMENT, 0x80 -> OK, 0x81 -> OUT_OF_RANGE.
+        let bars = PciBars {
+            bar0: 0,
+            bar0_size: 16 << 20,
+            bar1: 0,
+            bar1_size: 16 << 30,
+            bar2: 0,
+            bar2_size: 32 << 20,
+        };
+        let mut fb_nested = [0u8; FB_INFO_MAX_LIST_SIZE * 8];
+        for i in 0..FB_INFO_MAX_LIST_SIZE {
+            fb_nested[8 * i..8 * i + 4].copy_from_slice(&0x05u32.to_le_bytes());
+        }
+        assert_eq!(
+            fb_info_v1_with_usable(&bars, 0, 0, &make_v1(0, 0), &mut []),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            fb_info_v1_with_usable(
+                &bars,
+                0,
+                0,
+                &make_v1(FB_INFO_MAX_LIST_SIZE as u32, 0x1000),
+                &mut fb_nested
+            ),
+            status::OK
+        );
+        assert_eq!(
+            fb_info_v1_with_usable(
+                &bars,
+                0,
+                0,
+                &make_v1(FB_INFO_MAX_LIST_SIZE as u32 + 1, 0x1000),
+                &mut [0u8; (FB_INFO_MAX_LIST_SIZE + 1) * 8]
+            ),
+            status::OUT_OF_RANGE
+        );
+        assert_eq!(
+            fb_info_v1_with_usable(&bars, 0, 0, &make_v1(1, 0), &mut fb_nested),
+            status::INVALID_ARGUMENT
+        );
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
