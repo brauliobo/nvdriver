@@ -213,6 +213,10 @@ pub struct ChannelResource {
 pub struct ChannelInfo {
     /// Backend name of the retained channel.
     pub token: u64,
+    /// RM GPU ID on which the channel was retained, when known.
+    pub gpu_id: Option<u32>,
+    /// Monotonic RM mirror instance ID of the retained channel (`0` when not tracked).
+    pub instance_id: u64,
     pub runlist_id: u32,
     /// `tsgId` when `bTsgChannel`.
     pub tsg: Option<u32>,
@@ -393,7 +397,13 @@ pub trait Backend {
     /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
-    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
+    fn stop_channel(
+        &mut self,
+        channel: u64,
+        gpu_id: Option<u32>,
+        instance_id: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -645,6 +655,8 @@ struct Gpu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Channel {
     gpu: u8,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     client: u32,
     object: u32,
     token: u64,
@@ -1457,14 +1469,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
     ) -> Result<bool, Unavailable> {
         for index in 0..C {
-            let Some(channel) = self.channels[index]
+            let Some((channel, gpu_id, instance_id)) = self.channels[index]
                 .as_ref()
                 .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
+                .map(|channel| (channel.token, channel.gpu_id, channel.instance_id))
             else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_channel(
+                channel,
+                gpu_id,
+                instance_id,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }
@@ -2059,6 +2076,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let mut info = ChannelInfo {
             token: 0,
+            gpu_id: None,
+            instance_id: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource {
@@ -2120,6 +2139,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let mut channel = Channel {
             gpu: gpu.id,
+            gpu_id: info.gpu_id,
+            instance_id: info.instance_id,
             client: rm.client,
             object: rm.object,
             token: info.token,
@@ -2161,6 +2182,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let (true, Some(slot)) = (result == status::OK, slot) {
             self.channels[slot] = Some(Channel {
                 gpu: channel.gpu,
+                gpu_id: channel.gpu_id,
+                instance_id: channel.instance_id,
                 client: channel.client,
                 object: channel.object,
                 token: channel.token,
@@ -2381,8 +2404,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_channel(
+                channel.token,
+                channel.gpu_id,
+                channel.instance_id,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }
