@@ -1771,6 +1771,11 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
+
+    def _handle_sigterm(_signum: int, _frame: object) -> None:
+        raise SystemExit(128 + int(signal.SIGTERM))
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     pci_ids = {name: value for name in PCI_ID_PROPERTIES
                if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}

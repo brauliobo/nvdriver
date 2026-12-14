@@ -10,11 +10,13 @@ import unittest
 import uuid
 from pathlib import Path
 
+from unittest import mock
+
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
 
 from run_vfio_guest import build_vfio_device_arg, resume_with_profile
-from vgpu_profiles import configure, guest_command, parse_profiles
+from vgpu_profiles import configure, guest_command, parse_profiles, run_guests
 
 
 class ProfileTests(unittest.TestCase):
@@ -142,6 +144,64 @@ class ProfileTests(unittest.TestCase):
             self.assertNotIn("cont", commands)
             self.assertEqual(commands, ["qmp_capabilities", "query-status"])
             self.assertEqual(len(hang_ups), 1)
+
+    def test_run_guests_stops_started_runners_on_later_log_open_failure(self):
+        applied = [
+            ("0000:02:00.0", "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"),
+            ("0000:02:00.1", "2048 128 0 76738cfc-717f-4617-91a6-44fa2e5437cf"),
+        ]
+        profiles = [{"vram_mb": 2048, "bar1_mb": 128}, {"vram_mb": 2048, "bar1_mb": 128}]
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "logs"
+            logs.mkdir()
+            # Force opening the second guest's log to fail with IsADirectoryError.
+            (logs / "0000:02:00.1.log").mkdir()
+            spawned = []
+            real_popen = subprocess.Popen
+
+            def fake_popen(_cmd, **kwargs):
+                proc = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+                spawned.append(proc)
+                return proc
+
+            with mock.patch("vgpu_profiles.subprocess.Popen", side_effect=fake_popen):
+                with self.assertRaises(IsADirectoryError):
+                    run_guests(applied, profiles, "true", logs)
+
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll(), "earlier runner was left running after log open failure")
+
+    def test_run_guests_stops_started_runners_on_later_popen_failure(self):
+        applied = [
+            ("0000:02:00.0", "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"),
+            ("0000:02:00.1", "2048 128 0 76738cfc-717f-4617-91a6-44fa2e5437cf"),
+        ]
+        profiles = [{"vram_mb": 2048, "bar1_mb": 128}, {"vram_mb": 2048, "bar1_mb": 128}]
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "logs"
+            spawned = []
+            opened_logs = []
+            real_popen = subprocess.Popen
+
+            def fake_popen(_cmd, **kwargs):
+                opened_logs.append(kwargs["stdout"])
+                if not spawned:
+                    proc = real_popen(
+                        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)"],
+                        **kwargs,
+                    )
+                    spawned.append(proc)
+                    return proc
+                raise OSError("runner exec failed")
+
+            with mock.patch("vgpu_profiles.subprocess.Popen", side_effect=fake_popen):
+                with self.assertRaisesRegex(OSError, "runner exec failed"):
+                    run_guests(applied, profiles, "true", logs)
+
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll(), "earlier runner was left running after sibling Popen failure")
+            self.assertEqual(len(opened_logs), 2)
+            self.assertTrue(all(f.closed for f in opened_logs))
 
 
 if __name__ == "__main__":

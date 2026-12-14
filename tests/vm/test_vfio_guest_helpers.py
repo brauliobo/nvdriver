@@ -14,9 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import run_vfio_guest as vfio  # noqa: E402
+import vgpu_profiles  # noqa: E402
 
 
 class TestVfioGuestHelpers(unittest.TestCase):
@@ -1209,6 +1211,41 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     break
                 vfio.time.sleep(0.05)
             self.assertFalse(alive, f"child pid {proc.pid} survived reader thread start failure")
+
+    def test_multi_vf_run_guests_stops_started_runners_on_sibling_launch_failure(self) -> None:
+        applied = [
+            ("0000:02:00.0", "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"),
+            ("0000:02:00.1", "2048 128 0 76738cfc-717f-4617-91a6-44fa2e5437cf"),
+        ]
+        profiles = [{"vram_mb": 2048, "bar1_mb": 128}, {"vram_mb": 2048, "bar1_mb": 128}]
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "logs"
+            spawned: list[subprocess.Popen[bytes]] = []
+            opened_logs: list[object] = []
+            real_popen = vgpu_profiles.subprocess.Popen
+
+            def fake_popen(_cmd: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                opened_logs.append(kwargs["stdout"])
+                if not spawned:
+                    proc = real_popen(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        **kwargs,
+                    )
+                    spawned.append(proc)
+                    return proc
+                raise OSError("sibling runner start failed")
+
+            with mock.patch.object(vgpu_profiles.subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaisesRegex(OSError, "sibling runner start failed"):
+                    vgpu_profiles.run_guests(applied, profiles, "true", logs)
+
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.addCleanup(self._cleanup_proc_and_pid, proc)
+            self.assertIsNotNone(proc.poll())
+            self.assertFalse(self._pid_is_live_non_zombie(proc.pid))
+            self.assertEqual(len(opened_logs), 2)
+            self.assertTrue(all(getattr(f, "closed", False) for f in opened_logs))
 
 
 if __name__ == "__main__":

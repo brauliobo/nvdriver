@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import subprocess
 import sys
+import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 
@@ -101,6 +104,63 @@ def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str)
     return argv
 
 
+def _stop_guests(guests: Sequence[subprocess.Popen[bytes]]) -> None:
+    """Stop and reap every already-started guest runner.
+
+    Sends SIGINT first so `run_vfio_guest.py` unwinds through its `finally` block and
+    tears down its QEMU process group and VFIO lease, then escalates to SIGTERM/SIGKILL
+    for any runner that does not exit promptly.
+    """
+    for sig, grace_s in ((signal.SIGINT, 5.0), (signal.SIGTERM, 2.0)):
+        running = [guest for guest in guests if guest.poll() is None]
+        if not running:
+            return
+        for guest in running:
+            try:
+                guest.send_signal(sig)
+            except OSError:
+                pass
+        deadline = time.monotonic() + grace_s
+        for guest in running:
+            if guest.poll() is not None:
+                continue
+            try:
+                guest.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+    for guest in guests:
+        if guest.poll() is None:
+            try:
+                guest.kill()
+            except OSError:
+                pass
+            guest.wait()
+
+
+def run_guests(
+    applied: Sequence[tuple[str, str]],
+    profiles: Sequence[dict[str, int]],
+    command: str,
+    logs: Path,
+) -> list[int]:
+    logs.mkdir(parents=True, exist_ok=True)
+    guests: list[subprocess.Popen[bytes]] = []
+    try:
+        for (vf, snapshot), profile in zip(applied, profiles, strict=True):
+            with (logs / f"{vf}.log").open("w") as log:
+                guests.append(
+                    subprocess.Popen(
+                        guest_command(vf, snapshot, profile, command),
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+        return [guest.wait() for guest in guests]
+    except BaseException:
+        _stop_guests(guests)
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
@@ -119,13 +179,10 @@ def main() -> int:
     print("\n".join(vf for vf, _ in applied), flush=True)
     if args.cmd is None:
         return 0
-    args.logs.mkdir(parents=True, exist_ok=True)
-    guests = []
-    for (vf, snapshot), profile in zip(applied, profiles, strict=True):
-        with (args.logs / f"{vf}.log").open("w") as log:
-            guests.append(subprocess.Popen(guest_command(vf, snapshot, profile, args.cmd),
-                                           stdout=log, stderr=subprocess.STDOUT))
-    results = [guest.wait() for guest in guests]
+    try:
+        results = run_guests(applied, profiles, args.cmd, args.logs)
+    except OSError as exc:
+        parser.error(str(exc))
     return int(any(results))
 
 
