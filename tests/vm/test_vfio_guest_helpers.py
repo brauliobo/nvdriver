@@ -341,6 +341,35 @@ class GuestVmlinuzTests(unittest.TestCase):
                 staged = vfio.guest_vmlinuz("6.0-empty")
             self.assertEqual(staged.read_bytes(), b"kernel")
 
+    def test_falls_back_to_boot_when_module_tree_copy_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
+            boot_img = root / "boot/vmlinuz-6.0-fallback"
+            mod_img.parent.mkdir(parents=True)
+            boot_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"unreadable")
+            boot_img.write_bytes(b"boot-kernel")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                if str(mod_img) in cmd:
+                    raise subprocess.CalledProcessError(1, cmd, stderr="permission denied")
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
+
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz(
+                    "6.0-fallback",
+                    root=root,
+                    exists=lambda p: p.is_file() and p.stat().st_size > 0,
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertIn(str(mod_img), calls[0])
+            self.assertIn(str(boot_img), calls[1])
+            self.assertEqual(staged.read_bytes(), b"boot-kernel")
+
 
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
