@@ -294,7 +294,7 @@ KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 # KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 ```
 
-For quick non-persistent testing, run `sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module. The quick loader runs in preserve mode, so `nvidia_rs_dma_retention` must be absent or match the new module pair; if you need to replace a different retention build, use the rollback-aware reload workflow (`tools/dev_reload.sh`) instead.
+For quick non-persistent testing, run `sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module. The quick loader runs in preserve mode, so `nvidia_rs_dma_retention` must be absent or match the new module pair; if you plan to rebuild in place and replace a loaded retention build, save both currently loaded module images (`kernel-open/nvidia_rs.ko` and `kernel-open/nvidia_rs_dma_retention.ko`) in the same directory before rebuilding, then use the rollback-aware reload workflow (`tools/dev_reload.sh`) with `NV_RS_DEV_RELOAD_PREVIOUS_KO` set to the saved `nvidia_rs.ko` path.
 
 Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), add `oxalica/rust-overlay` to `nixpkgs.overlays` (e.g. via your flake's `rust-overlay` input) and supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64) in `nativeBuildInputs`.
 
@@ -378,7 +378,9 @@ If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebui
 For early activation with the managed modprobe rule, include both modules
 (`nvidia_rs.ko` and `nvidia_rs_dma_retention.ko`), their `dma-retention-pair.sha256`
 record, and both helper scripts (`load_nvdriver_module.sh` and
-`dma_retention_module.sh`) in the same module directory in the image. Include
+`dma_retention_module.sh`) in the same module directory in the image, along with
+any non-built-in module dependencies of `nvidia_rs` (for example `hwmon` when
+`CONFIG_HWMON=m`) and their kmod dependency metadata (`modules.dep*`). Include
 `dma-retention-install.paired` in `updates/nvdriver` for the target kernel. If
 DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
 `updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run

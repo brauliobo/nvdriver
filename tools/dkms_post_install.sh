@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "$#" -ne 2 ]; then
+    echo "ERROR: DKMS install_tree/kernelver/destination must not contain whitespace" >&2
+    exit 1
+fi
+
 kernel_dir=$1
 module_dir=$kernel_dir$2
 tool_dir=$(dirname "$0")

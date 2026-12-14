@@ -426,16 +426,18 @@ def run_dkms_hook(module_tree, kernel, destination, hook):
          'test -n "${!hook:-}"\n'
          'command=${!hook}\n'
          'script=${command%% *}\n'
-         'set -- "$install_tree/$kernelver"\n'
          'expected="$script $install_tree/$kernelver"\n'
          'if [ "$hook" = POST_INSTALL ]; then\n'
-         '    set -- "$@" "$destination"\n'
          '    expected="$expected $destination"\n'
          'fi\n'
          'if [ "$command" != "$expected" ]; then\n'
          '    printf "unexpected %s command: %s (expected %s)\\n" "$hook" "$command" "$expected" >&2\n'
          '    exit 1\n'
          'fi\n'
+         'set -f\n'
+         'set -- $command\n'
+         'script=$1\n'
+         'shift\n'
          'exec "./$script" "$@"'],
         cwd=ROOT,
         env={"PATH": "/usr/bin:/bin", "install_tree": str(module_tree), "kernelver": kernel,
@@ -465,7 +467,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         cls.modprobe = shutil.which("modprobe")
         if not cls.modinfo or not cls.modprobe:
             raise unittest.SkipTest("requires installed modinfo and modprobe")
-        cls.require_binutils()
+        cls.objcopy = cls.require_binutils()["objcopy"]
         cls.sandbox = [
             bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -474,6 +476,13 @@ class InstallPreGspFirmware(unittest.TestCase):
         probe = subprocess.run([*cls.sandbox, "/usr/bin/true"], capture_output=True, timeout=15)
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
+        objcopy_probe = subprocess.run(
+            [*cls.sandbox, "--tmpfs", "/tmp", "--ro-bind", cls.objcopy, "/tmp/objcopy",
+             "/tmp/objcopy", "--version"],
+            capture_output=True, timeout=15,
+        )
+        if objcopy_probe.returncode:
+            raise unittest.SkipTest("requires objcopy runnable inside sandbox")
         with tempfile.TemporaryDirectory() as td:
             ov = Path(td) / "ov"
             (ov / "modules").mkdir(parents=True)
@@ -535,7 +544,8 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "run").mkdir()
             lock = work / "run/nvdriver-dma-retention.lock"
             if lock_mode is not None:
-                lock.touch(mode=lock_mode)
+                lock.touch()
+                lock.chmod(lock_mode)
             modprobe_config = work / "modprobe.d"
             modprobe_config.mkdir()
             modules_load = work / "modules-load.d"
@@ -596,7 +606,11 @@ class InstallPreGspFirmware(unittest.TestCase):
             elif boot_case == "incomplete DKMS":
                 hook_tree = work / "DKMS modules"
                 hook_tree.symlink_to(work / "modules", target_is_directory=True)
-                result = run_dkms_hook(hook_tree, "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
+                for hook in ("PRE_INSTALL", "POST_INSTALL"):
+                    rejected = run_dkms_hook(hook_tree, "dkms-kernel", "/updates/dkms", hook)
+                    self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+                    self.assertIn("whitespace", rejected.stderr)
+                result = run_dkms_hook(work / "modules", "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 installed = work / "modules/dkms-kernel/updates/dkms"
                 installed.mkdir()
@@ -758,8 +772,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(udev_rules), "/etc/udev/rules.d",
                 "--bind", str(work), "/work", "--ro-bind", self.modinfo, "/work/host-tools/modinfo",
                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
+                "--ro-bind", self.objcopy, "/work/host-tools/objcopy",
                 "--chdir", "/work", "--clearenv",
-                "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "PATH", "/usr/bin:/bin:/work/host-tools", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "TMPDIR", "/work/tmp",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
@@ -1614,7 +1629,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                    if line.startswith("options nvidia_rs ")]
         options = " ".join([*options, "runtime_engines=1"])
         boot = subprocess.run(
-            [*sandbox, "--setenv", "PATH", "/work:/usr/bin:/bin", "--setenv", "TEST_KERNEL", kernel,
+            [*sandbox, "--setenv", "PATH", "/work:/usr/bin:/bin:/work/host-tools", "--setenv", "TEST_KERNEL", kernel,
              "/bin/sh", "-c", command.replace("$CMDLINE_OPTS", options)],
             capture_output=True, text=True, timeout=15,
         )
@@ -1677,7 +1692,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 config.write("options nvidia-rs uvm_sysfs_compat=1 uvm-sysfs-compat=1\n")
         boot = subprocess.run(
             [*sandbox, "--ro-bind", modprobe, "/work/modprobe",
-             "--setenv", "PATH", "/work:/usr/bin:/bin:/usr/sbin",
+             "--setenv", "PATH", "/work:/usr/bin:/bin:/usr/sbin:/work/host-tools",
              "/work/modprobe", "-S", kernel, "-C", "/work/modprobe.conf", "nvidia_rs"],
             capture_output=True, text=True, timeout=15,
         )

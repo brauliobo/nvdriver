@@ -3696,6 +3696,12 @@ fn finish_active_teardown(
         if pending_hbm != 0 && restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
+        if pending_hbm != 0 && !pci.is_null() && slot.dsn.load(Ordering::Relaxed) == 0 {
+            let refreshed = valid_dsn(unsafe { nv_rs_pci_dsn(pci) });
+            if refreshed != 0 {
+                slot.dsn.store(refreshed, Ordering::Relaxed);
+            }
+        }
         if gmc {
             gmc_rearm(
                 gpu_id,

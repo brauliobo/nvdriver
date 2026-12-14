@@ -3456,6 +3456,10 @@ impl Ga10xGsp {
                     return Err(if e == EAGAIN { EIO } else { e });
                 }
             }
+            if abort(self) {
+                self.mark_stale(function, seq);
+                return Err(EIO);
+            }
             let now = now_ns();
             if now > end {
                 self.error(
@@ -3601,16 +3605,17 @@ impl Ga10xGsp {
             }
         };
         self.reset_riscv()?;
-        self.fwr_unless_revoked(GSP, 0x040, self.libos.addr() as u32)?;
-        self.fwr_unless_revoked(GSP, 0x044, (self.libos.addr() >> 32) as u32)?;
+        self.launch_write(GSP + 0x040, self.libos.addr() as u32)?;
+        self.launch_write(GSP + 0x044, (self.libos.addr() >> 32) as u32)?;
         self.start_falcon_cpu(SEC2, true)?;
-        if !poll_sleep(timeout_us, || {
+        let ready = poll_sleep(timeout_us, || {
             cancelled() || self.rd(0x11_80f8) & 0x0400_0000 != 0
-        }) {
-            return Err(ETIMEDOUT);
-        }
+        });
         if cancelled() {
             return Err(EIO);
+        }
+        if !ready {
+            return Err(ETIMEDOUT);
         }
         if self.frd(SEC2, 0x040) != 0 {
             self.error(
@@ -3624,7 +3629,7 @@ impl Ga10xGsp {
         }
         // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
         if !self.tu_falcons() {
-            self.fwr_unless_revoked(GSP, 0x080, 0)?;
+            self.launch_write(GSP + 0x080, 0)?;
         }
         if !self.riscv_active() {
             return Err(EIO);
@@ -5839,7 +5844,7 @@ impl Ga10xGsp {
             out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
-                StatusRecord::Awaited => return Ok(true),
+                StatusRecord::Awaited => return Ok(now_ns() <= end),
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
@@ -7584,18 +7589,32 @@ mod tests {
                 Some(ETIMEDOUT)
             );
             assert!(!gsp.boot_cancelled.get());
+            unsafe extern "C" {
+                fn fixture_set_clock_offset_ns(offset: u64);
+            }
+            let mut probes = 0usize;
             test_with_pci_read_hook(
                 pci,
                 tail,
-                0,
+                1,
                 move || assert_eq!(end(gpu_id, true), Err(EIO)),
                 || {
                     assert_eq!(
-                        io.poll(0, || gsp.is_boot_cancelled(), fsp::poll_reply).err(),
+                        io.poll(1_000, || gsp.is_boot_cancelled(), |io| {
+                            probes += 1;
+                            let r = fsp::poll_reply(io);
+                            if probes == 1 {
+                                unsafe { fixture_set_clock_offset_ns(2_000_000) };
+                            }
+                            r
+                        })
+                        .err(),
                         Some(EIO)
                     );
+                    unsafe { fixture_set_clock_offset_ns(0) };
                 },
             );
+            assert_eq!(probes, 2);
         });
         assert!(gsp.boot_cancelled.get());
         reset_slots_for_test();
