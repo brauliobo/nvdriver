@@ -6917,7 +6917,7 @@ mod tests {
                     o.body.frame(),
                     matches!(
                         o.body,
-                        ReplyBody::Error(_) | ReplyBody::ShortError(_) | ReplyBody::FrameError(_)
+                        ReplyBody::Error(_) | ReplyBody::ShortError | ReplyBody::FrameError(_)
                     ),
                 )
             })
