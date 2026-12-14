@@ -9330,7 +9330,12 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
             }
         } else if let Some(slot) = active_slot {
             set_deferred_root_cursor(gpu, root_cursor);
-            if slot.not_before_ns == 0 {
+            if slot.not_before_ns == 0
+                && (!slot.probe
+                    || devices_released
+                    || has_fresh_pending_root_slot(gpu)
+                    || has_deferred_retryable_orphaned_overflow_root_for(g, gpu, retry_limit))
+            {
                 let _ = arm_deferred_root_retry(gpu);
             }
             crate::uvm_interface_ffi::schedule_retirement_retry(true);
@@ -16965,12 +16970,18 @@ mod tests {
         // Last close attempts the overflow root synchronously and times out; sync_gpu must promote
         // the queued probe so the deferred worker can visit and free the overflow root.
         let timeout_reply = [(func::FREE, ST_TIMEOUT, &[][..])];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
         crate::ga10x_gsp::with_test_rpc_replies(&timeout_reply, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(!sync_gpu(&mut node, gpu));
             });
         });
         assert!(deferred_root_retry_for(gpu).is_some_and(|s| !s.probe));
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
 
         let ok_reply = [(func::FREE, 0u32, &freed[..])];
         crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
@@ -17104,6 +17115,8 @@ mod tests {
         // Last close runs with no native devices left: synchronous sweep tries A, times out,
         // advances cursor to B, and hands off recovery to the queued slot.
         let timeout_reply = [(func::FREE, ST_TIMEOUT, &[][..])];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
         crate::ga10x_gsp::with_test_rpc_replies(&timeout_reply, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(!sync_gpu(&mut node, gpu));
@@ -17114,6 +17127,10 @@ mod tests {
         let promoted = deferred_root_retry_for(gpu).expect("deferred retry slot must stay armed");
         assert!(!promoted.probe);
         assert_eq!(promoted.cursor, idx_b);
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
 
         // When the worker runs, the open pending-root slot must NOT cancel last-close recovery:
         // it must attempt and confirm B's FREE from the preserved cursor.
@@ -17267,26 +17284,23 @@ mod tests {
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::memory::NoOs;
 
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let gpu = 0x0000_0100u32;
         let client = 0xc1d0_0042u32;
         let orig_owner = 0x1111u64;
         let reuse_owner = 0x2222u64;
         let unrelated_owner = 0x3333u64;
 
+        clear_pending_roots_gpu(gpu);
+        clear_client_mirrors(client);
+
         let mut node = Node::new();
 
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
-                // 1. Original owner has a retained root mirror (firmware free failed earlier);
+                // 1. Original owner has a retained pending root (firmware free failed earlier);
                 //    another file (`reuse_owner`) now holds the same client handle on the GPU.
-                assert!(add(Mirror {
-                    gpu,
-                    owner: orig_owner,
-                    client,
-                    object: client,
-                    class: CLASS_ROOT,
-                    ..EMPTY
-                }));
+                assert!(record_pending_root(gpu, client, orig_owner, true));
                 assert!(add(Mirror {
                     gpu,
                     owner: reuse_owner,
@@ -17313,12 +17327,12 @@ mod tests {
                     0,
                 );
                 assert_eq!(rd(&top_unrel, 12), ST_INVALID_CLIENT);
-                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_pending_root_any(client, orig_owner).is_some());
                 assert!(find_owned_root_any(client, reuse_owner).is_some());
 
                 // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due
                 //    to handle reuse; with ENODEV transport, the retry fails before sending and
-                //    retains BOTH mirrors while changing status from `ST_INVALID_CLIENT`.
+                //    retains BOTH records while changing status from `ST_INVALID_CLIENT`.
                 let mut top_fail = [0u8; 16];
                 wr(&mut top_fail, 0, client);
                 wr(&mut top_fail, 4, client);
@@ -17336,12 +17350,69 @@ mod tests {
                 );
                 assert_ne!(rd(&top_fail, 12), 0);
                 assert_ne!(rd(&top_fail, 12), ST_INVALID_CLIENT);
-                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_pending_root_any(client, orig_owner).is_some());
                 assert!(find_owned_root_any(client, reuse_owner).is_some());
 
-                // 4. Clean up test mirrors.
+                // 4. Clean up test mirrors and pending roots.
+                clear_pending_roots_gpu(gpu);
                 drop_client(gpu, client);
             })
         });
+    }
+
+    #[test]
+    fn sync_gpu_keeps_single_pass_probe_when_quota_is_still_full() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 105);
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+
+        let mut node = Node::new();
+        // Fill all 64 pending-root slots for this GPU so the quota is full.
+        for i in 0..MAX_PENDING_ROOTS_PER_GPU {
+            let client = 0xc1d4_0000 + i as u32;
+            clear_client_mirrors(client);
+            assert!(record_pending_root(gpu, client, owner, false));
+            let idx = find_pending_root(gpu, client).unwrap();
+            pending_roots()[idx].orphaned = true;
+        }
+        assert!(!has_fresh_pending_root_slot(gpu));
+
+        let idx_0 = find_pending_root(gpu, 0xc1d4_0000).unwrap();
+        let idx_1 = find_pending_root(gpu, 0xc1d4_0001).unwrap();
+        assert!(arm_deferred_root_retry_probe(gpu));
+        set_deferred_root_cursor(gpu, idx_0);
+        assert!(deferred_root_retry_for(gpu).is_some_and(|s| s.probe));
+
+        // Last close makes no progress (synchronous root FREE times out), quota is still full,
+        // no device was released, and no overflow root exists: probe must remain single-pass
+        // while preserving the advanced cursor.
+        let timeout_reply = [(func::FREE, ST_TIMEOUT, &[][..])];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&timeout_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+
+        let slot = deferred_root_retry_for(gpu).expect("probe slot must stay armed");
+        assert!(slot.probe, "full-quota no-progress last close must keep single-pass probe");
+        assert_eq!(slot.cursor, idx_1);
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..MAX_PENDING_ROOTS_PER_GPU {
+            clear_client_mirrors(0xc1d4_0000 + i as u32);
+        }
     }
 }
