@@ -388,6 +388,17 @@ enum UserdHold {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPdbWrite {
+    addr: u64,
+    value: u64,
+    active: bool,
+}
+
+impl PendingPdbWrite {
+    const NONE: Self = Self { addr: 0, value: 0, active: false };
+}
+
 #[derive(Clone, Copy)]
 struct VfChannel {
     client: u32,
@@ -406,6 +417,10 @@ struct VfChannel {
     /// Whether the scheduler is held off the channel while its runlist entry may name a USERD the record no longer
     /// follows; a held channel is enabled again once the entry names the followed USERD.
     userd_hold: UserdHold,
+    /// Interrupted 64-bit PDB rewrite (`wr32_words_confirmed` writes low then high dword without rollback):
+    /// recorded before writing and cleared only after the confirmed write succeeds, so a retry repairs a
+    /// half-written mixed entry even if its decoded SPA no longer falls inside the VF slot range.
+    pending_pdb_write: PendingPdbWrite,
     owned_method: u64,
     owned_method_bytes: u64,
     phase: VfChannelPhase,
@@ -2659,6 +2674,7 @@ fn alloc_vf_channel(
         userd_lost: false,
         userd_update: UserdUpdate::Followed,
         userd_hold: UserdHold::Open,
+        pending_pdb_write: PendingPdbWrite::NONE,
         owned_method: 0,
         owned_method_bytes: 0,
         phase: VfChannelPhase::Allocated,
@@ -2823,9 +2839,15 @@ fn patch_vf_pdb_entries(
     slot_bytes: u64,
     instance: VfChannelBacking,
     pdb_flush_pending: &mut bool,
+    pending_write: &mut PendingPdbWrite,
     mut read_entry: impl FnMut(u64) -> Result<u64, i32>,
     mut write_entry: impl FnMut(u64, u64) -> Result<(), i32>,
 ) -> Result<(), i32> {
+    if pending_write.active {
+        *pdb_flush_pending = true;
+        write_entry(pending_write.addr, pending_write.value)?;
+        *pending_write = PendingPdbWrite::NONE;
+    }
     for off in core::iter::once(0x200).chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
         let Some(addr) = instance.address(off, 8) else {
             return Ok(());
@@ -2833,8 +2855,11 @@ fn patch_vf_pdb_entries(
         let entry = check_pdb_entry(read_entry(addr))?;
         let spa = entry & 0xff_ffff_f000;
         if entry & 3 == 0 && spa >= slot_base && spa - slot_base < slot_bytes {
+            let patched = (entry & !0xff_ffff_f000) | (spa - slot_base);
             *pdb_flush_pending = true;
-            write_entry(addr, (entry & !0xff_ffff_f000) | (spa - slot_base))?;
+            *pending_write = PendingPdbWrite { addr, value: patched, active: true };
+            write_entry(addr, patched)?;
+            *pending_write = PendingPdbWrite::NONE;
         }
     }
     Ok(())
@@ -2844,12 +2869,19 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
     let Some(slot) = gpu.vf.slot(ch.gfid) else {
         return Ok(());
     };
+    let mut scratch_pending = PendingPdbWrite::NONE;
+    let pending_write = match gpu.vf.channel_index(ch.gfid, ch.client, ch.handle) {
+        Some(idx) => &mut gpu.vf.channels[idx].pending_pdb_write,
+        None if ch.client == 0 => &mut scratch_pending,
+        None => return Err(ENODEV),
+    };
     let mem = &gpu.mem;
     patch_vf_pdb_entries(
         slot.base,
         slot.bytes,
         ch.instance,
         &mut gpu.vf.slots[ch.gfid].pdb_flush_pending,
+        pending_write,
         |addr| mem.rd64_checked(addr),
         |addr, patched| mem.wr32_words_confirmed(addr, &[patched as u32, (patched >> 32) as u32]),
     )
@@ -7228,6 +7260,7 @@ mod tests {
 
         // Valid readable entry needing no translation (sysmem aperture = 2) succeeds without setting flush.
         let mut flush_pending = false;
+        let mut pending_write = PendingPdbWrite::NONE;
         let mut writes = 0usize;
         assert_eq!(
             patch_vf_pdb_entries(
@@ -7235,6 +7268,7 @@ mod tests {
                 slot_bytes,
                 instance,
                 &mut flush_pending,
+                &mut pending_write,
                 |_| Ok(0x0002_0002),
                 |_, _| {
                     writes += 1;
@@ -7244,6 +7278,7 @@ mod tests {
             Ok(())
         );
         assert!(!flush_pending);
+        assert!(!pending_write.active);
         assert_eq!(writes, 0);
 
         // All-ones low or high half or IO error fails before publication.
@@ -7251,12 +7286,14 @@ mod tests {
         assert_eq!(check_pdb_entry(Ok(u64::from(u32::MAX) << 32)), Err(EIO));
         assert_eq!(check_pdb_entry(Err(-19)), Err(-19));
         let mut flush_pending = false;
+        let mut pending_write = PendingPdbWrite::NONE;
         assert_eq!(
             patch_vf_pdb_entries(
                 slot_base,
                 slot_bytes,
                 instance,
                 &mut flush_pending,
+                &mut pending_write,
                 |addr| {
                     if addr == instance.spa + 0x200 {
                         Ok(u64::from(u32::MAX))
@@ -7269,15 +7306,18 @@ mod tests {
             Err(EIO)
         );
         assert!(!flush_pending);
+        assert!(!pending_write.active);
 
-        // Confirmed write failure propagates error and retains pdb_flush_pending for a later retry.
+        // Confirmed write failure propagates error and retains pdb_flush_pending and pending_write for retry.
         let mut flush_pending = false;
+        let mut pending_write = PendingPdbWrite::NONE;
         let mut wrote_first = false;
         let res = patch_vf_pdb_entries(
             slot_base,
             slot_bytes,
             instance,
             &mut flush_pending,
+            &mut pending_write,
             |addr| {
                 if addr == instance.spa + 0x200 || addr == instance.spa + 0x2a0 {
                     Ok((slot_base + 0x4000) | 0x0000_0000)
@@ -7298,6 +7338,61 @@ mod tests {
         assert_eq!(res, Err(EIO));
         assert!(wrote_first);
         assert!(flush_pending);
+        assert_eq!(
+            pending_write,
+            PendingPdbWrite { addr: instance.spa + 0x2a0, value: 0x4000, active: true }
+        );
+
+        // Half-written PDB (low dword written, high dword failed) leaves a mixed value outside the
+        // VF slot range; retry must finish the recorded write before scanning and clear pending_write
+        // only after the confirmed write succeeds.
+        let high_slot_base = 0x2_4000_0000u64;
+        let high_instance = VfChannelBacking {
+            gpa: 0x2000,
+            spa: high_slot_base + 0x2000,
+            bytes: 0x1000,
+        };
+        let pdb_addr = high_instance.spa + 0x200;
+        let mem_pdb = core::cell::Cell::new(high_slot_base + 0x1000);
+        let mut flush_pending = false;
+        let mut pending_write = PendingPdbWrite::NONE;
+        let res = patch_vf_pdb_entries(
+            high_slot_base,
+            slot_bytes,
+            high_instance,
+            &mut flush_pending,
+            &mut pending_write,
+            |addr| Ok(if addr == pdb_addr { mem_pdb.get() } else { 0x0002_0002 }),
+            |addr, patched| {
+                assert_eq!(addr, pdb_addr);
+                assert_eq!(patched, 0x1000);
+                // Simulate low-dword write succeeding while high-dword write fails.
+                mem_pdb.set((mem_pdb.get() & 0xffff_ffff_0000_0000) | u64::from(patched as u32));
+                Err(EIO)
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert_eq!(mem_pdb.get(), 0x2_0000_1000); // mixed entry outside [high_slot_base, high_slot_base + slot_bytes)
+        assert!(flush_pending);
+        assert!(pending_write.active);
+
+        // Retry repairs the mixed entry and clears pending_write once confirmed.
+        let res_retry = patch_vf_pdb_entries(
+            high_slot_base,
+            slot_bytes,
+            high_instance,
+            &mut flush_pending,
+            &mut pending_write,
+            |addr| Ok(if addr == pdb_addr { mem_pdb.get() } else { 0x0002_0002 }),
+            |addr, patched| {
+                assert_eq!(addr, pdb_addr);
+                mem_pdb.set(patched);
+                Ok(())
+            },
+        );
+        assert_eq!(res_retry, Ok(()));
+        assert_eq!(mem_pdb.get(), 0x1000);
+        assert!(!pending_write.active);
     }
 
     #[test]
