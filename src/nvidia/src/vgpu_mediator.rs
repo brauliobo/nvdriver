@@ -843,6 +843,12 @@ pub trait VgpuHostBackend {
     /// Completes the PF's pending control publication. Success means the PF cleared its latch.
     fn complete_control_publication(&mut self) -> Result<(), i32>;
 
+    /// Consumes a terminal `INVALID_ADDRESS` result preserved by the PF when channel cleanup
+    /// cleared a pending channel publication whose USERD had already been discovered invalid.
+    fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+        false
+    }
+
     fn rm_dup_object(
         &mut self,
         client: u32,
@@ -2452,13 +2458,14 @@ impl VgpuSession {
             rpc.rpc_result_private = status;
         }
         rpc.encode(header).map_err(|_| -22)?;
-        if channel_pub_was_pending
-            && !backend.channel_publication_pending()
-            && self.replies.drop_where(|o| {
+        if channel_pub_was_pending && !backend.channel_publication_pending() {
+            if backend.take_retired_control_publication_invalid_address() {
+                self.record_invalid_address_on_saved_control();
+            } else if self.replies.drop_where(|o| {
                 matches!(o.body, ReplyBody::Saved(_)) && o.reply.status == rpc_result::SUCCESS
-            })
-        {
-            self.had_abandoned_rpc_reply = true;
+            }) {
+                self.had_abandoned_rpc_reply = true;
+            }
         }
         let reply = PendingRpcReply {
             request_id,
@@ -3949,6 +3956,8 @@ pub struct MockVgpuHostBackend {
     /// Status every control returns.
     control_status: u32,
     publication_pending: bool,
+    userd_lost: bool,
+    retired_control_publication_invalid_address: bool,
     /// The (client, object) whose FREE retires the pending publication.
     publication_owner: (u32, u32),
     /// Active page-directory hold `(client, device, vaspace, channel scope)`, distinct from
@@ -4004,6 +4013,8 @@ impl MockVgpuHostBackend {
             page_directory_transport_ambiguous: false,
             control_status: rpc_result::SUCCESS,
             publication_pending: false,
+            userd_lost: false,
+            retired_control_publication_invalid_address: false,
             publication_owner: (0, 0),
             page_directory_hold: None,
             free_status: rpc_result::SUCCESS,
@@ -4182,6 +4193,8 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         if self.free_status == rpc_result::SUCCESS {
             if (client, object) == self.publication_owner {
                 self.publication_pending = false;
+                self.retired_control_publication_invalid_address =
+                    core::mem::take(&mut self.userd_lost);
             }
             if self.page_directory_hold.is_some_and(|hold| {
                 hold.client == client
@@ -4211,9 +4224,14 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn complete_control_publication(&mut self) -> Result<(), i32> {
         if self.publication_pending {
             if self.control_publication_error != 0 {
+                if self.control_publication_error == CONTROL_PUBLICATION_INVALID_ADDRESS {
+                    self.userd_lost = true;
+                }
                 return Err(self.control_publication_error);
             }
             self.publication_pending = false;
+            self.userd_lost = false;
+            self.retired_control_publication_invalid_address = false;
         }
         if self.page_directory_hold.is_some() {
             return Err(if self.control_publication_error != 0 {
@@ -4223,6 +4241,10 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             });
         }
         Ok(())
+    }
+
+    fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+        core::mem::take(&mut self.retired_control_publication_invalid_address)
     }
 
     fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
@@ -4241,9 +4263,17 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
         ) {
             // The PF completes a pending channel publication before it admits a page-directory
-            // recovery control. A failed completion refuses the request.
-            if self.publication_pending && self.complete_control_publication().is_err() {
-                return crate::rmapi::status::INVALID_STATE.0;
+            // recovery control. A failed completion refuses the request with the PF's `rm_status`
+            // mapping.
+            if self.publication_pending
+                && let Err(err) = self.complete_control_publication()
+            {
+                return match err {
+                    -12 => crate::rmapi::status::NO_MEMORY.0,
+                    -16 => crate::rmapi::status::BUSY_RETRY.0,
+                    -110 => crate::rmapi::status::TIMEOUT.0,
+                    _ => crate::rmapi::status::INVALID_STATE.0,
+                };
             }
             let (vaspace, all_channels, ch_id) = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
                 if params.len() < 32 {
@@ -4287,6 +4317,8 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             return self.control_status;
         }
         self.publication_pending = self.control_publication_error != 0;
+        self.userd_lost = false;
+        self.retired_control_publication_invalid_address = false;
         self.publication_owner = (client, object);
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
@@ -7434,6 +7466,10 @@ mod tests {
             fn complete_control_publication(&mut self) -> Result<(), i32> {
                 self.inner.complete_control_publication()
             }
+            fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+                self.inner
+                    .take_retired_control_publication_invalid_address()
+            }
             fn rm_dup_object(&mut self, c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32 {
                 self.inner.rm_dup_object(c, p, o, cs, os, f)
             }
@@ -7768,6 +7804,10 @@ mod tests {
             }
             fn complete_control_publication(&mut self) -> Result<(), i32> {
                 self.inner.complete_control_publication()
+            }
+            fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+                self.inner
+                    .take_retired_control_publication_invalid_address()
             }
             fn rm_dup_object(&mut self, c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32 {
                 self.inner.rm_dup_object(c, p, o, cs, os, f)
@@ -8963,15 +9003,29 @@ mod tests {
         );
         assert!(backend.publication_pending && backend.control_publication_pending());
 
-        // Once generic publication completion can succeed, driving SET_PAGE_DIRECTORY through
-        // the control path completes the channel publication and lets the request proceed.
-        backend.control_publication_error = 0;
-        let set_after_pub_ok = build_set_rm_api(0x11, 0x22, 0x33, false, 7, 4);
+        // A transient EBUSY (-16) completion failure maps to BUSY_RETRY (0x03) as on the PF.
+        backend.control_publication_error = -16;
+        let set_rm_api_busy = build_set_rm_api(0x11, 0x22, 0x33, false, 7, 4);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&set_after_pub_ok), 803),
+            ring(&mut session, &mut backend, Some(&set_rm_api_busy), 803),
             Ok(())
         );
         assert_eq!(backend.control_count, 3);
+        assert_eq!(
+            answered(&mut backend).1.rpc_result,
+            crate::rmapi::status::BUSY_RETRY.0
+        );
+        assert!(backend.publication_pending && backend.control_publication_pending());
+
+        // Once generic publication completion can succeed, driving SET_PAGE_DIRECTORY through
+        // the control path completes the channel publication and lets the request proceed.
+        backend.control_publication_error = 0;
+        let set_after_pub_ok = build_set_rm_api(0x11, 0x22, 0x33, false, 7, 5);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&set_after_pub_ok), 804),
+            Ok(())
+        );
+        assert_eq!(backend.control_count, 4);
         assert_eq!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert!(!backend.publication_pending && !backend.control_publication_pending());
 
@@ -8993,41 +9047,41 @@ mod tests {
                 &mut session,
                 &mut backend,
                 Some(&unrelated[..RPC_HEADER_BYTES + 0x20 + 16]),
-                804
+                805
             ),
             Err(-5)
         );
-        assert_eq!(backend.control_count, 3);
+        assert_eq!(backend.control_count, 4);
 
         // Same client and device, different VASpace SET does not cover the hold: returns error
         // and leaves the hold intact.
         backend.control_status = rpc_result::SUCCESS;
-        let diff_vas = build_set_rm_api(0x11, 0x22, 0x44, true, 0, 5);
+        let diff_vas = build_set_rm_api(0x11, 0x22, 0x44, true, 0, 6);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&diff_vas), 805),
-            Ok(())
-        );
-        assert_eq!(backend.control_count, 4);
-        assert_ne!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
-        assert_eq!(backend.page_directory_hold, Some(held));
-
-        // Same client, device, and VASpace, different channel SET also leaves the hold intact.
-        let diff_ch = build_set_rm_api(0x11, 0x22, 0x33, false, 8, 6);
-        assert_eq!(
-            ring(&mut session, &mut backend, Some(&diff_ch), 806),
+            ring(&mut session, &mut backend, Some(&diff_vas), 806),
             Ok(())
         );
         assert_eq!(backend.control_count, 5);
         assert_ne!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert_eq!(backend.page_directory_hold, Some(held));
 
-        // A confirming RM_API_CONTROL with SET_PAGE_DIRECTORY covering the held scope bypasses
-        // the gate and clears the page-directory hold.
+        // Same client, device, and VASpace, different channel SET also leaves the hold intact.
+        let diff_ch = build_set_rm_api(0x11, 0x22, 0x33, false, 8, 7);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&set_rm_api), 807),
+            ring(&mut session, &mut backend, Some(&diff_ch), 807),
             Ok(())
         );
         assert_eq!(backend.control_count, 6);
+        assert_ne!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.page_directory_hold, Some(held));
+
+        // A confirming RM_API_CONTROL with SET_PAGE_DIRECTORY covering the held scope bypasses
+        // the gate and clears the page-directory hold.
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&set_rm_api), 808),
+            Ok(())
+        );
+        assert_eq!(backend.control_count, 7);
         assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
         assert_eq!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert!(!backend.control_publication_pending());
@@ -9043,24 +9097,24 @@ mod tests {
         };
         backend.page_directory_hold = Some(held_all);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&set_rm_api), 808),
+            ring(&mut session, &mut backend, Some(&set_rm_api), 809),
             Ok(())
         );
-        assert_eq!(backend.control_count, 7);
+        assert_eq!(backend.control_count, 8);
         assert_ne!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert_eq!(backend.page_directory_hold, Some(held_all));
 
-        let unset_rm_api = build_unset_rm_api(0x11, 0x22, 0x33, 7);
+        let unset_rm_api = build_unset_rm_api(0x11, 0x22, 0x33, 8);
         assert_eq!(
             ring(
                 &mut session,
                 &mut backend,
                 Some(&unset_rm_api[..RPC_HEADER_BYTES + 0x20 + 8]),
-                809
+                810
             ),
             Ok(())
         );
-        assert_eq!(backend.control_count, 8);
+        assert_eq!(backend.control_count, 9);
         assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
         assert_eq!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert!(!backend.control_publication_pending());
@@ -9880,6 +9934,88 @@ mod tests {
             // 3. A matching FREE clears publication, but its responseId write fails. Because
             //    CONTROL 41's owed reply already recorded INVALID_ADDRESS (not unresolved
             //    SUCCESS), the FREE does not retire it.
+            let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+            RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
+                .encode(&mut free[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 4, 0);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 8, 0x22);
+            backend.write_guest_mem(MSG_GPA, &free).unwrap();
+            backend.fail_write_gpa = Some(RESP_GPA);
+            assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
+            assert_eq!(backend.free_count, 1);
+            assert!(!backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+
+            // 4. Retrying CONTROL 41 still delivers INVALID_ADDRESS without resending CONTROL.
+            backend.fail_write_gpa = None;
+            assert_eq!(ring(&mut session, &mut backend, None, 41), Ok(()));
+            assert_eq!(backend.control_count, 1);
+            let (resp_id, reply_hdr) = answered(&mut backend);
+            assert_eq!(resp_id, 41);
+            assert_eq!(reply_hdr.rpc_result, rpc_result::INVALID_ADDRESS);
+            assert_eq!(reply_hdr.rpc_result_private, rpc_result::INVALID_ADDRESS);
+            let mut reply_payload_buf = [0u8; 0x28];
+            let reply_payload = &mut reply_payload_buf[..hdr_len];
+            backend
+                .read_guest_mem(MSG_GPA + RPC_HEADER_BYTES as u64, reply_payload)
+                .unwrap();
+            assert_eq!(
+                rd_u32(reply_payload, status_off),
+                rpc_result::INVALID_ADDRESS
+            );
+        }
+    }
+
+    #[test]
+    fn work_submit_doorbell_discovering_invalid_userd_preserves_control_reply_across_failed_free_ack(
+    ) {
+        for (func, hdr_len, status_off) in [
+            (vgpu_func::GSP_RM_CONTROL, 0x28usize, 0x0cusize),
+            (vgpu_func::RM_API_CONTROL, 0x20usize, 0x1cusize),
+        ] {
+            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+            setup_test_session(&mut session, &mut backend);
+
+            let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
+            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+            let frame = &mut frame_buf[..frame_len];
+            RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+                .encode(&mut frame[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(frame, RPC_HEADER_BYTES, 0x11);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+            if func == vgpu_func::GSP_RM_CONTROL {
+                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+            } else {
+                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+            }
+
+            // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
+            backend.control_publication_error = -5;
+            assert_eq!(ring(&mut session, &mut backend, Some(frame), 41), Err(-5));
+            assert!(backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+            assert_eq!(backend.control_count, 1);
+
+            // 2. A work-submit doorbell discovers CONTROL_PUBLICATION_INVALID_ADDRESS on the PF
+            //    (setting `userd_lost` and returning EIO/-5) without updating the mediator's owed
+            //    SUCCESS reply yet.
+            backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+            assert_eq!(
+                backend.complete_control_publication().map_err(|_| -5),
+                Err(-5)
+            );
+            assert!(backend.userd_lost);
+            assert!(backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+
+            // 3. The owner's FREE clears the PF latch while preserving the terminal
+            //    INVALID_ADDRESS result, and its responseId write fails (-14). The mediator
+            //    rewrites CONTROL 41's owed reply to INVALID_ADDRESS instead of dropping it.
             let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
             RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
                 .encode(&mut free[..RPC_HEADER_BYTES])
