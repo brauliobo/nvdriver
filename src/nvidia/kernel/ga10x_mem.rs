@@ -1838,6 +1838,16 @@ impl Ga10xMem {
         };
         ExposedEngines::from_report(&self.info.engine_caps, policy)
     }
+
+    /// Effective copy-engine stub mask for VF advertisement: matches `exposed_engines()`
+    /// by including `LEGACY_SPLIT_STUBBED_CE_MASK` (COPY4) whenever `ce_class_db` is false.
+    pub const fn effective_ce_stubbed(&self) -> u32 {
+        if self.ce_class_db {
+            self.ce_stubbed
+        } else {
+            self.ce_stubbed | nv_rs_core::gpu::gsp_split_turing::LEGACY_SPLIT_STUBBED_CE_MASK
+        }
+    }
 }
 
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).
