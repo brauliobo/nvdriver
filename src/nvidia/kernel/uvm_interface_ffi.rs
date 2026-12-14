@@ -2217,6 +2217,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let expected_gpu = iface.vas_hw_info(va_space).map(|(gid, _, _, _)| gid);
+                    let (retained_gpu_id, retained_instance_id) =
+                        if let Some((gsp_gpu, inst_id)) = crate::gsp_route::ga10x_channel_identity(
+                            expected_gpu,
+                            user_client,
+                            user_channel,
+                        ) {
+                            (Some(gsp_gpu), inst_id)
+                        } else if ch_lookup.is_some() {
+                            (
+                                crate::rmapi_node::channel_gpu_id(user_client, user_channel)
+                                    .ok()
+                                    .or(expected_gpu),
+                                0,
+                            )
+                        } else {
+                            (expected_gpu, 0)
+                        };
+                    iface.set_retained_channel_identity(h, retained_gpu_id, retained_instance_id);
+                }
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
                     ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
                 let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
@@ -2327,16 +2349,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some((_va_space, user_client, user_channel)) =
-            iface.retained_channel_info(retained_channel)
+        if let Some((user_client, user_channel, gpu_id, instance_id)) =
+            iface.retained_channel_stop_info(retained_channel)
         {
             // the stock UVM module's own bImmediate, as nvGpuOpsStopChannel sends it (nv_gpu_ops.c:10960); stock
             // nvUvmInterfaceStopChannel returns void, so the stock module gets no confirmation either way
             let _ = crate::rmapi_node::stop_channel_context(
                 user_client,
                 user_channel,
-                None,
-                0,
+                gpu_id,
+                instance_id,
                 immediate,
             );
         }
