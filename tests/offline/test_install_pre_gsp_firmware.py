@@ -1,4 +1,5 @@
 """Exercise installer configuration and pre-GSP firmware staging in a private namespace."""
+import contextlib
 from pathlib import Path
 import shlex
 import shutil
@@ -446,6 +447,22 @@ def run_dkms_hook(module_tree, kernel, destination, hook):
     )
 
 
+@contextlib.contextmanager
+def whitespace_free_path(target: Path):
+    """Yield a whitespace-free path referring to ``target``."""
+    if not any(ch.isspace() for ch in str(target)):
+        yield target
+        return
+    for candidate in (Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp"), ROOT):
+        if candidate.is_dir() and not any(ch.isspace() for ch in str(candidate)):
+            with tempfile.TemporaryDirectory(dir=candidate) as tmp:
+                link = Path(tmp) / "modules"
+                link.symlink_to(target.resolve(), target_is_directory=True)
+                yield link
+                return
+    raise AssertionError(f"no whitespace-free directory available for {target}")
+
+
 class InstallGuide(unittest.TestCase):
     def test_initramfs_documents_paired_loader_tools(self):
         guide = (ROOT / "docs/INSTALL.md").read_text()
@@ -610,7 +627,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                     rejected = run_dkms_hook(hook_tree, "dkms-kernel", "/updates/dkms", hook)
                     self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
                     self.assertIn("whitespace", rejected.stderr)
-                result = run_dkms_hook(work / "modules", "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
+                with whitespace_free_path(work / "modules") as clean_tree:
+                    result = run_dkms_hook(clean_tree, "dkms-kernel", "/updates/dkms", "PRE_INSTALL")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 installed = work / "modules/dkms-kernel/updates/dkms"
                 installed.mkdir()

@@ -22,6 +22,7 @@ class DkmsActivation(unittest.TestCase):
             scratch = work / "tmp"
             scratch.mkdir()
             install_tree = work / "modules"
+            install_tree.mkdir()
             fake_sys = work / "sys"
             fake_sys.mkdir()
             bin_dir = work / "bin"
@@ -52,7 +53,8 @@ class DkmsActivation(unittest.TestCase):
                 installed = install_tree / kernel / directory
                 installed.mkdir(parents=True)
                 stage = install_tree / kernel / "updates/nvdriver"
-                result = installer.run_dkms_hook(install_tree, kernel, f"/{directory}", "PRE_INSTALL")
+                with installer.whitespace_free_path(install_tree) as clean_tree:
+                    result = installer.run_dkms_hook(clean_tree, kernel, f"/{directory}", "PRE_INSTALL")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue((stage / "dma-retention-install.paired").is_file())
                 self.assertFalse((stage / HELPERS[0]).exists())
@@ -74,7 +76,8 @@ class DkmsActivation(unittest.TestCase):
                             files.append(file)
                         if version == "original":
                             previous_retention, previous_id = content, note
-                        result = installer.run_dkms_hook(install_tree, kernel, f"/{directory}", "POST_INSTALL")
+                        with installer.whitespace_free_path(install_tree) as clean_tree:
+                            result = installer.run_dkms_hook(clean_tree, kernel, f"/{directory}", "POST_INSTALL")
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(record.read_text().splitlines(), [
                             f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}" for file in files
