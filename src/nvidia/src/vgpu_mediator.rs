@@ -992,7 +992,7 @@ struct OwedReply {
     age: u64,
 }
 
-const SHORT_ERROR_INLINE_BYTES: usize = RPC_HEADER_BYTES + 16;
+const SHORT_ERROR_INLINE_BYTES: usize = RPC_HEADER_BYTES + 0x28 + 32;
 
 /// Where an owed reply's bytes live: a dispatched reply and an executed FREE keep their whole frame, an error reply is
 /// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, so its reply goes
@@ -3204,9 +3204,19 @@ impl VgpuSession {
                 stat_seq: rpc.sequence,
                 status,
             };
+            let body = if effective_len <= SHORT_ERROR_INLINE_BYTES {
+                let mut inline = [0u8; SHORT_ERROR_INLINE_BYTES];
+                copy_bytes(
+                    &mut inline[..effective_len],
+                    &self.frames[self.staging][..effective_len],
+                );
+                ReplyBody::ShortError(inline)
+            } else {
+                ReplyBody::FrameError(self.staging)
+            };
             return self.record_and_publish(
                 reply,
-                ReplyBody::FrameError(self.staging),
+                body,
                 backend,
                 msg_ap,
                 msg_gpa,
@@ -4100,8 +4110,8 @@ pub struct MockVgpuHostBackend {
     pub sysinfo_ext_count: u32,
     /// Live `(client, object)` TSG handles allocated via `KEPLER_CHANNEL_GROUP_A` (`0xa06c`).
     promoted_tsgs: [(u32, u32); 8],
-    /// Guest clients allocated via `NV01_ROOT`.
-    registered_clients: [u32; 8],
+    /// Guest clients allocated via `NV01_ROOT` or `NV01_ROOT_CLIENT` (16-slot capacity matching PF).
+    registered_clients: [u32; 16],
     /// When set, page-directory controls enforce client registration before publication and
     /// parameter-size checks, matching `vf_session::forward_guest_escape`.
     pub enforce_registered_clients: bool,
@@ -4156,7 +4166,7 @@ impl MockVgpuHostBackend {
             hw_invalidate_pdb: 0,
             sysinfo_ext_count: 0,
             promoted_tsgs: [(0, 0); 8],
-            registered_clients: [0; 8],
+            registered_clients: [0; 16],
             enforce_registered_clients: false,
         }
     }
@@ -4298,10 +4308,12 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         let head = params.len().min(24);
         self.last_alloc_params_head = [0; 24];
         crate::le::idx::copy(&mut self.last_alloc_params_head[..head], &params[..head]);
-        if host_class == rm_class::NV01_ROOT && client != 0 {
+        if matches!(host_class, rm_class::NV01_ROOT | rm_class::NV01_ROOT_CLIENT) && client != 0 {
             if !self.registered_clients.contains(&client) {
                 if let Some(slot) = self.registered_clients.iter_mut().find(|&&mut c| c == 0) {
                     *slot = client;
+                } else {
+                    return crate::rmapi::status::NO_MEMORY.0;
                 }
             }
         } else if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
@@ -9598,15 +9610,27 @@ mod tests {
             (929, vgpu_func::ALLOC_ROOT, rpc_result::SUCCESS)
         );
 
-        // 1. A channel CONTROL succeeds in firmware, but hardware publication fails so its
+        // 1. A channel update CONTROL (`FIFO_UPDATE_CHANNEL_INFO`) for a live channel (0x33) owned
+        //    by registered client 0x11 succeeds in firmware, but hardware publication fails so its
         //    Saved SUCCESS reply stays owed before writing to the guest.
         backend.control_publication_error = -5;
         backend.control_status = rpc_result::SUCCESS;
+        let mut ch_update = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, (0x28 + 0x20) as u32, 2, 1)
+            .encode(&mut ch_update[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x10, 0x20);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28, 0x11);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28 + 0x04, 0x33);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&arch_info_control(2)), 930),
+            ring(&mut session, &mut backend, Some(&ch_update), 930),
             Err(-5)
         );
         assert!(backend.publication_pending && backend.control_publication_pending());
+        assert_eq!(backend.publication_owner, (0x11, 0x33));
         assert!(session.has_pending_rpc_reply());
         assert_eq!(backend.control_count, 1);
 
@@ -9856,12 +9880,85 @@ mod tests {
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
+        backend.enforce_registered_clients = true;
 
-        // 1. A channel CONTROL succeeds in firmware, but its hardware publication is pending.
+        // 0. Register client 0x11, device 0x22, and VASpace 0x33 so SET_PAGE_DIRECTORY has valid
+        //    prerequisites when registration enforcement is active.
+        let mut alloc_root = [0u8; RPC_HEADER_BYTES + 8];
+        RpcHeader::request(vgpu_func::ALLOC_ROOT, 8, 1, 1)
+            .encode(&mut alloc_root[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut alloc_root, RPC_HEADER_BYTES, 0x11);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&alloc_root), 937),
+            Ok(())
+        );
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (937, vgpu_func::ALLOC_ROOT, rpc_result::SUCCESS)
+        );
+
+        let mut alloc_dev = [0u8; RPC_HEADER_BYTES + 0x10 + 48];
+        RpcHeader::request(vgpu_func::ALLOC_SHARE_DEVICE, (0x10 + 48) as u32, 2, 1)
+            .encode(&mut alloc_dev[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut alloc_dev, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut alloc_dev, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u32(
+            &mut alloc_dev,
+            RPC_HEADER_BYTES + 0x08,
+            rm_class::NV01_DEVICE_0,
+        );
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&alloc_dev), 938),
+            Ok(())
+        );
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (938, vgpu_func::ALLOC_SHARE_DEVICE, rpc_result::SUCCESS)
+        );
+
+        let mut alloc_vas = [0u8; RPC_HEADER_BYTES + 24 + 40];
+        RpcHeader::request(vgpu_func::ALLOC_OBJECT, (24 + 40) as u32, 3, 1)
+            .encode(&mut alloc_vas[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut alloc_vas, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut alloc_vas, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u32(&mut alloc_vas, RPC_HEADER_BYTES + 0x08, 0x33);
+        wr_u32(
+            &mut alloc_vas,
+            RPC_HEADER_BYTES + 0x0c,
+            rm_class::FERMI_VASPACE_A,
+        );
+        wr_u32(&mut alloc_vas, RPC_HEADER_BYTES + 0x10, 40);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&alloc_vas), 939),
+            Ok(())
+        );
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (939, vgpu_func::ALLOC_OBJECT, rpc_result::SUCCESS)
+        );
+
+        // 1. A channel update CONTROL for registered client 0x11 succeeds in firmware, but its
+        //    hardware publication is pending.
         backend.control_publication_error = -5;
         backend.control_status = rpc_result::SUCCESS;
+        let mut ch_update = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, (0x28 + 0x20) as u32, 4, 1)
+            .encode(&mut ch_update[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x10, 0x20);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28, 0x11);
+        wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28 + 0x04, 0x34);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&arch_info_control(1)), 940),
+            ring(&mut session, &mut backend, Some(&ch_update), 940),
             Err(-5)
         );
         assert!(backend.channel_publication_pending());
@@ -9871,8 +9968,9 @@ mod tests {
         assert_eq!(ring(&mut session, &mut backend, None, 940), Err(-5));
         assert_eq!(backend.control_count, 1);
 
-        // 2. A SET_PAGE_DIRECTORY passes admission without dropping 940. The PF completes the
-        //    channel publication, then SET times out and creates a page-directory hold whose
+        // 2. A SET_PAGE_DIRECTORY for registered client 0x11, device 0x22, VASpace 0x33, and a
+        //    valid page-directory address passes admission without dropping 940. The PF completes
+        //    the channel publication, then SET times out and creates a page-directory hold whose
         //    staged late reply is still outstanding. Writing SET's responseId fails, leaving both
         //    940 and 941 owed.
         backend.control_publication_error = 0;
@@ -9880,11 +9978,13 @@ mod tests {
         backend.page_directory_reply_outstanding = true;
         backend.fail_write_gpa = Some(RESP_GPA);
         let mut set_rpc = [0u8; RPC_HEADER_BYTES + 0x30];
-        RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 2, 1)
+        RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 5, 1)
             .encode(&mut set_rpc[..RPC_HEADER_BYTES])
             .unwrap();
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES, 0x11);
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u64(&mut set_rpc, RPC_HEADER_BYTES + 0x10, 0x0010_0000);
+        wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x10 + 0x08, 1);
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x10 + 0x10, 0x33);
         assert_eq!(
             ring(&mut session, &mut backend, Some(&set_rpc), 941),
@@ -10866,6 +10966,10 @@ mod tests {
                     Err(-14)
                 );
                 backend.fail_write_gpa = None;
+                // Overwrite the tail markers in guest msgBuf so replay must restore them.
+                backend
+                    .write_guest_mem(MSG_GPA + (RPC_HEADER_BYTES + 8) as u64, &[0u8; 8])
+                    .unwrap();
                 assert_eq!(ring(&mut session, &mut backend, None, 1214), Ok(()));
                 let (ack_id, resp) = answered(&mut backend);
                 assert_eq!(
@@ -10886,6 +10990,149 @@ mod tests {
                     (0xdead_beef, 0xfeed_face)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn short_page_directory_refusals_do_not_exhaust_request_frames_for_recovery_free() {
+        for (func, hdr_len, size_off, status_off) in [
+            (vgpu_func::RM_API_CONTROL, 0x20usize, 0x18usize, 0x1cusize),
+            (vgpu_func::GSP_RM_CONTROL, 0x28usize, 0x10usize, 0x0cusize),
+        ] {
+            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+            setup_test_session(&mut session, &mut backend);
+            backend.enforce_registered_clients = true;
+
+            // Register client 0x11 via ALLOC_OBJECT(NV01_ROOT_CLIENT) to exercise both root classes.
+            let mut alloc_root_client = [0u8; RPC_HEADER_BYTES + 24];
+            RpcHeader::request(vgpu_func::ALLOC_OBJECT, 24, 1, 1)
+                .encode(&mut alloc_root_client[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut alloc_root_client, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut alloc_root_client, RPC_HEADER_BYTES + 0x04, 0);
+            wr_u32(&mut alloc_root_client, RPC_HEADER_BYTES + 0x08, 0x11);
+            wr_u32(
+                &mut alloc_root_client,
+                RPC_HEADER_BYTES + 0x0c,
+                rm_class::NV01_ROOT_CLIENT,
+            );
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(&alloc_root_client), 1220),
+                Ok(())
+            );
+            let (ack_id, resp) = answered(&mut backend);
+            assert_eq!(
+                (ack_id, resp.function, resp.rpc_result),
+                (1220, vgpu_func::ALLOC_OBJECT, rpc_result::SUCCESS)
+            );
+
+            // 1. A channel CONTROL remains owed because publication returns -5 (holds 1 frame).
+            backend.control_publication_error = -5;
+            backend.control_status = rpc_result::SUCCESS;
+            let mut ch_update = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
+            RpcHeader::request(vgpu_func::GSP_RM_CONTROL, (0x28 + 0x20) as u32, 2, 1)
+                .encode(&mut ch_update[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x10, 0x20);
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28, 0x11);
+            wr_u32(&mut ch_update, RPC_HEADER_BYTES + 0x28 + 0x04, 0x33);
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(&ch_update), 1221),
+                Err(-5)
+            );
+
+            // 2. Two short DMA UNSET controls fail their responseId writes. They must be stored
+            //    inline (ShortError) rather than holding request frames.
+            backend.fail_write_gpa = Some(RESP_GPA);
+            let mut short_unset_buf = [0u8; RPC_HEADER_BYTES + 0x28];
+            let short_unset = &mut short_unset_buf[..RPC_HEADER_BYTES + hdr_len];
+            wr_u32(short_unset, RPC_HEADER_BYTES, 0x11);
+            wr_u32(short_unset, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(
+                short_unset,
+                RPC_HEADER_BYTES + 0x08,
+                CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+            );
+            wr_u32(short_unset, RPC_HEADER_BYTES + size_off, 0);
+            for (seq, req_id) in [(3u32, 1222u32), (4, 1223)] {
+                RpcHeader::request(func, hdr_len as u32, seq, 1)
+                    .encode(&mut short_unset[..RPC_HEADER_BYTES])
+                    .unwrap();
+                wr_u32(
+                    short_unset,
+                    RPC_HEADER_BYTES + status_off,
+                    rpc_result::RPC_PENDING,
+                );
+                assert_eq!(
+                    ring(&mut session, &mut backend, Some(short_unset), req_id),
+                    Err(-14)
+                );
+            }
+
+            // 3. Writes recover: an owner FREE must still find a spare frame and reach rm_free
+            //    without replaying either refusal first.
+            backend.fail_write_gpa = None;
+            let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+            RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 5, 1)
+                .encode(&mut free[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 0x04, 0);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 0x08, 0x33);
+            assert_eq!(ring(&mut session, &mut backend, Some(&free), 1224), Ok(()));
+            assert_eq!(backend.free_count, 1);
+            let (ack_id, resp) = answered(&mut backend);
+            assert_eq!(
+                (ack_id, resp.function, resp.rpc_result),
+                (1224, vgpu_func::FREE, rpc_result::SUCCESS)
+            );
+            assert!(!backend.control_publication_pending());
+
+            // 4. Also verify a short refusal replay restores both RPC header and embedded status
+            //    from inline storage after guest msgBuf is clobbered.
+            backend.fail_write_gpa = Some(RESP_GPA);
+            RpcHeader::request(func, hdr_len as u32, 6, 1)
+                .encode(&mut short_unset[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(
+                short_unset,
+                RPC_HEADER_BYTES + status_off,
+                rpc_result::RPC_PENDING,
+            );
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(short_unset), 1225),
+                Err(-14)
+            );
+            backend.fail_write_gpa = None;
+            backend
+                .write_guest_mem(
+                    MSG_GPA + (RPC_HEADER_BYTES + status_off) as u64,
+                    &0u32.to_le_bytes(),
+                )
+                .unwrap();
+            assert_eq!(ring(&mut session, &mut backend, None, 1225), Ok(()));
+            let (ack_id, resp) = answered(&mut backend);
+            assert_eq!(
+                (ack_id, resp.function, resp.rpc_result, resp.length),
+                (
+                    1225,
+                    func,
+                    crate::rmapi::status::INVALID_PARAM_STRUCT.0,
+                    (RPC_HEADER_BYTES + hdr_len) as u32,
+                )
+            );
+            let mut emb = [0u8; 4];
+            backend
+                .read_guest_mem(MSG_GPA + (RPC_HEADER_BYTES + status_off) as u64, &mut emb)
+                .unwrap();
+            assert_eq!(
+                u32::from_le_bytes(emb),
+                crate::rmapi::status::INVALID_PARAM_STRUCT.0
+            );
         }
     }
 }
