@@ -2809,20 +2809,50 @@ fn write_channel_memdesc(
     wr32(p, off + 20, cache);
 }
 
-fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) {
-    let Some(slot) = gpu.vf.slot(ch.gfid) else {
-        return;
-    };
+/// Rejects an unavailable-device all-ones readback on either 32-bit half of a 64-bit PDB entry
+/// so an unreadable instance-block word can never be mistaken for an entry needing no rewrite.
+fn check_pdb_entry(entry: Result<u64, i32>) -> Result<u64, i32> {
+    match entry {
+        Ok(v) if (v as u32) == u32::MAX || ((v >> 32) as u32) == u32::MAX => Err(EIO),
+        other => other,
+    }
+}
+
+fn patch_vf_pdb_entries(
+    slot_base: u64,
+    slot_bytes: u64,
+    instance: VfChannelBacking,
+    pdb_flush_pending: &mut bool,
+    mut read_entry: impl FnMut(u64) -> Result<u64, i32>,
+    mut write_entry: impl FnMut(u64, u64) -> Result<(), i32>,
+) -> Result<(), i32> {
     for off in core::iter::once(0x200).chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
-        let Some(addr) = ch.instance.address(off, 8) else { return };
-        let entry = gpu.mem.rd64(addr);
+        let Some(addr) = instance.address(off, 8) else {
+            return Ok(());
+        };
+        let entry = check_pdb_entry(read_entry(addr))?;
         let spa = entry & 0xff_ffff_f000;
-        if entry & 3 == 0 && spa >= slot.base && spa - slot.base < slot.bytes {
-            gpu.vf.slots[ch.gfid].pdb_flush_pending = true;
-            gpu.mem
-                .wr64(addr, (entry & !0xff_ffff_f000) | (spa - slot.base));
+        if entry & 3 == 0 && spa >= slot_base && spa - slot_base < slot_bytes {
+            *pdb_flush_pending = true;
+            write_entry(addr, (entry & !0xff_ffff_f000) | (spa - slot_base))?;
         }
     }
+    Ok(())
+}
+
+fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32> {
+    let Some(slot) = gpu.vf.slot(ch.gfid) else {
+        return Ok(());
+    };
+    let mem = &gpu.mem;
+    patch_vf_pdb_entries(
+        slot.base,
+        slot.bytes,
+        ch.instance,
+        &mut gpu.vf.slots[ch.gfid].pdb_flush_pending,
+        |addr| mem.rd64_checked(addr),
+        |addr, patched| mem.wr32_words_confirmed(addr, &[patched as u32, (patched >> 32) as u32]),
+    )
 }
 
 /// Holds again every channel on `runlist` whose hold its channel RAM has not confirmed, and returns whether all of
@@ -3013,8 +3043,9 @@ fn preempt_vf_runlist(regs: Regs, runlist: &mut VfRunlist, changed: &mut bool) -
 }
 
 fn patch_vf_channel_hw_gfid(gpu: &mut Ga10xGpu, ch: VfChannel) -> bool {
-    patch_vf_channel_pdb_gpa(gpu, ch);
-    complete_vf_pdb_flush(gpu, ch.gfid).is_ok() && patch_vf_runlist_gfids(gpu, ch.runlist).is_ok()
+    patch_vf_channel_pdb_gpa(gpu, ch).is_ok()
+        && complete_vf_pdb_flush(gpu, ch.gfid).is_ok()
+        && patch_vf_runlist_gfids(gpu, ch.runlist).is_ok()
 }
 
 fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: Gfid) -> Result<(), i32> {
@@ -7183,6 +7214,90 @@ mod tests {
         assert_eq!(check_runlist_word(Ok(0xffff_fffe)), Ok(0xffff_fffe));
         assert_eq!(check_runlist_word(Ok(u32::MAX)), Err(EIO));
         assert_eq!(check_runlist_word(Err(-19)), Err(-19));
+    }
+
+    #[test]
+    fn patch_vf_pdb_entries_propagates_read_and_write_errors_and_keeps_flush_pending() {
+        let slot_base = 0x1000_0000u64;
+        let slot_bytes = 0x0400_0000u64;
+        let instance = VfChannelBacking {
+            gpa: 0x2000,
+            spa: slot_base + 0x2000,
+            bytes: 0x1000,
+        };
+
+        // Valid readable entry needing no translation (sysmem aperture = 2) succeeds without setting flush.
+        let mut flush_pending = false;
+        let mut writes = 0usize;
+        assert_eq!(
+            patch_vf_pdb_entries(
+                slot_base,
+                slot_bytes,
+                instance,
+                &mut flush_pending,
+                |_| Ok(0x0002_0002),
+                |_, _| {
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert!(!flush_pending);
+        assert_eq!(writes, 0);
+
+        // All-ones low or high half or IO error fails before publication.
+        assert_eq!(check_pdb_entry(Ok(u64::from(u32::MAX))), Err(EIO));
+        assert_eq!(check_pdb_entry(Ok(u64::from(u32::MAX) << 32)), Err(EIO));
+        assert_eq!(check_pdb_entry(Err(-19)), Err(-19));
+        let mut flush_pending = false;
+        assert_eq!(
+            patch_vf_pdb_entries(
+                slot_base,
+                slot_bytes,
+                instance,
+                &mut flush_pending,
+                |addr| {
+                    if addr == instance.spa + 0x200 {
+                        Ok(u64::from(u32::MAX))
+                    } else {
+                        Ok(0)
+                    }
+                },
+                |_, _| Ok(()),
+            ),
+            Err(EIO)
+        );
+        assert!(!flush_pending);
+
+        // Confirmed write failure propagates error and retains pdb_flush_pending for a later retry.
+        let mut flush_pending = false;
+        let mut wrote_first = false;
+        let res = patch_vf_pdb_entries(
+            slot_base,
+            slot_bytes,
+            instance,
+            &mut flush_pending,
+            |addr| {
+                if addr == instance.spa + 0x200 || addr == instance.spa + 0x2a0 {
+                    Ok((slot_base + 0x4000) | 0x0000_0000)
+                } else {
+                    Ok(0x0002_0002)
+                }
+            },
+            |addr, patched| {
+                assert_eq!(patched, 0x4000);
+                if addr == instance.spa + 0x200 {
+                    wrote_first = true;
+                    Ok(())
+                } else {
+                    Err(EIO)
+                }
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(wrote_first);
+        assert!(flush_pending);
     }
 
     #[test]
