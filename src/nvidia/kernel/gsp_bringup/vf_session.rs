@@ -7019,6 +7019,7 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
                 hold_unconfirmed_page_directory(gpu, G1, firmware, DEVICE, VASPACE, false, 0);
+                gpu.vf.slots[G1].pdb_flush_pending = false;
 
                 let mut free_vas = [0u8; 0x10];
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, VASPACE)] {
