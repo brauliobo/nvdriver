@@ -604,7 +604,13 @@ pub(crate) struct VfSession {
     pending_pdb_writes: [PendingPdbWrite; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
+    /// Interrupted 64-bit reserved-PDE rewrites from doorbell-time channel PDB scans, indexed
+    /// parallel to `va_spaces` and `device_default_vas` so `GspVaSpace` stays small and each
+    /// address space clears its own replay record on free.
+    pending_vas_pde_writes: [PendingPdbWrite; 32],
+    pending_default_vas_pde_writes: [PendingPdbWrite; 32],
     pending_pde_copies: PerGfid<PendingPdeCopy>,
+    /// Interrupted 64-bit reserved-PDE rewrites from the `pending_pde_copies` copy path only.
     pending_pde_writes: PerGfid<PendingPdbWrite>,
     runlists: [VfRunlist; 16],
     pf_video_last: u64,
@@ -750,6 +756,24 @@ impl VfSession {
         for i in 0..COPY_PDE_LEVELS {
             let (addr, bytes, shift) = self.va_spaces[source].reserved_levels[i];
             self.va_spaces[dest].reserved_levels[i] = (core::hint::black_box(addr), bytes, shift);
+        }
+        self.pending_vas_pde_writes[dest] = PendingPdbWrite::NONE;
+    }
+
+    fn clear_gfid_vas_pending_writes(&mut self, gfid: Gfid) {
+        for (s, pending) in self
+            .va_spaces
+            .iter()
+            .zip(self.pending_vas_pde_writes.iter_mut())
+            .chain(
+                self.device_default_vas
+                    .iter()
+                    .zip(self.pending_default_vas_pde_writes.iter_mut()),
+            )
+        {
+            if s.gfid == gfid {
+                *pending = PendingPdbWrite::NONE;
+            }
         }
     }
 
@@ -1011,6 +1035,13 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
             slot.finish_retirement();
         }
     }
+    for pending in vf
+        .pending_vas_pde_writes
+        .iter_mut()
+        .chain(vf.pending_default_vas_pde_writes.iter_mut())
+    {
+        *pending = PendingPdbWrite::NONE;
+    }
 }
 
 impl VfSession {
@@ -1126,6 +1157,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
     gpu.vf.vmmu_ownership.complete_retirement(gfid);
     gpu.vf.pending_pde_copies[gfid].clear();
     gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
+    gpu.vf.clear_gfid_vas_pending_writes(gfid);
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
         gpu.vf.pf_video_last = 0;
@@ -1445,14 +1477,21 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         gpu.vf.slots[owner.gfid].page_directory_hold = None;
         gpu.vf.slots[owner.gfid].pdb_flush_pending = true;
     }
-    for s in gpu
+    for (s, pending_write) in gpu
         .vf
         .va_spaces
         .iter_mut()
-        .chain(&mut gpu.vf.device_default_vas)
+        .zip(gpu.vf.pending_vas_pde_writes.iter_mut())
+        .chain(
+            gpu.vf
+                .device_default_vas
+                .iter_mut()
+                .zip(gpu.vf.pending_default_vas_pde_writes.iter_mut()),
+        )
     {
         if s.client == client && (root || device || s.handle == object) {
             s.client = 0;
+            *pending_write = PendingPdbWrite::NONE;
         }
     }
     if root {
@@ -1491,6 +1530,7 @@ pub(crate) fn retire_vf_guest_session(gpu_id: u32, gfid: Gfid) -> bool {
     }
     gpu.vf.pending_pde_copies[gfid].clear();
     gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
+    gpu.vf.clear_gfid_vas_pending_writes(gfid);
     true
 }
 
@@ -1755,6 +1795,7 @@ fn free_vf_object_settling_copy(
         let st = free_vf_object(gpu, i, parent, object);
         if st == NvStatus::OK && retires {
             gpu.vf.pending_pde_copies[gfid].clear();
+            gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
         }
         return st;
     }
@@ -1764,6 +1805,7 @@ fn free_vf_object_settling_copy(
     let st = free_vf_object(gpu, i, parent, object);
     if st == NvStatus::OK {
         gpu.vf.pending_pde_copies[gfid].clear();
+        gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
     }
     st
 }
@@ -2687,11 +2729,20 @@ fn copy_server_reserved_pdes(
         NvStatus::OK
     };
     if (st == NvStatus::OK || unconfirmed) && let Some(index) = index {
-        let space = if object == 0 {
-            &mut gpu.vf.device_default_vas[index]
+        let (space, pending_write) = if object == 0 {
+            (
+                &mut gpu.vf.device_default_vas[index],
+                &mut gpu.vf.pending_default_vas_pde_writes[index],
+            )
         } else {
-            &mut gpu.vf.va_spaces[index]
+            (
+                &mut gpu.vf.va_spaces[index],
+                &mut gpu.vf.pending_vas_pde_writes[index],
+            )
         };
+        if space.client == 0 || space.pde3 != pde3 {
+            *pending_write = PendingPdbWrite::NONE;
+        }
         space.client = client;
         space.handle = handle;
         space.pde3 = pde3;
@@ -2711,6 +2762,7 @@ fn copy_server_reserved_pdes(
     }
     if reconcile {
         gpu.vf.pending_pde_copies[gfid].clear();
+        gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
     }
     if st == NvStatus::OK {
         copy(&mut params[..0x28], &block[..0x28]);
@@ -3297,12 +3349,20 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
     let vf = &mut gpu.vf;
     if root & 3 == 0
         && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
-        && let Some(space) = vf.va_spaces.iter().chain(&vf.device_default_vas)
-            .find(|s| s.client != 0 && s.gfid == ch.gfid && s.pde3 == pde3)
+        && let Some((space, pending_write)) = vf
+            .va_spaces
+            .iter()
+            .zip(vf.pending_vas_pde_writes.iter_mut())
+            .chain(
+                vf.device_default_vas
+                    .iter()
+                    .zip(vf.pending_default_vas_pde_writes.iter_mut()),
+            )
+            .find(|(s, _)| s.client != 0 && s.gfid == ch.gfid && s.pde3 == pde3)
         && convert_vf_reserved_pdes_to_gpa(
             &gpu.mem,
             &mut vf.slots[ch.gfid].pdb_flush_pending,
-            &mut vf.pending_pde_writes[ch.gfid],
+            pending_write,
             slot,
             space.reserved_va_lo,
             &space.reserved_levels,
@@ -9100,6 +9160,60 @@ mod tests {
                     vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 1, 0, 0, 0, &one_pte),
                     Some(NvStatus::OK)
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn free_vf_object_clears_vas_pending_pde_write_isolated_from_other_spaces() {
+        const GPU: u32 = 0x710e;
+        const ROOT: u32 = 0xc1d0_1401;
+        const DEV: u32 = 0x0080_1401;
+        const VAS_A: u32 = 0x90f1_1401;
+        const VAS_B: u32 = 0x90f1_1402;
+
+        let ok_free = [(func::FREE, 0u32, &[0u8; 16][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_free, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    client: ROOT,
+                    handle: VAS_A,
+                    pde3: 0x1_0000,
+                    gfid: G1,
+                    ..gpu.vf.va_spaces[0]
+                };
+                gpu.vf.va_spaces[1] = GspVaSpace {
+                    client: ROOT,
+                    handle: VAS_B,
+                    pde3: 0x2_0000,
+                    gfid: G1,
+                    ..gpu.vf.va_spaces[1]
+                };
+                // Simulate an interrupted doorbell-time reserved-PDE write on VAS_A and another on VAS_B.
+                gpu.vf.pending_vas_pde_writes[0] =
+                    PendingPdbWrite { addr: 0x1_0008, value: 0xdead_0002, active: true };
+                gpu.vf.pending_vas_pde_writes[1] =
+                    PendingPdbWrite { addr: 0x2_0008, value: 0xbeef_0002, active: true };
+                // Copy-path replay record is separate and unaffected.
+                assert!(!gpu.vf.pending_pde_writes[G1].active);
+
+                assert_eq!(free_vf_object(gpu, 0, DEV, VAS_A), NvStatus::OK);
+                assert_eq!(gpu.vf.va_spaces[0].client, 0);
+                assert!(!gpu.vf.pending_vas_pde_writes[0].active);
+                assert!(gpu.vf.pending_vas_pde_writes[1].active);
+                assert_eq!(gpu.vf.va_spaces[1].client, ROOT);
             });
         });
     }
