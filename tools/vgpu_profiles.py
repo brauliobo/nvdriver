@@ -154,21 +154,32 @@ def run_guests(
     logs.mkdir(parents=True, exist_ok=True)
     guests: list[subprocess.Popen[bytes]] = []
     previous_sigterm: object | None = None
+    defer_sigterm = False
+    pending_sigterm = False
     if threading.current_thread() is threading.main_thread():
         def _handle_sigterm(_signum: int, _frame: object) -> None:
+            nonlocal pending_sigterm
+            if defer_sigterm:
+                pending_sigterm = True
+                return
             raise SystemExit(128 + int(signal.SIGTERM))
 
         previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         for (vf, snapshot), profile in zip(applied, profiles, strict=True):
             with (logs / f"{vf}.log").open("w") as log:
-                guests.append(
-                    subprocess.Popen(
+                defer_sigterm = True
+                try:
+                    guest = subprocess.Popen(
                         guest_command(vf, snapshot, profile, command),
                         stdout=log,
                         stderr=subprocess.STDOUT,
                     )
-                )
+                    guests.append(guest)
+                finally:
+                    defer_sigterm = False
+                if pending_sigterm:
+                    raise SystemExit(128 + int(signal.SIGTERM))
         return [guest.wait() for guest in guests]
     except BaseException:
         _stop_guests(guests)

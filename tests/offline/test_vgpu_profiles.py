@@ -19,6 +19,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
 
 from run_vfio_guest import build_vfio_device_arg, initramfs_staging_dir, resume_with_profile
+import vgpu_profiles
 from vgpu_profiles import _stop_guests, configure, guest_command, parse_profiles, run_guests
 
 
@@ -338,6 +339,47 @@ class ProfileTests(unittest.TestCase):
                 if runner_pid is not None:
                     try:
                         os.kill(runner_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_run_guests_defers_sigterm_during_spawn_until_registered(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "logs"
+            runner_code = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)"
+            real_popen = subprocess.Popen
+            started_pids: list[int] = []
+
+            def popen_with_race(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                started_pids.append(proc.pid)
+                # Simulate SIGTERM arriving after Popen returns but before guests.append completes.
+                os.kill(os.getpid(), signal.SIGTERM)
+                return proc
+
+            try:
+                with (
+                    mock.patch.object(
+                        vgpu_profiles,
+                        "guest_command",
+                        return_value=[sys.executable, "-c", runner_code],
+                    ),
+                    mock.patch.object(vgpu_profiles.subprocess, "Popen", side_effect=popen_with_race),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    vgpu_profiles.run_guests(
+                        [("0000:02:00.0", "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8")],
+                        [{"vram_mb": 2048, "bar1_mb": 128}],
+                        "true",
+                        logs,
+                    )
+                self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+                self.assertEqual(len(started_pids), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(started_pids[0], 0)
+            finally:
+                for pid in started_pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
 
