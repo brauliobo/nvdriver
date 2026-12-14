@@ -19,7 +19,8 @@
 # Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
 # does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Activation remains pending
 # (/run/nvdriver-activation.pending is kept) until finalized: bind/repair the device nodes, verify
-# tools/dev_health.sh post, then rerun this script to roll back the pending transaction and reload.
+# tools/dev_health.sh post, then rerun this script once to roll back the pending activation (which
+# restores the previous pair and exits) and run it a second time to reload the new build.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 . tools/dma_retention_module.sh
