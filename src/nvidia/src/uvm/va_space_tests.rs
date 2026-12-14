@@ -246,6 +246,8 @@ impl Backend for Mock {
         }
         let mut info = ChannelInfo {
             token: 0x9000 + u64::from(channel.object),
+            gpu_id: None,
+            instance_id: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],
@@ -295,7 +297,13 @@ impl Backend for Mock {
             format!("bind_channel {channel:x} {}", pairs.join(",")),
         ))
     }
-    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
+    fn stop_channel(
+        &mut self,
+        channel: u64,
+        _gpu_id: Option<u32>,
+        _instance_id: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
         // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
         let suffix = if immediate { " immediate" } else { "" };
