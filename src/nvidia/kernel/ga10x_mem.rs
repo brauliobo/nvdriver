@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn nv_rs_pci_pramin_zero(pci: *mut c_void, reg: u32, window: u32, offset: u32, count: u32) -> i32;
     fn nv_rs_pci_pramin_read64(pci: *mut c_void, reg: u32, window: u32, offset: u32, value: *mut u64) -> i32;
     fn nv_rs_pci_pramin_write64(pci: *mut c_void, reg: u32, window: u32, offset: u32, value: u64) -> i32;
+    fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -703,23 +704,6 @@ impl Ga10xMem {
         )
     }
 
-    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
-        self.wr64(root, entry)?;
-        if !turing {
-            let _ = self.rd32(root);
-            return self.tlb_invalidate(0);
-        }
-
-        // Drain the PRAMIN writes and verify the root before invalidating BAR1.
-        if self.rd64_checked(root)? != entry {
-            return Err(EIO);
-        }
-        VfTlbInvalidate::TuringBar1(root).issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr_checked(reg, value),
-        )
-    }
-
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory.
@@ -786,7 +770,8 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
+        let kind = fw::Bar1Invalidate::from_boot(chip);
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -806,7 +791,7 @@ impl Ga10xMem {
         };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
-        if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
+        if !kind.root_entry_readable(old) {
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"BAR1 root: unreadable entry (root, entry)\0",
@@ -872,11 +857,10 @@ impl Ga10xMem {
             return Err(error);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        let r = self
-            .update_bar1_root(root, entry, turing)
-            .and_then(|()| self.bar1_check(vram));
-        if let Err(e) = r {
-            let rollback = self.update_bar1_root(root, old, turing);
+        let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
+            self.bar1_check(vram)
+        });
+        if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
@@ -1858,6 +1842,40 @@ pub(crate) struct PraminFixture {
     /// One runlist's submitted base and length registers at `runlist_pri + 0x80..=0x88` (when nonzero).
     pub runlist_pri: u32,
     pub runlist_submit: [u32; 3],
+}
+
+impl fw::Bar1RootIo for Ga10xMem {
+    fn read_reg(&self, reg: u32) -> u32 {
+        self.regs.rd(reg)
+    }
+
+    fn write_reg(&self, reg: u32, value: u32) {
+        self.regs.wr(reg, value)
+    }
+
+    fn flush_writes(&self) {
+        unsafe { nv_rs_pci_context_wc_flush() }
+    }
+
+    fn read_fb32(&self, addr: u64) -> u32 {
+        self.rd32(addr)
+    }
+
+    fn read_root(&self, addr: u64) -> u64 {
+        self.rd64(addr)
+    }
+
+    fn write_root(&self, addr: u64, entry: u64) {
+        let _ = self.wr64(addr, entry);
+    }
+
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {
+        crate::ga10x_gsp::poll_busy(200_000, done)
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        Ga10xMem::invalidate_wait(self)
+    }
 }
 
 #[cfg(test)]

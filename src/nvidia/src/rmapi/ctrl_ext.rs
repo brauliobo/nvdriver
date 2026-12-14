@@ -215,7 +215,7 @@ pub const CMD_PERF_GENERIC_A0B2: u32 = 0x2080_a0b2;
 pub const CMD_PERF_SET_LIMIT_E0D0: u32 = 0x2080_e0d0;
 /// `_nv058567rm` (28 B): if `params[0..4] >= 6` sets `params[4..8] = 1` and returns `OK`.
 pub const CMD_PMGR_QUERY_A635: u32 = 0x2080_a635;
-/// `_nv058610rm` (8 B): writes `u64::from(*(u32*)(gpu+0x6b40))` (`0u64` on GV100), returns `OK`.
+/// `_nv058610rm` (8 B): writes `u64::from(*(u32*)(gpu+0x6b40))`, returns `OK` ([`lpwr_get_feature_a709`]).
 pub const CMD_LPWR_GET_FEATURE_A709: u32 = 0x2080_a709;
 /// `_nv057751rm` (32 B): 4 `(idx, val)` pairs; if any `idx > 3` returns `INVALID_ARGUMENT`, else writes `0` to `val`.
 pub const CMD_LPWR_GET_COUNTERS_A70C: u32 = 0x2080_a70c;
@@ -472,6 +472,36 @@ pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `0x2080a709` (`_nv058610rm`): `u64::from(*(u32*)(gpu+0x6b40))`, then `OK`.
+///
+/// GPU+`0x6b40` is set once, by GPU HAL slot `0x688`, which the slot `0xb0` routine
+/// `_nv031221rm` calls first. The HAL binder `_nv005982rm` installs `_nv030840rm`
+/// (`movl $0x7a1200`, 8,000,000) for chip indices `0x18..=0x1c` (Maxwell) and `_nv030841rm`
+/// (`movl $0x1312d00`, 20,000,000) for `0x1d..=0x23` (Pascal and GV100), with nothing else
+/// writing the field (`reports/lpwr-a709-rea/`). `value` is that word for the GPU, or 0 where it is
+/// not established (no GPU facts, or a GSP-RM chip), which was the reply before.
+#[inline(never)]
+pub fn lpwr_get_feature_a709(params: &mut [u8], value: u32) -> NvStatus {
+    let st = zero_and_return(params, 8, status::OK);
+    if st == status::OK {
+        put_u64(params, 0, u64::from(value));
+    }
+    st
+}
+
+/// GPU+`0x6b40` as stock 580.178.04 sets it, by `PMC_BOOT_0` architecture and implementation
+/// (`GpuFacts::arch`), for the discrete chips whose HAL index was resolved: 8,000,000 for
+/// GM107/GM108 (`0x110`: 7, 8) and GM200/GM204/GM206 (`0x120`: 0, 4, 6); 20,000,000 for
+/// GP100..GP108 (`0x130`: 0, 2, 4, 6, 7, 8) and GV100 (`0x140`: 0). 0 for anything else,
+/// Tegra parts and GSP-RM chips included, where it is not derived.
+pub const fn lpwr_a709_value(architecture: u32, implementation: u32) -> u32 {
+    match (architecture, implementation) {
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) => 8_000_000,
+        (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 20_000_000,
+        _ => 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified `#[inline(never)]` dispatcher
 // ---------------------------------------------------------------------------
@@ -607,7 +637,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_PERF_GENERIC_A0B2 => status::UNKNOWN_ESCAPE,
         CMD_PERF_SET_LIMIT_E0D0 => perf_set_limit_e0d0(params),
         CMD_PMGR_QUERY_A635 => pmgr_query_a635(params),
-        CMD_LPWR_GET_FEATURE_A709 => zero_and_return(params, 8, status::OK),
+        CMD_LPWR_GET_FEATURE_A709 => lpwr_get_feature_a709(params, 0),
         CMD_LPWR_GET_COUNTERS_A70C => lpwr_get_counters_a70c(params),
 
         // ---- Subdevice: MISC (`0x2080c6xx`, `0x2080c7xx`, `0x2080e6xx`, `0x2080e8xx`) ----

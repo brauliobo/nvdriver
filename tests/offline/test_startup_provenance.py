@@ -53,11 +53,29 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse("\n".join(records))
 
+    def test_duplicate_attempt_across_devices_is_ambiguous(self):
+        one = lines()
+        other = [x.replace("0d:00.0", "0e:00.0") for x in lines(1)]
+        with self.assertRaisesRegex(ValueError, "duplicate attempt"):
+            parse("\n".join([one[0], other[0], *other[1:], *one[1:]]))
+
     def test_interleaved_different_devices(self):
         one = lines()
-        two = [x.replace("0d:00.0", "0e:00.0") for x in lines(1)]
+        two = [x.replace("0d:00.0", "0e:00.0").replace("attempt=10", "attempt=11")
+               .replace(") a ", ") b ") for x in lines(1)]
         rows = parse("\n".join([one[0], two[0], *two[1:], *one[1:]]))
         self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["capture_complete"] for r in rows))
+
+    def test_v2_duplicate_and_reverse_order_distinct_ids(self):
+        first = lines_v2()
+        duplicate = [x.replace("0d:00.0", "0e:00.0") for x in first]
+        with self.assertRaisesRegex(ValueError, "duplicate attempt"):
+            parse("\n".join([duplicate[0], first[0], *first[1:], *duplicate[1:]]))
+        distinct = [x.replace("attempt=10", "attempt=11").replace(") a ", ") b ")
+                    for x in duplicate]
+        rows = parse("\n".join([distinct[0], first[0], *first[1:], *distinct[1:]]))
+        self.assertEqual({r["attempt"] for r in rows}, {10, 11})
         self.assertTrue(all(r["capture_complete"] for r in rows))
 
     def test_bad_values_and_unknown_record(self):

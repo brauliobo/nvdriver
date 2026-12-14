@@ -409,14 +409,15 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// 580.178.04 (`reports/vpstate10-rea/byte16-to-0x400.md`) shows `_nv000272rm` routes header
 /// byte 16 through `_nv013015rm` into internal slot `0x12`; `_nv058431rm` reads slot `0x12`
 /// for virtual P-state `0x400`. The stock parser resolves this byte as a state key before
-/// storing its internal index. This decoder currently accepts only key 0, for which the 850M,
-/// M10 and GTX 750 Ti evidence resolves to Table 1.0 entry 0; other keys need the stock lookup
-/// mapping before treating them as direct PROM row indices. On the 850M, stock
-/// `0x2080a026` returns 1803000 kHz as GPC2CLK and CUDA scales it 50 %, so this returns half.
+/// storing its internal index. Static REA resolves the selector to the zero-based row number,
+/// counting skipped rows. This decoder reads that row directly and accepts registered P-state
+/// values only. The analysis does not establish the clock-domain name: 850M's static
+/// 1,803,000 kHz result remains a GPC2CLK hypothesis, not a hardware measurement. This function
+/// returns the table value; downstream CUDA-facing scaling is separate.
 ///
 /// Returns `None` for any other version, on a header that is not exactly the 1.0 layout,
-/// when the selected entry is the `0xff` placeholder, falls outside the PROM, or its clock
-/// is outside the GPU range.
+/// when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table falls
+/// outside the PROM, or its clock is outside the GPU range.
 #[inline(never)]
 fn prom_vpstate_v10_boost_khz(
     rd32: &mut impl FnMut(u64) -> u32,
@@ -425,8 +426,8 @@ fn prom_vpstate_v10_boost_khz(
     expansion_delta: u32,
 ) -> Option<u32> {
     const HEADER_BYTES: u32 = 0x17;
-    /// Header byte holding the vP-state selector for internal slot `0x12` (`0x400`).
-    const BOOST_KEY_BYTE: u32 = 16;
+    /// Header byte holding the zero-based Table 1.0 row index for slot `0x12` (`0x400`).
+    const BOOST_ROW_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
 
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
@@ -436,24 +437,24 @@ fn prom_vpstate_v10_boost_khz(
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
-    let boost_key = u32::from(prom_u8(rd32, vptr + BOOST_KEY_BYTE));
+    let boost_row = u32::from(prom_u8(rd32, vptr + BOOST_ROW_BYTE));
     if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
         || u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
-        || entry_count > 64
-        // The stock parser resolves this key through its parsed vP-state object table. Until
-        // that lookup is reproduced here, only key 0 is supported; it selects row 0 on the
-        // measured GM107 ROMs. Do not mistake an arbitrary key for a row index.
-        || boost_key != 0
         || entry_count == 0
+        || boost_row >= entry_count
     {
         return None;
     }
-    let entry = vptr
-        .checked_add(HEADER_BYTES)?
-        .checked_add(boost_key.checked_mul(ENTRY_STRIDE)?)?;
-    if entry.checked_add(ENTRY_STRIDE)? > PROM_BYTES || prom_u8(rd32, entry) == 0xff {
+    let entries = vptr.checked_add(HEADER_BYTES)?;
+    let table_end = entries.checked_add(entry_count.checked_mul(ENTRY_STRIDE)?)?;
+    if table_end > PROM_BYTES {
+        return None;
+    }
+    let entry = entries.checked_add(boost_row.checked_mul(ENTRY_STRIDE)?)?;
+    let pstate = prom_u8(rd32, entry);
+    if !(1..=0x0f).contains(&pstate) {
         return None;
     }
     let khz = (u32::from(prom_u16(rd32, entry + 5)) & 0x3fff).saturating_mul(500);
@@ -4152,6 +4153,9 @@ mod tests {
             (405u16, 0x4000 | 900u16, 900_000u32),
             (405, 2600, 2_600_000),
             (405, 2700, 2_700_000),
+            // MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS 84.00.36.00.07):
+            // P-state Table 4.0 P0 domain 3 word is 0x4db1 (low 14 bits = 3505 MHz).
+            (405, 0x4000 | 3505, 3_505_000),
         ] {
             let prom = prom_with_pstate40(0x40, 9, &[(0x07, p8), (0x0f, p0)]);
             assert_eq!(
@@ -4246,9 +4250,8 @@ mod tests {
             Some(901_500)
         );
 
-        // On the measured GTX 750 Ti (bytes 15/16/17 = 02 00 01), byte-16 key 0 resolves to
-        // entry 0 (stock CLOCK_RATE 1084500), not the byte-17 BASE entry. Nonzero key mapping
-        // is deliberately unsupported until the stock key-to-index lookup is reproduced.
+        // On the measured GTX 750 Ti (bytes 15/16/17 = 02 00 01), byte-16 row 0 resolves to
+        // entry 0 (stock CLOCK_RATE 1084500), not the byte-17 BASE entry.
         let mut second = VPSTATE_V10_HEADER;
         second[15] = 2;
         second[17] = 1;
@@ -4263,10 +4266,38 @@ mod tests {
             read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
             Some(1_084_500)
         );
+
+        // Quadro M2000M (10de:13b0, Dell 1028:06d9), VBIOS 82.07.8F.00.1B. Source:
+        // ruckc's ROM slice and SHA-256 in nvdriver issue #1337, comment 7640719623.
+        // The supplied 44-byte slice has an 80-row header and three populated rows; rows 3..79
+        // are the reported 0xff placeholders. The full table SHA-256 is
+        // c6fc55826a167d30723ace5247e4fdf671fe105bfa3047dc64998af504a9c2fd.
+        let m2000m: [u8; 0x17] = [
+            0x10, 0x17, 0x05, 0x02, 0x01, 0x50, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0x01, 0x00, 0x01, 0xff, 0xff, 0x00, 0xff, 0x02,
+        ];
+        let mut rows = [[0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; 80];
+        rows[0] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0xe2, 0x08]; // 2274 => 1,137,000 kHz
+        rows[1] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x94, 0x08]; // 2196 => 1,098,000 kHz
+        rows[2] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01]; // 270 => 135,000 kHz
+        let prom = prom_with_vpstate_v10(&m2000m, &rows);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_137_000)
+        );
+        for (row, expected_khz) in [(1, 1_098_000), (2, 135_000)] {
+            let mut selected = m2000m;
+            selected[16] = row;
+            let prom = prom_with_vpstate_v10(&selected, &rows);
+            assert_eq!(
+                read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+                Some(expected_khz)
+            );
+        }
     }
 
-    /// An absent/unsupported key and a clock outside the GPU range leave the table unusable
-    /// instead of treating an unverified key as a PROM row index.
+    /// An absent/out-of-range row, invalid P-state byte and clock outside the GPU range leave
+    /// the table unusable.
     #[test]
     fn read_prom_vbios_p0_clocks_rejects_unusable_maxwell_vpstate_v10() {
         // Byte 16 = 0xff (no key for 0x400).
@@ -4275,17 +4306,20 @@ mod tests {
         let prom = prom_with_vpstate_v10(&no_index, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
 
-        // A nonzero key is not assumed to be a row index, even when it is in range.
-        let mut unverified_key = VPSTATE_V10_HEADER;
-        unverified_key[16] = 1;
+        // Row 1 resolves directly, while the skipped/placeholder row 0 still counts in index.
+        let mut second_row = VPSTATE_V10_HEADER;
+        second_row[16] = 1;
         let prom = prom_with_vpstate_v10(
-            &unverified_key,
+            &second_row,
             &[
-                [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07],
+                [0xff, 0x00, 0x00, 0x00, 0x00, 0, 0],
                 [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01],
             ],
         );
-        assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(135_000)
+        );
 
         // A key outside the available row count is also rejected.
         let mut out_of_range = VPSTATE_V10_HEADER;
@@ -4294,6 +4328,15 @@ mod tests {
         let prom =
             prom_with_vpstate_v10(&out_of_range, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+
+        // Rows with P-state 0 or 0x10 are not registered; 0xff is a skipped placeholder.
+        for pstate in [0x00, 0x10, 0xff] {
+            let prom = prom_with_vpstate_v10(
+                &VPSTATE_V10_HEADER,
+                &[[pstate, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]],
+            );
+            assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+        }
 
         // Clocks of 0 kHz and of 16_383 * 500 kHz are outside 100 MHz..=3.5 GHz.
         for clock in [[0x00, 0x00], [0xff, 0xff]] {
