@@ -4358,11 +4358,7 @@ const VIDEO_APERTURE: u64 = 0x2;
 const APERTURE: u64 = 0x6;
 
 fn read_vf_reserved_pde_entry(mem: &Ga10xMem, addr: u64) -> Result<u64, i32> {
-    let value = mem.rd64_checked(addr)?;
-    if value == u64::MAX {
-        return Err(EIO);
-    }
-    Ok(value)
+    check_pdb_entry(mem.rd64_checked(addr))
 }
 
 fn reconcile_vf_reserved_pdes(
@@ -8994,18 +8990,25 @@ mod tests {
         levels[0] = (16, 16, 21);
         let mut pending = false;
         let mut pending_write = PendingPdbWrite::NONE;
-        // `big` == u64::MAX fails before PDE format checks.
-        assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
-            Err(EIO)
-        );
-        // Valid non-video `big` (0) is skipped; `entry` == u64::MAX fails before PDE format checks.
+        // All-ones in both halves or either 32-bit half of `big` fails before PDE format checks.
+        for sentinel in [u64::MAX, 0x0000_0000_ffff_ffff, 0xffff_ffff_0000_0000] {
+            memory[2] = sentinel;
+            assert_eq!(read_vf_reserved_pde_entry(&mem, 16), Err(EIO));
+            assert_eq!(
+                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+                Err(EIO)
+            );
+        }
+        // Valid non-video `big` (0) is skipped; all-ones in either half of `entry` fails before PDE format checks.
         memory[2] = 0;
-        memory[3] = u64::MAX;
-        assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
-            Err(EIO)
-        );
+        for sentinel in [u64::MAX, 0x0000_0000_ffff_ffff, 0xffff_ffff_0000_0000] {
+            memory[3] = sentinel;
+            assert_eq!(read_vf_reserved_pde_entry(&mem, 24), Err(EIO));
+            assert_eq!(
+                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+                Err(EIO)
+            );
+        }
         // Valid non-video entries are still skipped cleanly.
         memory[3] = 0x0000_0004;
         assert_eq!(
