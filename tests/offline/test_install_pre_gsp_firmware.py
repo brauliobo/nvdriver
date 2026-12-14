@@ -374,12 +374,22 @@ sudo() {
                     echo bind >> /work/alias-events ;;
                 --unbind)
                     if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
+                        if [ -f /run/nvdriver-core-rollback/device-aliases ]; then
+                            cp /run/nvdriver-core-rollback/device-aliases /work/saved-gpu-aliases
+                        fi
                         printf '%q ' "$@" >> /work/gpu-alias-events
                         printf '\n' >> /work/gpu-alias-events
-                        if [ -d /work/bound-aliases ] && [ "${4:-}" = --only ]; then
-                            for alias in "${@:5}"; do
-                                rm -f "/work/bound-aliases/$alias" "/dev/$alias"
-                            done
+                        if [ "${CHECK_GPU_ALIAS:-}" = sysfs ] && [ -z "${FAIL_GPU_ALIAS_CONFIG:-}" ]; then
+                            local rc=0
+                            BASH_ENV=/dev/null unshare -Ur -m /bin/bash -c '
+                                set -e
+                                touch /dev/nvidia-rs-rmapi-gpu1 /dev/nvidia1
+                                mount --bind /dev/full /dev/nvidia-rs-rmapi-gpu1
+                                mount --bind /dev/full /dev/nvidia1
+                                exec env BASH_ENV=/dev/null NV_RS_BIND_ALLOW_NONHOST_NS=1 PATH="/work/bind-stubs:$PATH" "$@"
+                            ' _ "$@" || rc=$?
+                            rm -f /dev/nvidia-rs-rmapi-gpu1 /dev/nvidia1
+                            return "$rc"
                         fi
                         return
                     fi
@@ -454,6 +464,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         cls.modprobe = shutil.which("modprobe")
         if not cls.modinfo or not cls.modprobe:
             raise unittest.SkipTest("requires installed modinfo and modprobe")
+        cls.require_binutils()
         cls.sandbox = [
             bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -476,7 +487,16 @@ class InstallPreGspFirmware(unittest.TestCase):
             raise unittest.SkipTest("requires bwrap --ro-overlay or host /usr/lib/{modules,firmware}")
 
     @staticmethod
+    def require_binutils():
+        tools = {tool: shutil.which(tool) for tool in ("as", "ld", "objcopy")}
+        missing = [tool for tool, path in tools.items() if not path]
+        if missing:
+            raise unittest.SkipTest(f"requires installed binutils ({', '.join(missing)} missing)")
+        return tools
+
+    @staticmethod
     def module_with_build_id(work, name, uvm_sysfs_compat=False, depends="", extra_assembly=""):
+        tools = InstallPreGspFirmware.require_binutils()
         module = name + ".ko"
         obj = name + ".o"
         assembly = f'.text\n.ascii "{name}"\n.section .modinfo,"a"\n.asciz "license=GPL"\n'
@@ -484,10 +504,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             assembly += f'.asciz "depends={depends}"\n'
         if uvm_sysfs_compat:
             assembly += '.asciz "parmtype=uvm_sysfs_compat:bool"\n'
-        subprocess.run(["as", "-o", obj], input=assembly + extra_assembly, text=True, cwd=work, check=True)
-        subprocess.run(["ld", "-r", "--build-id", obj, "-o", module], cwd=work, check=True)
+        subprocess.run([tools["as"], "-o", obj], input=assembly + extra_assembly, text=True, cwd=work, check=True)
+        subprocess.run([tools["ld"], "-r", "--build-id", obj, "-o", module], cwd=work, check=True)
         note_file = work / f"{name}.build-id"
-        subprocess.run(["objcopy", "-j", BUILD_ID, "-O", "binary", module, note_file], cwd=work, check=True)
+        subprocess.run([tools["objcopy"], "-j", BUILD_ID, "-O", "binary", module, note_file], cwd=work, check=True)
         note = note_file.read_bytes()
         if not note:
             raise ValueError(f"missing build ID in {module}")
@@ -754,10 +774,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     )
                     mount_stub.chmod(0o755)
                     umount_stub = bind_stubs / "umount"
-                    umount_stub.write_text('#!/bin/sh\nrm -f "/work/bound-aliases/${1##*/}"\n')
+                    umount_stub.write_text(
+                        '#!/bin/sh\nset -e\n'
+                        'printf "%s\\n" "$1" >> /work/unmounted-aliases\n'
+                        'rm -f "/work/bound-aliases/${1##*/}"\n'
+                    )
                     umount_stub.chmod(0o755)
                     mp_stub = bind_stubs / "mountpoint"
-                    mp_stub.write_text('#!/bin/sh\nexit 32\n')
+                    mp_stub.write_text(
+                        '#!/bin/sh\n'
+                        'for last; do :; done\n'
+                        '[ -e "/work/bound-aliases/${last##*/}" ] || exit 32\n'
+                    )
                     mp_stub.chmod(0o755)
                     sandbox += [
                         "--ro-bind", str(work / "proc-devices"), "/proc/devices",
@@ -1050,12 +1078,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual(core_note.read_bytes(), previous)
                     return proc
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                expected_bdf = "0000:02:00.0" if alias_mapping == "legacy" else "0000:01:00.0"
+                self.assertEqual((work / "saved-gpu-aliases").read_text().splitlines(),
+                                 [f"nvidia1 {expected_bdf}"])
                 events = [shlex.split(line) for line in (work / "gpu-alias-events").read_text().splitlines()]
                 self.assertEqual(events, [
                     ["bash", "tools/bind_dev_nodes.sh", "--unbind", "--only", "nvidia1"],
                     ["bash", "tools/bind_dev_nodes.sh", "--bind"],
                 ])
                 if alias_mapping == "sysfs":
+                    self.assertEqual((work / "unmounted-aliases").read_text().splitlines(),
+                                     ["/dev/nvidia1"])
                     self.assertEqual((work / "bound-aliases/nvidiactl").read_text().strip(),
                                      "/dev/nvidia-rs-rmapi-ctl")
                     self.assertEqual((work / "bound-aliases/nvidia0").read_text().strip(),
