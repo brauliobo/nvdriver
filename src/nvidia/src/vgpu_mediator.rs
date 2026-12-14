@@ -4423,7 +4423,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
-    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) {
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
         self.registered_clients = [0; 16];
         self.promoted_tsgs = [(0, 0); 8];
         self.publication_pending = false;
@@ -4432,6 +4432,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         self.publication_owner = (0, 0);
         self.page_directory_hold = None;
         self.page_directory_reply_outstanding = false;
+        Ok(())
     }
 
     fn take_retired_control_publication_invalid_address(&mut self) -> bool {
