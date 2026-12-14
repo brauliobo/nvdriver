@@ -85,6 +85,7 @@ const CLASS_ROOT: u32 = 0;
 const ST_BUSY_RETRY: u32 = 0x03;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
 const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
@@ -3947,15 +3948,11 @@ pub(crate) fn post(
             if st != 0 {
                 // A retained root is the only case where this escape still has work: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
-                // retry that finds the native object already gone gets INVALID_OBJECT_HANDLE (or
-                // INVALID_CLIENT if another file reused the native client number) from the RM
-                // server. Returning here would leave that mirror, the host-side records it
-                // scopes and the firmware's own root behind for good, so the free is retried.
-                // The retry needs the mirror to record the owner that asked for this free: a
-                // request from another file, or one for a root that is not retained at all, has no
-                // owned mirror and still returns without starting a free.
-                if (st == ST_INVALID_OBJECT_HANDLE
-                    || st == nv_rs_core::rmapi::status::INVALID_CLIENT.0)
+                // retry gets either `INVALID_OBJECT_HANDLE` (native object gone) or `INVALID_CLIENT`
+                // (another file reused the native client number, #1515). Returning here would leave
+                // that mirror, the host-side records it scopes, and the firmware's own root behind
+                // for good, so the free is retried scoped strictly to `owner`.
+                if (st == ST_INVALID_OBJECT_HANDLE || st == ST_INVALID_CLIENT)
                     && object == root
                     && (find_owned_root_any(root, owner).is_some()
                         || find_owned_pending_root_any(root, owner).is_some()
@@ -17263,5 +17260,88 @@ mod tests {
         clear_all_deferred_root_retries();
         clear_sync_gpu_device_cursor(gpu);
         clear_client_mirrors(client_a);
+    }
+
+    #[test]
+    fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::memory::NoOs;
+
+        let gpu = 0x0000_0100u32;
+        let client = 0xc1d0_0042u32;
+        let orig_owner = 0x1111u64;
+        let reuse_owner = 0x2222u64;
+        let unrelated_owner = 0x3333u64;
+
+        let mut node = Node::new();
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // 1. Original owner has a retained root mirror (firmware free failed earlier);
+                //    another file (`reuse_owner`) now holds the same client handle on the GPU.
+                assert!(add(Mirror {
+                    gpu,
+                    owner: orig_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: reuse_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // 2. Unrelated caller (`unrelated_owner`) getting `INVALID_CLIENT` must NOT retry.
+                let mut top_unrel = [0u8; 16];
+                wr(&mut top_unrel, 0, client);
+                wr(&mut top_unrel, 4, client);
+                wr(&mut top_unrel, 8, client);
+                wr(&mut top_unrel, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_unrel,
+                    &mut [],
+                    unrelated_owner,
+                    0,
+                );
+                assert_eq!(rd(&top_unrel, 12), ST_INVALID_CLIENT);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due
+                //    to handle reuse; with ENODEV transport, the retry fails before sending and
+                //    retains BOTH mirrors while changing status from `ST_INVALID_CLIENT`.
+                let mut top_fail = [0u8; 16];
+                wr(&mut top_fail, 0, client);
+                wr(&mut top_fail, 4, client);
+                wr(&mut top_fail, 8, client);
+                wr(&mut top_fail, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_fail,
+                    &mut [],
+                    orig_owner,
+                    0,
+                );
+                assert_ne!(rd(&top_fail, 12), 0);
+                assert_ne!(rd(&top_fail, 12), ST_INVALID_CLIENT);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 4. Clean up test mirrors.
+                drop_client(gpu, client);
+            })
+        });
     }
 }
