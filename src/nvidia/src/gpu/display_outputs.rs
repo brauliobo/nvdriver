@@ -1559,4 +1559,61 @@ mod tests {
         assert_eq!(info.aux_port_mask(), 0x0f);
         assert!(info.hpd_gpios[4..].iter().all(|pin| !pin.valid));
     }
+
+    /// Real VBIOS DCB slice from a GeForce GTX 1080 Founders Edition (GP104, `10de:1b80`,
+    /// subsystem `10de:119e`, VBIOS 86.04.17.00.01), a desktop board with DVI-D, HDMI and
+    /// three DisplayPort outputs. The slice is bytes `0x546d..0x568d` of a 131,584-byte ROM
+    /// and keeps its absolute offsets: DCB 4.1 header (35 bytes, 16 entries of 8 bytes),
+    /// eight device entries and eight `0x0f` unused entries, then the CCB, spread-spectrum,
+    /// I2C-device and connector tables. It is the first desktop DCB 4.1 fixture here, and the
+    /// first with a DVI-D (`0x31`) connector; each DisplayPort connector exposes both a DP
+    /// and a TMDS (DP++) device entry.
+    #[test]
+    fn enumerates_real_gp104_1080fe_desktop_dcb() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gp104-1080fe-dcb.bin");
+        const DCB_OFFSET: usize = 0x546d;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GP104 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 8);
+        assert_eq!(board.connector_count(), 5);
+
+        // (dev_type, connector_index, connector_type, location, hotplug_mask, i2c_port, or_mask)
+        // Device types: 2 = TMDS, 6 = DP. Connector types: 0x31 = DVI-D, 0x61 = HDMI-A,
+        // 0x46 = DisplayPort.
+        let expected: [(u8, u8, u8, u8, u8, u8, u8); 8] = [
+            (2, 0, 0x31, 0, 0x01, 4, 0x1),
+            (6, 1, 0x46, 1, 0x20, 9, 0x4),
+            (2, 1, 0x46, 1, 0x20, 9, 0x4),
+            (6, 2, 0x46, 2, 0x10, 8, 0x4),
+            (2, 2, 0x46, 2, 0x10, 8, 0x4),
+            (2, 3, 0x61, 3, 0x04, 6, 0x2),
+            (6, 4, 0x46, 4, 0x08, 7, 0x2),
+            (2, 4, 0x46, 4, 0x08, 7, 0x2),
+        ];
+        for (i, &(dev, conn_idx, conn_type, loc, hp, i2c, or_mask)) in expected.iter().enumerate() {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, i2c, "output {i} I2C port");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(8).is_none());
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Pascal)),
+            Ok(())
+        );
+    }
 }

@@ -23311,3 +23311,54 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
 }
+
+/// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),
+/// targetFreq (+0x0c), and resultFreq (+0x14), matching `_nv057542rm` (`0x188eb0..0x188ebb`)
+/// so pre-Volta NVML `(targetFreq * resultFreq) / actualFreq` does not collapse to 0 MHz.
+#[test]
+fn clk_get_info_v2_populates_result_freq_for_all_domains() {
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    {
+        let facts = sub.facts();
+        facts.live_gpc_khz = 1_126_500;
+        facts.live_xbar_khz = 1_080_000;
+        facts.live_sys_khz = 1_080_000;
+        facts.live_mclk_khz = 405_000;
+        facts.live_nvd_khz = 540_000;
+    }
+    let domains: [(u32, u32); 6] = [
+        (0x0000_0001, 1_126_500),
+        (0x0000_0002, 1_080_000),
+        (0x0000_0004, 1_080_000),
+        (0x0000_0010, 405_000),
+        (0x0000_0020, 0x0008_b678),
+        (0x0010_0000, 540_000),
+    ];
+    let mut p = std::vec![0u8; 1544];
+    p[4] = domains.len() as u8;
+    for (i, &(dom, _)) in domains.iter().enumerate() {
+        p[12 + 48 * i..16 + 48 * i].copy_from_slice(&dom.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut p), 0);
+    for (i, &(dom, want)) in domains.iter().enumerate() {
+        let base = 8 + 48 * i;
+        assert_eq!(word(&p, base + 0x08), want, "actualFreq dom {dom:#x}");
+        assert_eq!(word(&p, base + 0x0c), want, "targetFreq dom {dom:#x}");
+        assert_eq!(word(&p, base + 0x14), want, "resultFreq dom {dom:#x}");
+    }
+
+    // GP100 doubled domains (GPC2CLK / SYS2CLK) also populate resultFreq (+0x14).
+    let mut p100 = Gp100Subdevice::new();
+    {
+        let facts = p100.facts();
+        facts.live_gpc_khz = 1_189_500;
+        facts.live_sys_khz = 1_075_000;
+    }
+    let mut p2 = std::vec![0u8; 1544];
+    p2[4] = 2;
+    p2[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    p2[60..64].copy_from_slice(&0x8000u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut p2), 0);
+    assert_eq!(word(&p2, 8 + 0x14), 2_379_000);
+    assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
+}

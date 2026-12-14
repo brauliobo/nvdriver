@@ -11696,16 +11696,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
                     let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
-                    let (flags, freq, src, res) = match dom {
-                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
-                        0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
-                        0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
-                        0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b, gpu.live_mclk_khz), // MCLK
-                        0x0000_0020 => (0x0, 0x0008_b678, 0x15, 0x0000_0000), // HOSTCLK 571 MHz
-                        0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz
-                        0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60), // PWRCLK 540 MHz
-                        0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
+                    // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
+                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
+                    // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
+                    // `(targetFreq * resultFreq) / actualFreq`, so leaving +0x14 zero yields 0 MHz.
+                    let (flags, freq, src) = match dom {
+                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00),
+                        0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
+                        0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00), // XBARCLK
+                        0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00), // SYSCLK
+                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b), // MCLK
+                        0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
+                        0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
+                        0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
+                        0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00), // NVDCLK
                         0x0020_0000 => {
                             let pcie_gen = gpu
                                 .pcie_link_caps
@@ -11714,15 +11718,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     (1..=6).contains(&g).then_some(g)
                                 })
                                 .unwrap_or(3);
-                            (0x0, pcie_gen, 0x00, pcie_gen) // PCIEGENCLK
+                            (0x0, pcie_gen, 0x00) // PCIEGENCLK
                         }
-                        _ => (0, 0, 0, 0),
+                        _ => (0, 0, 0),
                     };
                     put(params, base, flags);
                     put(params, base + 0x08, freq);
                     put(params, base + 0x0c, freq);
                     put(params, base + 0x10, src);
-                    put(params, base + 0x14, res);
+                    put(params, base + 0x14, freq);
                 }
                 status::OK
             }
