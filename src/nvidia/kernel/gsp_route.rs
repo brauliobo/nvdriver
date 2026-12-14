@@ -8543,14 +8543,14 @@ const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
 struct DeferredRootProbeCooldown {
     used: bool,
     gpu: u32,
-    disarmed_at_ns: u64,
+    disarmed_at_ns: Option<u64>,
     cursor: usize,
 }
 
 const EMPTY_DEFERRED_ROOT_PROBE_COOLDOWN: DeferredRootProbeCooldown = DeferredRootProbeCooldown {
     used: false,
     gpu: 0,
-    disarmed_at_ns: 0,
+    disarmed_at_ns: None,
     cursor: 0,
 };
 
@@ -8583,7 +8583,7 @@ fn set_test_deferred_root_now_ns(ns: u64) {
     TEST_DEFERRED_ROOT_NOW_NS.store(ns, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn record_deferred_root_probe_cooldown(gpu: u32, disarmed_at_ns: u64, cursor: usize) {
+fn record_deferred_root_probe_cooldown(gpu: u32, disarmed_at_ns: Option<u64>, cursor: usize) {
     let cooldowns = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_PROBE_COOLDOWNS) };
     let mut free_idx = None;
     for (idx, entry) in cooldowns.iter_mut().enumerate() {
@@ -8703,7 +8703,8 @@ fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
     let now = deferred_root_now_ns();
     let cooldown = deferred_root_probe_cooldown_for(gpu);
     if let Some(cd) = cooldown
-        && now.saturating_sub(cd.disarmed_at_ns) < DEFERRED_ROOT_PROBE_COOLDOWN_NS
+        && let Some(disarmed_at_ns) = cd.disarmed_at_ns
+        && now.saturating_sub(disarmed_at_ns) < DEFERRED_ROOT_PROBE_COOLDOWN_NS
     {
         return false;
     }
@@ -8950,7 +8951,11 @@ fn retry_orphaned_roots_locked(
         };
         if !has_eligible {
             if has_deferred_retryable_orphaned_root_for(g, gpu, None) {
-                record_deferred_root_probe_cooldown(gpu, deferred_root_now_ns(), slots[idx].cursor);
+                record_deferred_root_probe_cooldown(
+                    gpu,
+                    Some(deferred_root_now_ns()),
+                    slots[idx].cursor,
+                );
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
@@ -8988,7 +8993,12 @@ fn retry_orphaned_roots_locked(
             if slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX
                 || has_deferred_retryable_orphaned_root_for(g, gpu, None)
             {
-                record_deferred_root_probe_cooldown(gpu, deferred_root_now_ns(), slots[idx].cursor);
+                let cooldown_at = if is_probe && released {
+                    None
+                } else {
+                    Some(deferred_root_now_ns())
+                };
+                record_deferred_root_probe_cooldown(gpu, cooldown_at, slots[idx].cursor);
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
@@ -14999,7 +15009,7 @@ mod tests {
         let idx_a = find_pending_root(gpu, client_a).unwrap();
         let idx_b = find_pending_root(gpu, client_b).unwrap();
         let idx_c = find_pending_root(gpu, client_c).unwrap();
-        record_deferred_root_probe_cooldown(gpu, t0, idx_a);
+        record_deferred_root_probe_cooldown(gpu, Some(t0), idx_a);
         let t1 = t0 + DEFERRED_ROOT_PROBE_COOLDOWN_NS;
         set_test_deferred_root_now_ns(t1);
         let no_replies: [(u32, u32, &[u8]); 0] = [];
@@ -15014,8 +15024,8 @@ mod tests {
         });
 
         // Probe frees A (1 FREE per bounded deferred pass), leaving B and C untried: it must
-        // disarm after this single pass and save the cooldown cursor past A (at B) rather than
-        // issuing another FREE or scheduling another pass immediately.
+        // disarm after this single pass and save the cursor past A (at B) without starting a
+        // stall cooldown, so a refilled quota can immediately request another 1-FREE probe.
         let one_ok = [(func::FREE, 0u32, &freed[..])];
         crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -15025,17 +15035,33 @@ mod tests {
         assert!(find_pending_root(gpu, client_a).is_none());
         assert!(find_pending_root(gpu, client_b).is_some());
         assert!(find_pending_root(gpu, client_c).is_some());
-        let cd = deferred_root_probe_cooldown_for(gpu).expect("cooldown recorded after probe");
-        assert_eq!(cd.disarmed_at_ns, t1);
+        let cd = deferred_root_probe_cooldown_for(gpu).expect("cursor saved after probe");
+        assert_eq!(cd.disarmed_at_ns, None);
         assert_eq!(cd.cursor, idx_a + 1);
         assert_eq!(idx_b, idx_a + 1);
-        assert!(!arm_deferred_root_retry_probe(gpu));
 
-        // After the cooldown elapses, a subsequent probe resumes at B and frees B, saving cursor
-        // at C.
-        let t2 = t1 + DEFERRED_ROOT_PROBE_COOLDOWN_NS;
-        set_test_deferred_root_now_ns(t2);
-        assert!(arm_deferred_root_retry_probe(gpu));
+        // If the reclaimed slot immediately refills at the same timestamp `t1`, a fresh
+        // quota-blocked `ensure_client` can immediately arm and schedule another bounded probe
+        // without waiting for the 5-second cooldown.
+        let refill_client = 0xc1d0_07fe;
+        assert!(record_pending_root(gpu, refill_client, owner, false));
+        let sched_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!ensure_client(
+                    ga10x::get(gpu).unwrap(),
+                    fresh_client,
+                    new_owner
+                ));
+            });
+        });
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            sched_before + 1
+        );
+
+        // Second probe resumes at B and frees B, saving cursor at C with no cooldown.
         crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
@@ -15043,13 +15069,26 @@ mod tests {
         });
         assert!(find_pending_root(gpu, client_b).is_none());
         assert!(find_pending_root(gpu, client_c).is_some());
-        let cd = deferred_root_probe_cooldown_for(gpu).expect("cooldown recorded after 2nd probe");
-        assert_eq!(cd.disarmed_at_ns, t2);
+        let cd = deferred_root_probe_cooldown_for(gpu).expect("cursor saved after 2nd probe");
+        assert_eq!(cd.disarmed_at_ns, None);
         assert_eq!(cd.cursor, idx_b + 1);
         assert_eq!(idx_c, idx_b + 1);
 
-        // After another cooldown, the third probe resumes at C, frees C, and clears cooldown.
-        set_test_deferred_root_now_ns(t2 + DEFERRED_ROOT_PROBE_COOLDOWN_NS);
+        // If the next probe's FREE is unconfirmed (non-OK / timeout), the stall cooldown IS
+        // enforced and blocks immediate re-probing until `DEFERRED_ROOT_PROBE_COOLDOWN_NS` elapses.
+        assert!(arm_deferred_root_retry_probe(gpu));
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        assert!(find_pending_root(gpu, client_c).is_some());
+        let cd = deferred_root_probe_cooldown_for(gpu).expect("cooldown kept after unconfirmed");
+        assert_eq!(cd.disarmed_at_ns, Some(t1));
+        assert!(!arm_deferred_root_retry_probe(gpu));
+
+        // After the cooldown elapses, the subsequent probe frees C and clears the entry.
+        set_test_deferred_root_now_ns(t1 + DEFERRED_ROOT_PROBE_COOLDOWN_NS);
         assert!(arm_deferred_root_retry_probe(gpu));
         crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -15189,7 +15228,7 @@ mod tests {
         let slot_overflow = find_retired_root(gpu, overflow_client).unwrap();
 
         // Save a cooldown cursor pointing directly into the overflow mirror table.
-        record_deferred_root_probe_cooldown(gpu, t0, PENDING_ROOTS_CAP + slot_overflow);
+        record_deferred_root_probe_cooldown(gpu, Some(t0), PENDING_ROOTS_CAP + slot_overflow);
         set_test_deferred_root_now_ns(t0 + DEFERRED_ROOT_PROBE_COOLDOWN_NS);
 
         let no_replies: [(u32, u32, &[u8]); 0] = [];
