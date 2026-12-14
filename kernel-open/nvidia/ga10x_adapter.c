@@ -25,6 +25,7 @@
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+#include "rmapi_node.h"
 
 static int gsp_passthru = -1;
 module_param(gsp_passthru, int, 0444);
@@ -244,7 +245,9 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_vendor_id;
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
-    u8 pad2[6];
+    u8 primary_vga;
+    u8 pad2[5];
+    u64 console_fb_size;
     u32 total_vfs;
     u32 first_vf_offset;
     u64 vf_bar[3];
@@ -387,6 +390,8 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
 #endif
     if (gsp_passthru >= 0)
         out->is_passthru = gsp_passthru != 0;
+    out->primary_vga = nv_rs_rmapi_primary_vga(pdev) ? 1u : 0u;
+    out->console_fb_size = nv_rs_rmapi_console_size(pdev);
     nv_rs_ga10x_vf_info(pdev, out);
     return 0;
 }

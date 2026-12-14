@@ -513,8 +513,10 @@ impl Ga10xGpu {
         }
     }
 
-    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM 580's
-    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
+    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
+    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds. GSP-RM 615
+    /// (`gmc`) takes the same sequence and sizes: its own NVML sends these three controls at 904 and
+    /// 1544 bytes for `nvmlDeviceSetGpcClkVfOffset` / `nvmlDeviceSetMemClkVfOffset`.
     #[inline(never)]
     fn apply_boot_clock_offsets_locked(&mut self) {
         use nv_rs_core::gpu::gsp_clk_offset as co;
@@ -523,16 +525,20 @@ impl Ga10xGpu {
             return;
         }
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+        if gpc_mhz == 0 && mem_mhz == 0 {
             self.boot_clk_offsets_applied = true;
             return;
         }
-        let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
-            .is_some_and(|m| m.param_size as usize == co::GET_INFO_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_SET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
+        // The 615 export table lists none of the three (its NVML calls reach GSP-RM through the gmc
+        // pass-through): there an absent entry is the observed size, a listed one must still match.
+        let gmc = self.gmc();
+        let size_is = |cmd: u32, bytes: usize| match nv_rs_core::rmapi::server::control_info(cmd) {
+            Some(m) => m.param_size as usize == bytes,
+            None => gmc,
+        };
+        let sizes_ok = size_is(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+            && size_is(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
+            && size_is(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
             self.boot_clk_offsets_applied = true;
             return;
@@ -649,59 +655,21 @@ impl Ga10xGpu {
     /// `bPerSubctxHeaderSupported` and `0x20800a2a` (`+0x164`) reports `max_subctx`.
     /// Falls back to architecture defaults only when a queried slot is 0.
     pub fn ctx_sizes(&self) -> [u64; 3] {
-        let fallback = self
-            .boot_id()
-            .arch_family()
-            .map(crate::ga10x_objects::ctx_sizes_for_family)
-            .unwrap_or([0x19_6000, 0x1_1b00, 0x5000]);
-        let main = if self.gr_size[0] != 0 {
-            fw::main_ctx_buffer_size(
-                self.gr_size[0],
-                self.gr_max_subctx,
-                self.gr_per_subctx_header,
-            )
-        } else {
-            fallback[0]
-        };
-        let pick = |queried: u32, fb: u64| {
-            if queried != 0 {
-                u64::from(queried)
-            } else {
-                fb
-            }
-        };
-        [
-            main,
-            pick(self.gr_size[9], fallback[1]),
-            pick(self.gr_size[0x10], fallback[2]),
-        ]
+        nv_rs_core::gpu::gsp_resource_profile::GraphicsResources::context_sizes_for_boot(
+            self.boot_id(), [self.gr_size[0], self.gr_size[9], self.gr_size[0x10]],
+            self.gr_max_subctx, self.gr_per_subctx_header,
+        ).bytes
     }
 
-    /// GB20x (Blackwell 2): PTEs may only carry PITCH / GENERIC_MEMORY(_COMPRESSIBLE) kinds
-    /// (`memmgrChooseKindZ_GB202`); see [`nv_rs_core::rmapi::memory::gmk_only_kind`].
+    /// GB20x: preserve the existing generic memory-kind policy.
     pub fn gmk_only_kinds(&self) -> bool {
-        self.boot_id()
-            .profile()
-            .is_some_and(|p| p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+        use nv_rs_core::gpu::gsp_resource_profile::MemoryKinds;
+        MemoryKinds::for_existing_boot(self.boot_id()) == MemoryKinds::GenericOnly
     }
 
-    /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
-    /// generations (Turing through Blackwell/Rubin).
+    /// Existing golden capture classes, separate from primary class identity.
     pub fn golden_classes(&self) -> (u32, u32) {
-        use nv_rs_core::gpu::chip_arch::ArchFamily;
-        let Some(profile) = self.boot_id().profile() else {
-            return (0xc56f, 0xc797);
-        };
-        match profile.family {
-            ArchFamily::Turing => (0xc46f, 0xc597),
-            ArchFamily::Ampere if profile.boot42_impl == 0x0 => (0xc56f, 0xc697),
-            ArchFamily::Ampere => (0xc56f, 0xc797),
-            ArchFamily::Ada => (0xc56f, 0xc997),
-            ArchFamily::Hopper => (0xc86f, 0xcb97),
-            ArchFamily::Blackwell1 => (0xc96f, 0xcd97),
-            ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xca6f, 0xce97),
-            _ => (0xc56f, 0xc797),
-        }
+        nv_rs_core::gpu::gsp_resource_profile::GraphicsResources::golden_classes_for_boot(self.boot_id())
     }
 
     /// Returns `(channel_class, copy_engine_class)` for kernel CE channels across all GSP-RM
@@ -1939,44 +1907,55 @@ impl Ga10xGpu {
         self.num_engines = 0;
         let mut count = 0usize;
         let mut base = 0u32;
-        for _ in 0..4 {
+        let diagnostic = unsafe { (*self.gsp).provenance_enabled() };
+        for page_index in 0..4 {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
-            let n = fw::rd32(b, 4).unwrap_or(0).min(32);
-            for i in 0..n as usize {
+            let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
+                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
+                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
+                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+            );
+            #[cfg(not(test))]
+            for i in 0..page.consumed as usize {
                 let e = entries_off + stride * i;
-                let t = fw::rd32(b, e + eng_off).unwrap_or(u32::MAX);
                 let rl = fw::rd32(b, e + rl_off).unwrap_or(0);
-                #[cfg(not(test))]
                 if fw::rd32(b, e + 48).unwrap_or(0) != 0 {
-                    self.vf.record_runlist(rl, fw::rd32(b, e + 44).unwrap_or(0), fw::rd32(b, e + 56).unwrap_or(0));
-                }
-                if (t as usize) < self.runlist.len() {
-                    self.runlist[t as usize] = rl as u8;
-                    self.runlist_valid[t as usize] = true;
-                }
-                if count < self.engines.len() && stride >= 36 {
-                    // Tail layout invariant across 580 (100 B), 615 (104 B), 620/621 (108 B):
-                    // pbdmaIds[2] at stride-36, pbdmaFaultIds[2] at stride-28,
-                    // numPbdmas at stride-20, engineName[16] at stride-16.
-                    let pbdma0 = fw::rd32(b, e + stride - 36).unwrap_or(0);
-                    let pbdma1 = fw::rd32(b, e + stride - 32).unwrap_or(0);
-                    let num_pbdmas = fw::rd32(b, e + stride - 20).unwrap_or(0);
-                    self.engines[count] = nv_rs_core::gpu::kchan::DeviceInfoEngine {
-                        rm_engine_type: t,
-                        runlist: rl,
-                        pbdma: [pbdma0, pbdma1],
-                        num_pbdmas,
-                    };
-                    count += 1;
+                    self.vf.record_runlist(
+                        rl,
+                        fw::rd32(b, e + 44).unwrap_or(0),
+                        fw::rd32(b, e + 56).unwrap_or(0),
+                    );
                 }
             }
-            if fw::rd8(b, 8).unwrap_or(0) == 0 {
+            if diagnostic {
+                if page.reported != page.consumed || page.missing_header_fields != 0
+                    || page.incomplete_entries != 0 || page.wide_ids != 0
+                {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist decode (base, reported, incomplete entries, wide ids)\0",
+                        u64::from(base), u64::from(page.reported),
+                        u64::from(page.incomplete_entries), u64::from(page.wide_ids));
+                }
+                if page.outside_model != 0 || page.overwritten != 0 || page.missing_header_fields != 0 {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist projection (base, outside model, overwritten, missing header fields)\0",
+                        u64::from(base), u64::from(page.outside_model),
+                        u64::from(page.overwritten), u64::from(page.missing_header_fields));
+                }
+            }
+            if diagnostic && page.more && (page.consumed == 0 || page_index == 3) {
+                ga10x_gsp::note(self.pci,
+                    b"runlist pagination (base, consumed, page, limit reached)\0",
+                    u64::from(base), u64::from(page.consumed), page_index as u64,
+                    u64::from(page_index == 3));
+            }
+            if !page.more {
                 break;
             }
-            base += n;
+            base += page.consumed;
         }
         self.num_engines = count;
         ga10x_gsp::note(
@@ -2132,8 +2111,7 @@ impl Ga10xGpu {
                 0,
             );
         }
-        self.mem
-            .bar1_identity(arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing))?;
+        self.mem.bar1_identity(self.boot_id())?;
         self.sys.open(self.pci)?;
         self.alloc_gr_global_buffers()?;
         self.device_info()?;

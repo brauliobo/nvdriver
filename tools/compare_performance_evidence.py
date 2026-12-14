@@ -11,7 +11,6 @@ import json
 from evidence_json import loads as load_evidence
 import math
 from pathlib import Path
-import statistics
 
 # Required common metadata; driver implementation/version are recorded separately.
 MATCH = ("gpu_id", "chip", "host_id", "kernel", "firmware", "userspace",
@@ -26,13 +25,36 @@ METRICS = {
 
 
 def number(value, name, *, positive=True):
-    if type(value) not in (int, float) or not math.isfinite(value) or (positive and value <= 0):
+    if type(value) not in (int, float):
         raise ValueError(f"invalid {name}")
-    return float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"invalid {name}") from exc
+    if not math.isfinite(result) or (positive and result <= 0):
+        raise ValueError(f"invalid {name}")
+    return result
 
 
 def nonempty(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _exact_float_mean(samples):
+    """Mean of nonempty, finite float samples with one final rounding.
+
+    Binary float denominators are powers of two, so their largest value
+    is a common denominator. Group integer numerators by denominator and
+    combine exactly, avoiding Fraction reduction and float-sum overflow.
+    This preserves statistics.mean's rounding, including subnormal inputs.
+    """
+    groups = {}
+    for sample in samples:
+        numerator, denominator = sample.as_integer_ratio()
+        groups[denominator] = groups.get(denominator, 0) + numerator
+    common = max(groups)
+    total = sum(n * (common // d) for d, n in groups.items())
+    return total / (common * len(samples))
 
 
 def frame_metrics(frames):
@@ -41,8 +63,8 @@ def frame_metrics(frames):
     samples = sorted(number(x, "frame interval") for x in frames)
     n = len(samples)
     slow = samples[-math.ceil(n / 100):]
-    return {"fps": 1000 / statistics.mean(samples),
-            "fps_1pct_low": 1000 / statistics.mean(slow),
+    return {"fps": number(1000 / _exact_float_mean(samples), "fps"),
+            "fps_1pct_low": number(1000 / _exact_float_mean(slow), "fps_1pct_low"),
             "frame_p95_ms": samples[math.ceil(.95 * n) - 1],
             "frame_p99_ms": samples[math.ceil(.99 * n) - 1]}
 

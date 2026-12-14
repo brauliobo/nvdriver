@@ -1,4 +1,9 @@
-//! Live memory clock readback for GM107.
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`).
+//!
+//! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
+//! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
+//! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
+//! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
 
 const CRYSTAL_STRAP: u32 = 0x10_1000;
 const MEMORY_SOURCE: u32 = 0x13_73f4;
@@ -131,6 +136,23 @@ mod tests {
             ];
             assert_eq!(sample(&regs), Some(khz));
         }
+    }
+
+    #[test]
+    fn gm200_gtx_980_ti_reference_pll_route() {
+        // Physical MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS
+        // 84.00.36.00.07) read-only BAR0 snapshot at boot P8 (405 MHz MCLK in
+        // VBIOS P-state Table 4.0).
+        let regs = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (MEMORY_SOURCE, 0x0000_0011),
+            (REFERENCE_SOURCE, 0),
+            (REFERENCE_PLL_CONTROL, 0x2003_0001),
+            (REFERENCE_PLL_COEFF, 0x0002_1d01),
+            (REFERENCE_PLL_MODE, 0x0000_0300),
+            (REFERENCE_PLL_FRACTION, 0x1000_0003),
+        ];
+        assert_eq!(sample(&regs), Some(405_000));
     }
 
     #[test]
