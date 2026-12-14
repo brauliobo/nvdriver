@@ -229,6 +229,30 @@ recovery message. If the replacement owns several GPUs, also set
 `NV_RS_DEV_RELOAD_RECOVERY_BDFS` to the comma-separated list of all replacement GPUs you authorize
 rollback to unbind. Rollback checks the list before unbinding any GPU.
 
+#### Read-only installation preflight
+
+Before building or replacing a working driver, run:
+
+```sh
+python3 tools/install_preflight.py
+```
+
+The JSON report distinguishes unreadable or missing prepared kernel files,
+a mismatched kernel release, module-version/signature settings, compiler
+availability, Secure Boot state, PCI device ownership and visible firmware
+files across the base, updates and target-release firmware roots, including
+the private nvdriver store. Explicit RUSTC overrides are checked as a single
+executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
+For a different prepared kernel tree, use `--kernel-release` and
+`--kernel-output`; otherwise the tool follows the build's environment
+overrides. Missing information is explicitly reported; this is advisory
+diagnostics, not an installation gate or proof of driver compatibility.
+The report does not explicitly collect hostnames, GPU UUIDs or absolute user
+paths. Kernel release strings (`running_kernel`, `target_kernel` and
+`kernel_build.configured_release`) are reported verbatim and may contain a
+hostname or other identifying build label. Review these fields and the rest
+of the report before sharing.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
