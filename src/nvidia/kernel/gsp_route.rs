@@ -8482,6 +8482,20 @@ fn deferred_root_probe_cooldown_for(gpu: u32) -> Option<DeferredRootProbeCooldow
     cooldowns.iter().copied().find(|e| e.used && e.gpu == gpu)
 }
 
+fn deferred_root_retry_for(gpu: u32) -> Option<DeferredRootRetry> {
+    let slots = unsafe { &*core::ptr::addr_of!(DEFERRED_ROOT_RETRIES) };
+    slots.iter().copied().find(|s| s.used && s.gpu == gpu)
+}
+
+fn deferred_root_cooldown_active(gpu: u32) -> bool {
+    let now = deferred_root_now_ns();
+    deferred_root_probe_cooldown_for(gpu).is_some_and(|cd| {
+        cd.disarmed_at_ns.is_some_and(|disarmed_at_ns| {
+            now.saturating_sub(disarmed_at_ns) < DEFERRED_ROOT_PROBE_COOLDOWN_NS
+        })
+    })
+}
+
 fn deferred_root_cursor(gpu: u32) -> usize {
     let slots = unsafe { &*core::ptr::addr_of!(DEFERRED_ROOT_RETRIES) };
     if let Some(slot) = slots.iter().find(|s| s.used && s.gpu == gpu) {
@@ -9186,13 +9200,39 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
         Some(DEFERRED_ROOT_RETRY_MAX)
     };
     if has_deferred_retryable_orphaned_root_for(g, gpu, retry_limit) {
+        let active_slot = deferred_root_retry_for(gpu);
         if roots_released {
-            clear_deferred_root_retry(gpu);
-        }
-        let armed = arm_deferred_root_retry(gpu);
-        set_deferred_root_cursor(gpu, root_cursor);
-        if armed {
+            let active_window_covers_survivor = active_slot.is_some_and(|slot| {
+                !slot.probe
+                    && slot.remaining > 0
+                    && has_deferred_retryable_orphaned_root_for(
+                        g,
+                        gpu,
+                        Some(DEFERRED_ROOT_RETRY_MAX),
+                    )
+            });
+            if !active_window_covers_survivor {
+                clear_deferred_root_retry(gpu);
+            }
+            let armed = arm_deferred_root_retry(gpu);
+            set_deferred_root_cursor(gpu, root_cursor);
+            if armed {
+                crate::uvm_interface_ffi::schedule_retirement_retry(true);
+            }
+        } else if let Some(slot) = active_slot {
+            set_deferred_root_cursor(gpu, root_cursor);
+            if !slot.probe {
+                let _ = arm_deferred_root_retry(gpu);
+            }
             crate::uvm_interface_ffi::schedule_retirement_retry(true);
+        } else if deferred_root_cooldown_active(gpu) {
+            set_deferred_root_cursor(gpu, root_cursor);
+        } else {
+            let armed = arm_deferred_root_retry(gpu);
+            set_deferred_root_cursor(gpu, root_cursor);
+            if armed {
+                crate::uvm_interface_ffi::schedule_retirement_retry(true);
+            }
         }
     } else {
         clear_deferred_root_retry(gpu);
@@ -15947,6 +15987,7 @@ mod tests {
         });
         assert!(find_pending_root(gpu, client_b).is_none());
         assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(find_retired_root(gpu, client_overflow).is_some());
         assert!(DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
 
         // Deferred passes free the overflow root mirror and Root A in bounded 1-RPC steps.
@@ -15962,7 +16003,7 @@ mod tests {
             });
         });
         assert!(find_pending_root(gpu, client_a).is_none());
-        assert!(find(client_overflow, client_overflow).is_none());
+        assert!(find_retired_root(gpu, client_overflow).is_none());
 
         // 3. Conversely, when only an exhausted root remains and `sync_gpu`'s synchronous FREE
         //    fails (unconfirmed recovery), recovery stays disarmed and cooldown is preserved.
@@ -16021,6 +16062,8 @@ mod tests {
             (func::FREE, 0u32, &freed[..]),
             (func::FREE, ST_TIMEOUT, &[][..]),
         ];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(sync_gpu(&mut node, gpu));
@@ -16028,6 +16071,10 @@ mod tests {
         });
         assert!(find_pending_root(gpu, client_a).is_some());
         assert!(DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
 
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
@@ -16119,6 +16166,124 @@ mod tests {
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
         clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
+    fn sync_gpu_honors_stall_cooldown_when_last_close_makes_no_progress() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 96);
+        let client_survivor = 0xc1d0_0cc0;
+        let client_ninth = 0xc1d0_0cc1;
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+
+        let mut node = Node::new();
+        assert!(record_pending_root(gpu, client_survivor, owner, false));
+        let idx_survivor = find_pending_root(gpu, client_survivor).unwrap();
+        pending_roots()[idx_survivor].orphaned = true;
+        pending_roots()[idx_survivor].deferred_retries = 1;
+
+        assert!(record_pending_root(gpu, client_ninth, owner, false));
+        let idx_ninth = find_pending_root(gpu, client_ninth).unwrap();
+        pending_roots()[idx_ninth].orphaned = true;
+        pending_roots()[idx_ninth].deferred_retries = 0;
+
+        // Worker exhausted its retry window across 8 different roots, disarmed, and recorded a
+        // stall cooldown while survivors still have deferred_retries < DEFERRED_ROOT_RETRY_MAX.
+        set_test_deferred_root_now_ns(1_000_000);
+        record_deferred_root_probe_cooldown(gpu, Some(1_000_000), idx_ninth);
+        set_test_deferred_root_now_ns(1_000_000 + 1_000);
+
+        let timeout_reply = [(func::FREE, ST_TIMEOUT, &[][..])];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&timeout_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(!DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before
+        );
+        assert_eq!(
+            deferred_root_probe_cooldown_for(gpu).and_then(|cd| cd.disarmed_at_ns),
+            Some(1_000_000)
+        );
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
+    fn sync_gpu_preserves_active_retry_budget_when_another_root_is_freed() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 97);
+        let client_a = 0xc1d0_0cd0;
+        let client_b = 0xc1d0_0cd1;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+
+        let mut node = Node::new();
+        assert!(record_pending_root(gpu, client_a, owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+
+        assert!(record_pending_root(gpu, client_b, owner, false));
+        let idx_b = find_pending_root(gpu, client_b).unwrap();
+        pending_roots()[idx_b].orphaned = true;
+        add_device_tree(gpu, owner, client_b, [21, 22, 23]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_b, 21).unwrap());
+
+        assert!(arm_deferred_root_retry(gpu));
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let active = slots.iter_mut().find(|s| s.used && s.gpu == gpu).unwrap();
+            active.remaining = 1;
+            active.consecutive_timeouts = DEFERRED_ROOT_RETRY_MAX - 1;
+            active.cursor = idx_b;
+            active.probe = false;
+        }
+        pending_roots()[idx_a].deferred_retries = DEFERRED_ROOT_RETRY_MAX - 1;
+
+        // Last close frees B's retired device tree and confirms B's root FREE.
+        let replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(find_pending_root(gpu, client_b).is_none());
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert_eq!(
+            pending_roots()[idx_a].deferred_retries,
+            DEFERRED_ROOT_RETRY_MAX - 1
+        );
+        let active = deferred_root_retry_for(gpu).expect("active retry window preserved");
+        assert_eq!(active.remaining, 1);
+        assert_eq!(active.consecutive_timeouts, DEFERRED_ROOT_RETRY_MAX - 1);
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
     }
 
     #[test]
