@@ -195,6 +195,110 @@ class StrideSweepTests(unittest.TestCase):
         for line in done.stderr.splitlines():
             self.assertFalse(line.startswith(("sweep,", "legacy,", "section,", "# ")), line)
 
+    def launch_mode(self, *extra, env=None):
+        return self.run_tool("--launch-counts", "1,4", "--reps", "2", "--launch-span", "1M",
+                             "--launch-stride", "4K", "--label", "fake-launch", *extra, env=env)
+
+    def test_launch_count_mode_end_to_end(self):
+        log = self.dir / "launch-mode.log"
+        log.unlink(missing_ok=True)
+        done = self.launch_mode(env={"FAKE_LOG": str(log)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual(header["format"], "launch-count/1")
+        self.assertEqual(header["grid"], "64x128")
+        self.assertEqual(header["launch_counts"], "1,4")
+        self.assertEqual((header["span"], header["stride"], header["slots"]), (str(MIB), "4096", "256"))
+        self.assertEqual(header["complete"], "1")
+        self.assertEqual({row["section"] for row in rows}, {"launch_count"})
+        self.assertEqual([(int(r["launches"]), int(r["rep"])) for r in rows], [(1, 0), (1, 1), (4, 0), (4, 1)])
+        for row in rows:
+            self.assertEqual(int(row["loads_per_launch"]), 256)            # every slot once per launch
+            self.assertEqual((int(row["lanes"]), int(row["active_lanes"])), (8192, 256))
+            loop, sync, total = (float(row[k]) for k in ("loop_seconds", "sync_seconds", "total_seconds"))
+            self.assertAlmostEqual(total, loop + sync, delta=1e-6)
+            self.assertAlmostEqual(float(row["us_per_launch"]), total / int(row["launches"]) * 1e6,
+                                   delta=float(row["us_per_launch"]) * 1e-3)
+        # Per count: one warm-up launch, then launches x reps; no legacy or sweep launches.
+        self.assertEqual(len(log.read_text().splitlines()), (1 + 2) + (1 + 4 * 2))
+        self.assertIn("summary of the launch counts", done.stderr)
+        self.assertNotIn("summary of the sweep", done.stderr)
+
+    def test_launch_count_mode_times_the_loop_and_the_synchronise_apart(self):
+        # Virtual clock: launch n costs n x 1 ms, every synchronise 5 ms, every clock read 1 us.
+        done = self.launch_mode(env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_SYNC_MS": "5"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        _, rows = self.parse(done.stdout)
+        for row in rows:
+            self.assertAlmostEqual(float(row["sync_seconds"]), 0.005, delta=1e-5)
+        # Count 4, rep 0: launches 4..7 after one warm-up launch at count 1, two reps and one warm-up at 4.
+        four = [row for row in rows if row["launches"] == "4"]
+        self.assertAlmostEqual(float(four[0]["loop_seconds"]), (5 + 6 + 7 + 8) * 1e-3, delta=1e-4)
+
+    def test_launch_count_mode_with_excess_threads(self):
+        log = self.dir / "launch-grid.log"
+        log.unlink(missing_ok=True)
+        done = self.launch_mode("--launch-grid", "160x256", env={"FAKE_LOG": str(log)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual(header["grid"], "160x256")
+        for row in rows:
+            self.assertEqual((int(row["lanes"]), int(row["active_lanes"])), (40960, 256))
+        self.assertEqual(header["complete"], "1")
+
+    def test_launch_count_mode_checks_the_checksum(self):
+        done = self.launch_mode(env={"FAKE_CORRUPT_WORD": "1024"})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("checksum", done.stderr)
+        header, _ = self.parse(done.stdout)
+        self.assertEqual(header["complete"], "0")
+
+    def test_launch_count_mode_stops_at_the_deadline(self):
+        done = self.run_tool("--launch-counts", "1,64,64", "--reps", "3", "--launch-span", "1M",
+                             "--launch-stride", "4K", "--max-seconds", "1",
+                             env={"FAKE_VIRTUAL_MS_STEP": "10"})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual(header["complete"], "0")
+        self.assertTrue(rows)
+
+    def test_launch_count_allocation_that_ends_past_the_deadline_starts_no_fill(self):
+        log, trace = self.dir / "launch-late.log", self.dir / "launch-late.trace"
+        log.unlink(missing_ok=True)
+        trace.unlink(missing_ok=True)
+        done = self.run_tool("--launch-counts", "1", "--launch-span", "1M", "--launch-stride", "4K",
+                             "--max-seconds", "0.5",
+                             env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_ALLOC_MS": "1000",
+                                  "FAKE_LOG": str(log), "FAKE_TRACE": str(trace)})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual((header["complete"], rows), ("0", []))
+        self.assertNotIn("launch-count allocation", done.stdout)      # no fill was started
+        self.assertFalse(log.exists())                                  # no read kernel was launched
+        calls = [line.split()[0] for line in trace.read_text().splitlines()]
+        self.assertEqual(calls.count("mem_alloc"), calls.count("mem_free"))   # the late buffer was released
+
+    def test_launch_count_arguments_are_checked(self):
+        for args in (["--launch-counts", "0"], ["--launch-counts", "1,,2"], ["--launch-counts", "65537"],
+                     ["--launch-counts", ",".join(["1"] * 17)], ["--launch-counts", "1,"], ["--launch-counts", "x"],
+                     ["--launch-counts", "1", "--launch-grid", "0x128"], ["--launch-counts", "1", "--launch-grid", "1x2048"],
+                     ["--launch-counts", "1", "--launch-grid", "2048x1024"], ["--launch-counts", "1", "--launch-grid", "64"],
+                     ["--launch-counts", "1", "--launch-stride", "2M", "--launch-span", "1M"],
+                     ["--launch-counts", "1", "--launch-span", "1M", "--launch-stride", "128K"],
+                     ["--launch-counts", "1", "--print-matrix"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_tool(*args, fake=False).returncode, 2)
+
+    def test_compare_tool_refuses_a_launch_count_csv(self):
+        done = self.launch_mode()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        path = self.dir / "launch.csv"
+        path.write_text(done.stdout)
+        compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(compare.returncode, 0)
+        self.assertIn("no sweep rows", compare.stderr)
+
     def test_one_allocation_and_one_context_serve_the_whole_sweep(self):
         done = self.run_tool("--max-span", "16M", "--loads", "65536", "--no-legacy")
         self.assertEqual(done.returncode, 0, done.stderr)

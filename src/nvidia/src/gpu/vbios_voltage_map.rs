@@ -11,9 +11,8 @@
 //! which stock's format reader refuses a read is not derived, so no equality with stock is
 //! claimed for a table that runs past the end of an image.
 //!
-//! This module does not evaluate an entry. What the limits, the coefficients and the header
-//! fields mean, and how stock turns an entry into a voltage, are not derived; the fields keep
-//! positional names for that reason. Version `0x10` tables are not decoded.
+//! This module does not evaluate an entry; [`super::vbios_voltage_map_eval`] does, with stock's
+//! arithmetic. The fields keep positional names. Version `0x10` tables are not decoded.
 
 use crate::le::get;
 
