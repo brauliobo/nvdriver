@@ -280,6 +280,7 @@ pub mod rpc_result {
     pub const SUCCESS: u32 = 0x0000_0000;
     pub const INVALID_ARGUMENT: u32 = 0x0000_001f;
     pub const INVALID_OBJECT_HANDLE: u32 = 0x0000_0033;
+    pub const INVALID_PARAM_STRUCT: u32 = 0x0000_003a;
     pub const NOT_SUPPORTED: u32 = 0x0000_0056;
     pub const INVALID_STATE: u32 = 0x0000_002b;
     pub const GENERIC: u32 = 0x0000_ffff;
@@ -2453,13 +2454,12 @@ impl VgpuSession {
     /// hold is pending and which retires that hold. Only that publication or the PF's confirmed FREE/control
     /// clears the PF-owned latch. An ordinary admitted request supersedes every owed reply and any partly read
     /// continuation; a recovery candidate bypassing a pending PF publication while replies are owed verifies
-    /// reply capacity first and returns `Ok(true)` so owed replies stay intact until the PF clears the hold
-    /// or the guest acknowledges the candidate's response.
+    /// reply capacity first so owed replies stay intact until the guest acknowledges the candidate's response.
     fn admit_request<B: VgpuHostBackend>(
         &mut self,
         function: u32,
         backend: &mut B,
-    ) -> Result<bool, i32> {
+    ) -> Result<(), i32> {
         let may_settle = self.request_may_settle_publication(function);
         let pub_pending = backend.control_publication_pending();
         if !may_settle && pub_pending {
@@ -2474,7 +2474,7 @@ impl VgpuSession {
             self.had_abandoned_rpc_reply = true;
         }
         self.large_rpc_active = false;
-        Ok(retain_owed)
+        Ok(())
     }
 
     fn service_message_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
@@ -2641,11 +2641,9 @@ impl VgpuSession {
                         [self.large_rpc_received..self.large_rpc_received + chunk_len],
                 )?;
             }
-            let retain_owed = if chunk_len == remaining {
-                self.admit_request(self.large_rpc_hdr.function, backend)?
-            } else {
-                false
-            };
+            if chunk_len == remaining {
+                self.admit_request(self.large_rpc_hdr.function, backend)?;
+            }
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
 
@@ -2657,13 +2655,6 @@ impl VgpuSession {
             let mut primary_hdr = self.large_rpc_hdr;
             let payload_len = self.large_rpc_received.saturating_sub(RPC_HEADER_BYTES);
             let status = self.dispatch_vrpc(&mut primary_hdr, payload_len, backend);
-            if retain_owed
-                && status == rpc_result::SUCCESS
-                && !backend.control_publication_pending()
-                && self.replies.clear()
-            {
-                self.had_abandoned_rpc_reply = true;
-            }
 
             primary_hdr.rpc_result = status;
             if primary_hdr.rpc_result_private == rpc_result::RPC_PENDING {
@@ -2938,15 +2929,8 @@ impl VgpuSession {
             }
         }
 
-        let retain_owed = self.admit_request(rpc.function, backend)?;
+        self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
-        if retain_owed
-            && status == rpc_result::SUCCESS
-            && !backend.control_publication_pending()
-            && self.replies.clear()
-        {
-            self.had_abandoned_rpc_reply = true;
-        }
 
         rpc.rpc_result = status;
         if rpc.rpc_result_private == rpc_result::RPC_PENDING {
@@ -4016,7 +4000,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             }
             let (vaspace, all_channels, ch_id) = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
                 if params.len() < 32 {
-                    return rpc_result::INVALID_ARGUMENT;
+                    return rpc_result::INVALID_PARAM_STRUCT;
                 }
                 let all_channels =
                     (rd_u32(params, 0x0c) & SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS) != 0;
@@ -4028,7 +4012,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 (rd_u32(params, 0x10), all_channels, ch_id)
             } else {
                 if params.len() < 8 {
-                    return rpc_result::INVALID_ARGUMENT;
+                    return rpc_result::INVALID_PARAM_STRUCT;
                 }
                 (rd_u32(params, 0x00), true, 0)
             };
@@ -4040,7 +4024,6 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                     self.page_directory_hold = None;
                     return rpc_result::SUCCESS;
                 }
-                return self.control_status;
             }
             if self.control_status == 0x0000_0065
                 || (self.control_status != rpc_result::SUCCESS
@@ -8823,7 +8806,11 @@ mod tests {
         let (ack_id, resp) = answered(&mut backend);
         assert_eq!(
             (ack_id, resp.function, resp.rpc_result),
-            (931, vgpu_func::RM_API_CONTROL, rpc_result::INVALID_ARGUMENT)
+            (
+                931,
+                vgpu_func::RM_API_CONTROL,
+                rpc_result::INVALID_PARAM_STRUCT
+            )
         );
         assert!(!session.has_pending_rpc_reply());
     }
@@ -8986,6 +8973,164 @@ mod tests {
 
         // Freeing the device or client still clears the hold.
         assert_eq!(backend.rm_free(0x11, 0x11, 0x22), rpc_result::SUCCESS);
+        assert!(backend.page_directory_hold.is_none());
+    }
+
+    #[test]
+    fn covering_set_ack_failure_preserves_original_timeout_reply() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let build_set = |seq: u32, all_channels: bool, ch_id: u32| {
+            let mut rpc = [0u8; RPC_HEADER_BYTES + 0x30];
+            RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, seq, 1)
+                .encode(&mut rpc[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut rpc, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(
+                &mut rpc,
+                RPC_HEADER_BYTES + 0x14,
+                if all_channels {
+                    SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS
+                } else {
+                    0
+                },
+            );
+            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x18, 0x44);
+            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x1c, ch_id);
+            rpc
+        };
+
+        // 1. Original SET times out AND its responseId write fails, leaving its TIMEOUT reply owed.
+        backend.control_status = 0x0000_0065;
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&build_set(1, false, 7)),
+                960
+            ),
+            Err(-14)
+        );
+        assert_eq!(backend.control_count, 1);
+        assert!(backend.page_directory_hold.is_some());
+
+        // 2. A covering all-channel SET succeeds at the PF (clearing the hold), but its
+        //    responseId write also fails after writing SUCCESS into msgBuf.
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&build_set(2, true, 0)),
+                961
+            ),
+            Err(-14)
+        );
+        assert_eq!(backend.control_count, 2);
+        assert!(backend.page_directory_hold.is_none());
+
+        // 3. Writes recover: retrying the original request ID (960) MUST still replay its saved
+        //    TIMEOUT reply instead of re-dispatching from msgBuf.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 960), Ok(()));
+        assert_eq!(backend.control_count, 2);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (960, vgpu_func::SET_PAGE_DIRECTORY, 0x0000_0065)
+        );
+
+        // 4. Retrying the covering request ID (961) delivers its saved SUCCESS reply and finishes.
+        assert_eq!(ring(&mut session, &mut backend, None, 961), Ok(()));
+        assert_eq!(backend.control_count, 2);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (961, vgpu_func::SET_PAGE_DIRECTORY, rpc_result::SUCCESS)
+        );
+        assert!(!session.has_pending_rpc_reply());
+    }
+
+    #[test]
+    fn mock_covering_set_timeout_widens_hold_while_definite_rejection_keeps_scope() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        let mut ch7_params = [0u8; 32];
+        wr_u32(&mut ch7_params, 0x10, 0x44);
+        wr_u32(&mut ch7_params, 0x14, 7);
+
+        let mut all_ch_params = [0u8; 32];
+        wr_u32(
+            &mut all_ch_params,
+            0x0c,
+            SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS,
+        );
+        wr_u32(&mut all_ch_params, 0x10, 0x44);
+
+        // 1. Channel-7 SET times out -> establishes channel-7 hold.
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut ch7_params),
+            0x0000_0065
+        );
+        assert_eq!(
+            backend.page_directory_hold,
+            Some(MockPageDirectoryHold {
+                client: 0x11,
+                device: 0x22,
+                vaspace: 0x44,
+                all_channels: false,
+                ch_id: 7,
+            })
+        );
+
+        // 2. Definite rejection of covering all-channel SET keeps the narrower channel-7 hold.
+        backend.control_status = rpc_result::INVALID_ARGUMENT;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                &mut all_ch_params
+            ),
+            rpc_result::INVALID_ARGUMENT
+        );
+        assert!(!backend.page_directory_hold.unwrap().all_channels);
+
+        // 3. Ambiguous timeout of covering all-channel SET replaces the hold with all-channel scope.
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                &mut all_ch_params
+            ),
+            0x0000_0065
+        );
+        assert!(backend.page_directory_hold.unwrap().all_channels);
+
+        // 4. A narrower channel-7 SET is now rejected with INVALID_STATE (matching PF).
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut ch7_params),
+            rpc_result::INVALID_STATE
+        );
+        assert!(backend.page_directory_hold.is_some());
+
+        // 5. All-channel SET clears the widened hold.
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                &mut all_ch_params
+            ),
+            rpc_result::SUCCESS
+        );
         assert!(backend.page_directory_hold.is_none());
     }
 }
