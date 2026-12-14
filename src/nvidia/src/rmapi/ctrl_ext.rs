@@ -13,8 +13,9 @@ use nv_rs_abi::NvStatus;
 // ---------------------------------------------------------------------------
 // Device (`0x0080xxxx`) control IDs
 // ---------------------------------------------------------------------------
-/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0` (all 0 on GV100).
-pub const CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR: u32 = 0x0080_0106;
+/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0`
+/// ([`dev_bif_get_pcie_power_control_mask`]).
+pub const CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK: u32 = 0x0080_0106;
 /// `_nv022208rm` -> `_nv030737rm` (12 B): `gpu+0x92c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH: u32 = 0x0080_028c;
 /// `_nv022149rm` (32 B): `hdcp+0x2e8 == 0` on GV100 -> `INVALID_DEVICE` (`0x26`).
@@ -24,7 +25,7 @@ pub const CMD_DEV_CIPHER_SESSION_KEY: u32 = 0x0080_1202;
 /// `_nv022152rm` (4 B): reads `hdcp+0x2e8..0x2ec` flags -> writes `0u32`, returns `OK`.
 pub const CMD_DEV_CIPHER_SESSION_KEY_STATUS: u32 = 0x0080_1205;
 /// `_nv022162rm` (12 B): validates `size == 8` else `INVALID_ARGUMENT`, zeroes `[4..12]`,
-/// sets GV100 DMA cap bits `0x19` (`dma+0x12d | +0x12b | +0x12f`) at byte 4, returns `OK`.
+/// sets the chip's DMA cap bits at byte 4 ([`dma_caps`]), returns `OK`.
 pub const CMD_DEV_DMA_GET_CAPS: u32 = 0x0080_180d;
 /// `_nv022156rm` (4 B): if `*param == 0` sets `device+0x1b8 |= 1` and returns `OK`, else `NOT_SUPPORTED`.
 pub const CMD_DEV_DMA_SET_DEFAULT_VASPACE: u32 = 0x0080_1810;
@@ -238,9 +239,10 @@ pub const CMD_MISC_GET_STATS_E805: u32 = 0x2080_e805;
 // Individual `#[inline(never)]` handlers
 // ---------------------------------------------------------------------------
 
-/// `0x0080180d` (`_nv022162rm`): validates `*param == 8`, zeroes `[4..12]`, sets GV100 DMA cap bits `0x19`.
+/// `0x0080180d` (`_nv022162rm`): validates `*param == 8`, zeroes `[4..12]`, then stores
+/// `caps` ([`dma_caps`] of the GPU's chip index) in byte 4.
 #[inline(never)]
-pub fn dev_dma_get_caps(params: &mut [u8]) -> NvStatus {
+pub fn dev_dma_get_caps(params: &mut [u8], caps: u8) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -248,10 +250,52 @@ pub fn dev_dma_get_caps(params: &mut [u8]) -> NvStatus {
         return status::INVALID_ARGUMENT;
     }
     zero_slice(&mut params[4..12]);
-    // GV100 OBJDMA flags: +0x12d=1 (0x01), +0x12a=0 (0x04), +0x12b=1 (0x08), +0x12f=1 (0x10).
-    params[4] = 0x19;
+    params[4] = caps;
     status::OK
 }
+
+/// Byte 0 of the `0x0080180d` caps table for a chip index, as 580.178.04 builds it.
+///
+/// The OBJDMA property initializer `_nv005860rm` sets four flags from the chip index
+/// (`group = index >> 5`, `bit = index & 0x1f`), and `_nv022162rm` turns each set flag into one
+/// cap bit (`reports/dma-caps-rea/`):
+///
+/// | Flag | Cap bit | Group 0 | Groups 1, 2 | Group 3+ |
+/// |---|---|---|---|---|
+/// | +0x12d | `0x01` `32BIT_POINTER_ENFORCED` | mask `0xff000000` | same as +0x12b | 0 |
+/// | +0x12a | `0x04` `SHADER_ACCESS_SUPPORTED` | mask `0x1f000000` | 0 | 0 |
+/// | +0x12b | `0x08` `SPARSE_VIRTUAL_SUPPORTED` | mask `0xfc000000` | `0xf9f8ffef`, `0xfe6` | 0 |
+/// | +0x12f | `0x10` `MULTIPLE_VA_SPACES_SUPPORTED` | 1 | 1 | 1 |
+///
+/// GM107/GM108 (`0x18`, `0x19`) give `0x15`, GM200/GM204/GM206 (`0x1a..=0x1c`) `0x1d`,
+/// GP100..GP108 and GV100 (`0x1d..=0x23`) `0x19`. A flag the initializer leaves alone stays 0
+/// from the zeroed object. The registry key `RMMmuMemoryMap` (`_nv026097rm`) can later rewrite
+/// +0x12d; it is not modelled.
+pub const fn dma_caps(chip_index: u32) -> u8 {
+    let bit = chip_index & 0x1f;
+    let (pointer_32bit, shader_access, sparse) = match chip_index >> 5 {
+        0 => (
+            (0xff00_0000u32 >> bit) & 1,
+            (0x1f00_0000u32 >> bit) & 1,
+            (0xfc00_0000u32 >> bit) & 1,
+        ),
+        1 => {
+            let sparse = (0xf9f8_ffefu32 >> bit) & 1;
+            (sparse, 0, sparse)
+        }
+        2 => {
+            let sparse = (0x0fe6u32 >> bit) & 1;
+            (sparse, 0, sparse)
+        }
+        _ => (0, 0, 0),
+    };
+    (pointer_32bit as u8) | ((shader_access as u8) << 2) | ((sparse as u8) << 3) | 0x10
+}
+
+/// Chip index the `0x0080180d` reply is built for when the GPU's own index is not resolved (no
+/// GPU facts, or a chip outside the Maxwell/Pascal profiles): GV100, `0x23`. This keeps the reply
+/// those GPUs had before the reply became per chip (`0x19`).
+pub const DMA_CAPS_DEFAULT_CHIP_INDEX: u32 = 0x23;
 
 /// `0x00801810` (`_nv022156rm`): returns `OK` when `*param == 0`, else `NOT_SUPPORTED`.
 #[inline(never)]
@@ -264,6 +308,26 @@ pub fn dev_dma_set_default_vaspace(params: &[u8]) -> NvStatus {
     } else {
         status::NOT_SUPPORTED
     }
+}
+
+/// `pciePowerControlMask` bit 31, `NOT_IN_REGISTRY` (public `nvrm_registry.h`).
+pub const PCIE_POWER_CONTROL_NOT_IN_REGISTRY: u32 = 0x8000_0000;
+
+/// `0x00800106` (`_nv022143rm`): `pciePowerControlMask`, `...IdentifiedKeyOrder` and
+/// `...IdentifiedKeyLocation` from OBJBIF+0xbc8/+0xbcc/+0xbd0, returns `OK`.
+///
+/// OBJBIF StateInitLocked (`_nv017792rm`) sets bit 31 of +0xbc8 on every chip, then looks up the
+/// `PCIEPowerControl` key (three names, four sources) and the SBIOS key `RMSbiosEnableASPMDT`. A
+/// found key replaces +0xbc8 with its value and stores the name and source codes in +0xbcc and
+/// +0xbd0; with nothing found the fields stay `[0x8000_0000, 0, 0]` (`reports/pcie-power-control-rea/`).
+/// nvdriver does not read these keys, so it answers the nothing-found reply.
+#[inline(never)]
+pub fn dev_bif_get_pcie_power_control_mask(params: &mut [u8]) -> NvStatus {
+    let st = zero_and_return(params, 12, status::OK);
+    if st == status::OK {
+        put_u32(params, 0, PCIE_POWER_CONTROL_NOT_IN_REGISTRY);
+    }
+    st
 }
 
 /// `0x20800a55` (`_nv058146rm`): exact 44-entry (`0x0301`) + 8-entry (`0x0201`) u16 ID lookup.
@@ -418,11 +482,11 @@ pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         // ---- Device (`0x0080xxxx`) ----
-        CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR => zero_and_return(params, 12, status::OK),
+        CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK => dev_bif_get_pcie_power_control_mask(params),
         CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => status::NOT_SUPPORTED,
         CMD_DEV_CIPHER_AES_ENCRYPT | CMD_DEV_CIPHER_SESSION_KEY => status::INVALID_DEVICE,
         CMD_DEV_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
-        CMD_DEV_DMA_GET_CAPS => dev_dma_get_caps(params),
+        CMD_DEV_DMA_GET_CAPS => dev_dma_get_caps(params, dma_caps(DMA_CAPS_DEFAULT_CHIP_INDEX)),
         CMD_DEV_DMA_SET_DEFAULT_VASPACE => dev_dma_set_default_vaspace(params),
 
         // ---- Subdevice: GPU (`0x208001xx`) ----
