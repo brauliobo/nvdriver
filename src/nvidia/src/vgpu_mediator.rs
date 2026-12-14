@@ -2147,6 +2147,34 @@ impl VgpuSession {
         }
     }
 
+    /// Records `INVALID_ADDRESS` on an owed saved `SUCCESS` control reply when deferred
+    /// publication discovers that the moved USERD is invalid.
+    fn record_invalid_address_on_saved_control(&mut self) {
+        if let Some(slot) = self.replies.saved()
+            && self.replies.owed[slot]
+                .as_ref()
+                .is_some_and(|o| o.reply.status == rpc_result::SUCCESS)
+        {
+            self.rewrite_saved_control_reply_status(slot, rpc_result::INVALID_ADDRESS);
+        }
+    }
+
+    /// Completes pending control publication for a non-settling request, recording
+    /// `INVALID_ADDRESS` against any owed saved `SUCCESS` control reply before returning
+    /// the error to refuse the intervening request.
+    fn try_complete_control_publication<B: VgpuHostBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        if let Err(err) = backend.complete_control_publication() {
+            if err == CONTROL_PUBLICATION_INVALID_ADDRESS {
+                self.record_invalid_address_on_saved_control();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Delivers the owed reply in `slot`. A successful saved reply waits for its control publication at the PF, so
     /// the guest never learns of a channel it cannot schedule yet; every other reply is definite and goes at once,
     /// and the publication still fences the next request's admission. A frame-held reply keeps its recorded length:
@@ -2421,7 +2449,7 @@ impl VgpuSession {
                 backend,
             )?
         {
-            backend.complete_control_publication()?;
+            self.try_complete_control_publication(backend)?;
         }
         Ok(())
     }
@@ -2508,7 +2536,7 @@ impl VgpuSession {
         let may_settle = self.request_may_settle_publication(function);
         let pub_pending = backend.control_publication_pending();
         if !may_settle && pub_pending {
-            backend.complete_control_publication()?;
+            self.try_complete_control_publication(backend)?;
         }
         let retain_owed = may_settle && pub_pending && self.replies.pending();
         if retain_owed {
@@ -4043,7 +4071,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             // The PF completes a pending channel publication before it admits a page-directory
             // recovery control. A failed completion refuses the request.
             if self.publication_pending && self.complete_control_publication().is_err() {
-                return rpc_result::INVALID_STATE;
+                return crate::rmapi::status::INVALID_STATE.0;
             }
             let (vaspace, all_channels, ch_id) = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
                 if params.len() < 32 {
@@ -8410,7 +8438,7 @@ mod tests {
         assert_eq!(backend.control_count, 2);
         assert_eq!(
             answered(&mut backend).1.rpc_result,
-            rpc_result::INVALID_STATE
+            crate::rmapi::status::INVALID_STATE.0
         );
         assert!(backend.publication_pending && backend.control_publication_pending());
 
@@ -9268,6 +9296,100 @@ mod tests {
                 Err(CONTROL_PUBLICATION_INVALID_ADDRESS)
             );
             assert_eq!(backend.control_count, 1);
+        }
+    }
+
+    #[test]
+    fn ordinary_request_discovering_invalid_userd_preserves_control_reply_across_failed_free_ack() {
+        for (func, hdr_len, status_off) in [
+            (vgpu_func::GSP_RM_CONTROL, 0x28usize, 0x0cusize),
+            (vgpu_func::RM_API_CONTROL, 0x20usize, 0x1cusize),
+        ] {
+            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+            setup_test_session(&mut session, &mut backend);
+
+            let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
+            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+            let frame = &mut frame_buf[..frame_len];
+            RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+                .encode(&mut frame[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(frame, RPC_HEADER_BYTES, 0x11);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+            if func == vgpu_func::GSP_RM_CONTROL {
+                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+            } else {
+                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+            }
+
+            // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
+            backend.control_publication_error = -5;
+            assert_eq!(ring(&mut session, &mut backend, Some(frame), 41), Err(-5));
+            assert!(backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+            assert_eq!(backend.control_count, 1);
+
+            // 2. An ordinary intervening request discovers CONTROL_PUBLICATION_INVALID_ADDRESS
+            //    during staging: it is still refused, and CONTROL 41's owed reply is rewritten
+            //    to INVALID_ADDRESS.
+            backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+            let mut other_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+            let other = &mut other_buf[..frame_len];
+            RpcHeader::request(func, (hdr_len + 16) as u32, 8, 1)
+                .encode(&mut other[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(other, RPC_HEADER_BYTES, 0x11);
+            wr_u32(other, RPC_HEADER_BYTES + 0x04, 0x22);
+            wr_u32(other, RPC_HEADER_BYTES + 0x08, CTRL_CMD_MC_GET_ARCH_INFO);
+            if func == vgpu_func::GSP_RM_CONTROL {
+                wr_u32(other, RPC_HEADER_BYTES + 0x10, 16);
+            } else {
+                wr_u32(other, RPC_HEADER_BYTES + 0x18, 16);
+            }
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(other), 42),
+                Err(CONTROL_PUBLICATION_INVALID_ADDRESS)
+            );
+            assert_eq!(backend.control_count, 1);
+            assert!(backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+
+            // 3. A matching FREE clears publication, but its responseId write fails. Because
+            //    CONTROL 41's owed reply already recorded INVALID_ADDRESS (not unresolved
+            //    SUCCESS), the FREE does not retire it.
+            let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+            RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
+                .encode(&mut free[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 4, 0);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 8, 0x22);
+            backend.write_guest_mem(MSG_GPA, &free).unwrap();
+            backend.fail_write_gpa = Some(RESP_GPA);
+            assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
+            assert_eq!(backend.free_count, 1);
+            assert!(!backend.control_publication_pending());
+            assert!(session.has_pending_rpc_reply());
+
+            // 4. Retrying CONTROL 41 still delivers INVALID_ADDRESS without resending CONTROL.
+            backend.fail_write_gpa = None;
+            assert_eq!(ring(&mut session, &mut backend, None, 41), Ok(()));
+            assert_eq!(backend.control_count, 1);
+            let (resp_id, reply_hdr) = answered(&mut backend);
+            assert_eq!(resp_id, 41);
+            assert_eq!(reply_hdr.rpc_result, rpc_result::INVALID_ADDRESS);
+            assert_eq!(reply_hdr.rpc_result_private, rpc_result::INVALID_ADDRESS);
+            let mut reply_payload_buf = [0u8; 0x28];
+            let reply_payload = &mut reply_payload_buf[..hdr_len];
+            backend
+                .read_guest_mem(MSG_GPA + RPC_HEADER_BYTES as u64, reply_payload)
+                .unwrap();
+            assert_eq!(
+                rd_u32(reply_payload, status_off),
+                rpc_result::INVALID_ADDRESS
+            );
         }
     }
 }
