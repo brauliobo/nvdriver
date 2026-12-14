@@ -2057,7 +2057,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -2067,9 +2067,10 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
+        let expected_gpu = find_tree_mut(gpu_va_space).map(|tree| tree.gpu_id);
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+        if crate::gsp_route::ga10x_retain_into(expected_gpu, channel.client, channel.object, out) {
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -2080,6 +2081,8 @@ impl Backend for KernelUvmBackend {
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.gpu_id = expected_gpu;
+        out.instance_id = 0;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
@@ -2197,10 +2200,18 @@ impl Backend for KernelUvmBackend {
         Ok(st)
     }
 
-    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
+    fn stop_channel(
+        &mut self,
+        channel: u64,
+        gpu_id: Option<u32>,
+        instance_id: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+        Ok(unsafe {
+            rmapi_node::stop_channel_context(client, handle, gpu_id, instance_id, immediate)
+        })
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {

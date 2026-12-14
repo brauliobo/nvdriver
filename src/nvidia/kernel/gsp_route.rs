@@ -287,6 +287,9 @@ struct Mirror {
     root_deferred_retries: u8,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
+    /// Monotonic non-zero mirror instance ID assigned when recorded in `MIRRORS`.
+    /// Disambiguates a live object from a retired mirror that shares the same numeric handles.
+    instance_id: u64,
 }
 
 impl Mirror {
@@ -310,6 +313,7 @@ struct RetiredTree {
 }
 
 static RETIRED_GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static MIRROR_INSTANCE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 impl RetiredTree {
     fn next(gpu: u32) -> Self {
@@ -333,6 +337,7 @@ const EMPTY: Mirror = Mirror {
     root_orphaned: false,
     root_deferred_retries: 0,
     next: 0,
+    instance_id: 0,
 };
 
 #[derive(Clone, Copy)]
@@ -930,9 +935,15 @@ fn add(m: Mirror) -> bool {
     } else {
         0
     };
+    let instance_id = if m.instance_id != 0 {
+        m.instance_id
+    } else {
+        MIRROR_INSTANCE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    };
     t[idx] = Mirror {
         used: true,
         next,
+        instance_id,
         ..m
     };
     if idx + 1 > mirror_hi() {
@@ -1445,6 +1456,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         root_orphaned: false,
         root_deferred_retries: 0,
         next: 0,
+        instance_id: 0,
     };
     if add(root) {
         return true;
@@ -4140,6 +4152,7 @@ fn post_dup_object(
         root_orphaned: false,
         root_deferred_retries: 0,
         next: 0,
+        instance_id: 0,
     };
     if let Err(st) = record(g, m) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
@@ -5834,6 +5847,7 @@ fn post_alloc(
         root_orphaned: false,
         root_deferred_retries: 0,
         next: 0,
+        instance_id: 0,
     };
     match class {
         0x80 => {
@@ -8451,6 +8465,7 @@ pub(crate) fn test_seed_client_root_and_action(
         root_orphaned: false,
         root_deferred_retries: 0,
         next: 0,
+        instance_id: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
 }
@@ -8535,6 +8550,7 @@ struct DeferredRootRetry {
     cancel_on_quota_open: bool,
     not_before_ns: u64,
     delayed_continuation: bool,
+    follow_up_after_cutoff: bool,
 }
 
 const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
@@ -8547,6 +8563,7 @@ const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
     cancel_on_quota_open: false,
     not_before_ns: 0,
     delayed_continuation: false,
+    follow_up_after_cutoff: false,
 };
 
 #[derive(Clone, Copy)]
@@ -8721,11 +8738,15 @@ fn reset_deferred_root_retry_counts(gpu: u32) {
 }
 
 fn arm_deferred_root_retry(gpu: u32) -> bool {
+    arm_deferred_root_retry_with_followup(gpu, false)
+}
+
+fn arm_deferred_root_retry_with_followup(gpu: u32, allow_followup: bool) -> bool {
     let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
     let mut free_idx = None;
     for (idx, slot) in slots.iter_mut().enumerate() {
         if slot.used && slot.gpu == gpu {
-            if slot.probe || slot.not_before_ns != 0 || slot.delayed_continuation {
+            if slot.probe || slot.not_before_ns != 0 {
                 let cursor = if slot.probe {
                     deferred_root_probe_cooldown_for(gpu).map_or(slot.cursor, |cd| cd.cursor)
                 } else {
@@ -8741,8 +8762,14 @@ fn arm_deferred_root_retry(gpu: u32) -> bool {
                     cancel_on_quota_open: false,
                     not_before_ns: 0,
                     delayed_continuation: false,
+                    follow_up_after_cutoff: false,
                 };
                 reset_deferred_root_retry_counts(gpu);
+            } else if allow_followup && has_deferred_retryable_orphaned_root(gpu, true) {
+                // Preserve the active timeout cutoff without resetting the running window,
+                // but ensure newly orphaned untried roots skipped by that cutoff still get a
+                // bounded post-cooldown follow-up attempt.
+                slot.follow_up_after_cutoff = true;
             }
             DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
             return true;
@@ -8763,6 +8790,7 @@ fn arm_deferred_root_retry(gpu: u32) -> bool {
             cancel_on_quota_open: false,
             not_before_ns: 0,
             delayed_continuation: false,
+            follow_up_after_cutoff: false,
         };
         reset_deferred_root_retry_counts(gpu);
         DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
@@ -8799,6 +8827,7 @@ fn arm_deferred_root_retry_after(gpu: u32, not_before_ns: u64) -> bool {
             cancel_on_quota_open: false,
             not_before_ns,
             delayed_continuation: not_before_ns != 0,
+            follow_up_after_cutoff: false,
         };
         DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
         true
@@ -8843,6 +8872,7 @@ fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
         cancel_on_quota_open: true,
         not_before_ns: 0,
         delayed_continuation: false,
+        follow_up_after_cutoff: false,
     };
     reset_deferred_root_retry_counts(gpu);
     DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
@@ -9130,6 +9160,11 @@ fn retry_orphaned_roots_locked(
             || slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX
             || !has_deferred_retryable_orphaned_root_for(g, gpu, next_max)
         {
+            let hit_cutoff = !is_probe && slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX;
+            let carry_followup = hit_cutoff
+                && slots[idx].follow_up_after_cutoff
+                && has_deferred_retryable_orphaned_root_for(g, gpu, Some(1));
+            let now = deferred_root_now_ns();
             if slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX
                 || has_deferred_retryable_orphaned_root_for(g, gpu, None)
             {
@@ -9140,13 +9175,28 @@ fn retry_orphaned_roots_locked(
                     // must not restart the stall cooldown solely because an older root is capped.
                     deferred_root_probe_cooldown_for(gpu).and_then(|cd| cd.disarmed_at_ns)
                 } else {
-                    Some(deferred_root_now_ns())
+                    Some(now)
                 };
                 record_deferred_root_cooldown(gpu, cooldown_at, slots[idx].cursor, is_probe);
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
-            slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            if carry_followup {
+                slots[idx] = DeferredRootRetry {
+                    used: true,
+                    gpu,
+                    remaining: 0,
+                    consecutive_timeouts: 0,
+                    cursor: slots[idx].cursor,
+                    probe: false,
+                    cancel_on_quota_open: false,
+                    not_before_ns: now.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS),
+                    delayed_continuation: true,
+                    follow_up_after_cutoff: false,
+                };
+            } else {
+                slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            }
         }
         // Sweep at most one armed GPU per lock acquisition so a slow/unresponsive GPU
         // cannot hold `nv_rs_rmapi_lock` across multiple GPUs.
@@ -9327,14 +9377,14 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
     }
     let mut schedule_retry = false;
     for &gpu in &unresolved_gpus.gpus[..unresolved_gpus.len] {
-        if has_retryable_orphaned_root(gpu) && arm_deferred_root_retry(gpu) {
+        if has_retryable_orphaned_root(gpu) && arm_deferred_root_retry_with_followup(gpu, true) {
             schedule_retry = true;
         }
     }
     for &gpu in &timed_out_gpus.gpus[..timed_out_gpus.len] {
         if !unresolved_gpus.contains(gpu)
             && has_retryable_orphaned_root(gpu)
-            && arm_deferred_root_retry(gpu)
+            && arm_deferred_root_retry_with_followup(gpu, true)
         {
             schedule_retry = true;
         }
@@ -9483,7 +9533,6 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
             let active_window_covers_survivor = active_slot.is_some_and(|slot| {
                 !slot.probe
                     && slot.not_before_ns == 0
-                    && !slot.delayed_continuation
                     && slot.remaining > 0
                     && has_deferred_retryable_orphaned_root_for(
                         g,
@@ -9502,7 +9551,6 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
         } else if let Some(slot) = active_slot {
             set_deferred_root_cursor(gpu, root_cursor);
             if slot.not_before_ns == 0
-                && !slot.delayed_continuation
                 && (!slot.probe
                     || devices_released
                     || root_unblocked
@@ -10024,23 +10072,35 @@ unsafe fn gpu_events(
 
 // ---- for nvdriver's UVM node (/dev/nvidia-rs-uvm) on a GA10x GPU ----
 
+#[inline]
+fn mirror_matches_channel_identity(m: &Mirror, gpu_id: Option<u32>, instance_id: u64) -> bool {
+    gpu_id.is_none_or(|gpu| m.gpu == gpu) && (instance_id == 0 || m.instance_id == instance_id)
+}
+
 /// UVM stops a channel (`stop_channel_context`, before it unmaps the channel's buffers): a GA10x channel lives in
 /// GSP-RM, so the stop and the eviction of its GR context go there. `None`: not a GA10x channel.
 #[inline(never)]
 pub(crate) fn ga10x_stop_channel(
     client: u32,
     handle: u32,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     immediate: bool,
 ) -> Option<nv_rs_core::uvm::channel_stop::ChannelStop> {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     // A retired channel mirror belongs to a device whose FREE was unconfirmed: GSP-RM may still
     // run that channel even though live lookups hide retired mirrors. Keep the stop unconfirmed
-    // so UVM retains its mappings instead of falling through to the native `Stopped` fallback.
-    let has_retired_channel = mirrors_of(client, handle)
-        .any(|(_, m)| m.retired.is_some() && is_gsp_channel_class(m.class));
-    if let Some(m) = find(client, handle)
-        && is_gsp_channel_class(m.class)
-        && let Some(g) = ga10x::get(m.gpu)
+    // only for a retired mirror matching the registered channel's GPU and RM instance identity, so
+    // an unrelated retired channel (on another GPU or an earlier handle instance) cannot poison a
+    // confirmed stop of a live channel.
+    let has_retired_channel = mirrors_of(client, handle).any(|(_, m)| {
+        m.retired.is_some()
+            && is_gsp_channel_class(m.class)
+            && mirror_matches_channel_identity(&m, gpu_id, instance_id)
+    });
+    if let Some(m) = find(client, handle).filter(|m| {
+        is_gsp_channel_class(m.class) && mirror_matches_channel_identity(m, gpu_id, instance_id)
+    }) && let Some(g) = ga10x::get(m.gpu)
     {
         let sub = subdevice_of(client, m.gpu).unwrap_or(0);
         let stop = objs::stop_channel(g, client, sub, handle, immediate);
@@ -10279,6 +10339,7 @@ pub(crate) fn ga10x_page_directory(
 /// the channel's runlist, group and context buffers; false when the channel is not a GA10x one.
 #[inline(never)]
 pub(crate) fn ga10x_retain_into(
+    expected_gpu: Option<u32>,
     client: u32,
     object: u32,
     out: &mut nv_rs_core::uvm::va_space::ChannelInfo,
@@ -10286,7 +10347,7 @@ pub(crate) fn ga10x_retain_into(
     let Some(m) = find(client, object) else {
         return false;
     };
-    if !is_gsp_channel_class(m.class) {
+    if !is_gsp_channel_class(m.class) || expected_gpu.is_some_and(|gpu| m.gpu != gpu) {
         return false;
     }
     let Some(g) = ga10x::get(m.gpu) else {
@@ -10299,6 +10360,8 @@ pub(crate) fn ga10x_retain_into(
         return false;
     };
     out.token = (u64::from(client) << 32) | u64::from(object);
+    out.gpu_id = Some(m.gpu);
+    out.instance_id = m.instance_id;
     out.runlist_id = runlist;
     out.tsg = Some(tsg);
     let n = n.min(out.resources.len());
@@ -10870,6 +10933,7 @@ pub(crate) fn modeset_gsp_register_mem(
             root_orphaned: false,
             root_deferred_retries: 0,
             next: 0,
+            instance_id: 0,
         },
     )
     .err()
@@ -18305,6 +18369,8 @@ mod tests {
         }));
 
         let dev = find(client, dev_h).expect("live device mirror");
+        let retired_chan_id = find(client, chan_h).expect("live channel mirror").instance_id;
+        assert_ne!(retired_chan_id, 0);
         mark_retiring(&mut node.gpu_nice, None, dev);
 
         // Live lookups remain hidden for retired mirrors.
@@ -18313,13 +18379,171 @@ mod tests {
 
         // Stopping the retired channel reports `Unconfirmed` both directly and through the
         // `rmapi_node::stop_channel_context` native fallback path.
-        assert_eq!(ga10x_stop_channel(client, chan_h, true), Some(ChannelStop::Unconfirmed));
         assert_eq!(
-            unsafe { crate::rmapi_node::stop_channel_context(client, chan_h, true) },
+            ga10x_stop_channel(client, chan_h, Some(gpu), retired_chan_id, true),
+            Some(ChannelStop::Unconfirmed)
+        );
+        assert_eq!(
+            unsafe {
+                crate::rmapi_node::stop_channel_context(
+                    client,
+                    chan_h,
+                    Some(gpu),
+                    retired_chan_id,
+                    true,
+                )
+            },
             ChannelStop::Unconfirmed
         );
         // A retired non-channel mirror does not trigger an unconfirmed channel stop.
-        assert_eq!(ga10x_stop_channel(client, dev_h, true), None);
+        assert_eq!(ga10x_stop_channel(client, dev_h, Some(gpu), 0, true), None);
+
+        clear_client_mirrors(client);
+    }
+
+    #[test]
+    fn retired_channel_on_gpu_a_does_not_override_confirmed_stop_on_gpu_b_or_reused_instance() {
+        use nv_rs_core::uvm::channel_stop::ChannelStop;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu_a, gpu_b) = (7, 8);
+        let (owner_a, owner_b, client) = (105, 106, 0xc1d4_0002);
+        let (dev_a_h, dev_b_h, chan_h) = (0x8000_0001, 0x8000_0002, 0xc56f_0002);
+        let mut node = Node::new();
+
+        clear_client_mirrors(client);
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_a,
+            client,
+            parent: client,
+            object: dev_a_h,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_a,
+            client,
+            parent: dev_a_h,
+            object: chan_h,
+            class: 0xc56f,
+            ..EMPTY
+        }));
+        let chan_a_id = find(client, chan_h).expect("channel A mirror").instance_id;
+        assert_ne!(chan_a_id, 0);
+        let dev_a = find(client, dev_a_h).expect("device A mirror");
+        mark_retiring(&mut node.gpu_nice, None, dev_a);
+
+        // Reuse the same `(client, chan_h)` handle on GPU B.
+        assert!(add(Mirror {
+            gpu: gpu_b,
+            owner: owner_b,
+            client,
+            parent: client,
+            object: dev_b_h,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu: gpu_b,
+            owner: owner_b,
+            client,
+            parent: dev_b_h,
+            object: chan_h,
+            class: 0xc56f,
+            ..EMPTY
+        }));
+        let chan_b_id = find(client, chan_h).expect("channel B mirror").instance_id;
+        assert_ne!(chan_b_id, 0);
+        assert_ne!(chan_a_id, chan_b_id);
+
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp_a| {
+            crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    // Stopping B's live channel on GPU B reports `Stopped` even though GPU A has
+                    // a retired channel mirror with identical `(client, chan_h)` handles.
+                    assert_eq!(
+                        ga10x_stop_channel(client, chan_h, Some(gpu_b), chan_b_id, true),
+                        Some(ChannelStop::Stopped)
+                    );
+                    // Even with `instance_id == 0`, GPU scoping keeps GPU B's stop confirmed.
+                    assert_eq!(
+                        ga10x_stop_channel(client, chan_h, Some(gpu_b), 0, true),
+                        Some(ChannelStop::Stopped)
+                    );
+                    // Stopping A's retired channel stays `Unconfirmed` and does not target B.
+                    assert_eq!(
+                        ga10x_stop_channel(client, chan_h, Some(gpu_a), chan_a_id, true),
+                        Some(ChannelStop::Unconfirmed)
+                    );
+                    assert_eq!(
+                        ga10x_stop_channel(client, chan_h, Some(gpu_a), 0, true),
+                        Some(ChannelStop::Unconfirmed)
+                    );
+                });
+            });
+        });
+
+        // Also test same-GPU handle reuse: replace live channel with a new instance on GPU A.
+        clear_client_mirrors(client);
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_a,
+            client,
+            parent: client,
+            object: dev_a_h,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_a,
+            client,
+            parent: dev_a_h,
+            object: chan_h,
+            class: 0xc56f,
+            ..EMPTY
+        }));
+        let first_id = find(client, chan_h).expect("first channel").instance_id;
+        let dev_a = find(client, dev_a_h).expect("device A");
+        mark_retiring(&mut node.gpu_nice, None, dev_a);
+
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_b,
+            client,
+            parent: client,
+            object: dev_b_h,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu: gpu_a,
+            owner: owner_b,
+            client,
+            parent: dev_b_h,
+            object: chan_h,
+            class: 0xc56f,
+            ..EMPTY
+        }));
+        let second_id = find(client, chan_h).expect("second channel").instance_id;
+        assert_ne!(first_id, second_id);
+
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp_a| {
+            ga10x::with_test_control_gpu(gpu_a, gsp_a, || {
+                // Live instance on the same GPU gets its confirmed `Stopped` result.
+                assert_eq!(
+                    ga10x_stop_channel(client, chan_h, Some(gpu_a), second_id, true),
+                    Some(ChannelStop::Stopped)
+                );
+                // Retired instance on the same GPU stays `Unconfirmed`.
+                assert_eq!(
+                    ga10x_stop_channel(client, chan_h, Some(gpu_a), first_id, true),
+                    Some(ChannelStop::Unconfirmed)
+                );
+            });
+        });
 
         clear_client_mirrors(client);
     }
@@ -18712,5 +18936,217 @@ mod tests {
         clear_sync_gpu_device_cursor(gpu_stalled);
         clear_sync_gpu_device_cursor(gpu_healthy);
         clear_client_mirrors(orphan_client);
+    }
+
+    #[test]
+    fn started_delayed_continuation_preserves_retry_budget_on_close_and_sync_gpu() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let (owner_a, owner_b, owner_c) = (120, 121, 122);
+        let (client_a, client_b, client_c) = (0xc1d4_1001, 0xc1d4_1002, 0xc1d4_1003);
+        let freed = [0u8; 24];
+        let mut node = Node::new();
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_c);
+
+        assert!(record_pending_root(gpu, client_a, owner_a, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+
+        // Arm a delayed continuation starting at `deadline`.
+        let deadline = 10_000_000_000u64;
+        set_test_deferred_root_now_ns(deadline);
+        assert!(arm_deferred_root_retry_after(gpu, deadline));
+
+        // Run 7 consecutive timeouts so `not_before_ns` is cleared, `delayed_continuation` stays
+        // true for cooldown bookkeeping, and only 1 attempt remains before cutoff.
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        for _ in 0..7 {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(None));
+                });
+            });
+        }
+        let mid = deferred_root_retry_for(gpu).expect("window still armed after 7 timeouts");
+        assert_eq!(mid.not_before_ns, 0);
+        assert!(mid.delayed_continuation);
+        assert_eq!(mid.consecutive_timeouts, 7);
+        assert_eq!(mid.remaining, 1);
+
+        // A subsequent file close with a newly orphaned root must NOT reset the running window's
+        // retry budget or consecutive timeout streak.
+        assert!(record_pending_root(gpu, client_b, owner_b, false));
+        let short_reply = [(func::FREE, 0u32, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&short_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_b);
+            });
+        });
+        let after_close = deferred_root_retry_for(gpu).expect("window preserved after close");
+        assert_eq!(after_close.consecutive_timeouts, 7);
+        assert_eq!(after_close.remaining, 1);
+        assert!(after_close.delayed_continuation);
+
+        // Likewise, `sync_gpu` confirming another root's FREE must preserve the running delayed
+        // window when it still has remaining budget and an eligible survivor.
+        assert!(record_pending_root(gpu, client_c, owner_c, false));
+        let idx_c = find_pending_root(gpu, client_c).unwrap();
+        pending_roots()[idx_c].orphaned = true;
+        set_deferred_root_cursor(gpu, idx_c);
+        let sync_replies = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&sync_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let outcome = sync_gpu(&mut node, gpu);
+                assert!(outcome.released);
+                assert!(!outcome.timed_out);
+            });
+        });
+        assert!(find_pending_root(gpu, client_c).is_none());
+        let after_sync = deferred_root_retry_for(gpu).expect("window preserved after sync_gpu");
+        assert_eq!(after_sync.consecutive_timeouts, 7);
+        assert_eq!(after_sync.remaining, 1);
+        assert!(after_sync.delayed_continuation);
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_c);
+    }
+
+    #[test]
+    fn close_orphaned_saved_roots_get_post_cooldown_followup_after_cutoff() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let (owner_a, owner_b) = (130, 131);
+        let client_a = 0xc1d4_2001;
+        let client_b_pending = 0xc1d4_2002;
+        let client_b_overflow = 0xc1d4_2003;
+        let freed = [0u8; 24];
+        let mut node = Node::new();
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b_pending);
+        clear_client_mirrors(client_b_overflow);
+
+        // Seed older orphan A and advance an ordinary window to 7 consecutive timeouts
+        // (1 timeout short of the 8-timeout cutoff).
+        assert!(record_pending_root(gpu, client_a, owner_a, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+
+        let t0 = 1_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        assert!(arm_deferred_root_retry(gpu));
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        for _ in 0..7 {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(None));
+                });
+            });
+        }
+        let pre = deferred_root_retry_for(gpu).expect("window armed at 7 timeouts");
+        assert_eq!(pre.consecutive_timeouts, 7);
+        assert_eq!(pre.remaining, 1);
+
+        // Owner B has both a saved pending root and a saved overflow root. Each gets a single
+        // short zero-status reply in `close` (`EIO`), so `close` orphans both without retrying
+        // under the close lock and without resetting the active 7-timeout window.
+        assert!(record_pending_root(gpu, client_b_pending, owner_b, false));
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_b,
+            client: client_b_overflow,
+            parent: 0,
+            object: client_b_overflow,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            ..EMPTY
+        }));
+        let close_replies = [
+            (func::FREE, 0u32, &[][..]),
+            (func::FREE, 0u32, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&close_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_b);
+            });
+        });
+
+        let after_close = deferred_root_retry_for(gpu).expect("window preserved after close");
+        assert_eq!(after_close.consecutive_timeouts, 7);
+        assert_eq!(after_close.remaining, 1);
+        assert!(after_close.follow_up_after_cutoff);
+
+        // Point the cursor at A so the 8th worker pass hits A first and triggers the timeout
+        // cutoff before reaching either of B's newly orphaned roots.
+        set_deferred_root_cursor(gpu, idx_a);
+        let cutoff_time = t0 + 1_000_000;
+        set_test_deferred_root_now_ns(cutoff_time);
+        let eighth_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&eighth_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+
+        // The active window hit its cutoff, entered cooldown, and carried a bounded untried-only
+        // post-cooldown follow-up for B's newly orphaned roots.
+        assert!(deferred_root_cooldown_active(gpu));
+        let followup = deferred_root_retry_for(gpu).expect("post-cooldown follow-up armed");
+        assert_eq!(followup.remaining, 0);
+        assert!(followup.delayed_continuation);
+        assert_eq!(
+            followup.not_before_ns,
+            cutoff_time + DEFERRED_ROOT_PROBE_COOLDOWN_NS
+        );
+
+        // Before cooldown expires, the worker stays quiescent (zero RPCs).
+        set_test_deferred_root_now_ns(cutoff_time + DEFERRED_ROOT_PROBE_COOLDOWN_NS - 1);
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+
+        // Once cooldown expires, the untried-only follow-up skips already-tried orphan A and
+        // frees both B's pending root and B's overflow root, then disarms.
+        set_test_deferred_root_now_ns(cutoff_time + DEFERRED_ROOT_PROBE_COOLDOWN_NS);
+        let followup_replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&followup_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+                assert!(!retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(find_pending_root(gpu, client_b_pending).is_none());
+        assert!(find_retired_root(gpu, client_b_overflow).is_none());
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(deferred_root_retry_for(gpu).is_none());
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b_pending);
+        clear_client_mirrors(client_b_overflow);
     }
 }
