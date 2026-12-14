@@ -824,6 +824,36 @@ impl VfSession {
         }
     }
 
+    /// Finds the tracked VA space index matching `(gfid, pde3)` (with `0..va_spaces.len()`
+    /// indexing `va_spaces` and `va_spaces.len()..` indexing `device_default_vas`). Prefers an
+    /// alias carrying an active replay for its current `backing_rev` so a same-root DUP placed
+    /// into an earlier free slot with an empty replay cannot shadow an interrupted write on
+    /// another live alias.
+    fn find_vas_for_pde3_index(&self, gfid: Gfid, pde3: u64) -> Option<usize> {
+        let mut first_match: Option<usize> = None;
+        for (idx, (s, p)) in self
+            .va_spaces
+            .iter()
+            .zip(self.pending_vas_pde_writes.iter())
+            .chain(
+                self.device_default_vas
+                    .iter()
+                    .zip(self.pending_default_vas_pde_writes.iter()),
+            )
+            .enumerate()
+        {
+            if s.client != 0 && s.gfid == gfid && s.pde3 == pde3 {
+                if p.active && p.rev == s.backing_rev {
+                    return Some(idx);
+                }
+                if first_match.is_none() {
+                    first_match = Some(idx);
+                }
+            }
+        }
+        first_match
+    }
+
     fn clear_gfid_vas_pending_writes(&mut self, gfid: Gfid) {
         for (s, pending) in self
             .va_spaces
@@ -3435,17 +3465,19 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
     let vf = &mut gpu.vf;
     if root & 3 == 0
         && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
-        && let Some((space, pending_write)) = vf
-            .va_spaces
-            .iter()
-            .zip(vf.pending_vas_pde_writes.iter_mut())
-            .chain(
-                vf.device_default_vas
-                    .iter()
-                    .zip(vf.pending_default_vas_pde_writes.iter_mut()),
+        && let Some(vas_idx) = vf.find_vas_for_pde3_index(ch.gfid, pde3)
+    {
+        let split = vf.va_spaces.len();
+        let (space, pending_write) = if vas_idx < split {
+            (&vf.va_spaces[vas_idx], &mut vf.pending_vas_pde_writes[vas_idx])
+        } else {
+            let j = vas_idx - split;
+            (
+                &vf.device_default_vas[j],
+                &mut vf.pending_default_vas_pde_writes[j],
             )
-            .find(|(s, _)| s.client != 0 && s.gfid == ch.gfid && s.pde3 == pde3)
-        && convert_vf_reserved_pdes_to_gpa(
+        };
+        if convert_vf_reserved_pdes_to_gpa(
             &gpu.mem,
             &mut vf.slots[ch.gfid].pdb_flush_pending,
             pending_write,
@@ -3454,10 +3486,10 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
             space.reserved_va_lo,
             &space.reserved_levels,
             None,
-        )?
-    {
-        let virt_tag = (space.reserved_va_lo >> 20) as u32;
-        trace(gpu, 119, ch.gfid.get(), virt_tag);
+        )? {
+            let virt_tag = (space.reserved_va_lo >> 20) as u32;
+            trace(gpu, 119, ch.gfid.get(), virt_tag);
+        }
     }
     Ok(())
 }
@@ -9459,6 +9491,45 @@ mod tests {
                 assert_eq!(gpu.vf.pending_vas_pde_writes[2], replay_other);
             });
         });
+    }
+
+    #[test]
+    fn earlier_dup_alias_does_not_shadow_active_pde_replay_on_later_alias() {
+        const ROOT: u32 = 0xc1d0_1511;
+        const VAS_ORIG: u32 = 0x90f1_1511;
+        const VAS_DUP: u32 = 0x90f1_1512;
+
+        let mut vf = unsafe { crate::ga10x_gsp::Heap::<VfSession>::zeroed() }.unwrap();
+        let vf = vf.get();
+        let rev = vf.next_vas_backing_rev();
+        // Original alias sits in slot 1 with an active replay; slot 0 is free.
+        vf.va_spaces[1] = GspVaSpace {
+            client: ROOT,
+            handle: VAS_ORIG,
+            pde3: 0x3_0000,
+            gfid: G1,
+            backing_rev: rev,
+            ..vf.va_spaces[1]
+        };
+        let replay = PendingPdbWrite {
+            addr: 0x3_0008,
+            value: 0xfeed_0002,
+            rev,
+            active: true,
+        };
+        vf.pending_vas_pde_writes[1] = replay;
+
+        // Same-root DUP lands in earlier free slot 0 with an empty replay slot.
+        let dup = vf.dup_tracking(ROOT, VAS_DUP, ROOT, VAS_ORIG).unwrap().unwrap();
+        assert_eq!(dup, (1, 0));
+        vf.duplicate_tracked_space(ROOT, VAS_DUP, dup);
+        assert!(!vf.pending_vas_pde_writes[0].active);
+
+        // Channel scan lookup must select the alias carrying the active replay (slot 1).
+        let idx = vf.find_vas_for_pde3_index(G1, 0x3_0000).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(vf.va_spaces[idx].handle, VAS_ORIG);
+        assert_eq!(vf.pending_vas_pde_writes[idx], replay);
     }
 
     #[test]
