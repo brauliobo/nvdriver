@@ -226,6 +226,66 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
 }
 
 #[test]
+fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gpu.facts().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 16 << 30,
+        bar2: 0,
+        bar2_size: 0,
+    });
+    gpu.facts().vram_total_bytes = 16 << 30;
+    let call = Call {
+        caller: gpu.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // Both 620.85.02 Vulkan ICDs request this list through the legacy control.
+    let indices = [0x0bu32, 0x3a, 0x18, 0x36, 0x24, 0x1b, 0x07];
+    for (flag, expected) in [(None, 0), (Some(0x80), 1), (Some(0), 0)] {
+        if let Some(value) = flag {
+            poke(&mut gpu.node, "gpu", 0x52fc, value);
+        }
+        let mut inline = [0u8; 1028];
+        inline[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (entry, index) in inline[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+            entry[..4].copy_from_slice(&index.to_le_bytes());
+            entry[4..].fill(0xa5);
+        }
+        let mut nested = inline[4..4 + indices.len() * 8].to_vec();
+        let mut top = [0; 16];
+        top[..4].copy_from_slice(&inline[..4]);
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        for (cmd, params, extra) in [
+            (CMD_FB_INFO_V1, &mut top[..], &mut nested[..]),
+            (CMD_FB_INFO_V2, &mut inline[..], &mut [][..]),
+        ] {
+            assert_eq!(
+                capability_control(
+                    &mut gpu.node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [gpu.client, gpu.subdevice],
+                    cmd,
+                    params,
+                    extra,
+                ),
+                status::OK.0,
+                "control {cmd:#x}"
+            );
+        }
+        assert_eq!(nested, inline[4..4 + nested.len()]);
+        let values = [4096, 0, 0, 0, expected, 6 << 20, 16 << 20];
+        for (i, index) in indices.iter().enumerate() {
+            assert_eq!(word(&nested, i * 8), *index);
+            assert_eq!(word(&nested, i * 8 + 4), values[i], "index {index:#x}");
+        }
+    }
+}
+
+#[test]
 fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -680,6 +740,7 @@ fn poke(node: &mut Node, target: &str, offset: u64, value: u64) {
         0x90e => props.simulation[3] = flag,
         0x4de2 => props.simulation[4] = flag,
         0xd38 => props.subrevision = value as u8,
+        0x52fc => props.cache_only_mode = value != 0,
         0x541f => props.byte_541f = value as u8,
         0x1e2c => props.compute_mode_rules = value as u32,
         0x1e34 => props.compute_reservation = value as u32,
@@ -922,6 +983,19 @@ fn original_gpu_object_record() {
                 cached += usize::from(fields[0] == "C" && node.cache.len() > stored);
                 assert_eq!(result, if returned == 0 { 0 } else { -22 }, "{context}");
                 assert_eq!(reply, reply_expected, "{context}");
+                let mut params_expected = params_expected;
+                if fields[0] == "C"
+                    && word(&reply_expected, 0x1c) == 0
+                    && matches!(word(&request, 8), 0x202 | 0x205)
+                    && params_expected.len() > 4
+                {
+                    // IN_USE (bit 0 of the flags word) is `gpuIsInUse`, which the oracle replaces by a
+                    // per-GPU input that these cases leave at 0. The node derives it from the devices
+                    // it holds, so the bit is expected exactly when a device is bound to the GPU; every
+                    // other bit is still compared with the oracle.
+                    assert_eq!(params_expected[4] & 1, 0, "{context}");
+                    params_expected[4] |= u8::from(node.classes.any_device_on(0xb300, |_| true));
+                }
                 assert_eq!(
                     &params[..params_expected.len()],
                     &params_expected[..],
@@ -1811,6 +1885,61 @@ fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
         }),
         None
     );
+}
+
+#[test]
+fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
+    for mut gpu in [
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+        Gp100Subdevice::new(),
+    ] {
+        if gpu.facts().is_gp100() {
+            gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        }
+        // R580 and the R620-on-R580 resized control both use the local handler.
+        for len in [564, 588] {
+            // The R620 Vulkan client requests just the backing copy type.
+            let mut query = std::vec![0u8; len];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&0x45u32.to_le_bytes());
+            query[8..12].fill(0xa5);
+            assert_eq!(
+                gpu.control(CMD_GPU_INFO_V2, &mut query),
+                status::OK.0,
+                "len={len}"
+            );
+            assert_eq!(word(&query, 8), 0);
+
+            for (virtual_gpu, virtual_copy, expected) in [
+                (false, true, 1),
+                (true, false, 1),
+                (true, true, 1),
+                (false, false, 0),
+            ] {
+                gpu.facts().props.is_virtual = virtual_gpu;
+                gpu.facts().props.use_virtual_copy_on_suspend = virtual_copy;
+                query[..4].copy_from_slice(&3u32.to_le_bytes());
+                query[12..16].copy_from_slice(&0x3bu32.to_le_bytes());
+                query[20..24].copy_from_slice(&0x8000_0045u32.to_le_bytes());
+                assert_eq!(
+                    gpu.control(CMD_GPU_INFO_V2, &mut query),
+                    status::OK.0,
+                    "len={len}"
+                );
+                assert_eq!(word(&query, 8), expected);
+                assert_eq!(word(&query, 16), 0);
+                assert_eq!(word(&query, 20), 0x8000_0045);
+                assert_eq!(word(&query, 24), expected);
+            }
+        }
+        let mut unknown = std::vec![0u8; 564];
+        unknown[..4].copy_from_slice(&1u32.to_le_bytes());
+        unknown[4..8].copy_from_slice(&0x46u32.to_le_bytes());
+        assert_eq!(
+            gpu.control(CMD_GPU_INFO_V2, &mut unknown),
+            status::INVALID_ARGUMENT.0
+        );
+    }
 }
 
 /// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
@@ -3459,6 +3588,43 @@ fn nvml_complete_parity_controls() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
+}
+
+/// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
+/// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
+#[test]
+fn lpwr_get_feature_a709_reports_the_preinit_value() {
+    use super::ctrl_ext::{lpwr_a709_value, lpwr_get_feature_a709};
+
+    for (architecture, implementation, value) in [
+        (0x110, 7, 8_000_000),
+        (0x110, 8, 8_000_000),
+        (0x120, 0, 8_000_000),
+        (0x120, 4, 8_000_000),
+        (0x120, 6, 8_000_000),
+        (0x130, 0, 20_000_000),
+        (0x130, 8, 20_000_000),
+        (0x140, 0, 20_000_000),
+        (0x120, 0xb, 0),
+        (0x130, 0xb, 0),
+        (0x160, 4, 0),
+        (0x170, 2, 0),
+    ] {
+        assert_eq!(lpwr_a709_value(architecture, implementation), value);
+    }
+
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 8_000_000), status::OK);
+    assert_eq!(params, 8_000_000u64.to_le_bytes());
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 0), status::OK);
+    assert_eq!(params, [0u8; 8]);
+    let mut short = [0xaau8; 7];
+    assert_eq!(
+        lpwr_get_feature_a709(&mut short, 20_000_000),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 7]);
 }
 
 #[test]
@@ -23039,18 +23205,21 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
     }
 }
 
-/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
-/// if a P-state 4.0 value was parsed.
+/// GM20x uses the same VBIOS P-state Table 4.0 clock domain 3 MCLK path (`_nv058431rm` ->
+/// `_nv050458rm` -> `_nv050425rm`) and reports its P0 memory clock (e.g., 3,505,000 kHz on
+/// MSI GeForce GTX 980 Ti, GM200, VBIOS 84.00.36.00.07).
 #[test]
-fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm20x() {
     let clocks = super::nvml_ctrl::VbiosP0Clocks {
         base_gpc_khz: 0,
         boost_gpc_khz: 0,
         cuda_max_gpc_khz: 0,
-        p0_mclk_khz: 900_000,
+        p0_mclk_khz: 3_505_000,
     };
-    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
-    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+    for (boot0, device_id) in [(0x1200_80a1u32, 0x17c8u16), (0x1240_00a1, 0x13c2)] {
+        let got = maxwell_vp_clocks(boot0, device_id, clocks, &[0x0000_0400, 0x0001_0000]);
+        assert!(got.iter().all(|&(_, mclk)| mclk == 3_505_000), "{got:?}");
+    }
 }
 
 /// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
@@ -23094,4 +23263,51 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+/// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
+/// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
+/// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
+#[test]
+fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
+    let caps = crate::gpu::cpu_rm_info::LinkCaps {
+        gpu: 0x0045_4103,              // Device Max Gen 3 x16
+        root: 0x0041_2083,             // Host Max Gen 3 x8
+        gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
+        root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
+    };
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    sub.facts().pcie_link_caps = Some(caps);
+
+    let indices: [(u32, u32); 11] = [
+        (0x03, caps.gpu),
+        (0x04, caps.root),
+        (0x05, caps.gpu),
+        (0x06, caps.root),
+        (0x07, caps.gpu_ctrl_status),
+        (0x08, caps.root_ctrl_status),
+        (0x09, caps.gpu_ctrl_status),
+        (0x0a, caps.root_ctrl_status),
+        (0x16, caps.gpu),
+        (0x17, caps.gpu_ctrl_status),
+        (0x2d, 0x0020_2000), // Max Gen3 (2), Current Gen1 (0), Cap Max Gen3 (2)
+    ];
+    let mut p = std::vec![0u8; 420];
+    p[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (i, &(idx, _)) in indices.iter().enumerate() {
+        p[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut p), 0);
+    for (i, &(idx, want)) in indices.iter().enumerate() {
+        assert_eq!(word(&p, 8 + 8 * i), want, "bus_info_v2 idx {idx:#x}");
+    }
+
+    // PCIEGENCLK (0x0020_0000) reports the live PCIe generation (1) instead of hardcoded Gen3.
+    let mut clk = std::vec![0u8; 1544];
+    clk[4..8].copy_from_slice(&1u32.to_le_bytes());
+    clk[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut clk), 0);
+    assert_eq!(word(&clk, 16), 1);
+    assert_eq!(word(&clk, 20), 1);
+    assert_eq!(word(&clk, 28), 1);
 }

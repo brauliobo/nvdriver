@@ -811,6 +811,47 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
     })
 }
 
+// HDMI 1.4b VSDB extended video codes 1..=4 share these CTA rasters.
+// HDMI VIC 4 uses the integer 24 Hz clock for the same raster as CTA VIC 98.
+const HDMI_TO_CTA: [u8; 4] = [95, 94, 93, 98];
+
+fn record_hdmi_vics(payload: &[u8], order: &mut [u8; HDMI_TO_CTA.len()]) {
+    // HDMI Licensing OUI, physical address, capabilities, TMDS clock and flags.
+    let [0x03, 0x0c, 0x00, _, _, _, _, flags, rest @ ..] = payload else {
+        return;
+    };
+    if flags & 0x20 == 0 {
+        return;
+    }
+    // Interlaced latency fields can only follow the progressive pair.
+    let latency_bytes = match flags & 0xc0 {
+        0xc0 => 4,
+        0x80 => 2,
+        _ => 0,
+    };
+    let Some([_, lengths, data @ ..]) = rest.get(latency_bytes..) else {
+        return;
+    };
+    // HDMI_VIC_LEN occupies the top three bits. Ignore any following 3D data.
+    let Some(codes) = data.get(..usize::from(lengths >> 5)) else {
+        return;
+    };
+    for &code in codes {
+        let Some(&vic) = HDMI_TO_CTA.get(usize::from(code.wrapping_sub(1))) else {
+            continue;
+        };
+        // 580.178.04 _nv003348kms moves each HDMI timing to the front.
+        // Keep only its first occurrence in that reversed order.
+        let mut next = vic;
+        for slot in order.iter_mut() {
+            core::mem::swap(slot, &mut next);
+            if next == vic || next == 0 {
+                break;
+            }
+        }
+    }
+}
+
 /// Fingerprint the raster and the reported rate used by NVKMS vertical range validation.
 fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
     let fields = [
@@ -844,9 +885,10 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
 const MODE_BATCH: usize = 48;
 // A base descriptor contains one DTD or up to six standard timings. Each
 // extension holds at most six detailed timings. visit() offers each one-byte
-// CTA VIC at most once across the EDID, even if several blocks advertise it.
+// CTA VIC at most once, plus four HDMI codes per retained CTA extension.
 const BASE_OFFERS: usize = 4 * 6 + 8 + ESTABLISHED_DMT.len();
-const MAX_OFFERS: usize = BASE_OFFERS + 6 * u8::MAX as usize + 256;
+const MAX_VIDEO_CODES: usize = 256 + 2 * HDMI_TO_CTA.len();
+const MAX_OFFERS: usize = BASE_OFFERS + 6 * u8::MAX as usize + MAX_VIDEO_CODES;
 
 fn batch_contains(keys: &[u64], clocks: &[u32], key: u64, clock: u32) -> bool {
     // The original selector cached fingerprints for the first 48 modes and
@@ -958,7 +1000,7 @@ fn offer_displayid_modes(
 }
 
 /// Enumerates EDID modes (base DTDs, CTA and DisplayID extension timings, Standard Timings,
-/// Established Timings, and VESA fallback) and writes mode `mode_index` into `out`.
+/// Established Timings, HDMI vendor timings, and VESA fallback) and writes mode `mode_index` into `out`.
 ///
 /// Returns:
 /// - `0` when `mode_index` is valid and written into `out`
@@ -1025,26 +1067,26 @@ impl EdidTimings<'_> {
     fn upper_bound(&self) -> u32 {
         // Each additional descriptor occupies a DTD slot and can supply six modes.
         let mut upper = BASE_MODE_SLOTS + 5 * self.additional_standard_descriptors().count() as u32;
-        let mut svd_bytes = 0;
+        let mut video_bytes = 0;
         for blk in self.extensions {
             if blk[0] == 0x02 {
                 let start = u32::from(blk[2]).min(127);
                 if start >= 4 {
-                    // Counting headers and invalid SVD bytes can only overestimate.
-                    svd_bytes += start - 4;
+                    // Counting headers and invalid video codes can only overestimate.
+                    video_bytes += start - 4;
                     upper += (127 - start) / 18;
                 }
             } else if blk[0] == 0x70 {
                 upper += (u32::from(blk[2]) / 20).min(6);
             }
         }
-        upper + svd_bytes.min(256)
+        upper + video_bytes.min(MAX_VIDEO_CODES as u32)
     }
 
     // Each pass consumes 48 distinct timings or finishes the lookup. Mark
     // later occurrences of that batch by ordinal so subsequent passes can
     // skip them. At the kernel entry (2,048 bytes, 15 extensions), at most
-    // BASE_OFFERS + 15 * 6 + 256 = 390 candidates need at most nine passes.
+    // BASE_OFFERS + 15 * 6 + 264 = 398 candidates need at most nine passes.
     // This also bounds end-of-list lookups and candidates later rejected by KMS.
     #[inline(never)]
     fn select<const BATCH: usize, const WORDS: usize>(
@@ -1093,7 +1135,6 @@ impl EdidTimings<'_> {
                 count += 1;
                 if count - 1 == target {
                     *out = mode;
-                    out.source = MODE_SOURCE_EDID;
                     return true;
                 }
                 false
@@ -1109,9 +1150,18 @@ impl EdidTimings<'_> {
 
     // Visit detailed and standard timings in source order. A repeated short
     // video code always decodes to the same timing for this monitor.
-    fn visit(&self, mut offer: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+    // Keep the extension parser's scratch space out of select's 48-entry key array frame.
+    #[inline(never)]
+    fn visit(&self, mut emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
         #[cfg(test)]
         tests::TIMING_VISITS.set(tests::TIMING_VISITS.get() + 1);
+        let mut ordinary = false;
+        let mut offer = |mut mode: NvkmsModeTiming| {
+            ordinary = true;
+            // Established timings may reuse a VESA raster from FALLBACK_MODES.
+            mode.source = MODE_SOURCE_EDID;
+            emit(mode)
+        };
         let edid = self.base;
         // E-EDID 1.4 Table 3.12: a single nonzero byte encodes an aspect ratio.
         let (w_mm, h_mm) = match (edid[21], edid[22]) {
@@ -1137,6 +1187,10 @@ impl EdidTimings<'_> {
 
         // 2. CTA or DisplayID timings in extension order.
         let mut seen_vics = [0u64; 4];
+        // 580.178.04 _nv000681kms and _nv002498kms retain the first and
+        // last CTA collections, each with up to four vendor-specific blocks.
+        let mut hdmi = [[0; HDMI_TO_CTA.len()]; 2];
+        let mut hdmi_slot = 0;
         for blk in self.extensions {
             let mut sum: u8 = 0;
             let mut b = 0;
@@ -1148,6 +1202,10 @@ impl EdidTimings<'_> {
                 return true;
             }
             if sum == 0 && blk[0] == 0x02 {
+                let order = &mut hdmi[hdmi_slot];
+                *order = [0; HDMI_TO_CTA.len()];
+                hdmi_slot = 1;
+                let mut vendors = 0;
                 let dtd_start = (blk[2] as usize).min(127);
                 // 2a. CTA-861 Data Block Collection (bytes 4..dtd_start): decode Video Data
                 // Blocks (tag 2) Short Video Descriptors (VICs) for VIC-only modes (e.g. 4K60).
@@ -1177,6 +1235,15 @@ impl EdidTimings<'_> {
                                 }
                             }
                             j += 1;
+                        }
+                    } else if tag == 3 && vendors < 4 {
+                        if len < 3 {
+                            // A vendor block without an OUI invalidates the collection.
+                            *order = [0; HDMI_TO_CTA.len()];
+                            vendors = 4;
+                        } else if end - pos == len {
+                            vendors += 1;
+                            record_hdmi_vics(&blk[pos..end], order);
                         }
                     }
                     pos = end;
@@ -1236,6 +1303,28 @@ impl EdidTimings<'_> {
                     return true;
                 }
             }
+        }
+
+        // 5. Append HDMI vendor timings in stock priority order within the
+        // list. Keep existing indices and preferred DTDs on duplicate rasters.
+        for &vic in hdmi.iter().rev().flatten() {
+            if vic != 0
+                && let Some(mut mode) = cta_vic_timing(vic, w_mm, h_mm)
+            {
+                if vic == 98 {
+                    mode.pixel_clock_khz = 297_000;
+                    mode.refresh_mhz = 24_000;
+                }
+                if emit(mode) {
+                    return true;
+                }
+            }
+        }
+        // Command 7 checks frequency limits after selecting by index. If the
+        // new vendor codes are the only EDID modes, keep the old fallback
+        // list reachable for callers that cannot use 24–30 Hz.
+        if !ordinary && hdmi.iter().any(|codes| codes[0] != 0) {
+            return FALLBACK_MODES.iter().copied().any(emit);
         }
         false
     }
@@ -2077,6 +2166,151 @@ mod tests {
                     Ok(())
                 );
             }
+        }
+    }
+
+    fn with_cta_data(mut edid: std::vec::Vec<u8>, data: &[u8]) -> std::vec::Vec<u8> {
+        let base = &mut edid.as_chunks_mut::<128>().0[0];
+        base[126] += 1;
+        update_block_checksum(base);
+        let mut ext = [0u8; 128];
+        let end = 4 + data.len();
+        ext[..4].copy_from_slice(&[2, 3, end as u8, 0]);
+        ext[4..end].copy_from_slice(data);
+        update_block_checksum(&mut ext);
+        edid.extend_from_slice(&ext);
+        edid
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_select_the_four_4k_timings() {
+        // HDMI LLC block from the v4l-utils LG OLED C9 HDMI capture.
+        let data = [
+            0x6e, 3, 0x0c, 0, 0x10, 0, 0xb8, 0x3c, 0x20, 0, 0x80, 1, 2, 3, 4,
+        ];
+        let edid = with_cta_data(established_edid([0; 3]).to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        for (index, clock, rate, h) in [
+            (0, 297_000, 24_000, [4096, 5116, 5204, 5500]),
+            (1, 296_700, 23_976, [3840, 5116, 5204, 5500]),
+            (2, 297_000, 25_000, [3840, 4896, 4984, 5280]),
+            (3, 296_700, 29_970, [3840, 4016, 4104, 4400]),
+        ] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (clock, rate));
+            assert_eq!(
+                [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                h
+            );
+            assert_eq!(
+                [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                [2160, 2168, 2178, 2250]
+            );
+            assert_eq!(mode.flags, MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC);
+            assert_eq!(
+                (mode.source, mode.preferred, mode.image_size_mm),
+                (MODE_SOURCE_EDID, 0, [0; 2])
+            );
+        }
+        // A 60 Hz-only validation request rejects all four vendor modes.
+        // Its previous VESA choices must still be reachable after them.
+        for (i, fallback) in FALLBACK_MODES.iter().enumerate() {
+            assert_eq!(
+                validate_mode_index_from_edid(&edid, 4 + i as u32, &mut mode),
+                0
+            );
+            assert_eq!(&mode, fallback);
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 9, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_do_not_add_fallbacks_to_an_ordinary_mode_list() {
+        let data = [0x6b, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0x20, 0, 0x20, 1];
+        // Established 640x480 at 60 Hz also uses a raster from FALLBACK_MODES.
+        let edid = with_cta_data(established_edid([0x20, 0, 0]).to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        for (index, width) in [(0, 640), (1, 3840)] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!((mode.hdisplay, mode.source), (width, MODE_SOURCE_EDID));
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_modes_follow_existing_indices_and_skip_duplicates() {
+        let prefix = many_detailed_timings_edid();
+        let video = [0x44, 95, 94, 93, 98];
+        let old = with_cta_data(prefix.to_vec(), &video);
+        // Both latency pairs precede the video list. VIC 4 repeats, VIC 5 is reserved.
+        let vendor = [
+            0x74, 3, 0x0c, 0, 0x20, 0, 0, 0x3c, 0xe0, 1, 2, 3, 4, 0, 0xc0, 1, 2, 3, 4, 4, 5,
+        ];
+        let edid = with_cta_data(old.clone(), &vendor);
+        let mut mode = NvkmsModeTiming::default();
+        let mut previous = NvkmsModeTiming::default();
+        let mut index = 0;
+        while validate_mode_index_from_edid(&old, index, &mut previous) == 0 {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!(mode, previous);
+            index += 1;
+        }
+        assert!(index > MODE_BATCH as u32);
+        assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+        // HDMI VIC 4 is integer 24 Hz, distinct from CTA VIC 98 at 23.976 Hz.
+        assert_eq!((mode.hdisplay, mode.refresh_mhz), (4096, 24_000));
+        assert_eq!(
+            validate_mode_index_from_edid(&edid, index + 1, &mut mode),
+            1
+        );
+    }
+
+    #[test]
+    fn hdmi_vendor_duplicate_retains_the_preferred_dtd_and_image_size() {
+        let mut base = established_edid([0; 3]);
+        base[19] = 4;
+        // HDMI VIC 1 as a 3840x2160 DTD at 296.700 MHz with a 600x334 mm image.
+        base[54..72].copy_from_slice(&[
+            0xe6, 0x73, 0, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0x58, 0x4e, 0x21, 0,
+            0, 0x1e,
+        ]);
+        let data = [0x6d, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0x20, 0, 0x60, 1, 2, 1];
+        let edid = with_cta_data(base.to_vec(), &data);
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.refresh_mhz, mode.preferred), (29_970, 1));
+        assert_eq!(mode.image_size_mm, [600, 334]);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+        assert_eq!((mode.refresh_mhz, mode.preferred), (25_000, 0));
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn hdmi_vendor_codes_stay_within_the_declared_video_list() {
+        let base = established_edid([0; 3]);
+        let mut mode = NvkmsModeTiming::default();
+        // One latency pair, one VIC and two bytes of trailing 3D data.
+        let valid = [
+            0x6f, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0xa0, 1, 2, 0x80, 0x22, 3, 1, 4,
+        ];
+        let edid = with_cta_data(base.to_vec(), &valid);
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.hdisplay, mode.refresh_mhz), (3840, 23_976));
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+        assert_eq!(mode, FALLBACK_MODES[0]);
+        for (byte, value) in [
+            (0, 0x70),  // Vendor block extends past the start of the DTDs.
+            (1, 0x04),  // Unrelated OUI.
+            (8, 0x80),  // HDMI video absent.
+            (12, 0x02), // Only 3D data.
+            (12, 0x80), // Four VICs requested, only three bytes left.
+            (13, 0x83), // HDMI VICs have no native bit.
+        ] {
+            let mut data = valid;
+            data[byte] = value;
+            let edid = with_cta_data(base.to_vec(), &data);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(mode.source, MODE_SOURCE_VESA, "byte {byte}");
         }
     }
 

@@ -2461,6 +2461,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_oem_version = oem;
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -2499,6 +2500,17 @@ pub(crate) unsafe fn activate_runtime(
     Ok(())
 }
 
+/// Refreshes live PCIe Link Capabilities and Link Control/Status from PCIe config space
+/// (reusing `Ga10xGpu::link_caps_for_pci`) for pre-GSP GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_live_pcie_link_caps(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    pci: *mut core::ffi::c_void,
+) {
+    let caps = crate::ga10x::Ga10xGpu::link_caps_for_pci(pci);
+    facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2530,6 +2542,7 @@ pub(crate) unsafe fn update_live_telemetry(
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
             return;
         };
+        refresh_live_pcie_link_caps(f, pci);
         let rd = |off: u64| -> u32 {
             let mut v = 0u32;
             let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2577,7 +2590,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let profile =
                 profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
             let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+                Some(
+                    ChipId::Gm107
+                    | ChipId::Gm108
+                    | ChipId::Gm200
+                    | ChipId::Gm204
+                    | ChipId::Gm206,
+                ) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
                     (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
                 }),
@@ -2610,10 +2629,12 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mem_util_pct = mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
-            let gr_st = rd(0x40_0700);
-            let eng_st = rd(0x00_2640);
-            let busy = ((gr_st >> 20) != 0xbad && gr_st != 0)
-                || ((eng_st >> 20) != 0xbad && (eng_st & 0x8000_0000) != 0);
+            let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+                rd(0x00_0200),
+                rd(0x40_9b00),
+                rd(0x40_0700),
+                rd(0x00_2640),
+            );
             let sample = if busy { 100u32 } else { 0u32 };
             let u = (f.live_gpu_util_pct + sample) / 2;
             f.live_gpu_util_pct = u;
@@ -2874,6 +2895,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
             }
             refresh_live_fb_geometry(facts, &rd);
+            refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;

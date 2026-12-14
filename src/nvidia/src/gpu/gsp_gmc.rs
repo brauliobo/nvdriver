@@ -764,6 +764,7 @@ pub struct SystemInfo<'a> {
     pub bif: Option<Bif>,
     pub sim_access_buf_phys_addr: Option<u64>,
     pub notify_op_shared_surf_phys_addr: Option<u64>,
+    /// `NVGMC_SI_CONSOLE_MEM_SIZE`: `Ram.ReservedConsoleDispMemSize` ([`reserved_console_size`]).
     pub console_mem_size: u64,
     pub max_user_va: u64,
     pub core_logic: Option<CoreLogic>,
@@ -806,6 +807,20 @@ pub struct SystemInfo<'a> {
     /// `NV_BUILD_CHANGELIST_NUM`
     pub driver_changelist: u32,
     pub registry: &'a [RegEntry<'a>],
+}
+
+/// `RmSetConsolePreservationParams` (615.71.09 osinit.c:1084): `Ram.ReservedConsoleDispMemSize`, which
+/// `kernel_gsp.c` sends to GSP-RM as `NVGMC_SI_CONSOLE_MEM_SIZE` and GSP-RM reserves as its console region at the bottom
+/// of video memory. `fb_console` is `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU
+/// (0 when there is none); without one, the boot VGA device (`primary_vga`) gets the 256 KiB of the VGA text modes.
+/// Rounded up to 64 KiB (`NV_ALIGN_UP(fbConsoleSize, 0x10000)`; the Tegra branch does not apply to a PCIe GPU).
+pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
+    let size = if fb_console == 0 && primary_vga {
+        0x4_0000
+    } else {
+        fb_console
+    };
+    size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
 }
 
 /// The driver version (NUL-terminated) and changelist the system info carries (`NVGMC_SI_KERNEL_DRIVER_VERSION_STRING`,

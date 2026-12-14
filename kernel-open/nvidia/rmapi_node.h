@@ -39,6 +39,11 @@ struct nv_rs_rmapi_gpu_desc {
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
  * original's nodes as far as the implementation notes say; they do not use the original's
  * names or major number. Process context only. */
+/* nv->primary_vga (nv-pci.c): the GPU's ROM resource is the shadowed boot VGA ROM (IORESOURCE_ROM_SHADOW). */
+bool nv_rs_rmapi_primary_vga(struct pci_dev *pdev);
+/* nv_get_screen_info's fbSize: the size of a firmware framebuffer console mapped on this GPU, 0 without one. */
+u64 nv_rs_rmapi_console_size(struct pci_dev *pdev);
+
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);

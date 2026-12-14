@@ -235,6 +235,14 @@ else
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_FAIL exit=$smoke_rc
 fi
+# The smoke binary needs just one usable route. Check the other virtual
+# outputs too, after DRM has probed the connector modes.
+for output in /sys/class/drm/card0-*; do
+    [ -f "$output/status" ] || continue
+    read -r state < "$output/status" || state=unknown
+    read -r mode < "$output/modes" || mode=none
+    echo "NV_RS_DESKTOP_OUTPUT ${{output##*/}} $state $mode"
+done
 if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
     echo NV_RS_DESKTOP_CLEAN_UNLOAD
 else
@@ -304,7 +312,7 @@ def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
-    lines = (line.strip() for line in guest_console_text(serial).splitlines())
+    lines = [line.strip() for line in guest_console_text(serial).splitlines()]
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if len(payloads) != 1:
         errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
@@ -323,6 +331,22 @@ def read_smoke_result(
             actual = counts.get(resource) if isinstance(counts, dict) else None
             if type(actual) is not int or actual != expected_heads:
                 errors.append(f"expected {expected_heads} {resource}, got {actual}")
+        outputs = set()
+        for line in lines:
+            if not line.startswith("NV_RS_DESKTOP_OUTPUT "):
+                continue
+            fields = line.split(maxsplit=3)
+            if len(fields) != 4 or not fields[1].startswith("card0-"):
+                errors.append(f"invalid virtual output record: {line}")
+                continue
+            _, connector, state, mode = fields
+            if connector in outputs:
+                errors.append(f"duplicate virtual output: {connector}")
+            outputs.add(connector)
+            if state != "connected" or mode == "none":
+                errors.append(f"{connector}: expected a connected output with modes, got {state} {mode}")
+        if len(outputs) != expected_heads:
+            errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
     return result
 
 
