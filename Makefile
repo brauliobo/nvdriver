@@ -96,6 +96,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_control_privilege_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_timeout_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_thread_timeout_oracle.py --check
 	cd $(ROOT) && tools/generate_pf_board_ids.py --check
@@ -105,6 +106,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_bindings_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_aspm_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_register_policy_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_dma_caps_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_check_lpwr108.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_pool_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_objects_oracle.py --check
@@ -112,6 +114,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_owned_clock_templates.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_factory_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_registry_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pcie_power_control_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_size_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_read_binary.py --check
@@ -179,6 +182,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_history_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ccb_entry_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_level_program.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_owned_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_factory_oracle.py --check
@@ -186,6 +190,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/gpu_generate_clock_cache_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_host_time_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_therm_sensor_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_host_time_bindings.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_thread_registration_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_init_binary.py --check
@@ -203,6 +208,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check

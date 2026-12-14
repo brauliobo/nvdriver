@@ -527,7 +527,7 @@ pub const IMPLEMENTED: [u32; 2077] = [
     channel::CMD_CTX_BUFFER_SIZE,
     channel::CMD_PROMOTE_CTX,
     channel::CMD_EVICT_CTX,
-    ctrl_ext::CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR,
+    ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK,
     ctrl_ext::CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH,
     ctrl_ext::CMD_DEV_CIPHER_AES_ENCRYPT,
     ctrl_ext::CMD_DEV_CIPHER_SESSION_KEY,
@@ -2711,7 +2711,8 @@ pub struct GpuFacts {
     pub active_nvlink_mask: u32,
     /// Per-link live GV100 NVLink 2.0 topology (`active`, `remote_gpu_id`, `remote_link`).
     pub nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; 6],
-    /// GPU core temperature in Celsius from `NV_THERM_I2CS_SENSOR_00` (`0x20400`).
+    /// GPU core temperature in whole degrees Celsius, 0 when unknown
+    /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
@@ -3142,6 +3143,15 @@ impl GpuFacts {
         let implementation = boot0 >> 20 & 0xf;
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
+    }
+    /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
+    /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
+    /// `None` for every other GPU, Tegra parts and GV100 included.
+    pub fn maxwell_pascal_chip_index(&self) -> Option<u32> {
+        let [architecture, implementation, _] = self.arch();
+        let architecture = u8::try_from(architecture >> 4).ok()?;
+        crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+            .map(|profile| profile.hal_index)
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -12825,6 +12835,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
+            // `_nv022162rm` (`0x0080180d`, 12 bytes): the OBJDMA flags `_nv005860rm` sets for
+            // the chip index.
+            ctrl_ext::CMD_DEV_DMA_GET_CAPS => ctrl_ext::dev_dma_get_caps(
+                params,
+                ctrl_ext::dma_caps(
+                    gpu.maxwell_pascal_chip_index()
+                        .unwrap_or(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+                ),
+            ),
             // `_nv022221rm` (`0x00800290`, 0 bytes): no display engine on headless GV100 -> OK.
             CMD_GPU_SYNC_DISPLAY_OWNER => status::OK,
             // `_nv022210rm` (`0x00800298`, 8 bytes): non-MIG GV100 writes `params[0] = *(u8*)(gpu+0x96a)` (0).
