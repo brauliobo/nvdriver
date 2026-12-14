@@ -6529,6 +6529,8 @@ mod tests {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let mut pramin = crate::ga10x_mem::PraminFixture::default();
+                ga10x::get(GPU).unwrap().mem.regs = Regs((&raw mut pramin).cast());
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
 
                 let mut root = [0u8; 0x30];
@@ -6681,6 +6683,8 @@ mod tests {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let mut pramin = crate::ga10x_mem::PraminFixture::default();
+                ga10x::get(GPU).unwrap().mem.regs = Regs((&raw mut pramin).cast());
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
 
                 let mut root = [0u8; 0x30];
@@ -6746,6 +6750,8 @@ mod tests {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let _pool = crate::rmapi_node::lock_test_engine_pool();
                 let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let mut pramin = crate::ga10x_mem::PraminFixture::default();
+                ga10x::get(GPU).unwrap().mem.regs = Regs((&raw mut pramin).cast());
                 ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
 
                 let mut root = [0u8; 0x30];
