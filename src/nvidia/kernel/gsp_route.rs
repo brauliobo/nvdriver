@@ -55,6 +55,19 @@ unsafe extern "C" {
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_invalidate();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_sync(
+        entries: *const FastNonstallEntry,
+        count: u32,
+        gpus: *const FastNonstallGpu,
+        gpu_count: u32,
+        has_async: bool,
+        overflow: bool,
+    );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_take_unposted(gpu_id: u32, mask: u32) -> u32;
 }
 
 #[inline]
@@ -1769,7 +1782,10 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0
+        && !admin
+        && !nv_rs_core::rmapi::server::unprivileged_since_r615(cmd)
+    {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -7056,9 +7072,6 @@ fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 pub(crate) fn invalidate_fast_nonstall_table() {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_nonstall_fast_invalidate();
-    }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
@@ -7083,46 +7096,21 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     }
 }
 
-/// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
-/// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-pub(crate) fn sync_fast_nonstall_table(node: &Node) {
-    use core::sync::atomic::Ordering;
+fn has_async_waiters(node: &Node) -> bool {
+    node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used)
+}
 
-    let ev_gen = node.classes.events.generation;
-    let act_gen = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-    let has_async =
-        u32::from(node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used));
-    if LAST_FAST_EV_GEN.load(Ordering::Relaxed) == ev_gen
-        && LAST_FAST_ACT_GEN.load(Ordering::Relaxed) == act_gen
-        && LAST_FAST_ASYNC.load(Ordering::Relaxed) == has_async
-    {
-        return;
-    }
-    LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
-    LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
-    LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
-
-    unsafe extern "C" {
-        fn nv_rs_rmapi_nonstall_fast_sync(
-            entries: *const FastNonstallEntry,
-            count: u32,
-            gpus: *const FastNonstallGpu,
-            gpu_count: u32,
-            overflow: bool,
-        );
-    }
-
-    if has_async != 0 {
-        unsafe {
-            nv_rs_rmapi_nonstall_fast_sync(core::ptr::null(), 0, core::ptr::null(), 0, true);
-        }
-        return;
-    }
-
-    let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
-    let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
+/// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
+/// `gpus[..gpu_count]` for KCB `fallback_mask`s) without disabling hardirq OS-event posting
+/// when async SEMSURF/MemMapper waiters are active.
+#[cfg(not(nv_rs_edu_guest))]
+fn build_fast_nonstall_table(
+    node: &Node,
+    entries: &mut [FastNonstallEntry; FAST_NONSTALL_MAX],
+    gpus: &mut [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS],
+) -> (usize, usize, bool, bool) {
+    let has_async = has_async_waiters(node);
     let mut entry_count = 0usize;
     let mut gpu_count = 0usize;
     let mut overflow = false;
@@ -7131,25 +7119,24 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
         let Some(slot_mask) = active_nonstall_slot_mask(e) else {
             continue;
         };
-        let gpu_idx = if let Some(pos) = gpus[..gpu_count]
-            .iter()
-            .position(|g| g.gpu_id == e.gpu_id)
-        {
-            pos
-        } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
-            gpus[gpu_count] = FastNonstallGpu {
-                gpu_id: e.gpu_id,
-                fallback_mask: 0,
-            };
-            let pos = gpu_count;
-            gpu_count += 1;
-            pos
-        } else {
-            overflow = true;
-            break;
-        };
-
         if e.callback_fn != 0 {
+            let gpu_idx = if let Some(pos) = gpus[..gpu_count]
+                .iter()
+                .position(|g| g.gpu_id == e.gpu_id)
+            {
+                pos
+            } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
+                gpus[gpu_count] = FastNonstallGpu {
+                    gpu_id: e.gpu_id,
+                    fallback_mask: 0,
+                };
+                let pos = gpu_count;
+                gpu_count += 1;
+                pos
+            } else {
+                overflow = true;
+                break;
+            };
             gpus[gpu_idx].fallback_mask |= slot_mask;
         } else if let Some(os) = node
             .classes
@@ -7177,6 +7164,33 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
             }
         }
     }
+    (entry_count, gpu_count, has_async, overflow)
+}
+
+/// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
+/// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn sync_fast_nonstall_table(node: &Node) {
+    use core::sync::atomic::Ordering;
+
+    let ev_gen = node.classes.events.generation;
+    let act_gen = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+    let has_async = u32::from(has_async_waiters(node));
+    if LAST_FAST_EV_GEN.load(Ordering::Relaxed) == ev_gen
+        && LAST_FAST_ACT_GEN.load(Ordering::Relaxed) == act_gen
+        && LAST_FAST_ASYNC.load(Ordering::Relaxed) == has_async
+    {
+        return;
+    }
+    LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
+    LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
+    LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
+
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
+    let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
+    let (entry_count, gpu_count, has_async_bool, overflow) =
+        build_fast_nonstall_table(node, entries, gpus);
 
     unsafe {
         nv_rs_rmapi_nonstall_fast_sync(
@@ -7184,9 +7198,25 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
             entry_count as u32,
             gpus.as_ptr(),
             gpu_count as u32,
+            has_async_bool,
             overflow,
         );
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn take_unposted_nonstall_os_mask(gpu: u32, engine_nonstall_mask: u32) -> u32 {
+    if engine_nonstall_mask == 0 {
+        return 0;
+    }
+    unsafe { nv_rs_rmapi_nonstall_fast_take_unposted(gpu, engine_nonstall_mask) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline]
+fn take_unposted_nonstall_os_mask(_gpu: u32, engine_nonstall_mask: u32) -> u32 {
+    engine_nonstall_mask
 }
 
 const DEFERRED_KCB_CAP: usize = 256;
@@ -9113,13 +9143,19 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         .find(|e| e.used && e.class == CLASS_ROOT && e.retired.is_none() && e.owner == owner)
         .map(|e| e.client)
     {
+        // One hook per client, not per attempt: it injects the interrupt that arrives
+        // before this client's routing is touched, and a retry is the same teardown.
+        #[cfg(test)]
+        run_test_close_hook(c, false);
         let mut status = 0u32;
         for _ in 0..CLOSE_FREE_TRIES {
-            #[cfg(test)]
-            run_test_close_hook(c, false);
             let (st, attempted_rpc) =
                 free_client_inner(gpu_nice, c, owner, Some(&mut timed_out_gpus));
             status = st;
+            // `free_client_inner` keeps root/pending/retired mirrors only when a retry still has
+            // something to free: firmware refusing the free leaves them, while a confirmed free
+            // and an absent session drop them. Without any mirror (or if no RPC was attempted),
+            // a retry can only repeat the host-side cleanup and report the same failure.
             if status == 0
                 || !attempted_rpc
                 || (find_owned_root_any(c, owner).is_none()
@@ -9615,6 +9651,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
             })
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_fast_nonstall_table(node);
         waiting
     } else {
         false
@@ -9694,6 +9732,8 @@ unsafe fn gpu_events(
         let (_, still_waiting) = crate::rmapi_node::with_live_engines_locked(|engine| {
             poll_semsurf_waiters_and_queue(node, engine, Some(gpu), remaining)
         });
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_fast_nonstall_table(node);
         if still_waiting {
             unsafe extern "C" {
                 fn nv_rs_rmapi_engine_events_later();
@@ -9893,6 +9933,9 @@ unsafe fn gpu_events(
                 }
             }
         }
+        let engine_nonstall_mask = mask
+            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
+        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask);
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if e.gpu_id != gpu {
@@ -9923,8 +9966,10 @@ unsafe fn gpu_events(
                         g.ev.requeue_pending(fired_bits);
                     }
                 }
-            } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-                nv_rs_rmapi_file_post(os.file);
+            } else if (fired_bits & unposted_os_mask) != 0 {
+                if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                    nv_rs_rmapi_file_post(os.file);
+                }
             }
         }
         if kcb_ring_full {
@@ -17972,5 +18017,195 @@ mod tests {
         clear_sync_gpu_device_cursor(gpu);
         clear_client_mirrors(client_a);
         clear_client_mirrors(client_b);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn fast_nonstall_posts_in_hardirq_with_async_waiters_and_kcb_without_double_post() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::event::{Event, OsEvent};
+
+        unsafe extern "C" {
+            fn nv_rs_test_fast_nonstall_reset();
+            fn nv_rs_test_fast_nonstall_clear_posts();
+            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+            fn nv_rs_test_fast_nonstall_total_posts() -> u32;
+        }
+
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        struct CleanupGuard(u32);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                drop_mem_mapper(0x9999_0001, 0x9999_0003);
+                clear_nonstall_actions_client(1, &[self.0]);
+                test_clear_fast_nonstall_state();
+                unsafe { nv_rs_test_fast_nonstall_reset() };
+            }
+        }
+        let gpu = 7u32;
+        let _cleanup = CleanupGuard(gpu);
+        test_clear_fast_nonstall_state();
+        unsafe { nv_rs_test_fast_nonstall_reset() };
+
+        let mut node = Node::new();
+        let gr0_slot = crate::ga10x_events::slot_of_notifier(0x0c).expect("GR0 slot");
+        let ce0_slot = crate::ga10x_events::slot_of_notifier(0x17).expect("CE0 slot");
+        let gr0_bit = 1u32 << gr0_slot;
+        let ce0_bit = 1u32 << ce0_slot;
+
+        // Register two CUDA OS-event files (GR0 and CE0) and one KCB on GR0.
+        node.classes.events.os.insert(OsEvent {
+            client: 1,
+            fd: 10,
+            file: 0x1001,
+            serial: 1,
+        });
+        node.classes.events.os.insert(OsEvent {
+            client: 1,
+            fd: 11,
+            file: 0x1002,
+            serial: 2,
+        });
+        node.classes.events.events.insert(Event {
+            client: 1,
+            handle: 0x10,
+            class: 0x79,
+            source: 0x2080,
+            notify_index: 0x0c,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+        node.classes.events.events.insert(Event {
+            client: 1,
+            handle: 0x11,
+            class: 0x79,
+            source: 0x2080,
+            notify_index: 0x17,
+            record: 2,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+        node.classes.events.events.insert(Event {
+            client: 2,
+            handle: 0x12,
+            class: 0x7e,
+            source: 0x2080,
+            notify_index: 0x0c,
+            record: 0,
+            callback_fn: 0xdead_beef,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+
+        // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
+        let mm_idx = mem_mappers()
+            .iter()
+            .position(|m| !m.used)
+            .expect("mapper slot");
+        mem_mappers()[mm_idx] = MemMapper {
+            used: true,
+            gpu,
+            client: 0x9999_0001,
+            parent: 0x9999_0002,
+            object: 0x9999_0003,
+            ..EMPTY_MEM_MAPPER
+        };
+
+        let mut entries = [FastNonstallEntry {
+            gpu_id: 0,
+            slot_mask: 0,
+            owner: 0,
+        }; FAST_NONSTALL_MAX];
+        let mut gpus = [FastNonstallGpu {
+            gpu_id: 0,
+            fallback_mask: 0,
+        }; FAST_NONSTALL_MAX_GPUS];
+
+        let (entry_count, gpu_count, has_async, overflow) =
+            build_fast_nonstall_table(&node, &mut entries, &mut gpus);
+        assert!(has_async);
+        assert!(!overflow);
+        assert_eq!(entry_count, 2);
+        assert_eq!(gpu_count, 1);
+        assert_eq!(gpus[0].gpu_id, gpu);
+        assert_eq!(gpus[0].fallback_mask, gr0_bit);
+
+        // Exercise the real C FFI fast-post + threaded `nv_rs_gpu_events` handoff end-to-end.
+        sync_fast_nonstall_table(&node);
+
+        // 1) Desktop (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
+        //    immediately, wakes IRQ thread for async/KCB (`rem == gr0_bit`), and threaded
+        //    `nv_rs_gpu_events` sees `take_unposted == 0` so it does NOT double-post `0x1001`.
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        let rem = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
+        assert_eq!(rem, gr0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+        let registered = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
+        assert_eq!(registered, 3);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+
+        // 2) Drop MemMapper -> `has_async == false`: CE0 posts in hardirq with `rem == 0`
+        //    (no IRQ thread wake); GR0 still posts OS-event in hardirq and returns `rem == gr0_bit`
+        //    for the KCB alone without setting `unposted`.
+        drop_mem_mapper(0x9999_0001, 0x9999_0003);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+        let rem_gr = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
+        assert_eq!(rem_gr, gr0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(take_unposted_nonstall_os_mask(gpu, rem_gr), 0);
+
+        // 3) Genuine overflow / invalidation -> hardirq skips posting and marks `unposted`; even
+        //    if ready/non-overflow is restored before threaded IRQ runs, `nv_rs_gpu_events`
+        //    still delivers `0x1002` exactly once and clears `unposted`.
+        unsafe {
+            nv_rs_test_fast_nonstall_clear_posts();
+            nv_rs_rmapi_nonstall_fast_sync(
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                false,
+                true,
+            );
+        }
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), ce0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+        invalidate_fast_nonstall_table();
+        sync_fast_nonstall_table(&node);
+        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+
+        // 4) `0x2080_0301` disable (`action=0`) -> re-enable (`action=2`) bumps `NONSTALL_ACTION_GEN`
+        //    and removes/restores the CE0 OS-event entry in the hardirq fast-post snapshot.
+        let gen0 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
+        let gen1 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        assert_ne!(gen1, gen0);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
+        let gen2 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        assert_ne!(gen2, gen1);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
     }
 }
