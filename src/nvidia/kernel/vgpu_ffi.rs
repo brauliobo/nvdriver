@@ -350,6 +350,10 @@ impl VgpuHostBackend for KernelVgpuBackend {
         crate::gsp_bringup::vf_control_publication_pending(self.pf_gpu_id, self.gfid)
     }
 
+    fn channel_publication_pending(&self) -> bool {
+        crate::gsp_bringup::vf_channel_publication_pending(self.pf_gpu_id, self.gfid)
+    }
+
     fn complete_control_publication(&mut self) -> Result<(), i32> {
         crate::gsp_bringup::complete_vf_control_publication(self.pf_gpu_id, self.gfid)
     }

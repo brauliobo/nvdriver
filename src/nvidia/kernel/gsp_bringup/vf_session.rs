@@ -2986,6 +2986,13 @@ pub(crate) fn vf_control_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
     })
 }
 
+/// Whether the VF has an unpublished channel control pending (excluding any page-directory hold).
+/// A PF or slot that is gone reports pending, so completion reports why.
+pub(crate) fn vf_channel_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| slot.control_publication.is_some())
+}
+
 /// Readies `gfid`'s VMMU slot on a test PF and sets its publication latch, as an accepted control whose publication
 /// GSP-RM cannot yet finish leaves it.
 #[cfg(test)]
