@@ -973,6 +973,7 @@ pub struct VgpuSessionStats {
 #[derive(Clone, Copy)]
 struct RpcReplies {
     owed: [Option<OwedReply>; RPC_OWED_REPLIES],
+    short_errors: [[u8; SHORT_ERROR_INLINE_BYTES]; RPC_OWED_REPLIES],
     next_age: u64,
 }
 
@@ -994,7 +995,7 @@ enum ReplyBody {
     Saved(usize),
     Free(usize),
     Error([u8; RPC_HEADER_BYTES]),
-    ShortError([u8; SHORT_ERROR_INLINE_BYTES]),
+    ShortError,
     FrameError(usize),
 }
 
@@ -1011,7 +1012,7 @@ impl ReplyBody {
     const fn frame(&self) -> Option<usize> {
         match *self {
             Self::Saved(frame) | Self::Free(frame) | Self::FrameError(frame) => Some(frame),
-            Self::Error(_) | Self::ShortError(_) => None,
+            Self::Error(_) | Self::ShortError => None,
         }
     }
 }
@@ -1019,6 +1020,7 @@ impl ReplyBody {
 impl RpcReplies {
     const NONE: Self = Self {
         owed: [None; RPC_OWED_REPLIES],
+        short_errors: [[0u8; SHORT_ERROR_INLINE_BYTES]; RPC_OWED_REPLIES],
         next_age: 0,
     };
 
@@ -1053,6 +1055,20 @@ impl RpcReplies {
         self.owed[slot] = Some(OwedReply {
             reply,
             body,
+            age: self.next_age,
+        });
+        self.next_age += 1;
+        Ok(slot)
+    }
+
+    /// Records a bounded inline error reply directly into the slot's parallel buffer (avoiding
+    /// large stack copies or `memcpy` emissions in kernel builds), or refuses it when full.
+    fn record_short_error(&mut self, reply: PendingRpcReply, bytes: &[u8]) -> Result<usize, i32> {
+        let slot = self.owed.iter().position(Option::is_none).ok_or(-16)?;
+        copy_bytes(&mut self.short_errors[slot][..bytes.len()], bytes);
+        self.owed[slot] = Some(OwedReply {
+            reply,
+            body: ReplyBody::ShortError,
             age: self.next_age,
         });
         self.next_age += 1;
@@ -2223,7 +2239,7 @@ impl VgpuSession {
                 &self.frames[*frame][..reply.reply_len]
             }
             ReplyBody::Error(header) => &header[..],
-            ReplyBody::ShortError(inline) => &inline[..reply.reply_len],
+            ReplyBody::ShortError => &self.replies.short_errors[slot][..reply.reply_len],
         };
         Self::place_reply(msg_ap, msg_gpa, msg_bar2_off, msg_buf_bytes, backend, bytes)?;
         self.acknowledge(backend, resp_gpa, reply)?;
@@ -3066,19 +3082,15 @@ impl VgpuSession {
                 stat_seq: rpc.sequence,
                 status,
             };
-            let body = if effective_len <= SHORT_ERROR_INLINE_BYTES {
-                let mut inline = [0u8; SHORT_ERROR_INLINE_BYTES];
-                copy_bytes(
-                    &mut inline[..effective_len],
-                    &self.frames[self.staging][..effective_len],
-                );
-                ReplyBody::ShortError(inline)
+            let slot = if effective_len <= SHORT_ERROR_INLINE_BYTES {
+                self.replies
+                    .record_short_error(reply, &self.frames[self.staging][..effective_len])?
             } else {
-                ReplyBody::FrameError(self.staging)
+                self.replies
+                    .record(reply, ReplyBody::FrameError(self.staging))?
             };
-            return self.record_and_publish(
-                reply,
-                body,
+            return self.publish_owed_reply(
+                slot,
                 backend,
                 msg_ap,
                 msg_gpa,
@@ -3104,17 +3116,13 @@ impl VgpuSession {
                     stat_seq: rpc.sequence,
                     status: rpc_result::NOT_SUPPORTED,
                 };
-                let body = if effective_len <= SHORT_ERROR_INLINE_BYTES {
-                    let mut inline = [0u8; SHORT_ERROR_INLINE_BYTES];
-                    copy_bytes(
-                        &mut inline[..effective_len],
-                        &self.frames[self.staging][..effective_len],
-                    );
-                    ReplyBody::ShortError(inline)
+                let slot = if effective_len <= SHORT_ERROR_INLINE_BYTES {
+                    self.replies
+                        .record_short_error(reply, &self.frames[self.staging][..effective_len])?
                 } else {
-                    ReplyBody::FrameError(self.staging)
+                    self.replies
+                        .record(reply, ReplyBody::FrameError(self.staging))?
                 };
-                let slot = self.replies.record(reply, body)?;
                 self.large_rpc_active = false;
                 return self.publish_owed_reply(
                     slot,
