@@ -2215,14 +2215,16 @@ impl Ga10xGpu {
             if ce_mask_confirmed {
                 self.mem.ce_class_db = true;
             }
-            if self.mem.ce_class_db {
-                // Only copy-engine flags affect copy-engine admission.
-                self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
-                    self.mem.ce_stubbed,
-                    &self.mem.info.engine_caps,
-                    &self.runlist_valid,
-                );
-            }
+            // Only copy-engine flags affect copy-engine admission. When `ce_class_db` stays
+            // false on non-GA100 Ampere after an unconfirmed query, mirror `LegacySplit`
+            // (COPY4) and missing-runlist exclusions into `ce_stubbed` so VF advertisement
+            // cannot expose a copy engine that the PF hides.
+            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::resolve_ce_stubbed_mask(
+                self.mem.ce_class_db,
+                self.mem.ce_stubbed,
+                &self.mem.info.engine_caps,
+                &self.runlist_valid,
+            );
             ga10x_gsp::note(
                 self.pci,
                 b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",

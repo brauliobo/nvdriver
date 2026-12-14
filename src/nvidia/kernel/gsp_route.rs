@@ -1869,6 +1869,7 @@ pub(crate) fn pre(
         if accepted
             && caller_owns_client
             && node.classes.find(client, object).is_none()
+            && node.classes.rusd.object_gpu(client, object).is_none()
             && let Some(st) = retry_retired(&mut node.gpu_nice, || {
                 retired_devices_holding(client, object)
                     .find(|m| m.owner == owner && m.object == object)
@@ -16012,5 +16013,85 @@ mod tests {
             assert_eq!(res, Some(0), "{cmd:#x} short params on 0x2080");
             assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params on 0x2080");
         }
+    }
+
+    #[test]
+    fn rusd_free_defers_to_native_when_reusing_retired_device_handle() {
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (0x710a, 92);
+        let client = 0xc1d0_0c99;
+        let reused_handle = 0x0000_0042;
+        let freed = [0u8; 24];
+
+        clear_client_mirrors(client);
+
+        let mut node = Node::new();
+        assert_eq!(node.classes.rusd.add_buffer(gpu, 0x1000, false, false), Ok(()));
+        assert_eq!(node.classes.rusd.add_object(gpu, client, reused_handle), NvStatus::OK);
+        assert_eq!(node.classes.rusd.object_gpu(client, reused_handle), Some(gpu));
+
+        let retired = RetiredTree::next(gpu);
+        let mut top = [0u8; 16];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, client);
+        wr(&mut top, 8, reused_handle);
+        wr(&mut top, 12, ST_BUSY_RETRY);
+
+        // While the live RUSD object holds `reused_handle`, RM_FREE must defer to native FREE
+        // (return None without sending a firmware FREE RPC for the retired device).
+        let res_live = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: reused_handle,
+                    class: 0x0080,
+                    retired: Some(retired),
+                    ..EMPTY
+                }));
+                pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut [])
+            })
+        });
+        assert_eq!(res_live, None);
+        assert!(
+            table()[..mirror_hi()]
+                .iter()
+                .any(|m| m.used && m.client == client && m.object == reused_handle && m.retired.is_some()),
+            "retired device mirror should remain untouched while live RUSD holds the handle"
+        );
+
+        // Once native FREE removes the RUSD object, a subsequent RM_FREE for the retired device
+        // handle retries firmware retirement as before.
+        node.classes.rusd.remove_object(client, reused_handle);
+        assert_eq!(node.classes.rusd.object_gpu(client, reused_handle), None);
+        let replies = [(func::FREE, 0u32, &freed[..])];
+        let res_after = crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut [])
+            })
+        });
+        assert_eq!(res_after, Some(0));
+        assert_eq!(rd(&top, 12), 0);
+        assert!(
+            !table()[..mirror_hi()]
+                .iter()
+                .any(|m| m.used && m.client == client && m.object == reused_handle && m.retired.is_some()),
+            "retired device mirror should be cleared once RUSD object is gone"
+        );
+
+        clear_client_mirrors(client);
     }
 }
