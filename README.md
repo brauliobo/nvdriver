@@ -269,7 +269,9 @@ Key module parameters:
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
 - `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
-- `driver_version=auto` *(default)* & `strict_version_check=0` *(default)*: Automatically negotiates userspace NVML/`libcuda` version strings per open file (`driver_version=<ver>` pins a specific string; `strict_version_check=1` restores strict stock version matching).
+- With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
+  On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
+  Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
@@ -434,6 +436,10 @@ within `>= 98%` on **`54/61`**, cutting aggregate kernel time across four `ioctl
 Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DSC, `10bpc` HDR10, dynamic VRR) with
 zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
 (Linux HMM/SVM gap).
+
+### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6-17 (`620.85.02` Wave 19 R13.2 Zero-Load Paired & Cold-Boot Display) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-r13-2.md)
+
+Follow-up bare-metal Run `097` on the stacked Wave 19 R13.2 integration branch (`feat/wave13-r13-perf` @ `bdc95f85`: `master` plus the open prerequisite and Wave 19 follow-up PRs listed in the report, not bare `master` alone): fresh cold boot straight into R13.2 (`NVRS_BOOT_OK`), followed by a zero-load (`1m load <= 0.35`, `0` compile procs, `fbdev=0`, no `drop_caches=3`) same-session `3×`-per-arm paired benchmark against Stock `620.85.02` (`unlock_ada_tensor=0`). Matches or beats Paired Stock on **`45/61` (`73.8%`)** and lands `>= 98%` on **`52/61`** (**`127.69%`** geomean, **`131.32%`** excl. 2 zero-ioctl userspace loops, **`101.53%`** median ratio; **`52/61 >= 100%`** vs. archived `083` Stock where Paired Stock itself is `49/61 >= 100%`), sweeping Vulkan+NVENC+NVDEC (`8/8`), UVM/Managed (`6/6`), Alloc/Reg/Ctx (`11/11`), and small pinned H2D/D2H (`6/6`), while cutting 4-profile `ioctl_time.so` total to **`2,239.393 ms`** vs. **`3,169.448 ms`** (**`-930.055 ms`**, **`1.415×` faster**). DRM refcount-leak fix verified (`nvidia_rs_drm refcnt=0` on iter 1) alongside `6/6` dual-display verification (`4K@240` `10bpc` DSC `2Heads1OR` + `1440p@144`, DPMS `D3 -> D0`, Order-B simultaneous commit) with `0` Xids and `tainted=12288`. Below-100% metrics (`16/61`, all itemized in the report): 2 zero-ioctl userspace loops (tied Stock on S3), `d2h_pageable_gbs` (`86.51%`, `attr 88 = 0`), `cuda_bw` pinned S3 variance (`94.9%–97.3%`), event-sync (`+0.21–0.80 us`), and 7 metrics within `98.98%–99.98%`.
 
 ### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` GSP-RM & `C57D`/`C57E` Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md)
 
