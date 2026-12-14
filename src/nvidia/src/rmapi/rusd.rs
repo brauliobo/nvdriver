@@ -697,6 +697,32 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Reconciles only `gpu`'s dirty buffer, leaving other GPUs' dirty buffers untouched.
+    pub fn reconcile_gpu(&mut self, gpu: u32, mut send: impl FnMut(u32, PollRequest) -> NvStatus) {
+        for i in 0..self.buffers.len() {
+            let matched = match self.buffers.as_mut_slice()[i].as_mut() {
+                Some(b) if b.dirty && b.gpu == gpu => {
+                    b.dirty = false;
+                    true
+                }
+                _ => false,
+            };
+            if !matched {
+                continue;
+            }
+            let st = self.helper(gpu, &mut send);
+            if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+                if st == status::OK {
+                    b.reconcile_failures = 0;
+                } else {
+                    b.reconcile_failures = b.reconcile_failures.saturating_add(1);
+                    b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
+                }
+            }
+            break;
+        }
+    }
+
     /// The shadow buffers some `0xde` object maps, which [`refresh_shadow`] keeps current.
     pub fn mapped_shadows(&self) -> impl Iterator<Item = Buffer> + '_ {
         self.buffers
@@ -709,6 +735,14 @@ impl<A: RmAlloc> Table<A> {
     /// Whether [`Self::reconcile`] has work.
     pub fn needs_reconcile(&self) -> bool {
         self.buffers.iter().flatten().any(|b| b.dirty)
+    }
+
+    /// Whether [`Self::reconcile_gpu`] has work for `gpu`.
+    pub fn needs_reconcile_gpu(&self, gpu: u32) -> bool {
+        self.buffers
+            .iter()
+            .flatten()
+            .any(|b| b.gpu == gpu && b.dirty)
     }
 
     /// `_handlePollMaskHelper` without a permanent mask: the union of the objects' masks and the minimum of their
