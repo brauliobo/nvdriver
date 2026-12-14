@@ -1090,6 +1090,7 @@ mod tests {
         assert!(!riscv_core_halted(0));
         // a PRI error word or a bus error confirms nothing, whatever its low bits
         assert!(!riscv_core_halted(0xbadf_5710));
+        assert!(!riscv_core_halted(0xbad0_0010));
         assert!(!riscv_core_halted(u32::MAX));
     }
 
@@ -1830,11 +1831,11 @@ pub mod riscv_reg {
     ];
 
     /// A GA102+ RISC-V core that stopped executing: `CPUCTL` read back as a register value (not a PRI error
-    /// `0xbadfxxxx` or an all-ones bus error) with `HALTED` set and `ACTIVE_STAT` clear. GSP-RM halts its core when it
+    /// `0xbadxxxxx` or an all-ones bus error) with `HALTED` set and `ACTIVE_STAT` clear. GSP-RM halts its core when it
     /// takes a fatal trap or enters ICD; it then answers nothing until the GPU is reset.
     pub const fn riscv_core_halted(cpuctl: u32) -> bool {
         cpuctl != u32::MAX
-            && cpuctl >> 16 != 0xbadf
+            && cpuctl >> 20 != 0xbad
             && cpuctl & RISCV_CPUCTL_HALTED != 0
             && cpuctl & RISCV_CPUCTL_ACTIVE_STAT == 0
     }

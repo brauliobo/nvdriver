@@ -1082,6 +1082,25 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
                 self.assertFalse(self._pid_is_live_non_zombie(102, proc_root=proc_root))
 
+    def _cleanup_proc_and_pid(self, proc: subprocess.Popen[str] | None, extra_pid: int | None = None) -> None:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if extra_pid is not None and self._pid_is_live_non_zombie(extra_pid):
+            try:
+                os.kill(extra_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
     def test_run_qemu_streaming_timeout_kills_process_group_descendants(self) -> None:
         # Simulate a wrapper (like `sudo`) and a child (like QEMU) that both ignore
         # SIGTERM and keep stdout open; cleanup must kill the whole process group so
@@ -1089,34 +1108,54 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             log_out = Path(td) / "serial.log"
             pid_file = Path(td) / "child.pid"
+            tmp_pid_file = Path(td) / "child.pid.tmp"
             child_script = (
                 "import os, signal, subprocess, sys, time; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                 "p = subprocess.Popen([sys.executable, '-c', "
                 "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                 "print(\"CHILD_READY\", flush=True); time.sleep(60)']); "
-                f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                f"f = open({str(tmp_pid_file)!r}, 'w'); f.write(str(p.pid)); f.close(); "
+                f"os.replace({str(tmp_pid_file)!r}, {str(pid_file)!r}); "
                 "time.sleep(60)"
             )
-            out, rc, timed_out = vfio.run_qemu_streaming(
-                [sys.executable, "-c", child_script],
-                log_out,
-                timeout=0.3,
-            )
+            real_popen = vfio.subprocess.Popen
+            spawned: list[subprocess.Popen[str]] = []
+
+            def synced_popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                # Synchronize grandchild startup before run_qemu_streaming's timeout starts.
+                sync_deadline = vfio.time.monotonic() + 5.0
+                while not pid_file.exists() and vfio.time.monotonic() < sync_deadline:
+                    if proc.poll() is not None:
+                        break
+                    vfio.time.sleep(0.02)
+                return proc
+
+            with mock.patch.object(vfio.subprocess, "Popen", side_effect=synced_popen):
+                out, rc, timed_out = vfio.run_qemu_streaming(
+                    [sys.executable, "-c", child_script],
+                    log_out,
+                    timeout=0.3,
+                )
+            self.assertEqual(len(spawned), 1)
+            child_pid = int(pid_file.read_text().strip()) if pid_file.exists() else None
+            self.addCleanup(self._cleanup_proc_and_pid, spawned[0], child_pid)
             self.assertTrue(timed_out)
             self.assertIsNone(rc)
-            if pid_file.exists():
-                child_pid = int(pid_file.read_text().strip())
-                # Give kernel a brief moment to terminate the killed grandchild; an
-                # unreaped zombie ('Z') is already terminated and must not fail the test.
-                deadline = vfio.time.monotonic() + 2.0
-                alive = True
-                while vfio.time.monotonic() < deadline:
-                    if not self._pid_is_live_non_zombie(child_pid):
-                        alive = False
-                        break
-                    vfio.time.sleep(0.05)
-                self.assertFalse(alive, f"grandchild pid {child_pid} survived timeout cleanup")
+            self.assertIsNotNone(child_pid, "grandchild pid file was not written before timeout")
+            assert child_pid is not None
+            # Give kernel a brief moment to terminate the killed grandchild; an
+            # unreaped zombie ('Z') is already terminated and must not fail the test.
+            deadline = vfio.time.monotonic() + 2.0
+            alive = True
+            while vfio.time.monotonic() < deadline:
+                if not self._pid_is_live_non_zombie(child_pid):
+                    alive = False
+                    break
+                vfio.time.sleep(0.05)
+            self.assertFalse(alive, f"grandchild pid {child_pid} survived timeout cleanup")
 
     def test_signal_process_group_falls_back_to_sudo_on_permission_error(self) -> None:
         with (
@@ -1131,17 +1170,26 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
     def test_run_qemu_streaming_stops_child_if_reader_thread_start_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log_out = Path(td) / "serial.log"
-            pid_file = Path(td) / "qemu.pid"
             child_script = (
-                "import os, signal, time; "
+                "import signal, time; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
                 "time.sleep(60)"
             )
-            with mock.patch.object(
-                vfio.ThreadPoolExecutor,
-                "submit",
-                side_effect=RuntimeError("can't start new thread"),
+            real_popen = vfio.subprocess.Popen
+            spawned: list[subprocess.Popen[str]] = []
+
+            def capturing_popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            with (
+                mock.patch.object(vfio.subprocess, "Popen", side_effect=capturing_popen),
+                mock.patch.object(
+                    vfio.ThreadPoolExecutor,
+                    "submit",
+                    side_effect=RuntimeError("can't start new thread"),
+                ),
             ):
                 with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
                     vfio.run_qemu_streaming(
@@ -1149,16 +1197,17 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                         log_out,
                         timeout=5.0,
                     )
-            if pid_file.exists():
-                child_pid = int(pid_file.read_text().strip())
-                deadline = vfio.time.monotonic() + 2.0
-                alive = True
-                while vfio.time.monotonic() < deadline:
-                    if not self._pid_is_live_non_zombie(child_pid):
-                        alive = False
-                        break
-                    vfio.time.sleep(0.05)
-                self.assertFalse(alive, f"child pid {child_pid} survived reader thread start failure")
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.addCleanup(self._cleanup_proc_and_pid, proc)
+            deadline = vfio.time.monotonic() + 2.0
+            alive = True
+            while vfio.time.monotonic() < deadline:
+                if proc.poll() is not None and not self._pid_is_live_non_zombie(proc.pid):
+                    alive = False
+                    break
+                vfio.time.sleep(0.05)
+            self.assertFalse(alive, f"child pid {proc.pid} survived reader thread start failure")
 
 
 if __name__ == "__main__":
