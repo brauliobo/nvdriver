@@ -103,12 +103,32 @@ struct GspVaSpace {
     pde3: u64,
 }
 
+const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct VfPageDirectoryHold {
     client: u32,
     device: u32,
     vaspace: u32,
+    all_channels: bool,
+    ch_id: u32,
     late_reply: Option<crate::ga10x_gsp::StaleMark>,
+}
+
+impl VfPageDirectoryHold {
+    const fn covered_by(
+        &self,
+        client: u32,
+        device: u32,
+        vaspace: u32,
+        all_channels: bool,
+        ch_id: u32,
+    ) -> bool {
+        self.client == client
+            && self.device == device
+            && self.vaspace == vaspace
+            && (all_channels || (!self.all_channels && self.ch_id == ch_id))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1422,12 +1442,16 @@ fn is_confirming_page_directory_control(
     };
     let device = rd32(top, 4);
     let cmd = rd32(top, 8);
-    let vaspace = match cmd {
-        CTRL_CMD_DMA_SET_PAGE_DIRECTORY if params.len() >= 32 => rd32(params, 0x10),
-        CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if params.len() >= 8 => rd32(params, 0x00),
+    let (vaspace, all_channels, ch_id) = match cmd {
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY if params.len() >= 32 => {
+            let all_channels = (rd32(params, 0x0c) & SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS) != 0;
+            let ch_id = if all_channels { 0 } else { rd32(params, 0x14) };
+            (rd32(params, 0x10), all_channels, ch_id)
+        }
+        CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if params.len() >= 8 => (rd32(params, 0x00), true, 0),
         _ => return false,
     };
-    hold.client == client && hold.device == device && hold.vaspace == vaspace
+    hold.covered_by(client, device, vaspace, all_channels, ch_id)
 }
 
 /// A VF's unpublished channel control or unconfirmed page-directory update holds later escapes of
@@ -1713,25 +1737,33 @@ fn forward_vf_control(
         cmd,
         CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
     ) {
-        let vaspace = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
+        let (vaspace, all_channels, ch_id) = if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY {
             if let Err(st) = validate_set_page_directory(slot, p.bytes()) {
                 return st;
             }
-            rd32(p.bytes(), 0x10)
+            let all_channels = (rd32(p.bytes(), 0x0c) & SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS) != 0;
+            let ch_id = if all_channels { 0 } else { rd32(p.bytes(), 0x14) };
+            (rd32(p.bytes(), 0x10), all_channels, ch_id)
         } else {
             if p.bytes().len() < 8 {
                 return status::INVALID_PARAM_STRUCT;
             }
-            rd32(p.bytes(), 0x00)
+            (rd32(p.bytes(), 0x00), true, 0)
         };
         let reply = gpu.rm_page_directory_control(client, object, cmd, p.bytes());
         if ga10x::is_ga10x_ambiguous_staged(reply) {
-            hold_unconfirmed_page_directory(gpu, gfid, client, object, vaspace);
+            hold_unconfirmed_page_directory(
+                gpu,
+                gfid,
+                client,
+                object,
+                vaspace,
+                all_channels,
+                ch_id,
+            );
         } else if reply == Ok(0)
             && let Some(hold) = gpu.vf.slots[gfid].page_directory_hold
-            && hold.client == client
-            && hold.device == object
-            && hold.vaspace == vaspace
+            && hold.covered_by(client, object, vaspace, all_channels, ch_id)
         {
             if let Some(mark) = hold.late_reply {
                 gpu.release_late_reply(mark);
@@ -1943,6 +1975,8 @@ fn hold_unconfirmed_page_directory(
     client: u32,
     device: u32,
     vaspace: u32,
+    all_channels: bool,
+    ch_id: u32,
 ) {
     if let Some(prev) = gpu.vf.slots[gfid].page_directory_hold.take()
         && let Some(mark) = prev.late_reply
@@ -1955,6 +1989,8 @@ fn hold_unconfirmed_page_directory(
         client,
         device,
         vaspace,
+        all_channels,
+        ch_id,
         late_reply,
     });
 }
@@ -5404,6 +5440,8 @@ mod tests {
                         client: firmware,
                         device: DEVICE,
                         vaspace: VASPACE,
+                        all_channels: false,
+                        ch_id: 0,
                         late_reply: None,
                     })
                 );
@@ -5475,6 +5513,8 @@ mod tests {
                         client: firmware,
                         device: DEVICE,
                         vaspace: VASPACE,
+                        all_channels: true,
+                        ch_id: 0,
                         late_reply: None,
                     })
                 );
@@ -5534,7 +5574,7 @@ mod tests {
                 gpu.test_gsp()
                     .test_send(func::GSP_RM_CONTROL, &[0; RM_CONTROL_HEADER_BYTES + 32])
                     .unwrap();
-                hold_unconfirmed_page_directory(gpu, G1, firmware, DEVICE, VASPACE);
+                hold_unconfirmed_page_directory(gpu, G1, firmware, DEVICE, VASPACE, false, 0);
                 assert_eq!(gpu.test_gsp().test_watches(), 1);
 
                 let mut top = [0u8; 0x20];
@@ -5569,6 +5609,100 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 assert_eq!(gpu.vf.slots[G1].page_directory_hold, None);
                 assert_eq!(gpu.test_gsp().test_watches(), 0);
+            });
+        });
+
+        // Case 4: An ALL_CHANNELS SET_PAGE_DIRECTORY hold cannot be cleared by a channel-scoped
+        // SET_PAGE_DIRECTORY, only by an ALL_CHANNELS confirmation (or UNSET/FREE); and a
+        // channel-scoped hold cannot be cleared by a SET_PAGE_DIRECTORY for a different chId.
+        let replies_scope = [
+            (func::GSP_RM_ALLOC, 0u32, &alloc_reply[..]),
+            (func::GSP_RM_CONTROL, 0u32, &ok_reply[..]), // confirming ALL_CHANNELS SET
+            (func::GSP_RM_CONTROL, 0u32, &ok_reply[..]), // confirming chId=7 SET
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_scope, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+
+                let mut root = [0u8; 0x30];
+                for (off, value) in [(0, ROOT), (8, ROOT), (12, 0x41)] {
+                    wr32(&mut root, off, value);
+                }
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let firmware = ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT).unwrap();
+
+                let mut top = [0u8; 0x20];
+                for (off, value) in [(0, ROOT), (4, DEVICE), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] {
+                    wr32(&mut top, off, value);
+                }
+
+                // 4a. Hold with ALL_CHANNELS set: a channel-scoped SET must be refused without
+                // sending an RPC or clearing the hold.
+                hold_unconfirmed_page_directory(
+                    ga10x::get(GPU).unwrap(),
+                    G1,
+                    firmware,
+                    DEVICE,
+                    VASPACE,
+                    true,
+                    0,
+                );
+                let mut ch_set = [0u8; 32];
+                wr64(&mut ch_set, 0x00, 0x1000);
+                wr32(&mut ch_set, 0x10, VASPACE);
+                wr32(&mut ch_set, 0x14, 7);
+                let sent_before = ga10x::get(GPU).unwrap().test_gsp().test_rpc_seq();
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut ch_set),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                assert_eq!(ga10x::get(GPU).unwrap().test_gsp().test_rpc_seq(), sent_before);
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.is_some());
+
+                // Confirming ALL_CHANNELS SET clears the ALL_CHANNELS hold.
+                let mut all_set = [0u8; 32];
+                wr64(&mut all_set, 0x00, 0x1000);
+                wr32(&mut all_set, 0x0c, SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS);
+                wr32(&mut all_set, 0x10, VASPACE);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut all_set),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                assert_eq!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold, None);
+
+                // 4b. Channel-scoped hold (chId=7): a SET for chId=9 is refused and leaves the
+                // hold intact; a SET for chId=7 clears it.
+                hold_unconfirmed_page_directory(
+                    ga10x::get(GPU).unwrap(),
+                    G1,
+                    firmware,
+                    DEVICE,
+                    VASPACE,
+                    false,
+                    7,
+                );
+                let mut other_ch_set = [0u8; 32];
+                wr64(&mut other_ch_set, 0x00, 0x1000);
+                wr32(&mut other_ch_set, 0x10, VASPACE);
+                wr32(&mut other_ch_set, 0x14, 9);
+                let sent_before = ga10x::get(GPU).unwrap().test_gsp().test_rpc_seq();
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut other_ch_set),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_STATE))
+                );
+                assert_eq!(ga10x::get(GPU).unwrap().test_gsp().test_rpc_seq(), sent_before);
+                assert!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold.is_some());
+
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut ch_set),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                assert_eq!(ga10x::get(GPU).unwrap().vf.slots[G1].page_directory_hold, None);
             });
         });
     }
