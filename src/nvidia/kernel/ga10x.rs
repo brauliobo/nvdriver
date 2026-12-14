@@ -496,15 +496,15 @@ pub(crate) fn pci_identity(pci: *mut c_void) -> u64 {
 /// and DMA confirmed stopped, nothing left to restore, e.g. for suspend or RTD3) is re-armed, so the open after resume
 /// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before
 /// `ga10x_gsp::boot`). Other GPUs keep their own attempt. An entry is a GPU that was tried: its PCI address
-/// ([`GMC_TRIED_ID`], `gpu_id + 1`, 0: free), its whole PCIe device serial number ([`GMC_TRIED_DSN`]), and its PCI
-/// identity ([`GMC_TRIED_IDENTITY`]), so another card later found at the same address is a GPU of its own (even when
-/// `dsn` is `0`, a distinguishable replacement with a different `pci_identity` replaces the prior entry; a card
-/// without either distinguishing identifier cannot be told apart and stays refused). An address holds one entry: a
-/// different card found there replaces the previous card's entry, since that card was physically removed (a logical
-/// remove and rescan of the same card keeps its serial number and PCI identity, and so its refusal). The table only
-/// fills when more addresses than [`GMC_TRIED_ENTRIES`] had a failed boot. A free entry is claimed by its address
-/// (compare-exchange), so two GPUs never share one; an entry's serial number and PCI identity are only written by the
-/// boot or the stop of the GPU at that address. The slot quarantine is separate and is not touched here.
+/// ([`GMC_TRIED_ID`], `gpu_id + 1`, 0: free, `u64::MAX`: claiming), its whole PCIe device serial number
+/// ([`GMC_TRIED_DSN`]), and its PCI identity ([`GMC_TRIED_IDENTITY`]), so another card later found at the same address
+/// is a GPU of its own (even when `dsn` is `0`, a distinguishable replacement with a different `pci_identity` claims
+/// its own entry while leaving the prior card's refusal intact; a card without either distinguishing identifier cannot
+/// be told apart and stays refused). Distinguishable cards at the same address hold separate entries so a replacement's
+/// clean stop clears only its own entry without removing the original card's refusal. The table only fills when more
+/// distinct failed attempts than [`GMC_TRIED_ENTRIES`] are active. A free entry is claimed by compare-exchange through
+/// `GMC_TRIED_CLAIMING`, so two GPUs never share one; an entry's serial number and PCI identity are published before
+/// `gpu_id + 1` becomes visible. The slot quarantine is separate and is not touched here.
 static GMC_TRIED_ID: [AtomicU64; GMC_TRIED_ENTRIES] =
     [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
 static GMC_TRIED_DSN: [AtomicU64; GMC_TRIED_ENTRIES] =
@@ -512,65 +512,51 @@ static GMC_TRIED_DSN: [AtomicU64; GMC_TRIED_ENTRIES] =
 static GMC_TRIED_IDENTITY: [AtomicU64; GMC_TRIED_ENTRIES] =
     [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
 const GMC_TRIED_ENTRIES: usize = 32;
-
-/// The entry of the GPU at `gpu_id` (whichever card), if any.
-fn gmc_entry(gpu_id: u32) -> Option<usize> {
-    let id = u64::from(gpu_id) + 1;
-    GMC_TRIED_ID
-        .iter()
-        .position(|t| t.load(Ordering::Acquire) == id)
-}
+const GMC_TRIED_CLAIMING: u64 = u64::MAX;
 
 /// Records the first GMCAPI boot of the GPU at `gpu_id` with serial number `dsn` and PCI identity
 /// `identity`; `true` when the same or an indistinguishable device was tried already (or no entry
 /// is left to record it).
 fn gmc_tried_before(gpu_id: u32, dsn: u64, identity: u64) -> bool {
+    let id = u64::from(gpu_id) + 1;
     let dsn = valid_dsn(dsn);
-    // the entry of another card at this address is taken over, else a free one is claimed
-    match gmc_entry(gpu_id) {
-        Some(i)
-            if !is_different_device(
+    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
+        if t.load(Ordering::Acquire) == id
+            && !is_different_device(
                 GMC_TRIED_DSN[i].load(Ordering::Acquire),
                 GMC_TRIED_IDENTITY[i].load(Ordering::Acquire),
                 dsn,
                 identity,
-            ) =>
+            )
         {
-            true
-        }
-        Some(i) => {
-            GMC_TRIED_DSN[i].store(dsn, Ordering::Release);
-            GMC_TRIED_IDENTITY[i].store(identity, Ordering::Release);
-            false
-        }
-        None => {
-            let id = u64::from(gpu_id) + 1;
-            for (i, t) in GMC_TRIED_ID.iter().enumerate() {
-                if t.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    GMC_TRIED_DSN[i].store(dsn, Ordering::Release);
-                    GMC_TRIED_IDENTITY[i].store(identity, Ordering::Release);
-                    return false;
-                }
-            }
-            true
+            return true;
         }
     }
+    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
+        if t.compare_exchange(0, GMC_TRIED_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            GMC_TRIED_DSN[i].store(dsn, Ordering::Relaxed);
+            GMC_TRIED_IDENTITY[i].store(identity, Ordering::Relaxed);
+            t.store(id, Ordering::Release);
+            return false;
+        }
+    }
+    true
 }
 
 /// A clean stop of the GMCAPI GSP-RM of the card at `gpu_id` with serial number `dsn` and PCI
 /// identity `identity` (see [`GMC_TRIED_ID`]): its next open may boot it again. Only that card's
 /// entry is cleared; another card's failed attempt at the same address stays.
 fn gmc_rearm(gpu_id: u32, dsn: u64, identity: u64) {
-    if let Some(i) = gmc_entry(gpu_id) {
-        if !is_different_device(
-            GMC_TRIED_DSN[i].load(Ordering::Acquire),
-            GMC_TRIED_IDENTITY[i].load(Ordering::Acquire),
-            dsn,
-            identity,
-        ) {
-            GMC_TRIED_ID[i].store(0, Ordering::Release);
+    let id = u64::from(gpu_id) + 1;
+    let dsn = valid_dsn(dsn);
+    for (i, t) in GMC_TRIED_ID.iter().enumerate() {
+        if t.load(Ordering::Acquire) == id
+            && GMC_TRIED_DSN[i].load(Ordering::Acquire) == dsn
+            && GMC_TRIED_IDENTITY[i].load(Ordering::Acquire) == identity
+        {
+            t.store(0, Ordering::Release);
         }
     }
 }
@@ -5537,8 +5523,15 @@ mod tests {
 
         // Replacement card B at the same BDF with DSN 0 and a different PCI identity is NOT refused.
         assert!(!gmc_tried_before(gpu_id, 0, id_b));
-        // Card B is now recorded and refused on immediate retry.
+        // Both card A and card B are now recorded and refused on immediate retry.
+        assert!(gmc_tried_before(gpu_id, 0, id_a));
         assert!(gmc_tried_before(gpu_id, 0, id_b));
+
+        // Clean stop of replacement card B clears only card B's record; card A and ambiguous (0, 0) stay refused.
+        gmc_rearm(gpu_id, 0, id_b);
+        assert!(gmc_tried_before(gpu_id, 0, id_a));
+        assert!(gmc_tried_before(gpu_id, 0, 0));
+        assert!(!gmc_tried_before(gpu_id, 0, id_b));
 
         // Rearm for card A does not clear card B's record; rearm for card B clears it.
         gmc_rearm(gpu_id, 0, id_a);

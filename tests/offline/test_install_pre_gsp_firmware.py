@@ -341,12 +341,24 @@ sudo() {
             case "$3" in
                 --list-bound)
                     if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi
-                    if [ -n "${CHECK_GPU_ALIAS:-}" ]; then printf 'nvidia1\n'; fi
+                    if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
+                        if [ -d /work/bound-aliases ]; then
+                            for alias in /work/bound-aliases/*; do
+                                [ -e "$alias" ] && printf '%s\n' "${alias##*/}"
+                            done
+                        else
+                            printf 'nvidia1\n'
+                        fi
+                    fi
                     if [ -f /work/nvidia-modeset-mounted ]; then printf 'nvidia-modeset\n'; fi ;;
                 --bind)
                     if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
                         printf '%q ' "$@" >> /work/gpu-alias-events
                         printf '\n' >> /work/gpu-alias-events
+                        if [ "${CHECK_GPU_ALIAS:-}" = sysfs ] && [ -z "${FAIL_GPU_ALIAS_CONFIG:-}" ] && [ "$#" -eq 3 ]; then
+                            BASH_ENV=/dev/null NV_RS_BIND_ALLOW_NONHOST_NS=1 PATH="/work/bind-stubs:$PATH" command "$@"
+                            return
+                        fi
                         return
                     fi
                     if [ "$#" -eq 3 ]; then
@@ -364,6 +376,11 @@ sudo() {
                     if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
                         printf '%q ' "$@" >> /work/gpu-alias-events
                         printf '\n' >> /work/gpu-alias-events
+                        if [ -d /work/bound-aliases ] && [ "${4:-}" = --only ]; then
+                            for alias in "${@:5}"; do
+                                rm -f "/work/bound-aliases/$alias" "/dev/$alias"
+                            done
+                        fi
                         return
                     fi
                     [ "$4:$5:$#" = --only:nvidiactl:5 ] || [ "$4:$5:${6:-}:$#" = --only:nvidiactl:nvidia-modeset:6 ] || return 99
@@ -391,13 +408,25 @@ sudo() {
 def run_dkms_hook(module_tree, kernel, destination, hook):
     return subprocess.run(
         ["bash", "-c", 'set -e\n'
-         'override_dest_module_location() { printf "%s\\n" "$destination"; }\n'
+         'override_dest_module_location() {\n'
+         '    test "$#" -eq 1 && test "$1" = "${DEST_MODULE_LOCATION[0]}"\n'
+         '    printf "%s\\n" "$destination"\n'
+         '}\n'
          '. ./dkms.conf\n'
          'test -n "${!hook:-}"\n'
          'command=${!hook}\n'
+         'script=${command%% *}\n'
          'set -- "$install_tree/$kernelver"\n'
-         'if [ "$hook" = POST_INSTALL ]; then set -- "$@" "$destination"; fi\n'
-         'exec "./${command%% *}" "$@"'],
+         'expected="$script $install_tree/$kernelver"\n'
+         'if [ "$hook" = POST_INSTALL ]; then\n'
+         '    set -- "$@" "$destination"\n'
+         '    expected="$expected $destination"\n'
+         'fi\n'
+         'if [ "$command" != "$expected" ]; then\n'
+         '    printf "unexpected %s command: %s (expected %s)\\n" "$hook" "$command" "$expected" >&2\n'
+         '    exit 1\n'
+         'fi\n'
+         'exec "./$script" "$@"'],
         cwd=ROOT,
         env={"PATH": "/usr/bin:/bin", "install_tree": str(module_tree), "kernelver": kernel,
              "destination": destination, "hook": hook},
@@ -433,6 +462,18 @@ class InstallPreGspFirmware(unittest.TestCase):
         probe = subprocess.run([*cls.sandbox, "/usr/bin/true"], capture_output=True, timeout=15)
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
+        with tempfile.TemporaryDirectory() as td:
+            ov = Path(td) / "ov"
+            (ov / "modules").mkdir(parents=True)
+            (ov / "firmware").mkdir(parents=True)
+            overlay_probe = subprocess.run(
+                [*cls.sandbox, "--overlay-src", str(ov), "--overlay-src", "/usr/lib",
+                 "--ro-overlay", "/usr/lib", "/usr/bin/true"],
+                capture_output=True, timeout=15,
+            )
+            cls.has_ro_overlay = overlay_probe.returncode == 0
+        if not cls.has_ro_overlay and not (Path("/usr/lib/modules").is_dir() and Path("/usr/lib/firmware").is_dir()):
+            raise unittest.SkipTest("requires bwrap --ro-overlay or host /usr/lib/{modules,firmware}")
 
     @staticmethod
     def module_with_build_id(work, name, uvm_sysfs_compat=False, depends="", extra_assembly=""):
@@ -666,8 +707,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             for name, value in {**defaults, **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
+            usr_lib_overlay = []
+            if self.has_ro_overlay:
+                ov_lib = work / "usr-lib-mountpoints"
+                (ov_lib / "modules").mkdir(parents=True)
+                (ov_lib / "firmware").mkdir(parents=True)
+                usr_lib_overlay = [
+                    "--overlay-src", str(ov_lib), "--overlay-src", "/usr/lib",
+                    "--ro-overlay", "/usr/lib",
+                ]
             sandbox = [
-                *self.sandbox, "--dev", "/dev", "--proc", "/proc", "--bind", str(work / "sys"), "/sys",
+                *self.sandbox, *usr_lib_overlay, "--dev", "/dev", "--proc", "/proc",
+                "--bind", str(work / "sys"), "/sys",
                 "--bind", str(work / "proc-driver"), "/proc/driver",
                 "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
@@ -687,7 +738,33 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             if alias_mapping:
                 shutil.copyfile(ROOT / "tools/read_nvdriver_gpu_minors.py", work / "tools/read_nvdriver_gpu_minors.py")
-                if alias_mapping != "sysfs":
+                if alias_mapping == "sysfs" and not settings.get("FAIL_GPU_ALIAS_CONFIG"):
+                    shutil.copyfile(ROOT / "tools/bind_dev_nodes.sh", work / "tools/bind_dev_nodes.sh")
+                    (work / "proc-devices").write_text("Character devices:\n")
+                    bound_aliases = work / "bound-aliases"
+                    bound_aliases.mkdir()
+                    (bound_aliases / "nvidia1").write_text("/dev/nvidia-rs-rmapi-gpu1\n")
+                    bind_stubs = work / "bind-stubs"
+                    bind_stubs.mkdir()
+                    mount_stub = bind_stubs / "mount"
+                    mount_stub.write_text(
+                        '#!/bin/sh\nset -e\n'
+                        '[ "$#" -eq 3 ] && [ "$1" = --bind ] || exit 97\n'
+                        'printf "%s\\n" "$2" > "/work/bound-aliases/${3##*/}"\n'
+                    )
+                    mount_stub.chmod(0o755)
+                    umount_stub = bind_stubs / "umount"
+                    umount_stub.write_text('#!/bin/sh\nrm -f "/work/bound-aliases/${1##*/}"\n')
+                    umount_stub.chmod(0o755)
+                    mp_stub = bind_stubs / "mountpoint"
+                    mp_stub.write_text('#!/bin/sh\nexit 32\n')
+                    mp_stub.chmod(0o755)
+                    sandbox += [
+                        "--ro-bind", str(work / "proc-devices"), "/proc/devices",
+                        "--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl",
+                        "--dev-bind", "/dev/zero", "/dev/nvidia-rs-rmapi-gpu0",
+                    ]
+                elif alias_mapping != "sysfs":
                     sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl"]
             if settings.get("QUICK_LOADER"):
                 proc = subprocess.run(
@@ -978,6 +1055,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     ["bash", "tools/bind_dev_nodes.sh", "--unbind", "--only", "nvidia1"],
                     ["bash", "tools/bind_dev_nodes.sh", "--bind"],
                 ])
+                if alias_mapping == "sysfs":
+                    self.assertEqual((work / "bound-aliases/nvidiactl").read_text().strip(),
+                                     "/dev/nvidia-rs-rmapi-ctl")
+                    self.assertEqual((work / "bound-aliases/nvidia0").read_text().strip(),
+                                     "/dev/nvidia-rs-rmapi-gpu0")
+                    self.assertFalse((work / "bound-aliases/nvidia1").exists())
+                    self.assertEqual(
+                        str((work / "sys/class/misc/nvidia-rs-rmapi-gpu0/device").readlink()),
+                        "/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0",
+                    )
+                    self.assertFalse((work / "sys/class/misc/nvidia-rs-rmapi-gpu1").exists())
                 return proc
             if settings.get("CHECK_MANAGED_RULE") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
