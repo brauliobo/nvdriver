@@ -119,6 +119,11 @@ void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
+void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 first_offset,
+                                     const u64 *vals, u32 count);
+void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent, u32 first_offset, u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -502,12 +507,74 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                    sizeof(u64), DMA_TO_DEVICE);
 }
 
+static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                            bool coherent, u32 first_offset,
+                                            const u64 *vals, u32 count)
+{
+    struct device *dev = dev_ptr;
+    size_t bytes;
+    u64 *dst;
+    u32 i;
+
+    if (!cpu_ptr || count == 0 || count > PAGE_SIZE / sizeof(u64))
+        return;
+    bytes = (size_t)count * sizeof(u64);
+    if (first_offset > PAGE_SIZE - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
+        return;
+    if (dev && !coherent)
+        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + first_offset),
+                                bytes, DMA_TO_DEVICE);
+    smp_wmb();
+    dst = (u64 *)((u8 *)cpu_ptr + first_offset);
+    if (vals) {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], vals[i]);
+    } else {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], 0);
+    }
+    smp_wmb();
+    if (dev && !coherent)
+        dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + first_offset),
+                                   bytes, DMA_TO_DEVICE);
+}
+
+void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 first_offset,
+                                     const u64 *vals, u32 count)
+{
+    if (!vals)
+        return;
+    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                    first_offset, vals, count);
+}
+
+void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent, u32 first_offset, u32 count)
+{
+    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                    first_offset, NULL, count);
+}
+
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
     struct page *page;
     if (!vma || !cpu_ptr)
         return -EINVAL;
+#ifdef CONFIG_X86
+    /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
+     * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
+     * hardware dirty-bit RMW PTE walks on first CPU write to each 4 KiB page. */
+    {
+        pgprot_t cur_prot = READ_ONCE(vma->vm_page_prot);
+        if ((vma->vm_flags & VM_WRITE) &&
+            (pgprot_val(cur_prot) & _PAGE_RW) &&
+            !(pgprot_val(cur_prot) & _PAGE_DIRTY))
+            WRITE_ONCE(vma->vm_page_prot,
+                       __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
+    }
+#endif
     page = virt_to_page(cpu_ptr);
     return vm_insert_page(vma, (unsigned long)addr, page);
 }
