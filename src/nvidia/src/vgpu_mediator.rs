@@ -4064,14 +4064,22 @@ impl MockPageDirectoryHold {
 /// independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MockPageDirectoryOutcome {
-    /// Normal firmware reply: only `NV_ERR_TIMEOUT` (`0x0000_0065`) is ambiguous and establishes a
-    /// hold, with no late reply outstanding because firmware already replied.
+    /// Normal firmware reply: `control_status` is returned directly. Only `NV_ERR_TIMEOUT`
+    /// (`0x0000_0065`) is ambiguous and establishes a hold (with no late reply outstanding
+    /// because firmware already replied); `SUCCESS` clears any covered hold.
     FirmwareReply,
+    /// Received firmware reply that is ambiguous/unusable (e.g. missing RM status header ->
+    /// `INVALID_STATE`): returns `control_status` if non-`SUCCESS` (else `INVALID_STATE`),
+    /// records a hold, and leaves `page_directory_reply_outstanding = false` so a covering
+    /// retry can recover without waiting for a late reply.
+    AmbiguousReceivedReply,
     /// Pre-publication transport failure (e.g. command-queue timeout before submit): returns
-    /// `control_status` without creating a hold or marking a late reply outstanding.
+    /// `control_status` if non-`SUCCESS` (else `TIMEOUT` `0x65`) without creating a new hold,
+    /// clearing an existing hold, or marking a late reply outstanding.
     PrePublicationError,
-    /// Post-publication wait failure (timeout or non-timeout wait error): marks the reply
-    /// stale/outstanding and creates a hold regardless of `control_status`.
+    /// Post-publication wait failure (timeout or non-timeout wait error): returns
+    /// `control_status` if non-`SUCCESS` (else `TIMEOUT` `0x65`), marks the reply
+    /// stale/outstanding, and creates a hold regardless of `control_status`.
     PostPublicationWaitFailure,
 }
 
@@ -4136,8 +4144,9 @@ pub struct MockVgpuHostBackend {
     /// Live `(client, parent, object)` TSG handles allocated via `KEPLER_CHANNEL_GROUP_A`
     /// (`0xa06c`), matching the PF's `MAX_TRACKED_TSGS` (256) tracking capacity.
     promoted_tsgs: [(u32, u32, u32); crate::gpu_nice::MAX_TRACKED_TSGS],
-    /// Live `(client, device, channel)` handles allocated via `rm_alloc_channel_dma`.
-    live_channels: [(u32, u32, u32); 8],
+    /// Live `(client, device, channel)` handles allocated via `rm_alloc_channel_dma`
+    /// (64-slot capacity per GFID matching PF `VF_CHANNELS_PER_GFID`).
+    live_channels: [(u32, u32, u32); 64],
     /// Guest clients allocated via `NV01_ROOT` or `NV01_ROOT_CLIENT` (16-slot capacity matching PF).
     registered_clients: [u32; 16],
     /// When set, non-root allocs and controls enforce client registration before dispatch,
@@ -4197,7 +4206,7 @@ impl MockVgpuHostBackend {
             hw_invalidate_pdb: 0,
             sysinfo_ext_count: 0,
             promoted_tsgs: [(0, 0, 0); crate::gpu_nice::MAX_TRACKED_TSGS],
-            live_channels: [(0, 0, 0); 8],
+            live_channels: [(0, 0, 0); 64],
             registered_clients: [0; 16],
             enforce_registered_clients: false,
             enforce_live_channels: false,
@@ -4393,10 +4402,18 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn rm_free(&mut self, client: u32, _parent: u32, object: u32) -> u32 {
         self.free_count += 1;
         if self.free_status == rpc_result::SUCCESS {
-            if self.publication_pending
+            let mut retires_publication = self.publication_pending
                 && self.publication_owner.0 == client
-                && (object == self.publication_owner.1 || object == client)
-            {
+                && (object == self.publication_owner.1 || object == client);
+            for slot in &mut self.live_channels {
+                if slot.0 == client && (slot.2 == object || slot.1 == object || object == client) {
+                    if self.publication_pending && self.publication_owner == (slot.0, slot.2) {
+                        retires_publication = true;
+                    }
+                    *slot = (0, 0, 0);
+                }
+            }
+            if retires_publication {
                 self.publication_pending = false;
                 self.retired_control_publication_invalid_address =
                     core::mem::take(&mut self.userd_lost);
@@ -4411,11 +4428,6 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 self.page_directory_reply_outstanding = false;
             }
             for slot in &mut self.promoted_tsgs {
-                if slot.0 == client && (slot.2 == object || slot.1 == object || object == client) {
-                    *slot = (0, 0, 0);
-                }
-            }
-            for slot in &mut self.live_channels {
                 if slot.0 == client && (slot.2 == object || slot.1 == object || object == client) {
                     *slot = (0, 0, 0);
                 }
@@ -4469,7 +4481,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
         self.registered_clients = [0; 16];
         self.promoted_tsgs = [(0, 0, 0); crate::gpu_nice::MAX_TRACKED_TSGS];
-        self.live_channels = [(0, 0, 0); 8];
+        self.live_channels = [(0, 0, 0); 64];
         self.publication_pending = false;
         self.userd_lost = false;
         self.retired_control_publication_invalid_address = false;
@@ -4571,15 +4583,20 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 if !held.covered_by(client, object, vaspace, all_channels, ch_id) {
                     return crate::rmapi::status::INVALID_STATE.0;
                 }
-                if self.control_status == rpc_result::SUCCESS {
-                    self.page_directory_hold = None;
-                    return rpc_result::SUCCESS;
-                }
             }
             match self.page_directory_outcome {
-                MockPageDirectoryOutcome::PrePublicationError => {}
+                MockPageDirectoryOutcome::PrePublicationError => {
+                    return if self.control_status != rpc_result::SUCCESS {
+                        self.control_status
+                    } else {
+                        crate::rmapi::status::TIMEOUT.0
+                    };
+                }
                 MockPageDirectoryOutcome::FirmwareReply => {
-                    if self.control_status == 0x0000_0065 {
+                    if self.control_status == rpc_result::SUCCESS {
+                        self.page_directory_hold = None;
+                        self.page_directory_reply_outstanding = false;
+                    } else if self.control_status == 0x0000_0065 {
                         self.page_directory_hold = Some(MockPageDirectoryHold {
                             client,
                             device: object,
@@ -4589,6 +4606,22 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                         });
                         self.page_directory_reply_outstanding = false;
                     }
+                    return self.control_status;
+                }
+                MockPageDirectoryOutcome::AmbiguousReceivedReply => {
+                    self.page_directory_hold = Some(MockPageDirectoryHold {
+                        client,
+                        device: object,
+                        vaspace,
+                        all_channels,
+                        ch_id,
+                    });
+                    self.page_directory_reply_outstanding = false;
+                    return if self.control_status != rpc_result::SUCCESS {
+                        self.control_status
+                    } else {
+                        crate::rmapi::status::INVALID_STATE.0
+                    };
                 }
                 MockPageDirectoryOutcome::PostPublicationWaitFailure => {
                     self.page_directory_hold = Some(MockPageDirectoryHold {
@@ -4599,24 +4632,41 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                         ch_id,
                     });
                     self.page_directory_reply_outstanding = true;
+                    return if self.control_status != rpc_result::SUCCESS {
+                        self.control_status
+                    } else {
+                        crate::rmapi::status::TIMEOUT.0
+                    };
                 }
             }
-            return self.control_status;
         }
         const CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
-        if cmd == CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO && self.enforce_live_channels {
-            if params.len() < 8 {
-                return rpc_result::INVALID_PARAM_STRUCT;
-            }
-            let (ch_client, ch_handle) = (rd_u32(params, 0), rd_u32(params, 4));
-            if ch_client == 0
-                || ch_handle == 0
-                || !self
-                    .live_channels
-                    .iter()
-                    .any(|&(c, _, h)| c == ch_client && h == ch_handle)
+        if cmd == CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO {
+            if self.enforce_registered_clients
+                && (client == 0 || !self.registered_clients.contains(&client))
             {
-                return crate::rmapi::status::INVALID_CHANNEL.0;
+                return crate::rmapi::status::INVALID_CLIENT.0;
+            }
+            if self.enforce_registered_clients || self.enforce_live_channels {
+                if params.len() < 8 {
+                    return rpc_result::INVALID_PARAM_STRUCT;
+                }
+                let (ch_client, ch_handle) = (rd_u32(params, 0), rd_u32(params, 4));
+                if self.enforce_registered_clients
+                    && (ch_client == 0 || !self.registered_clients.contains(&ch_client))
+                {
+                    return crate::rmapi::status::INVALID_CLIENT.0;
+                }
+                if self.enforce_live_channels
+                    && (ch_client == 0
+                        || ch_handle == 0
+                        || !self
+                            .live_channels
+                            .iter()
+                            .any(|&(c, _, h)| c == ch_client && h == ch_handle))
+                {
+                    return crate::rmapi::status::INVALID_CHANNEL.0;
+                }
             }
         }
         self.publication_pending = self.control_publication_error != 0;
@@ -4731,19 +4781,34 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         channel: u32,
         host_class: u32,
         _flags: u32,
-        _params_v1f_04: &mut [u8],
+        params_v1f_04: &mut [u8],
         chid_out: &mut u32,
     ) -> u32 {
         self.alloc_chan_count += 1;
         self.last_alloc_host_class = host_class;
-        if channel != 0
-            && !self
+        if self.enforce_registered_clients
+            && (client == 0 || !self.registered_clients.contains(&client))
+        {
+            return crate::rmapi::status::INVALID_CLIENT.0;
+        }
+        if self.enforce_live_channels && params_v1f_04.len() < 0xd8 {
+            return rpc_result::INVALID_ARGUMENT;
+        }
+        if channel != 0 {
+            if self
                 .live_channels
                 .iter()
                 .any(|&(c, _, h)| c == client && h == channel)
-            && let Some(slot) = self.live_channels.iter_mut().find(|&&mut s| s == (0, 0, 0))
-        {
-            *slot = (client, device, channel);
+            {
+                if self.enforce_live_channels {
+                    return crate::rmapi::status::INVALID_STATE.0;
+                }
+            } else if let Some(slot) = self.live_channels.iter_mut().find(|&&mut s| s == (0, 0, 0))
+            {
+                *slot = (client, device, channel);
+            } else {
+                return crate::rmapi::status::NO_FREE_FIFOS.0;
+            }
         }
         *chid_out = 7;
         self.last_chan_chid = 7;
@@ -10135,9 +10200,11 @@ mod tests {
         );
         assert!(!backend.channel_publication_pending());
 
-        // Allocate channel 0x34 under (0x11, 0x22); now FIFO_UPDATE_CHANNEL_INFO succeeds in
-        // firmware and latches hardware publication.
+        // Allocate channel 0x34 under (0x11, 0x22) with a valid NV_CHANNEL_ALLOC_PARAMS block;
+        // now FIFO_UPDATE_CHANNEL_INFO succeeds in firmware and latches hardware publication.
         let mut chid = 0u32;
+        let mut ch_alloc_params = [0u8; 0xd8];
+        wr_u32(&mut ch_alloc_params, 0x30, 1);
         assert_eq!(
             backend.rm_alloc_channel_dma(
                 0x11,
@@ -10145,7 +10212,7 @@ mod tests {
                 0x34,
                 rm_class::AMPERE_CHANNEL_GPFIFO_A,
                 0,
-                &mut [],
+                &mut ch_alloc_params,
                 &mut chid,
             ),
             rpc_result::SUCCESS
@@ -11624,15 +11691,19 @@ mod tests {
 
         backend.free_status = rpc_result::SUCCESS;
         assert_eq!(backend.rm_free(0x11, 0x11, 0x22), rpc_result::SUCCESS);
-        assert_eq!(
-            backend.rm_control(
-                0x11,
-                overflow_handle,
-                CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
-                &mut promote_params
-            ),
-            rpc_result::INVALID_OBJECT_HANDLE
-        );
+        // Every former child TSG of device 0x22 must be removed, not just overflow_handle.
+        for handle in (0xa06c_0001 + 1..0xa06c_0001 + CAP).chain(core::iter::once(overflow_handle))
+        {
+            assert_eq!(
+                backend.rm_control(
+                    0x11,
+                    handle,
+                    CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                    &mut promote_params
+                ),
+                rpc_result::INVALID_OBJECT_HANDLE
+            );
+        }
         assert_eq!(
             backend.rm_alloc(
                 0x11,
@@ -11708,8 +11779,70 @@ mod tests {
         );
         assert!(backend.page_directory_hold.is_none());
 
-        // 4. Post-publication non-timeout wait error (e.g. INVALID_STATE) also marks the reply
-        //    stale/outstanding independent of status 0x65.
+        // 4. Received-but-ambiguous reply (e.g. UNSET_PAGE_DIRECTORY missing RM status header)
+        //    returns INVALID_STATE and records a hold with no late reply outstanding; an unrelated
+        //    request remains fenced, while a covering retry clears the hold without simulating a
+        //    late reply.
+        let mut unset_params = [0u8; 8];
+        wr_u32(&mut unset_params, 0x00, 0x33);
+        let mut other_set_params = [0u8; 32];
+        wr_u32(&mut other_set_params, 0x10, 0x44);
+        backend.page_directory_outcome = MockPageDirectoryOutcome::AmbiguousReceivedReply;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                &mut unset_params
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+        assert!(!backend.page_directory_reply_outstanding);
+        assert_eq!(backend.complete_control_publication(), Err(-5));
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                &mut other_set_params
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        // Pre-publication failure on a covering retry with default SUCCESS control_status must
+        // still return a failure status and preserve the existing settled hold.
+        backend.page_directory_outcome = MockPageDirectoryOutcome::PrePublicationError;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                &mut unset_params
+            ),
+            crate::rmapi::status::TIMEOUT.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+        assert!(!backend.page_directory_reply_outstanding);
+        // Covering retry with a successful firmware reply clears the hold immediately without
+        // needing a late-reply drain.
+        backend.page_directory_outcome = MockPageDirectoryOutcome::FirmwareReply;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                &mut unset_params
+            ),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.page_directory_hold.is_none());
+
+        // 5. Post-publication non-timeout wait error (e.g. INVALID_STATE) marks the reply
+        //    stale/outstanding independent of status 0x65, and a PostPublicationWaitFailure with
+        //    default SUCCESS control_status still reports a failure status.
         backend.page_directory_outcome = MockPageDirectoryOutcome::PostPublicationWaitFailure;
         backend.control_status = crate::rmapi::status::INVALID_STATE.0;
         assert_eq!(
@@ -11727,10 +11860,192 @@ mod tests {
             crate::rmapi::status::BUSY_RETRY.0
         );
         backend.page_directory_reply_outstanding = false;
+        // Post-publication wait failure on a settled covering retry with default SUCCESS status
+        // must not clear the hold early and must record the new outstanding reply.
+        backend.page_directory_outcome = MockPageDirectoryOutcome::PostPublicationWaitFailure;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            crate::rmapi::status::TIMEOUT.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+        assert!(backend.page_directory_reply_outstanding);
+        backend.page_directory_reply_outstanding = false;
+        backend.page_directory_outcome = MockPageDirectoryOutcome::FirmwareReply;
         assert_eq!(
             backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
             rpc_result::SUCCESS
         );
         assert!(backend.page_directory_hold.is_none());
+    }
+
+    #[test]
+    fn mock_fifo_update_client_order_channel_capacity_and_device_free_publication_retire() {
+        const CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        backend.enforce_registered_clients = true;
+        backend.enforce_live_channels = true;
+        assert_eq!(
+            backend.rm_alloc(0x11, 0, 0x11, rm_class::NV01_ROOT_CLIENT, &mut []),
+            rpc_result::SUCCESS
+        );
+
+        let mut ch_alloc_params = [0u8; 0xd8];
+        wr_u32(&mut ch_alloc_params, 0x30, 1);
+        // Short channel alloc params must fail before taking a slot.
+        let mut chid = 0xdead_beefu32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut [],
+                &mut chid,
+            ),
+            rpc_result::INVALID_ARGUMENT
+        );
+        assert_eq!(chid, 0xdead_beef);
+
+        // Fill all 64 per-VF channel tracking slots; the 65th must return NO_FREE_FIFOS without
+        // writing chid_out.
+        for i in 0..64u32 {
+            let mut out_chid = 0u32;
+            assert_eq!(
+                backend.rm_alloc_channel_dma(
+                    0x11,
+                    0x22,
+                    0x34 + i,
+                    rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                    0,
+                    &mut ch_alloc_params,
+                    &mut out_chid,
+                ),
+                rpc_result::SUCCESS
+            );
+            assert_eq!(out_chid, 7);
+        }
+        let mut overflow_chid = 0xdead_beefu32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34 + 64,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut overflow_chid,
+            ),
+            crate::rmapi::status::NO_FREE_FIFOS.0
+        );
+        assert_eq!(overflow_chid, 0xdead_beef);
+
+        // Free one channel and confirm a new allocation succeeds and passes FIFO_UPDATE_CHANNEL_INFO.
+        assert_eq!(backend.rm_free(0x11, 0x22, 0x34 + 63), rpc_result::SUCCESS);
+        let mut reused_chid = 0u32;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34 + 64,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut reused_chid,
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(reused_chid, 7);
+
+        // Validate both FIFO_UPDATE_CHANNEL_INFO clients in PF order (outer client first, then
+        // embedded client, then live channel), leaving publication unlatched on refusal.
+        backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+        let mut update_live = [0u8; 0x20];
+        wr_u32(&mut update_live, 0, 0x11);
+        wr_u32(&mut update_live, 4, 0x34 + 64);
+        assert_eq!(
+            backend.rm_control(
+                0x99,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_live
+            ),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+        assert!(!backend.channel_publication_pending());
+
+        let mut update_unreg_emb = [0u8; 0x20];
+        wr_u32(&mut update_unreg_emb, 0, 0x99);
+        wr_u32(&mut update_unreg_emb, 4, 0x34 + 64);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_unreg_emb
+            ),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+        assert!(!backend.channel_publication_pending());
+
+        let mut update_missing_ch = [0u8; 0x20];
+        wr_u32(&mut update_missing_ch, 0, 0x11);
+        wr_u32(&mut update_missing_ch, 4, 0x34 + 63);
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_missing_ch
+            ),
+            crate::rmapi::status::INVALID_CHANNEL.0
+        );
+        assert!(!backend.channel_publication_pending());
+
+        // Valid outer + embedded clients and live channel latch publication.
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_live
+            ),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.channel_publication_pending());
+        assert_eq!(
+            backend.complete_control_publication(),
+            Err(CONTROL_PUBLICATION_INVALID_ADDRESS)
+        );
+        assert!(backend.userd_lost);
+
+        // Refused device FREE and unrelated device FREE preserve both live channel and latch.
+        backend.free_status = crate::rmapi::status::INVALID_STATE.0;
+        assert_eq!(
+            backend.rm_free(0x11, 0x11, 0x22),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert!(backend.channel_publication_pending());
+
+        backend.free_status = rpc_result::SUCCESS;
+        assert_eq!(backend.rm_free(0x11, 0x11, 0x23), rpc_result::SUCCESS);
+        assert!(backend.channel_publication_pending());
+
+        // Confirmed device FREE removes child channels, clears publication latch, and preserves
+        // terminal INVALID_ADDRESS from lost USERD.
+        assert_eq!(backend.rm_free(0x11, 0x11, 0x22), rpc_result::SUCCESS);
+        assert!(!backend.channel_publication_pending());
+        assert!(backend.take_retired_control_publication_invalid_address());
+        assert_eq!(backend.complete_control_publication(), Ok(()));
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_live
+            ),
+            crate::rmapi::status::INVALID_CHANNEL.0
+        );
     }
 }
