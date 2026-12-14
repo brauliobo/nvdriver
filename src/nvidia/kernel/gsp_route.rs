@@ -9167,8 +9167,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
         }
     }
     let mut root_cursor = deferred_root_cursor(gpu);
+    let mut roots_released = false;
     if !stopped {
-        let (roots_released, _roots_stopped) = sweep_orphaned_roots(
+        let (freed_root, _roots_stopped) = sweep_orphaned_roots(
             g,
             gpu,
             Some(&mut node.gpu_nice),
@@ -9176,9 +9177,18 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
             None,
             false,
         );
+        roots_released = freed_root;
         released |= roots_released;
     }
-    if has_deferred_retryable_orphaned_root_for(g, gpu, Some(DEFERRED_ROOT_RETRY_MAX)) {
+    let retry_limit = if roots_released {
+        None
+    } else {
+        Some(DEFERRED_ROOT_RETRY_MAX)
+    };
+    if has_deferred_retryable_orphaned_root_for(g, gpu, retry_limit) {
+        if roots_released {
+            clear_deferred_root_retry(gpu);
+        }
         let armed = arm_deferred_root_retry(gpu);
         set_deferred_root_cursor(gpu, root_cursor);
         if armed {
@@ -15874,6 +15884,156 @@ mod tests {
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
         clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
+    fn sync_gpu_preserves_recovery_for_exhausted_roots_after_bounded_progress() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 93);
+        let client_a = 0xc1d0_0c95;
+        let client_b = 0xc1d0_0c96;
+        let client_overflow = 0xc1d0_0c97;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_overflow);
+
+        let mut node = Node::new();
+
+        // 1. Root A has already exhausted DEFERRED_ROOT_RETRY_MAX attempts and an overflow root
+        //    mirror is also at the retry cap; Root B is blocked by a retired device tree.
+        assert!(record_pending_root(gpu, client_a, owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+        pending_roots()[idx_a].deferred_retries = DEFERRED_ROOT_RETRY_MAX;
+
+        assert!(record_pending_root(gpu, client_b, owner, false));
+        let idx_b = find_pending_root(gpu, client_b).unwrap();
+        pending_roots()[idx_b].orphaned = true;
+        add_device_tree(gpu, owner, client_b, [3, 4, 5]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_b, 3).unwrap());
+
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client: client_overflow,
+            object: client_overflow,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            root_orphaned: true,
+            root_deferred_retries: DEFERRED_ROOT_RETRY_MAX,
+            ..EMPTY
+        }));
+
+        // Cooldown is recorded with cursor after A (pointing at B).
+        record_deferred_root_probe_cooldown(gpu, Some(100), idx_b);
+
+        // 2. Firmware recovers: `sync_gpu` frees B's retired device tree, then frees B's root and
+        //    yields after 1 root FREE RPC. Even though A and the overflow root mirror are at the
+        //    retry cap, `sync_gpu` must arm bounded continuation so they get recovered.
+        let replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(find_pending_root(gpu, client_b).is_none());
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+
+        // Deferred passes free the overflow root mirror and Root A in bounded 1-RPC steps.
+        let ok_reply = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        assert!(find_pending_root(gpu, client_a).is_none());
+        assert!(find(client_overflow, client_overflow).is_none());
+
+        // 3. Conversely, when only an exhausted root remains and `sync_gpu`'s synchronous FREE
+        //    fails (unconfirmed recovery), recovery stays disarmed and cooldown is preserved.
+        assert!(record_pending_root(gpu, client_a, owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+        pending_roots()[idx_a].deferred_retries = DEFERRED_ROOT_RETRY_MAX;
+        record_deferred_root_probe_cooldown(gpu, Some(200), idx_a);
+
+        let eio_reply = [(func::FREE, 0u32, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&eio_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(!DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            deferred_root_probe_cooldown_for(gpu).and_then(|cd| cd.disarmed_at_ns),
+            Some(200)
+        );
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_overflow);
+    }
+
+    #[test]
+    fn sync_gpu_arms_deferred_root_cleanup_when_device_timeout_skips_root_sweep() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 94);
+        let client_a = 0xc1d0_0c98;
+        let client_b = 0xc1d0_0c99;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+
+        let mut node = Node::new();
+        assert!(record_pending_root(gpu, client_a, owner, false));
+        pending_roots()[find_pending_root(gpu, client_a).unwrap()].orphaned = true;
+        add_device_tree(gpu, owner, client_a, [3, 4, 5]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_a, 3).unwrap());
+        add_device_tree(gpu, owner, client_b, [6, 7, 8]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_b, 6).unwrap());
+
+        // First device FREE confirms (unblocking client_a's orphaned root), second times out so
+        // `sync_gpu` skips `sweep_orphaned_roots` but still arms deferred root retry.
+        let replies = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, ST_TIMEOUT, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(DEFERRED_ROOT_RETRY_ARMED.load(core::sync::atomic::Ordering::Acquire));
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
     }
 
     #[test]
