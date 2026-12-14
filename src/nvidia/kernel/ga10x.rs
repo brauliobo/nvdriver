@@ -2116,18 +2116,17 @@ impl Ga10xGpu {
         // and GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock.
         // On non-GA100 Ampere (GA102/GA106), keep the conservative `LegacySplit` policy until a complete
         // successful `CE_UPDATE_CLASS_DB` mask reply is confirmed so a failed query cannot expose COPY4.
-        let query_ce_class_db = ga100
+        self.mem.ce_class_db = ga100
             || matches!(
                 arch,
                 Some(
                     nv_rs_core::gpu::chip_arch::ArchFamily::Turing
-                        | nv_rs_core::gpu::chip_arch::ArchFamily::Ampere
                         | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
                         | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
                 )
             );
-        let conservative_ampere_fallback =
-            !ga100 && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ampere);
+        let query_ce_class_db =
+            self.mem.ce_class_db || arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ampere);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory from, to, kernel-side from, to\0",
@@ -2211,8 +2210,10 @@ impl Ga10xGpu {
         }
         if query_ce_class_db {
             let ce_mask_confirmed = self.ce_class_db();
-            if ce_mask_confirmed || !conservative_ampere_fallback {
+            if ce_mask_confirmed {
                 self.mem.ce_class_db = true;
+            }
+            if self.mem.ce_class_db {
                 // Only copy-engine flags affect copy-engine admission.
                 self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
                     self.mem.ce_stubbed,
