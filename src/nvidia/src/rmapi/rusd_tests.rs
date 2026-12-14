@@ -632,3 +632,25 @@ fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
     assert_eq!(sent, [(GPU, 0)]);
     assert!(!t.needs_reconcile());
 }
+
+#[test]
+fn reconcile_gpu_polls_only_requested_gpu_and_preserves_other_dirty_buffers() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_gpu(GPU, |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+}

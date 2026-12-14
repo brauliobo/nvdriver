@@ -3430,14 +3430,21 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Runs `f` under `nv_rs_rmapi_lock` with the live node when initialized.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_locked_node<R>(f: impl FnOnce(Option<&mut Node>) -> R) -> R {
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let node = unsafe { RMAPI_NODE_PTR.as_mut() };
+    f(node)
+}
+
 /// Runs `f` under `nv_rs_rmapi_lock` with the live node's `GpuNiceTable` when initialized.
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 pub(crate) fn with_locked_gpu_nice<R>(
     f: impl FnOnce(Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) -> R,
 ) -> R {
-    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
-    let gpu_nice = unsafe { RMAPI_NODE_PTR.as_mut() }.map(|node| &mut node.gpu_nice);
-    f(gpu_nice)
+    with_locked_node(|node| f(node.map(|n| &mut n.gpu_nice)))
 }
 
 /// The RM API lock precedes the node lock when both are needed.
@@ -7683,9 +7690,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 || last_open_gpu == Some(gpu_id) {
                 let sync = crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 released = sync.released;
-                let skip = [gpu_id];
-                let skip_gpus: &[u32] = if sync.timed_out { &skip } else { &[] };
-                crate::gsp_route::rusd_reconcile_except(&mut *node, skip_gpus);
+                crate::gsp_route::rusd_reconcile_released_gpu(&mut *node, gpu_id, sync.timed_out);
             }
             freed > 0 || released
         } else {
