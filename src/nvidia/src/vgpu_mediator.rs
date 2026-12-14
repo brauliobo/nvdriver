@@ -4320,10 +4320,15 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             }
             return self.control_status;
         }
+        const CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
         self.publication_pending = self.control_publication_error != 0;
         self.userd_lost = false;
         self.retired_control_publication_invalid_address = false;
-        self.publication_owner = (client, object);
+        self.publication_owner = if cmd == CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO && params.len() >= 8 {
+            (rd_u32(params, 0), rd_u32(params, 4))
+        } else {
+            (client, object)
+        };
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
         } else if cmd == CTRL_CMD_CH_GPFIFO_SCHEDULE && params.len() >= 3 {
@@ -9829,12 +9834,14 @@ mod tests {
                 .unwrap();
             wr_u32(frame, RPC_HEADER_BYTES, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
-            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
             if func == vgpu_func::GSP_RM_CONTROL {
                 wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
             } else {
                 wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
             }
+            wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
+            wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
 
             // 1. First attempt: firmware accepts control, RAMFC read transiently fails (-5),
             //    leaving publication pending and the reply unpublished.
@@ -9899,12 +9906,14 @@ mod tests {
                 .unwrap();
             wr_u32(frame, RPC_HEADER_BYTES, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
-            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
             if func == vgpu_func::GSP_RM_CONTROL {
                 wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
             } else {
                 wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
             }
+            wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
+            wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
 
             // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
             backend.control_publication_error = -5;
@@ -9947,7 +9956,7 @@ mod tests {
                 .unwrap();
             wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
             wr_u32(&mut free, RPC_HEADER_BYTES + 4, 0);
-            wr_u32(&mut free, RPC_HEADER_BYTES + 8, 0x22);
+            wr_u32(&mut free, RPC_HEADER_BYTES + 8, 0x33);
             backend.write_guest_mem(MSG_GPA, &free).unwrap();
             backend.fail_write_gpa = Some(RESP_GPA);
             assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
@@ -9982,7 +9991,7 @@ mod tests {
             (vgpu_func::GSP_RM_CONTROL, 0x28usize, 0x0cusize),
             (vgpu_func::RM_API_CONTROL, 0x20usize, 0x1cusize),
         ] {
-            for free_object in [0x22u32, 0x11u32] {
+            for free_object in [0x33u32, 0x11u32] {
                 let mut session =
                     VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
                 let mut backend = MockVgpuHostBackend::new(BASE_GPA);
@@ -9996,12 +10005,14 @@ mod tests {
                     .unwrap();
                 wr_u32(frame, RPC_HEADER_BYTES, 0x11);
                 wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
-                wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
                 if func == vgpu_func::GSP_RM_CONTROL {
                     wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
                 } else {
                     wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
                 }
+                wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
+                wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
 
                 // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
                 backend.control_publication_error = -5;
@@ -10029,29 +10040,33 @@ mod tests {
                 assert!(backend.control_publication_pending());
                 assert!(session.has_pending_rpc_reply());
 
-                // 3. An unrelated FREE does not clear the publication latch or retire `userd_lost`.
-                let mut unrelated_free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-                RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 8, 1)
-                    .encode(&mut unrelated_free[..RPC_HEADER_BYTES])
-                    .unwrap();
-                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES, 0x11);
-                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 4, 0);
-                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 8, 0x99);
-                assert_eq!(
-                    ring(&mut session, &mut backend, Some(&unrelated_free), 42),
-                    Ok(())
-                );
-                assert_eq!(backend.free_count, 1);
-                assert!(backend.control_publication_pending());
-                assert!(backend.userd_lost);
-                assert!(session.has_pending_rpc_reply());
+                // 3. Freeing the outer subdevice target (0x22) or an unrelated object (0x99) does
+                //    not clear the publication latch or retire `userd_lost`: ownership belongs to
+                //    the channel named in FIFO_UPDATE_CHANNEL_INFO parameters (0x33) or its root.
+                for (seq, req_id, unrelated_object) in [(8u32, 42u32, 0x22u32), (9, 43, 0x99)] {
+                    let mut unrelated_free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+                    RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, seq, 1)
+                        .encode(&mut unrelated_free[..RPC_HEADER_BYTES])
+                        .unwrap();
+                    wr_u32(&mut unrelated_free, RPC_HEADER_BYTES, 0x11);
+                    wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 4, 0);
+                    wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 8, unrelated_object);
+                    assert_eq!(
+                        ring(&mut session, &mut backend, Some(&unrelated_free), req_id),
+                        Ok(())
+                    );
+                    assert!(backend.control_publication_pending());
+                    assert!(backend.userd_lost);
+                    assert!(session.has_pending_rpc_reply());
+                }
+                assert_eq!(backend.free_count, 2);
 
-                // 4. The owner's FREE (either the channel itself or the owner root) clears the PF
-                //    latch while preserving the terminal INVALID_ADDRESS result, and its responseId
-                //    write fails (-14). The mediator rewrites CONTROL 41's owed reply to
-                //    INVALID_ADDRESS instead of dropping it.
+                // 4. The owner's FREE (either the parameter-named channel 0x33 or root 0x11)
+                //    clears the PF latch while preserving the terminal INVALID_ADDRESS result, and
+                //    its responseId write fails (-14). The mediator rewrites CONTROL 41's owed
+                //    reply to INVALID_ADDRESS instead of dropping it.
                 let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-                RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
+                RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 10, 1)
                     .encode(&mut free[..RPC_HEADER_BYTES])
                     .unwrap();
                 wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
@@ -10059,8 +10074,8 @@ mod tests {
                 wr_u32(&mut free, RPC_HEADER_BYTES + 8, free_object);
                 backend.write_guest_mem(MSG_GPA, &free).unwrap();
                 backend.fail_write_gpa = Some(RESP_GPA);
-                assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
-                assert_eq!(backend.free_count, 2);
+                assert_eq!(ring(&mut session, &mut backend, None, 44), Err(-14));
+                assert_eq!(backend.free_count, 3);
                 assert!(!backend.control_publication_pending());
                 assert!(session.has_pending_rpc_reply());
 

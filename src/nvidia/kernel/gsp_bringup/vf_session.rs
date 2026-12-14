@@ -3029,7 +3029,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     let slot = gpu.vf.slot(gfid).ok_or(ENODEV)?;
     if let Some((client, handle)) = slot.control_publication {
         let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
-        if ch.check_live(&gpu.objs).is_err() {
+        if gpu.vf.active_client(gfid, client).is_err() || ch.check_live(&gpu.objs).is_err() {
             return Err(if ch.userd_lost {
                 nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS
             } else {
@@ -7250,6 +7250,106 @@ mod tests {
                 {
                     let gpu = crate::ga10x::get(GPU).unwrap();
                     gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn unconfirmed_root_or_device_free_blocks_control_publication_without_enabling_channel() {
+        const GPU: u32 = 0x710d;
+        const ROOT: u32 = 0x1234_0013;
+        const DEVICE: u32 = 0xcaf0_0023;
+        const CHANNEL: u32 = 0xcaf0_0042;
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                for (unconfirmed_root, release_object) in [(true, ROOT), (false, DEVICE)] {
+                    {
+                        let gpu = crate::ga10x::get(GPU).unwrap();
+                        let slot = ready_slot();
+                        gpu.vf.slots[G1] = slot;
+                        gpu.vf.clients[0] = VfClient {
+                            gfid: G1,
+                            guest: ROOT,
+                            handle: ROOT,
+                            device: DEVICE,
+                            root_lifetime: if unconfirmed_root {
+                                RmObjectLifetime::FreeUnconfirmed
+                            } else {
+                                RmObjectLifetime::Live
+                            },
+                            device_lifetime: if unconfirmed_root {
+                                RmObjectLifetime::Live
+                            } else {
+                                RmObjectLifetime::FreeUnconfirmed
+                            },
+                            ..gpu.vf.clients[0]
+                        };
+                        let userd = VfChannelBacking {
+                            gpa: 0x1000,
+                            spa: slot.base + 0x1000,
+                            bytes: VF_CHANNEL_USERD_BYTES,
+                        };
+                        let instance = VfChannelBacking {
+                            gpa: 0x2000,
+                            spa: slot.base + 0x2000,
+                            bytes: 0x1000,
+                        };
+                        let idx = VfChannels::partition(G1).start;
+                        gpu.vf.channels[idx] = VfChannel {
+                            gfid: G1,
+                            client: ROOT,
+                            handle: CHANNEL,
+                            userd,
+                            instance,
+                            userd_update: UserdUpdate::Followed,
+                            userd_hold: UserdHold::Disabled,
+                            userd_lost: false,
+                            lifetime: RmObjectLifetime::Live,
+                            ..gpu.vf.channels[idx]
+                        };
+                        gpu.vf.slots[G1].set_control_publication(Some((ROOT, CHANNEL)));
+                    }
+
+                    // While the owning root or device FREE is unconfirmed, publication must fail
+                    // with EIO (when USERD is not lost) without enabling the channel or clearing
+                    // the publication latch.
+                    {
+                        let gpu = crate::ga10x::get(GPU).unwrap();
+                        assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                        assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                        let idx = VfChannels::partition(G1).start;
+                        assert_eq!(gpu.vf.channels[idx].userd_hold, UserdHold::Disabled);
+
+                        // If `userd_lost` is already known, surface CONTROL_PUBLICATION_INVALID_ADDRESS
+                        // without touching CHRAM/RAMFC or clearing the latch.
+                        gpu.vf.channels[idx].userd_lost = true;
+                        assert_eq!(
+                            complete_vf_control_publication_locked(gpu, G1),
+                            Err(nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS)
+                        );
+                        assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                        assert_eq!(gpu.vf.channels[idx].userd_hold, UserdHold::Disabled);
+
+                        // Confirmed teardown of the root/device still clears the latch and
+                        // preserves the terminal INVALID_ADDRESS result.
+                        release_vf_subtree_channels(gpu, ROOT, release_object);
+                        assert_eq!(gpu.vf.slots[G1].control_publication, None);
+                    }
+                    assert!(take_vf_retired_control_publication_invalid_address(GPU, G1));
+                    assert!(!take_vf_retired_control_publication_invalid_address(GPU, G1));
+
+                    {
+                        let gpu = crate::ga10x::get(GPU).unwrap();
+                        gpu.vf.clients[0] = VfClient {
+                            handle: 0,
+                            device: 0,
+                            root_lifetime: RmObjectLifetime::Live,
+                            device_lifetime: RmObjectLifetime::Live,
+                            ..gpu.vf.clients[0]
+                        };
+                    }
                 }
             });
         });
