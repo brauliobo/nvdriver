@@ -104,6 +104,7 @@ struct GspVaSpace {
     handle: u32,
     pde3: u64,
     gfid: Gfid,
+    backing_rev: u32,
     reserved_va_lo: u64,
     reserved_levels: ReservedPdeLevels,
 }
@@ -470,11 +471,12 @@ enum UserdHold {
 struct PendingPdbWrite {
     addr: u64,
     value: u64,
+    rev: u32,
     active: bool,
 }
 
 impl PendingPdbWrite {
-    const NONE: Self = Self { addr: 0, value: 0, active: false };
+    const NONE: Self = Self { addr: 0, value: 0, rev: 0, active: false };
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +614,9 @@ pub(crate) struct VfSession {
     pending_pde_copies: PerGfid<PendingPdeCopy>,
     /// Interrupted 64-bit reserved-PDE rewrites from the `pending_pde_copies` copy path only.
     pending_pde_writes: PerGfid<PendingPdbWrite>,
+    /// Monotonic backing-revision counter for tracked VA spaces so deferred scan-time PDE writes
+    /// are tied to the page-table backing revision they were recorded against.
+    vas_backing_rev: u32,
     runlists: [VfRunlist; 16],
     pf_video_last: u64,
     stall_logs: u8,
@@ -747,17 +752,76 @@ impl VfSession {
         Ok(Some((source, dest)))
     }
 
+    fn next_vas_backing_rev(&mut self) -> u32 {
+        let next = self.vas_backing_rev.wrapping_add(1);
+        self.vas_backing_rev = if next == 0 { 1 } else { next };
+        self.vas_backing_rev
+    }
+
     fn duplicate_tracked_space(&mut self, client: u32, handle: u32, (source, dest): (usize, usize)) {
         self.va_spaces[dest].client = client;
         self.va_spaces[dest].handle = handle;
         self.va_spaces[dest].pde3 = self.va_spaces[source].pde3;
         self.va_spaces[dest].gfid = self.va_spaces[source].gfid;
+        self.va_spaces[dest].backing_rev = self.va_spaces[source].backing_rev;
         self.va_spaces[dest].reserved_va_lo = self.va_spaces[source].reserved_va_lo;
         for i in 0..COPY_PDE_LEVELS {
             let (addr, bytes, shift) = self.va_spaces[source].reserved_levels[i];
             self.va_spaces[dest].reserved_levels[i] = (core::hint::black_box(addr), bytes, shift);
         }
         self.pending_vas_pde_writes[dest] = PendingPdbWrite::NONE;
+    }
+
+    /// Transfers active per-space PDE replay records from just-freed VA-space slots (`client == 0`)
+    /// to a surviving alias sharing `(gfid, pde3, backing_rev)`, or discards them when the last
+    /// alias for that backing is freed. Distinct roots remain isolated.
+    fn transfer_or_discard_freed_vas_pending_writes(&mut self) {
+        let total = self.va_spaces.len() + self.device_default_vas.len();
+        let split = self.va_spaces.len();
+        for idx in 0..total {
+            let (freed, gfid, pde3, rev, pw) = if idx < split {
+                let s = &self.va_spaces[idx];
+                let p = &mut self.pending_vas_pde_writes[idx];
+                if s.client != 0 || !p.active {
+                    continue;
+                }
+                let pw = core::mem::replace(p, PendingPdbWrite::NONE);
+                (true, s.gfid, s.pde3, s.backing_rev, pw)
+            } else {
+                let j = idx - split;
+                let s = &self.device_default_vas[j];
+                let p = &mut self.pending_default_vas_pde_writes[j];
+                if s.client != 0 || !p.active {
+                    continue;
+                }
+                let pw = core::mem::replace(p, PendingPdbWrite::NONE);
+                (true, s.gfid, s.pde3, s.backing_rev, pw)
+            };
+            if !freed || pw.rev != rev {
+                continue;
+            }
+            for (other, other_pw) in self
+                .va_spaces
+                .iter()
+                .zip(self.pending_vas_pde_writes.iter_mut())
+                .chain(
+                    self.device_default_vas
+                        .iter()
+                        .zip(self.pending_default_vas_pde_writes.iter_mut()),
+                )
+            {
+                if other.client != 0
+                    && other.gfid == gfid
+                    && other.pde3 == pde3
+                    && other.backing_rev == rev
+                {
+                    if !other_pw.active {
+                        *other_pw = pw;
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     fn clear_gfid_vas_pending_writes(&mut self, gfid: Gfid) {
@@ -1477,23 +1541,17 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         gpu.vf.slots[owner.gfid].page_directory_hold = None;
         gpu.vf.slots[owner.gfid].pdb_flush_pending = true;
     }
-    for (s, pending_write) in gpu
+    for s in gpu
         .vf
         .va_spaces
         .iter_mut()
-        .zip(gpu.vf.pending_vas_pde_writes.iter_mut())
-        .chain(
-            gpu.vf
-                .device_default_vas
-                .iter_mut()
-                .zip(gpu.vf.pending_default_vas_pde_writes.iter_mut()),
-        )
+        .chain(gpu.vf.device_default_vas.iter_mut())
     {
         if s.client == client && (root || device || s.handle == object) {
             s.client = 0;
-            *pending_write = PendingPdbWrite::NONE;
         }
     }
+    gpu.vf.transfer_or_discard_freed_vas_pending_writes();
     if root {
         gpu.vf.clients[i].handle = 0;
         unsafe { rmapi_node::release_vf_firmware_client(client) };
@@ -2729,6 +2787,7 @@ fn copy_server_reserved_pdes(
         NvStatus::OK
     };
     if (st == NvStatus::OK || unconfirmed) && let Some(index) = index {
+        let rev = gpu.vf.next_vas_backing_rev();
         let (space, pending_write) = if object == 0 {
             (
                 &mut gpu.vf.device_default_vas[index],
@@ -2740,15 +2799,39 @@ fn copy_server_reserved_pdes(
                 &mut gpu.vf.pending_vas_pde_writes[index],
             )
         };
-        if space.client == 0 || space.pde3 != pde3 {
-            *pending_write = PendingPdbWrite::NONE;
-        }
+        *pending_write = PendingPdbWrite::NONE;
         space.client = client;
         space.handle = handle;
         space.pde3 = pde3;
         space.gfid = gfid;
+        space.backing_rev = rev;
         space.reserved_va_lo = virt_lo;
         store_reserved_pde_levels(&mut space.reserved_levels, &levels);
+        // Any surviving alias sharing `(gfid, pde3)` now observes the replaced backing revision;
+        // update its levels/revision and drop any scan replay recorded against the older backing.
+        for (other, other_pw) in gpu
+            .vf
+            .va_spaces
+            .iter_mut()
+            .zip(gpu.vf.pending_vas_pde_writes.iter_mut())
+            .chain(
+                gpu.vf
+                    .device_default_vas
+                    .iter_mut()
+                    .zip(gpu.vf.pending_default_vas_pde_writes.iter_mut()),
+            )
+        {
+            if other.client != 0
+                && other.gfid == gfid
+                && other.pde3 == pde3
+                && other.backing_rev != rev
+            {
+                other.backing_rev = rev;
+                other.reserved_va_lo = virt_lo;
+                store_reserved_pde_levels(&mut other.reserved_levels, &levels);
+                *other_pw = PendingPdbWrite::NONE;
+            }
+        }
     }
     if rewrite.is_err() {
         return status::BUSY_RETRY;
@@ -3274,7 +3357,7 @@ fn patch_vf_pdb_entries(
         if entry & 3 == 0 && spa >= slot_base && spa - slot_base < slot_bytes {
             let patched = (entry & !0xff_ffff_f000) | (spa - slot_base);
             *pdb_flush_pending = true;
-            *pending_write = PendingPdbWrite { addr, value: patched, active: true };
+            *pending_write = PendingPdbWrite { addr, value: patched, rev: 0, active: true };
             write_entry(addr, patched)?;
             *pending_write = PendingPdbWrite::NONE;
         }
@@ -3342,7 +3425,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
         if entry & 3 == 0 && spa >= slot.base && spa - slot.base < slot.bytes {
             let patched = (entry & !0xff_ffff_f000) | (spa - slot.base);
             *pdb_flush_pending = true;
-            *pending_write = PendingPdbWrite { addr, value: patched, active: true };
+            *pending_write = PendingPdbWrite { addr, value: patched, rev: 0, active: true };
             gpu.mem.wr64_confirmed(addr, patched)?;
             *pending_write = PendingPdbWrite::NONE;
         }
@@ -3366,6 +3449,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
             &gpu.mem,
             &mut vf.slots[ch.gfid].pdb_flush_pending,
             pending_write,
+            space.backing_rev,
             slot,
             space.reserved_va_lo,
             &space.reserved_levels,
@@ -4436,6 +4520,7 @@ fn reconcile_vf_reserved_pdes(
         &gpu.mem,
         &mut gpu.vf.slots[gfid].pdb_flush_pending,
         &mut gpu.vf.pending_pde_writes[gfid],
+        0,
         slot,
         virt_lo,
         levels,
@@ -4451,6 +4536,7 @@ fn convert_vf_reserved_pdes_to_gpa(
     mem: &Ga10xMem,
     pending: &mut bool,
     pending_write: &mut PendingPdbWrite,
+    expected_rev: u32,
     slot: VfVmmuSlot,
     virt_lo: u64,
     levels: &ReservedPdeLevels,
@@ -4458,10 +4544,12 @@ fn convert_vf_reserved_pdes_to_gpa(
 ) -> Result<bool, i32> {
     let mut changed = false;
     if pending_write.active {
-        *pending = true;
-        mem.wr64_confirmed(pending_write.addr, pending_write.value)?;
+        if pending_write.rev == expected_rev {
+            *pending = true;
+            mem.wr64_confirmed(pending_write.addr, pending_write.value)?;
+            changed = true;
+        }
         *pending_write = PendingPdbWrite::NONE;
-        changed = true;
     }
     for &(spa, bytes, shift) in levels {
         if spa == 0 || !matches!(shift, 47 | 38 | 29 | 21) {
@@ -4479,6 +4567,7 @@ fn convert_vf_reserved_pdes_to_gpa(
                         addr,
                         big,
                         BIG_PDE_ADDRESS,
+                        expected_rev,
                         pending,
                         pending_write,
                     )?;
@@ -4493,6 +4582,7 @@ fn convert_vf_reserved_pdes_to_gpa(
                     addr,
                     entry,
                     PDE_ADDRESS,
+                    expected_rev,
                     pending,
                     pending_write,
                 )?;
@@ -4510,7 +4600,12 @@ fn convert_vf_reserved_pdes_to_gpa(
                     || (current & PDE_ADDRESS) << 4 >= slot.bytes
                 {
                     *pending = true;
-                    *pending_write = PendingPdbWrite { addr, value: entry, active: true };
+                    *pending_write = PendingPdbWrite {
+                        addr,
+                        value: entry,
+                        rev: expected_rev,
+                        active: true,
+                    };
                     mem.wr64_confirmed(addr, entry)?;
                     *pending_write = PendingPdbWrite::NONE;
                     changed = true;
@@ -4527,6 +4622,7 @@ fn rewrite_vf_pde_address(
     addr: u64,
     entry: u64,
     mask: u64,
+    rev: u32,
     pending: &mut bool,
     pending_write: &mut PendingPdbWrite,
 ) -> Result<bool, i32> {
@@ -4536,7 +4632,7 @@ fn rewrite_vf_pde_address(
         return Ok(false);
     };
     *pending = true;
-    *pending_write = PendingPdbWrite { addr, value: rewritten, active: true };
+    *pending_write = PendingPdbWrite { addr, value: rewritten, rev, active: true };
     mem.wr64_confirmed(addr, rewritten)?;
     *pending_write = PendingPdbWrite::NONE;
     Ok(true)
@@ -6063,19 +6159,19 @@ mod tests {
         let mut pending = false;
         let mut pending_write = PendingPdbWrite::NONE;
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Err(EIO)
         );
         assert!(pending);
         assert!(pending_write.active);
         unsafe { (*fixture).drop_writes = false };
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Ok(true)
         );
         assert!(!pending_write.active);
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Ok(false)
         );
         assert_eq!(memory[1], (0x1000 >> 4) | VIDEO_APERTURE);
@@ -8709,7 +8805,7 @@ mod tests {
         assert!(flush_pending);
         assert_eq!(
             pending_write,
-            PendingPdbWrite { addr: instance.spa + 0x2a0, value: 0x4000, active: true }
+            PendingPdbWrite { addr: instance.spa + 0x2a0, value: 0x4000, rev: 0, active: true }
         );
 
         // Half-written PDB (low dword written, high dword failed) leaves a mixed value outside the
@@ -9058,7 +9154,7 @@ mod tests {
             memory[2] = sentinel;
             assert_eq!(read_vf_reserved_pde_entry(&mem, 16), Err(EIO));
             assert_eq!(
-                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
                 Err(EIO)
             );
         }
@@ -9068,14 +9164,14 @@ mod tests {
             memory[3] = sentinel;
             assert_eq!(read_vf_reserved_pde_entry(&mem, 24), Err(EIO));
             assert_eq!(
-                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+                convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
                 Err(EIO)
             );
         }
         // Valid non-video entries are still skipped cleanly.
         memory[3] = 0x0000_0004;
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Ok(false)
         );
 
@@ -9088,16 +9184,16 @@ mod tests {
         levels[0] = (8, 8, 38);
         unsafe { (*fixture).drop_writes = true };
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Err(EIO)
         );
         assert!(pending);
-        assert_eq!(pending_write, PendingPdbWrite { addr: 8, value: gpa_entry, active: true });
+        assert_eq!(pending_write, PendingPdbWrite { addr: 8, value: gpa_entry, rev: 0, active: true });
         // Corrupt the table entry to the mixed low/high half-written word outside slot.base.
         memory[1] = (spa_entry & 0xffff_ffff_0000_0000) | u64::from(gpa_entry as u32);
         unsafe { (*fixture).drop_writes = false };
         assert_eq!(
-            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, slot, 0, &levels, None),
+            convert_vf_reserved_pdes_to_gpa(&mem, &mut pending, &mut pending_write, 0, slot, 0, &levels, None),
             Ok(true)
         );
         assert!(!pending_write.active);
@@ -9268,9 +9364,9 @@ mod tests {
                 };
                 // Simulate an interrupted doorbell-time reserved-PDE write on VAS_A and another on VAS_B.
                 gpu.vf.pending_vas_pde_writes[0] =
-                    PendingPdbWrite { addr: 0x1_0008, value: 0xdead_0002, active: true };
+                    PendingPdbWrite { addr: 0x1_0008, value: 0xdead_0002, rev: 0, active: true };
                 gpu.vf.pending_vas_pde_writes[1] =
-                    PendingPdbWrite { addr: 0x2_0008, value: 0xbeef_0002, active: true };
+                    PendingPdbWrite { addr: 0x2_0008, value: 0xbeef_0002, rev: 0, active: true };
                 // Copy-path replay record is separate and unaffected.
                 assert!(!gpu.vf.pending_pde_writes[G1].active);
 
@@ -9281,5 +9377,134 @@ mod tests {
                 assert_eq!(gpu.vf.va_spaces[1].client, ROOT);
             });
         });
+    }
+
+    #[test]
+    fn freeing_duplicated_va_space_preserves_pde_replay_until_last_alias_freed() {
+        const GPU: u32 = 0x710f;
+        const ROOT: u32 = 0xc1d0_1501;
+        const DEV: u32 = 0x0080_1501;
+        const VAS_A: u32 = 0x90f1_1501;
+        const VAS_B: u32 = 0x90f1_1502;
+        const VAS_OTHER: u32 = 0x90f1_1503;
+
+        let ok_frees = [
+            (func::FREE, 0u32, &[0u8; 16][..]),
+            (func::FREE, 0u32, &[0u8; 16][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_frees, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                let rev_a = gpu.vf.next_vas_backing_rev();
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    client: ROOT,
+                    handle: VAS_A,
+                    pde3: 0x1_0000,
+                    gfid: G1,
+                    backing_rev: rev_a,
+                    ..gpu.vf.va_spaces[0]
+                };
+                // Duplicate VAS_A -> VAS_B (same root & backing_rev).
+                let dup = gpu.vf.dup_tracking(ROOT, VAS_B, ROOT, VAS_A).unwrap().unwrap();
+                gpu.vf.duplicate_tracked_space(ROOT, VAS_B, dup);
+                assert_eq!(dup, (0, 1));
+                assert_eq!(gpu.vf.va_spaces[1].backing_rev, rev_a);
+
+                // Distinct root VAS_OTHER remains isolated.
+                let rev_other = gpu.vf.next_vas_backing_rev();
+                gpu.vf.va_spaces[2] = GspVaSpace {
+                    client: ROOT,
+                    handle: VAS_OTHER,
+                    pde3: 0x2_0000,
+                    gfid: G1,
+                    backing_rev: rev_other,
+                    ..gpu.vf.va_spaces[2]
+                };
+
+                let replay_a =
+                    PendingPdbWrite { addr: 0x1_0008, value: 0xdead_0002, rev: rev_a, active: true };
+                let replay_other = PendingPdbWrite {
+                    addr: 0x2_0008,
+                    value: 0xbeef_0002,
+                    rev: rev_other,
+                    active: true,
+                };
+                gpu.vf.pending_vas_pde_writes[0] = replay_a;
+                gpu.vf.pending_vas_pde_writes[2] = replay_other;
+
+                // Confirmed FREE of VAS_A must transfer its pending replay to surviving alias VAS_B.
+                assert_eq!(free_vf_object(gpu, 0, DEV, VAS_A), NvStatus::OK);
+                assert_eq!(gpu.vf.va_spaces[0].client, 0);
+                assert!(!gpu.vf.pending_vas_pde_writes[0].active);
+                assert_eq!(gpu.vf.va_spaces[1].client, ROOT);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[1], replay_a);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[2], replay_other);
+
+                // Confirmed FREE of the last alias VAS_B discards the replay while keeping VAS_OTHER.
+                assert_eq!(free_vf_object(gpu, 0, DEV, VAS_B), NvStatus::OK);
+                assert_eq!(gpu.vf.va_spaces[1].client, 0);
+                assert!(!gpu.vf.pending_vas_pde_writes[1].active);
+                assert_eq!(gpu.vf.va_spaces[2].client, ROOT);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[2], replay_other);
+            });
+        });
+    }
+
+    #[test]
+    fn stale_pde_replay_from_prior_backing_revision_is_not_replayed() {
+        use crate::ga10x_mem::PraminFixture;
+
+        let slot = VfVmmuSlot { base: 0x12_0000_0000, bytes: 0x4000, ..ready_slot() };
+        let mut memory = [0x1111_2222_3333_4444u64, 0, 0, 0];
+        let mut pramin = PraminFixture {
+            read_error_at: u32::MAX,
+            memory: memory.as_mut_ptr() as usize,
+            memory_bytes: 32,
+            ..PraminFixture::default()
+        };
+        let fixture = &raw mut pramin;
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.regs = Regs(fixture.cast());
+
+        // Suppose an earlier backing revision (rev = 1) recorded a deferred write targeting offset 0,
+        // and the space has since moved to rev = 2 with new lower levels at offset 8.
+        let mut levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
+        levels[0] = (8, 8, 38);
+        let spa_entry = (((slot.base + 0x2000) >> 4) & PDE_ADDRESS) | VIDEO_APERTURE;
+        let gpa_entry = ((0x2000u64 >> 4) & PDE_ADDRESS) | VIDEO_APERTURE;
+        memory[1] = spa_entry;
+
+        let mut pending = false;
+        let mut pending_write =
+            PendingPdbWrite { addr: 0, value: 0xdead_beef_cafe_0002, rev: 1, active: true };
+        assert_eq!(
+            convert_vf_reserved_pdes_to_gpa(
+                &mem,
+                &mut pending,
+                &mut pending_write,
+                2,
+                slot,
+                0,
+                &levels,
+                None,
+            ),
+            Ok(true)
+        );
+        // The stale rev=1 write was discarded without clobbering repurposed memory[0],
+        // while the new rev=2 lower level at memory[1] was translated cleanly.
+        assert_eq!(memory[0], 0x1111_2222_3333_4444u64);
+        assert_eq!(memory[1], gpa_entry);
+        assert!(!pending_write.active);
     }
 }
