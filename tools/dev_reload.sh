@@ -17,8 +17,9 @@
 # the stuck command behind.
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
 # Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
-# does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
-# health check; no reload retry is needed.
+# does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Activation remains pending
+# (/run/nvdriver-activation.pending is kept) until finalized: bind/repair the device nodes, verify
+# tools/dev_health.sh post, then rerun this script to roll back the pending transaction and reload.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 . tools/dma_retention_module.sh
