@@ -1133,7 +1133,14 @@ activation_load_staged() (
     module=$pair_dir/${module##*/}
     retention=$pair_dir/${retention##*/}
     if [ -n "$snapshot" ]; then
-        if ! cmp -s -- "$retention" "$snapshot/replacement/nvidia_rs_dma_retention.ko"; then
+        retention_image=$retention
+        case "$retention_image" in
+            *.ko.gz|*.ko.xz|*.ko.zst)
+                retention_image=$pair_dir/nvidia_rs_dma_retention.ko
+                copy_module_image "$retention" "$retention_image" || return
+                ;;
+        esac
+        if ! cmp -s -- "$retention_image" "$snapshot/replacement/nvidia_rs_dma_retention.ko"; then
             echo "ABORT: the staged DMA retention image differs from the activation record." >&2
             return 1
         fi

@@ -667,13 +667,16 @@ activation_verify_kmod_selection "$PWD"
                 self.assertIn(f"Snapshot kept at {snapshot}", proc.stderr)
                 self.assertTrue((snapshot / "module-installation").is_file())
                 self.assertIn(str(snapshot), pending.read_text())
+                snapshot_root = snapshot / "current"
+                self.assertTrue(snapshot_root.is_symlink())
+                self.assertTrue(snapshot_root.is_dir())
                 if not fresh:
-                    self.assertTrue((snapshot / "core-build-id").is_file())
+                    self.assertTrue((snapshot_root / "core-build-id").is_file())
                 if retention_build == "unpinned":
-                    self.assertEqual((snapshot / "nvidia_rs_dma_retention.ko").read_bytes(), old_retention.read_bytes())
-                    self.assertEqual((snapshot / "retention-build-id").read_bytes(), original_retention_id)
+                    self.assertEqual((snapshot_root / "nvidia_rs_dma_retention.ko").read_bytes(), old_retention.read_bytes())
+                    self.assertEqual((snapshot_root / "retention-build-id").read_bytes(), original_retention_id)
                 if fresh and not retention_build:
-                    self.assertTrue((snapshot / "no-retention").is_file())
+                    self.assertTrue((snapshot_root / "no-retention").is_file())
             else:
                 self.assertFalse(list(tmp_dir.iterdir()), "reload left behind temporary files")
             if fresh and not retention_build and insmod_status:

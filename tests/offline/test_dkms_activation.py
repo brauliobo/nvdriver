@@ -120,6 +120,10 @@ class DkmsActivation(unittest.TestCase):
                             snapshot.mkdir(exist_ok=True)
                             (snapshot / "retention-build-id").write_bytes(old_id)
                             (snapshot / "nvidia_rs_dma_retention.ko").write_bytes(previous_retention)
+                            replacement = snapshot / "replacement"
+                            replacement.mkdir(exist_ok=True)
+                            (replacement / "nvidia_rs_dma_retention.ko").write_bytes(content)
+                            (replacement / "retention-policy").write_text("\n")
                             transaction = subprocess.run(
                                 [*sandbox_base, "/bin/sh", entry, "--retention", "--rollback-snapshot", "/work/snapshot"],
                                 capture_output=True, text=True, timeout=15,
@@ -127,6 +131,6 @@ class DkmsActivation(unittest.TestCase):
                             self.assertEqual(transaction.returncode, 0, transaction.stdout + transaction.stderr)
                             calls = transaction.stdout.splitlines()
                             self.assertEqual(calls[0], "rmmod nvidia_rs_dma_retention")
-                            self.assertEqual(Path(calls[1]).name, files[1].name)
+                            self.assertEqual(calls[1], "/work/snapshot/replacement/nvidia_rs_dma_retention.ko")
                             self.assertFalse(list(scratch.iterdir()))
                             shutil.rmtree(fake_sys / "module")
