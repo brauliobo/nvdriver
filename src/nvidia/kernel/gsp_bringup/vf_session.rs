@@ -148,6 +148,7 @@ struct VfVmmuSlot {
     ready: bool,
     pdb_flush_pending: bool,
     control_publication: Option<(u32, u32)>,
+    control_publication_invalid_address: bool,
     page_directory_hold: Option<VfPageDirectoryHold>,
 }
 
@@ -164,8 +165,14 @@ impl VfVmmuSlot {
             ready: false,
             pdb_flush_pending: false,
             control_publication: None,
+            control_publication_invalid_address: false,
             page_directory_hold: None,
         }
+    }
+
+    fn set_control_publication(&mut self, publication: Option<(u32, u32)>) {
+        self.control_publication = publication;
+        self.control_publication_invalid_address = false;
     }
 
     fn spa(self, gpa: u64, bytes: u64) -> Option<u64> {
@@ -1265,9 +1272,10 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
         if ch.owned_method != 0 {
             gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
         }
-        let pending = &mut gpu.vf.slots[ch.gfid].control_publication;
-        if *pending == Some((ch.client, ch.handle)) {
-            *pending = None;
+        let slot = &mut gpu.vf.slots[ch.gfid];
+        if slot.control_publication == Some((ch.client, ch.handle)) {
+            slot.control_publication = None;
+            slot.control_publication_invalid_address = ch.userd_lost;
         }
         if let UserdUpdate::AwaitingReply(mark) = ch.userd_update {
             gpu.release_late_reply(mark);
@@ -1879,7 +1887,7 @@ fn forward_vf_control(
                     }
                     let regs = gpu.mem.regs;
                     gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
-                    gpu.vf.slots[gfid].control_publication = Some((client, handle));
+                    gpu.vf.slots[gfid].set_control_publication(Some((client, handle)));
                     return st;
                 }
             }
@@ -1887,11 +1895,11 @@ fn forward_vf_control(
         _ => channel,
     };
     if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
-        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        gpu.vf.slots[ch.gfid].set_control_publication(Some((ch.client, ch.handle)));
         return status::INVALID_ADDRESS;
     }
     if st == NvStatus::OK && let Some(ch) = channel && publish_followed_channel(gpu, ch).is_err() {
-        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        gpu.vf.slots[ch.gfid].set_control_publication(Some((ch.client, ch.handle)));
     }
     st
 }
@@ -2097,7 +2105,7 @@ fn hold_unconfirmed_userd_update(gpu: &mut Ga10xGpu, gfid: Gfid, client: u32, ha
     }
     let regs = gpu.mem.regs;
     gpu.vf.disable_unfollowed_channel(&regs, gfid, client, handle);
-    gpu.vf.slots[gfid].control_publication = Some((client, handle));
+    gpu.vf.slots[gfid].set_control_publication(Some((client, handle)));
 }
 
 /// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
@@ -2225,7 +2233,8 @@ impl VfSession {
         }
         let reg = self.runlists[ch.runlist as usize].chram + ch.chid * 4;
         ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL)?;
-        if ram.read(reg)? & CHRAM_ENABLE == 0 {
+        let state = ram.read(reg)?;
+        if state == u32::MAX || state & CHRAM_ENABLE == 0 {
             return Err(EIO);
         }
         self.channels[i].userd_hold = UserdHold::Open;
@@ -3081,7 +3090,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
             return Err(EIO);
         }
         publish_followed_channel(gpu, ch)?;
-        gpu.vf.slots[gfid].control_publication = None;
+        gpu.vf.slots[gfid].set_control_publication(None);
     }
     if gpu.vf.slots[gfid].page_directory_hold.is_some() {
         settle_page_directory_late_reply(gpu, gfid)?;
@@ -3118,6 +3127,13 @@ pub(crate) fn hold_vf_control_publication_for_test(gpu_id: u32, gfid: Gfid, publ
 pub(crate) fn complete_vf_control_publication(gpu_id: u32, gfid: Gfid) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     complete_vf_control_publication_locked(pf(gpu_id).ok_or(ENODEV)?, gfid)
+}
+
+pub(crate) fn take_vf_retired_control_publication_invalid_address(gpu_id: u32, gfid: Gfid) -> bool {
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id)
+        .filter(|gpu| gpu.vf.slot(gfid).is_some())
+        .is_some_and(|gpu| core::mem::take(&mut gpu.vf.slots[gfid].control_publication_invalid_address))
 }
 
 #[inline(never)]
@@ -6344,6 +6360,10 @@ mod tests {
         ram.fail_write.set(false);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
         assert!(vf.channels[i].userd_hold == UserdHold::Disabled && ram.state.get() == 0);
+        // An all-ones CHRAM readback (0xffffffff) must also be rejected before checking CHRAM_ENABLE.
+        ram.state.set(u32::MAX);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        assert!(vf.channels[i].userd_hold == UserdHold::Disabled && ram.state.get() == u32::MAX);
         ram.ignore_write.set(false);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
@@ -6356,7 +6376,7 @@ mod tests {
         ram.state.set(0);
         assert_eq!(hold(vf), UserdHold::Open);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
-        assert_eq!((ram.state.get(), ram.writes.get()), (0, 4));
+        assert_eq!((ram.state.get(), ram.writes.get()), (0, 5));
 
         // A disable whose write fails, or that does not take, stays unconfirmed and is issued again; a disable that
         // landed despite a failed write is still ours to enable again.
@@ -6367,10 +6387,10 @@ mod tests {
         ram.ignore_write.set(false);
         ram.fail_write.set(true);
         assert_eq!(hold(vf), UserdHold::Unconfirmed { written: true });
-        assert_eq!((ram.state.get(), ram.writes.get()), (0, 6));
+        assert_eq!((ram.state.get(), ram.writes.get()), (0, 7));
         ram.fail_write.set(false);
         assert_eq!(hold(vf), UserdHold::Disabled);
-        assert_eq!(ram.writes.get(), 6);
+        assert_eq!(ram.writes.get(), 7);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
     }
@@ -7194,5 +7214,58 @@ mod tests {
         assert_eq!(check_runlist_word(Ok(0xffff_fffe)), Ok(0xffff_fffe));
         assert_eq!(check_runlist_word(Ok(u32::MAX)), Err(EIO));
         assert_eq!(check_runlist_word(Err(-19)), Err(-19));
+    }
+
+    #[test]
+    fn work_submit_doorbell_preserves_invalid_address_across_channel_release() {
+        const GPU: u32 = 0x710c;
+        const ROOT: u32 = 0x1234_0012;
+        const CHANNEL: u32 = 0xcaf0_0041;
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[G1] = slot;
+                gpu.vf.clients[0] = VfClient { gfid: G1, guest: ROOT, handle: ROOT, ..gpu.vf.clients[0] };
+                let userd = VfChannelBacking { gpa: 0x1000, spa: slot.base + 0x1000, bytes: VF_CHANNEL_USERD_BYTES };
+                let instance = VfChannelBacking { gpa: 0x2000, spa: slot.base + 0x2000, bytes: 0x1000 };
+                let idx = VfChannels::partition(G1).start;
+                gpu.vf.channels[idx] = VfChannel {
+                    gfid: G1,
+                    client: ROOT,
+                    handle: CHANNEL,
+                    userd,
+                    instance,
+                    userd_update: UserdUpdate::Followed,
+                    userd_lost: true,
+                    ..gpu.vf.channels[idx]
+                };
+                gpu.vf.slots[G1].set_control_publication(Some((ROOT, CHANNEL)));
+
+                // 1. Work-submit doorbell hits the pending publication with `userd_lost` and
+                //    returns EIO without submitting work.
+                let mut submitted = false;
+                assert_eq!(
+                    submit_vf_doorbell(GPU, G1, 0, |_| {
+                        submitted = true;
+                        Ok(())
+                    }),
+                    Err(EIO)
+                );
+                assert!(!submitted);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                assert!(!take_vf_retired_control_publication_invalid_address(GPU, G1));
+
+                // 2. Channel teardown clears the latch and preserves the terminal INVALID_ADDRESS
+                //    result until the mediator consumes it once.
+                release_vf_subtree_channels(gpu, ROOT, CHANNEL);
+                assert_eq!(gpu.vf.slots[G1].control_publication, None);
+                assert!(take_vf_retired_control_publication_invalid_address(GPU, G1));
+                assert!(!take_vf_retired_control_publication_invalid_address(GPU, G1));
+
+                gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
+            });
+        });
     }
 }

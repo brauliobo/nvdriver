@@ -355,6 +355,13 @@ impl VgpuHostBackend for KernelVgpuBackend {
         crate::gsp_bringup::complete_vf_control_publication(self.pf_gpu_id, self.gfid)
     }
 
+    fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+        crate::gsp_bringup::take_vf_retired_control_publication_invalid_address(
+            self.pf_gpu_id,
+            self.gfid,
+        )
+    }
+
     fn rm_dup_object(
         &mut self,
         client: u32,
