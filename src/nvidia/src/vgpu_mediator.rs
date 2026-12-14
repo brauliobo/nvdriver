@@ -2480,16 +2480,33 @@ impl VgpuSession {
         Ok(())
     }
 
+    fn request_may_settle_publication(&self, function: u32) -> bool {
+        if matches!(
+            function,
+            vgpu_func::FREE | vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
+        ) {
+            return true;
+        }
+        if function == vgpu_func::GSP_RM_CONTROL {
+            let cmd = rd_u32(&self.frames[self.staging], RPC_HEADER_BYTES + 0x08);
+            return matches!(
+                cmd,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
+            );
+        }
+        false
+    }
+
     /// Admits a fully validated request for dispatch. Any control publication still pending at the PF completes
-    /// first, except for a FREE, which the PF admits while publication is pending and which retires that
-    /// publication. Only that publication or the PF's confirmed FREE clears the PF-owned latch. An admitted request
-    /// supersedes every owed reply and any partly read continuation.
+    /// first, except for a FREE or confirming page-directory control, which the PF admits while a compatible
+    /// hold is pending and which retires that hold. Only that publication or the PF's confirmed FREE/control
+    /// clears the PF-owned latch. An admitted request supersedes every owed reply and any partly read continuation.
     fn admit_request<B: VgpuHostBackend>(
         &mut self,
         function: u32,
         backend: &mut B,
     ) -> Result<(), i32> {
-        if function != vgpu_func::FREE && backend.control_publication_pending() {
+        if !self.request_may_settle_publication(function) && backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
         if self.replies.clear() {
