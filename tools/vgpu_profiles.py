@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -112,28 +113,36 @@ def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: flo
     SIGINT is inherited as SIG_IGN), and waits longer than the runner's QEMU SIGTERM+SIGKILL
     cleanup window before escalating to SIGKILL.
     """
-    running = [guest for guest in guests if guest.poll() is None]
-    if running:
-        for guest in running:
-            try:
-                guest.send_signal(signal.SIGTERM)
-            except OSError:
-                pass
-        deadline = time.monotonic() + term_grace_s
-        for guest in running:
-            if guest.poll() is not None:
-                continue
-            try:
-                guest.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-    for guest in guests:
-        if guest.poll() is None:
-            try:
-                guest.kill()
-            except OSError:
-                pass
-            guest.wait()
+    restore_handlers: list[tuple[signal.Signals, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        for handled_sig in (signal.SIGINT, signal.SIGTERM):
+            restore_handlers.append((handled_sig, signal.signal(handled_sig, signal.SIG_IGN)))
+    try:
+        running = [guest for guest in guests if guest.poll() is None]
+        if running:
+            for guest in running:
+                try:
+                    guest.send_signal(signal.SIGTERM)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + term_grace_s
+            for guest in running:
+                if guest.poll() is not None:
+                    continue
+                try:
+                    guest.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
+        for guest in guests:
+            if guest.poll() is None:
+                try:
+                    guest.kill()
+                except OSError:
+                    pass
+                guest.wait()
+    finally:
+        for handled_sig, previous_handler in restore_handlers:
+            signal.signal(handled_sig, previous_handler)
 
 
 def run_guests(
@@ -144,6 +153,12 @@ def run_guests(
 ) -> list[int]:
     logs.mkdir(parents=True, exist_ok=True)
     guests: list[subprocess.Popen[bytes]] = []
+    previous_sigterm: object | None = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: object) -> None:
+            raise SystemExit(128 + int(signal.SIGTERM))
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         for (vf, snapshot), profile in zip(applied, profiles, strict=True):
             with (logs / f"{vf}.log").open("w") as log:
@@ -158,6 +173,9 @@ def run_guests(
     except BaseException:
         _stop_guests(guests)
         raise
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def main() -> int:

@@ -290,6 +290,57 @@ class ProfileTests(unittest.TestCase):
             self.assertFalse(d1.exists())
             self.assertFalse(d2.exists())
 
+    def test_run_guests_sigterm_stops_already_running_runners(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "logs"
+            pid_file = Path(td) / "runner.pid"
+            tmp_pid_file = Path(td) / "runner.pid.tmp"
+            runner_code = (
+                "import os, signal, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                f"tmp = Path({str(tmp_pid_file)!r})\n"
+                "tmp.write_text(str(os.getpid()))\n"
+                f"os.replace(tmp, {str(pid_file)!r})\n"
+                "time.sleep(60)\n"
+            )
+            controller_code = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(TOOLS)!r})\n"
+                "import vgpu_profiles\n"
+                f"runner_code = {runner_code!r}\n"
+                "vgpu_profiles.guest_command = lambda *_args: [sys.executable, '-c', runner_code]\n"
+                "vgpu_profiles.run_guests(\n"
+                "    [('0000:02:00.0', '2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8')],\n"
+                "    [{'vram_mb': 2048, 'bar1_mb': 128}],\n"
+                "    'true',\n"
+                f"    Path({str(logs)!r}),\n"
+                ")\n"
+            )
+            controller = subprocess.Popen([sys.executable, "-c", controller_code])
+            runner_pid = None
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not pid_file.exists():
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.exists(), "controller failed to launch guest runner")
+                runner_pid = int(pid_file.read_text().strip())
+                controller.send_signal(signal.SIGTERM)
+                rc = controller.wait(timeout=10)
+                self.assertEqual(rc, 128 + int(signal.SIGTERM))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(runner_pid, 0)
+            finally:
+                if controller.poll() is None:
+                    controller.kill()
+                    controller.wait()
+                if runner_pid is not None:
+                    try:
+                        os.kill(runner_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()
