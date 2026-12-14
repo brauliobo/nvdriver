@@ -217,6 +217,35 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(out["metrics"]["throughput"]["median_ratio"], 1e308)
         json.dumps(out, allow_nan=False)
 
+    def test_exact_mean_matches_reference(self):
+        import math
+        import random
+        import statistics
+        rng = random.Random(1034)
+        cases = [[5e-324], [5e-324, 1e308], [1e308] * 100,
+                 [1.0, math.nextafter(1.0, 2.0)], [3.0, 3.0]]
+        for _ in range(1000):
+            cases.append([math.ldexp(rng.random() + 0.5, rng.randint(-1070, 1020))
+                          for _ in range(rng.randint(1, 100))])
+        for values in cases:
+            self.assertEqual(p._exact_float_mean(values), statistics.mean(values))
+        for size in (100, 101, 999, 1000, 10001):
+            values = [rng.uniform(4.0, 40.0) for _ in range(size)]
+            ordered = sorted(values)
+            self.assertEqual(p.frame_metrics(values), {
+                "fps": 1000 / statistics.mean(ordered),
+                "fps_1pct_low": 1000 / statistics.mean(ordered[-math.ceil(size / 100):]),
+                "frame_p95_ms": ordered[math.ceil(.95 * size) - 1],
+                "frame_p99_ms": ordered[math.ceil(.99 * size) - 1],
+            })
+
+    def test_unrepresentable_numbers_rejected_cleanly(self):
+        with self.assertRaisesRegex(ValueError, "invalid frame interval"):
+            p.frame_metrics([10**400] * 100)
+        with self.assertRaisesRegex(ValueError, "invalid fps"):
+            p.frame_metrics([5e-324] * 100)
+        self.assertEqual(p.frame_metrics([1e308] * 100)["fps"], 1000 / 1e308)
+
     def test_general_workload(self):
         f = fixture()
         f["required_metrics"] = ["throughput", "energy_j"]

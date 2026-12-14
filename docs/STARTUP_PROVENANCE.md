@@ -40,6 +40,11 @@ this diagnostic's defined observation set was collected. It does not imply
 successful full startup, real hardware qualification, verified ABI/board
 limits or authorization to switch to generated provider selection.
 
+Attempt IDs come from a module-wide atomic counter. In both versions, the
+parser rejects reuse of an ID even on a different PCI device in one capture.
+Interleaved observations with distinct IDs remain valid; numeric begin order
+is not required. Keep separate module lifetimes in separate captures.
+
 ## Version 2 auxiliary observations
 
 The attempt begins before the existing initialization step. The capture records

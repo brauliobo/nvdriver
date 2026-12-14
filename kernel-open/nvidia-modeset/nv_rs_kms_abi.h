@@ -135,6 +135,24 @@ struct nv_rs_modeset_dma_buf {
 	u64   dma_addr;
 	u64   size;
 	void *os_handle;
+	/* Set while the buffer holds one of the core module's retention slots.  The slot is taken when
+	 * the buffer is created and travels with the descriptor into the parked list, so it goes back
+	 * to the pool only once the buffer is really freed: on a clean teardown, or on a later reclaim
+	 * after the firmware confirmed the client is gone. */
+	bool  retained;
+};
+
+/* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
+ * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
+ * buffer it holds, without the modeset module being loaded. */
+#define NV_RS_RM_OP_FREE 0x00U
+struct nv_rs_rm_free_cmd {
+	u32 op;
+	u32 pad;
+	u32 h_root;
+	u32 h_parent;
+	u32 h_old;
+	u32 status;
 };
 
 struct nv_rs_kms_bar1_revoker {

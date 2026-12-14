@@ -39,6 +39,11 @@ struct nv_rs_rmapi_gpu_desc {
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
  * original's nodes as far as the implementation notes say; they do not use the original's
  * names or major number. Process context only. */
+/* nv->primary_vga (nv-pci.c): the GPU's ROM resource is the shadowed boot VGA ROM (IORESOURCE_ROM_SHADOW). */
+bool nv_rs_rmapi_primary_vga(struct pci_dev *pdev);
+/* nv_get_screen_info's fbSize: the size of a firmware framebuffer console mapped on this GPU, 0 without one. */
+u64 nv_rs_rmapi_console_size(struct pci_dev *pdev);
+
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
@@ -78,6 +83,13 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);
+u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
+void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots);
+void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
+void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                          u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
+                                          u64 reservation_epoch);
+void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 #else
 static inline void nv_rs_rmapi_engine_events_later(void) {}
 #endif

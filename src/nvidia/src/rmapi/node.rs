@@ -52,6 +52,8 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
 /// (`FbGeometry::REGISTERS`).
+/// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
+/// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
 pub const ATTACH_REGISTERS: [u32; 41] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
@@ -95,6 +97,17 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
 ];
+
+/// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
+/// there, the sensor stock reads for it (`thermal_power::temperature_register`).
+pub const ATTACH_TEMPERATURE: usize = 29;
+
+/// Whether a failed read of attach register `index` leaves the snapshot publishable, the
+/// word being passed on as all ones (no reading): only the temperature, which no other attach
+/// fact uses. A failed read of any other register publishes nothing.
+pub const fn attach_register_optional(index: usize) -> bool {
+    index == ATTACH_TEMPERATURE
+}
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,16 +746,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
-    /// and a pointer). `None` in the key means the object has no GPU attribute.
-    fn cache_request(
-        &self,
-        caller: &Caller,
-        request: &Control,
-    ) -> Option<(&'static ControlMethod, Option<u8>)> {
+    /// and a pointer). The client need not belong to the calling file: the original answers from the
+    /// cache before any ownership check (oracle case `gpu-control-cache`). `None` in the key means the
+    /// object has no GPU attribute.
+    fn cache_request(&self, request: &Control) -> Option<(&'static ControlMethod, Option<u8>)> {
         if request.cmd & 0x3fff == 0
             || request.flags & 3 != 0
             || request.cmd == client::CMD_BUILD_VERSION
-            || self.server.client_owner(request.client) != Some(caller.owner)
+            || self.server.client_owner(request.client).is_none()
         {
             return None;
         }
@@ -857,7 +868,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(&caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         method.param_size as usize <= MAX_PARAMS
                             && key.is_some_and(|key| self.cache.may_hit(key, method, caller.admin))
@@ -4609,7 +4620,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         params.len() == method.param_size as usize
                             && key.is_some_and(|key| {
@@ -4627,7 +4638,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
-                    if let Some((method, Some(key))) = self.cache_request(caller, &request) {
+                    if let Some((method, Some(key))) = self.cache_request(&request) {
                         self.cache.set(key, method, params);
                     }
                 }
@@ -6698,13 +6709,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => CeState::Unknown,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
-        let tsense = values[29];
-        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
-            let c = (tsense & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                facts.temp_celsius = c;
-            }
-        }
+        // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
+        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
+        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+            values[ATTACH_TEMPERATURE]
+        })
+        .unwrap_or(0);
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
         let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
         fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
@@ -6714,6 +6725,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.gpu_initialized = true;
         Ok(())
+    }
+
+    /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
+    /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
+        let facts = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
+        let register = *ATTACH_REGISTERS.get(index)?;
+        Some(if index == ATTACH_TEMPERATURE {
+            crate::gpu::thermal_power::temperature_register(
+                crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),
+            )
+        } else {
+            register
+        })
     }
 
     /// A file of the device node was released. With the last one the GPU is detached and

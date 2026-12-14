@@ -1369,6 +1369,120 @@ def normalize_entry(e: dict) -> dict:
     return out
 
 
+# Source-location parts of a ledger row. Today only `mmio_bus_loss_guards` rows carry them:
+# `<file>.rs:L<line>` in `id`, `op_id`, `rust_location` and `rust_impl`, and the bare `L<line>`
+# that `normalize_entry` derives into `name`. Moving code changes those rows without changing
+# what the ledger says about the port.
+_SOURCE_LINE = re.compile(r"(\.rs:|^)L\d+\b")
+_LOCATION_FIELDS = ("id", "op_id", "name", "rust_location", "rust_impl")
+
+
+def _without_source_lines(value):
+    return _SOURCE_LINE.sub(r"\1L*", value) if isinstance(value, str) else value
+
+
+def semantic_diff(old: dict, new: dict) -> dict:
+    """Compare two ledger reports and separate source-location drift from semantic changes.
+
+    Rows are matched on (domain, id with source line numbers masked). Rows that share a
+    masked key inside one domain are paired in file order; when such a group changes size, the
+    added or removed rows are marked "ambiguous", because which row of the group was added or
+    removed cannot be told from the ledger alone. A row whose only differences are
+    line numbers in its location fields is location drift. Added or removed rows are inventory
+    changes; any other field difference (status, verification, evidence, note, ...) is a
+    verification change, whether or not the lines also moved.
+    """
+
+    def keyed(report):
+        rows = {}
+        for entry in report.get("entries", []):
+            key = (entry.get("domain"), _without_source_lines(str(entry.get("id"))))
+            rows.setdefault(key, []).append(entry)
+        return rows
+
+    old_rows, new_rows = keyed(old), keyed(new)
+    location_drift, added, removed, changed = [], [], [], []
+    for key in sorted(set(old_rows) | set(new_rows), key=lambda k: (str(k[0]), k[1])):
+        before, after = old_rows.get(key, []), new_rows.get(key, [])
+        for a, b in zip(before, after):
+            if a == b:
+                continue
+            fields = sorted(
+                field for field in set(a) | set(b)
+                if field not in _LOCATION_FIELDS and a.get(field) != b.get(field)
+            )
+            masked = [
+                field for field in _LOCATION_FIELDS
+                if _without_source_lines(a.get(field)) != _without_source_lines(b.get(field))
+            ]
+            if fields or masked:
+                changed.append({"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id"),
+                                "fields": sorted(fields + masked)})
+            else:
+                location_drift.append({"domain": key[0], "old_id": a.get("id"),
+                                       "new_id": b.get("id")})
+        # A group of rows that differ only by source line cannot be matched row by row when
+        # its size changes: say so instead of naming one row as the added or removed one.
+        ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
+        removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                     **({"ambiguous": True} if ambiguous else {})}
+                    for e in before[len(after):]]
+        added += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                   **({"ambiguous": True} if ambiguous else {})}
+                  for e in after[len(before):]]
+    summary_changed = {
+        field: {"old": old.get(field), "new": new.get(field)}
+        for field in ("reference_driver", "subsystem_owners", "summary", "totals")
+        if old.get(field) != new.get(field)
+    }
+    semantic = bool(added or removed or changed or summary_changed)
+    return {
+        "verdict": "semantic" if semantic else ("location_drift" if location_drift else "identical"),
+        "location_drift": location_drift,
+        "inventory_added": added,
+        "inventory_removed": removed,
+        "verification_changed": changed,
+        "summary_changed": summary_changed,
+    }
+
+
+def _ledger_shape_error(report) -> str | None:
+    """Why a decoded JSON value is not a ledger report, or None when it has the report shape."""
+    if not isinstance(report, dict):
+        return "the top level is not an object"
+    missing = [field for field in ("summary", "totals", "entries") if field not in report]
+    if missing:
+        return "missing " + ", ".join(missing)
+    if not isinstance(report["entries"], list):
+        return "entries is not a list"
+    for index, entry in enumerate(report["entries"]):
+        if not isinstance(entry, dict) or "domain" not in entry or "id" not in entry:
+            return f"entry {index} is not an object with domain and id"
+        if not isinstance(entry["domain"], str):
+            return f"entry {index} has a domain that is not a string"
+    return None
+
+
+def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
+    """`--semantic-diff OLD NEW`: print the comparison; exit 0 unless the meaning changed (5).
+
+    Exit 2 when a file cannot be read or is not a ledger report.
+    """
+    try:
+        old, new = (json.loads(path.read_text()) for path in (old_path, new_path))
+    except (OSError, ValueError) as error:
+        print(f"ERROR: cannot read ledger: {error}", file=sys.stderr)
+        return 2
+    for path, report in ((old_path, old), (new_path, new)):
+        problem = _ledger_shape_error(report)
+        if problem:
+            print(f"ERROR: {path} is not a parity ledger report: {problem}", file=sys.stderr)
+            return 2
+    result = semantic_diff(old, new)
+    print(json.dumps(result, indent=2))
+    return 5 if result["verdict"] == "semantic" else 0
+
+
 def render_markdown(report: dict) -> str:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
@@ -1453,11 +1567,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Verify reports/parity_ledger_580.json and docs/PARITY_LEDGER.md are up-to-date without modifying them",
     )
-    return ap.parse_args()
+    ap.add_argument(
+        "--semantic-diff",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("OLD", "NEW"),
+        help="Compare two ledger JSON files without the stock inputs: report source-line drift "
+        "separately from inventory and verification changes (exit 5 if the meaning changed)",
+    )
+    args = ap.parse_args()
+    if args.semantic_diff and (args.check or args.strict):
+        ap.error("--semantic-diff compares two files and cannot be combined with --check or --strict")
+    return args
 
 
 def main() -> int:
     args = parse_args()
+    if args.semantic_diff:
+        return run_semantic_diff(*args.semantic_diff)
     open_gpu_ctrl = args.open_gpu_root / "src" / "common" / "sdk" / "nvidia" / "inc" / "ctrl"
     userspace_paths = {
         "libcuda.so.580.178.04": args.libcuda or args.stock_dir / "libcuda.so.580.178.04",

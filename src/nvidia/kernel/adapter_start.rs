@@ -2554,10 +2554,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
-        // K1200, the Tesla M10 and the GTX 850M.
+        // K1200, the Tesla M10, the GTX 850M and the Quadro M2000M.
         if runtime
             && profile.id == ChipId::Gm107
-            && matches!(pci_device, 0x1380 | 0x1391 | 0x13bc | 0x13bd)
+            && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13bc | 0x13bd)
         {
             mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
                 .map_err(status_errno)?;
@@ -2673,7 +2673,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
-                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                    1 => {
+                        nv_rs_runtime_gr_reset_complete(pci, -95);
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
+                    }
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {

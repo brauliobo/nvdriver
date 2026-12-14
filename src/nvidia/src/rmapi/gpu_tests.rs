@@ -232,6 +232,66 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
 }
 
 #[test]
+fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gpu.facts().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 16 << 30,
+        bar2: 0,
+        bar2_size: 0,
+    });
+    gpu.facts().vram_total_bytes = 16 << 30;
+    let call = Call {
+        caller: gpu.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // Both 620.85.02 Vulkan ICDs request this list through the legacy control.
+    let indices = [0x0bu32, 0x3a, 0x18, 0x36, 0x24, 0x1b, 0x07];
+    for (flag, expected) in [(None, 0), (Some(0x80), 1), (Some(0), 0)] {
+        if let Some(value) = flag {
+            poke(&mut gpu.node, "gpu", 0x52fc, value);
+        }
+        let mut inline = [0u8; 1028];
+        inline[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (entry, index) in inline[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+            entry[..4].copy_from_slice(&index.to_le_bytes());
+            entry[4..].fill(0xa5);
+        }
+        let mut nested = inline[4..4 + indices.len() * 8].to_vec();
+        let mut top = [0; 16];
+        top[..4].copy_from_slice(&inline[..4]);
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        for (cmd, params, extra) in [
+            (CMD_FB_INFO_V1, &mut top[..], &mut nested[..]),
+            (CMD_FB_INFO_V2, &mut inline[..], &mut [][..]),
+        ] {
+            assert_eq!(
+                capability_control(
+                    &mut gpu.node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [gpu.client, gpu.subdevice],
+                    cmd,
+                    params,
+                    extra,
+                ),
+                status::OK.0,
+                "control {cmd:#x}"
+            );
+        }
+        assert_eq!(nested, inline[4..4 + nested.len()]);
+        let values = [4096, 0, 0, 0, expected, 6 << 20, 16 << 20];
+        for (i, index) in indices.iter().enumerate() {
+            assert_eq!(word(&nested, i * 8), *index);
+            assert_eq!(word(&nested, i * 8 + 4), values[i], "index {index:#x}");
+        }
+    }
+}
+
+#[test]
 fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -686,6 +746,7 @@ fn poke(node: &mut Node, target: &str, offset: u64, value: u64) {
         0x90e => props.simulation[3] = flag,
         0x4de2 => props.simulation[4] = flag,
         0xd38 => props.subrevision = value as u8,
+        0x52fc => props.cache_only_mode = value != 0,
         0x541f => props.byte_541f = value as u8,
         0x1e2c => props.compute_mode_rules = value as u32,
         0x1e34 => props.compute_reservation = value as u32,
@@ -928,6 +989,19 @@ fn original_gpu_object_record() {
                 cached += usize::from(fields[0] == "C" && node.cache.len() > stored);
                 assert_eq!(result, if returned == 0 { 0 } else { -22 }, "{context}");
                 assert_eq!(reply, reply_expected, "{context}");
+                let mut params_expected = params_expected;
+                if fields[0] == "C"
+                    && word(&reply_expected, 0x1c) == 0
+                    && matches!(word(&request, 8), 0x202 | 0x205)
+                    && params_expected.len() > 4
+                {
+                    // IN_USE (bit 0 of the flags word) is `gpuIsInUse`, which the oracle replaces by a
+                    // per-GPU input that these cases leave at 0. The node derives it from the devices
+                    // it holds, so the bit is expected exactly when a device is bound to the GPU; every
+                    // other bit is still compared with the oracle.
+                    assert_eq!(params_expected[4] & 1, 0, "{context}");
+                    params_expected[4] |= u8::from(node.classes.any_device_on(0xb300, |_| true));
+                }
                 assert_eq!(
                     &params[..params_expected.len()],
                     &params_expected[..],
@@ -1129,7 +1203,13 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
+    // The handler bodies below include PRIVILEGED, kernel-only and INTERNAL commands; an
+    // in-kernel client reaches all of them past the control prologue
+    // (`control_privilege_prologue_through_the_node` covers the user side).
+    let who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, false, 1)
+    };
     let client = root(&mut node, &who);
     let block = device_block(client);
     let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
@@ -1813,6 +1893,61 @@ fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
     );
 }
 
+#[test]
+fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
+    for mut gpu in [
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+        Gp100Subdevice::new(),
+    ] {
+        if gpu.facts().is_gp100() {
+            gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        }
+        // R580 and the R620-on-R580 resized control both use the local handler.
+        for len in [564, 588] {
+            // The R620 Vulkan client requests just the backing copy type.
+            let mut query = std::vec![0u8; len];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&0x45u32.to_le_bytes());
+            query[8..12].fill(0xa5);
+            assert_eq!(
+                gpu.control(CMD_GPU_INFO_V2, &mut query),
+                status::OK.0,
+                "len={len}"
+            );
+            assert_eq!(word(&query, 8), 0);
+
+            for (virtual_gpu, virtual_copy, expected) in [
+                (false, true, 1),
+                (true, false, 1),
+                (true, true, 1),
+                (false, false, 0),
+            ] {
+                gpu.facts().props.is_virtual = virtual_gpu;
+                gpu.facts().props.use_virtual_copy_on_suspend = virtual_copy;
+                query[..4].copy_from_slice(&3u32.to_le_bytes());
+                query[12..16].copy_from_slice(&0x3bu32.to_le_bytes());
+                query[20..24].copy_from_slice(&0x8000_0045u32.to_le_bytes());
+                assert_eq!(
+                    gpu.control(CMD_GPU_INFO_V2, &mut query),
+                    status::OK.0,
+                    "len={len}"
+                );
+                assert_eq!(word(&query, 8), expected);
+                assert_eq!(word(&query, 16), 0);
+                assert_eq!(word(&query, 20), 0x8000_0045);
+                assert_eq!(word(&query, 24), expected);
+            }
+        }
+        let mut unknown = std::vec![0u8; 564];
+        unknown[..4].copy_from_slice(&1u32.to_le_bytes());
+        unknown[4..8].copy_from_slice(&0x46u32.to_le_bytes());
+        assert_eq!(
+            gpu.control(CMD_GPU_INFO_V2, &mut unknown),
+            status::INVALID_ARGUMENT.0
+        );
+    }
+}
+
 /// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
 /// the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]. Without the words, and on every
 /// other board and chip, the answer stays the first six bytes of the GPU UUID.
@@ -2045,6 +2180,90 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut rev).0,
         0
     );
+
+    // When either GPU sits behind a translating IOMMU (or force_p2p == 0) with no
+    // reciprocal NVLink, NV50_P2P allocation fails with NOT_SUPPORTED instead of
+    // programming raw-BAR PCIe mailbox addresses.
+    assert_eq!(free(&mut node, client, client, 0x5002), 0);
+    let gpu1_id = crate::inventory::CardInventory::card(&node.gpus, 1)
+        .unwrap()
+        .info
+        .gpu_id;
+    node.gpus.set_translating_iommu(gpu1_id, true);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.set_translating_iommu(gpu1_id, false);
+    node.gpus.force_p2p = 0;
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn attach_temperature_comes_from_the_chips_die_sensor() {
+    use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
+    use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
+    let open = |boot: u32| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(boot, 0x1380_10de, 0x10de, 0xa2));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        node
+    };
+    // Each chip reads one sensor register, the one stock reads; every other entry is the list's.
+    for (boot, sensor) in [
+        (0x1170_00a2, DieSensor::Single.register()), // GM107: 0x200f8
+        (0x1340_00a1, DieSensor::Indexed.register()), // GP104: 0x20460
+        (0x1400_00a1, I2CS_SENSOR),                  // GV100: 0x20400 as before
+    ] {
+        let node = open(boot);
+        let read: Vec<u32> = (0..ATTACH_REGISTERS.len())
+            .map(|index| node.gpu_attach_register(0, index).unwrap())
+            .collect();
+        for (index, &register) in read.iter().enumerate() {
+            let expected = if index == ATTACH_TEMPERATURE {
+                sensor
+            } else {
+                ATTACH_REGISTERS[index]
+            };
+            assert_eq!(register, expected, "{boot:#x} index {index}");
+        }
+        let sensors = [
+            I2CS_SENSOR,
+            DieSensor::Single.register(),
+            DieSensor::Indexed.register(),
+        ];
+        assert_eq!(read.iter().filter(|r| sensors.contains(r)).count(), 1);
+        assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
+        assert_eq!(node.gpu_attach_register(1, 0), None);
+    }
+    let attach = |boot: u32, word: u32| {
+        let mut node = open(boot);
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
+        values[ATTACH_TEMPERATURE] = word;
+        node.gpu_attach_registers(0, &values).unwrap();
+        node.gpus.facts(0xb300).unwrap().temp_celsius
+    };
+    // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
+    assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
+    assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
+    assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
+    // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
+    // clear) is unknown (0), not the earlier value and not a low temperature.
+    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
+    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
+    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
+    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // Only a failed temperature read leaves the rest of the snapshot publishable.
+    for index in 0..ATTACH_REGISTERS.len() {
+        assert_eq!(attach_register_optional(index), index == ATTACH_TEMPERATURE);
+    }
+    assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
 }
 
 #[test]
@@ -3064,6 +3283,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(gpu_info_v2(&mut ginfo), status::OK);
     assert_eq!(u32::from_le_bytes(ginfo[8..12].try_into().unwrap()), 1);
 
+    // GEMINI_BOARD (0x22) follows closed 580.178.04 `_nv030300rm` multiGpuBoards[].
+    assert!(is_multi_gpu_board(0x1789_10de, 0));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0x1160_10de));
+    assert!(is_multi_gpu_board(0x13bd_10de, 0));
+    assert!(is_multi_gpu_board(0x13f2_10de, 0x115e_10de));
+    assert!(is_multi_gpu_board(0x25b6_10de, 0x14a9_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0x14aa_10de));
+    assert!(!is_multi_gpu_board(0x25b6_10de, 0));
+    assert!(!is_multi_gpu_board(0x13bc_10de, 0x1140_10de));
+    assert!(!is_multi_gpu_board(0x1380_10de, 0));
+    assert!(!is_multi_gpu_board(0x15f8_10de, 0x118f_10de));
+
+    let gemini_via_subdevice = |boot0: u32, pci: u32, subsys: u32| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().pci_subsystem_id = subsys;
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        u32::from_le_bytes(params[8..12].try_into().unwrap())
+    };
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bd_10de, 0x1160_10de),
+        1
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1170_00a2, 0x13bc_10de, 0x1140_10de),
+        0
+    );
+    assert_eq!(
+        gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0x14a9_10de),
+        1
+    );
+    assert_eq!(gemini_via_subdevice(0x1700_00a1, 0x25b6_10de, 0), 0);
+
     // 4. 0x20801303 FB_GET_INFO_V2 indices 0x1d (BAR1 avail) & 0x33 (CC protected)
     let mut fb = [0u8; 1028];
     fb[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -3342,6 +3596,43 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
+/// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
+#[test]
+fn lpwr_get_feature_a709_reports_the_preinit_value() {
+    use super::ctrl_ext::{lpwr_a709_value, lpwr_get_feature_a709};
+
+    for (architecture, implementation, value) in [
+        (0x110, 7, 8_000_000),
+        (0x110, 8, 8_000_000),
+        (0x120, 0, 8_000_000),
+        (0x120, 4, 8_000_000),
+        (0x120, 6, 8_000_000),
+        (0x130, 0, 20_000_000),
+        (0x130, 8, 20_000_000),
+        (0x140, 0, 20_000_000),
+        (0x120, 0xb, 0),
+        (0x130, 0xb, 0),
+        (0x160, 4, 0),
+        (0x170, 2, 0),
+    ] {
+        assert_eq!(lpwr_a709_value(architecture, implementation), value);
+    }
+
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 8_000_000), status::OK);
+    assert_eq!(params, 8_000_000u64.to_le_bytes());
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 0), status::OK);
+    assert_eq!(params, [0u8; 8]);
+    let mut short = [0xaau8; 7];
+    assert_eq!(
+        lpwr_get_feature_a709(&mut short, 20_000_000),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 7]);
+}
+
 #[test]
 fn ctrl_ext_rea_handlers_match_580_oracle() {
     use super::ctrl_ext;
@@ -3349,10 +3640,10 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     // 1. Device controls (0x0080xxxx)
     let mut bif = [0xAAu8; 12];
     assert_eq!(
-        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR, &mut bif),
+        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK, &mut bif),
         Some(status::OK)
     );
-    assert_eq!(bif, [0u8; 12]);
+    assert_eq!(bif, [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let mut vsw = [0u8; 12];
     assert_eq!(
@@ -3534,6 +3825,75 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     assert_eq!(ctrl_ext::dispatch(0xDEAD_BEEF, &mut []), None);
 }
 
+include!("dma_caps_vectors.rs");
+
+/// `0x0080180d` (`_nv022162rm`): the cap byte follows the chip index. The vectors are the 580
+/// instructions of `_nv005860rm` then `_nv022162rm` under Unicorn for chip indices 0..=127
+/// (`tools/generate_dma_caps_oracle.py`).
+#[test]
+fn dma_get_caps_follows_the_chip_index() {
+    use super::ctrl_ext;
+
+    assert_eq!(DMA_CAPS_VECTORS.len(), 0x80);
+    for &(index, original_status, table, flags) in DMA_CAPS_VECTORS {
+        let mut params = [0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let st = ctrl_ext::dev_dma_get_caps(&mut params, ctrl_ext::dma_caps(index));
+        assert_eq!(st.0, original_status, "chip index {index:#x}");
+        assert_eq!(params[4..], table, "chip index {index:#x}");
+        // The handler reads exactly +0x12d, +0x12a, +0x12b and +0x12f.
+        let from_flags = u8::from(flags[5] != 0)
+            | u8::from(flags[2] != 0) << 2
+            | u8::from(flags[3] != 0) << 3
+            | u8::from(flags[7] != 0) << 4;
+        assert_eq!(table[0], from_flags, "chip index {index:#x}");
+    }
+    // The fallback chip index is GV100's, which keeps the earlier reply.
+    assert_eq!(
+        ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+        0x19
+    );
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (boot0, caps) in [
+        (0x1170_00a2, 0x15), // GM107
+        (0x1180_00a1, 0x15), // GM108
+        (0x1200_00a1, 0x1d), // GM200
+        (0x1240_00a1, 0x1d), // GM204
+        (0x1260_00a1, 0x1d), // GM206
+        (0x1300_00a1, 0x19), // GP100
+        (0x1340_00a1, 0x19), // GP104
+        (0x1380_00a1, 0x19), // GP108
+        (0x1400_00a1, 0x19), // GV100
+        (0x12b0_00a1, 0x19), // GM20B (Tegra): not resolved
+        (0x1640_00a1, 0x19), // TU104: not resolved
+    ] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&ctrl_ext::CMD_DEV_DMA_GET_CAPS.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(params[4..], [caps, 0, 0, 0, 0, 0, 0, 0], "boot0 {boot0:#x}");
+    }
+}
+
 #[test]
 fn ctrl_ext2_rea_verified_handlers() {
     use crate::rmapi::ctrl_ext2;
@@ -3660,6 +4020,82 @@ fn ctrl_ext2_rea_verified_handlers() {
         Some(status::INSUFFICIENT_RESOURCES)
     );
     assert_eq!(ctrl_ext2::dispatch(0xDEAD_BEEF, &mut []), None);
+}
+
+include!("pcie_power_control_vectors.rs");
+
+/// `0x00800106` (`_nv022143rm`): the reply is what OBJBIF StateInitLocked (`_nv017792rm`) leaves
+/// when no `PCIEPowerControl` or `RMSbiosEnableASPMDT` key is found. The vectors are the 580
+/// instructions of `_nv017792rm` then `_nv022143rm` under Unicorn
+/// (`tools/generate_pcie_power_control_oracle.py`).
+#[test]
+fn pcie_power_control_mask_is_the_no_key_reply() {
+    use super::ctrl_ext;
+
+    let (label, original_status, none) = PCIE_POWER_CONTROL_VECTORS[0];
+    assert_eq!(label, "none");
+    let mut params = [0xaau8; 12];
+    let st = ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut params);
+    assert_eq!(st.0, original_status);
+    for (i, word) in none.iter().enumerate() {
+        assert_eq!(
+            u32::from_le_bytes(params[4 * i..4 * i + 4].try_into().unwrap()),
+            *word
+        );
+    }
+    // Every found key gives a different reply: the value, and non-zero name and source codes.
+    for &(label, status, reply) in &PCIE_POWER_CONTROL_VECTORS[1..] {
+        assert_eq!(status, 0, "{label}");
+        assert_ne!(reply, none, "{label}");
+        assert!(reply[1] != 0 && reply[2] != 0, "{label}");
+    }
+    // Three key names, each from four sources, then the SBIOS key.
+    assert_eq!(
+        PCIE_POWER_CONTROL_QUERIES
+            .iter()
+            .filter(|(_, key)| key.starts_with("PCIEPowerControl"))
+            .count(),
+        12
+    );
+    // Too short a parameter block is refused before anything is written.
+    let mut short = [0xaau8; 11];
+    assert_eq!(
+        ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 11]);
+
+    // The Device control path gives the same reply on every chip nvdriver runs natively.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for boot0 in [0x1170_00a2u32, 0x1240_00a1, 0x1340_00a1, 0x1400_00a1] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12]
+            .copy_from_slice(&ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(
+            params[..],
+            [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0],
+            "boot0 {boot0:#x}"
+        );
+    }
 }
 
 #[test]
@@ -10986,6 +11422,70 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     }
 }
 
+/// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
+/// a user caller without and with administrator rights on Maxwell, Pascal and Volta.
+#[test]
+fn control_privilege_prologue_through_the_node() {
+    let limit = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    // GM107 (GTX 750 Ti), GP100 (Tesla P100), GV100 (Tesla V100).
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let before = sub.facts().power_limit_mw;
+        let target = before - 10_000;
+        // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
+        sub.who.admin = false;
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, before, "boot0 {boot0:#x}");
+        // Kernel-only (0x2080182c, flags 0x1000): refused to an administrator from user space.
+        // INTERNAL (0x20804002, flags 0xc0): NOT_SUPPORTED. NON_PRIVILEGED (0x2080a61f, 0x48): runs.
+        for admin in [false, true] {
+            sub.who.admin = admin;
+            assert_eq!(
+                sub.control(CMD_BUS_SET_KBIF_PCIE_GEN, &mut std::vec![1u8; 1]),
+                status::INSUFFICIENT_PERMISSIONS.0
+            );
+            assert_eq!(
+                sub.control(0x2080_4002, &mut std::vec![0u8; 4]),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(
+                sub.control(
+                    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
+                    &mut std::vec![0u8; 8]
+                ),
+                0
+            );
+        }
+        // The same request from an administrator runs the handler.
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, target, "boot0 {boot0:#x}");
+    }
+}
+
 /// Only GSP-RM can apply a power limit on a GSP-RM GPU.
 #[test]
 fn gsp_rm_power_limit_set_is_not_accepted_locally() {
@@ -11019,6 +11519,224 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     assert_eq!(gv100.control(set, &mut request(200_000)), 0);
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
+}
+
+/// `0x2080e0af` (`_nv058436rm`, `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B):
+/// validates parser edge cases, admin privilege check, GV100 `-lgc`/`-rgc` state updates,
+/// and `NOT_SUPPORTED` rejection on GSP-RM and non-GV100 Pre-GSP GPUs.
+#[test]
+fn gv100_perf_limits_set_status_v2_locked_clocks() {
+    use crate::gpu::gv100_p0_boost::LockedGpcRange;
+    use crate::rmapi::{ctrl_ext6, nvml_ctrl};
+
+    let build_e0af = |entries: &[(u32, u32, u32, u32)]| {
+        let mut buf = std::vec![0u8; nvml_ctrl::PERF_LIMITS_SET_STATUS_V2_SIZE];
+        buf[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, &(limit_id, input_type, w3, w4)) in entries.iter().enumerate() {
+            let off = 8 + i * nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+            buf[off..off + 4].copy_from_slice(&limit_id.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&input_type.to_le_bytes());
+            buf[off + 0x0c..off + 0x10].copy_from_slice(&w3.to_le_bytes());
+            buf[off + 0x10..off + 0x14].copy_from_slice(&w4.to_le_bytes());
+        }
+        buf
+    };
+
+    let min_id = nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN;
+    let max_id = nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX;
+    let ty_dis = nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED;
+    let ty_freq = nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ;
+    let gpc = nvml_ctrl::CLK_DOMAIN_GPC2CLK;
+
+    // 1) Direct parser unit tests.
+    let mut locked = LockedGpcRange::UNLOCKED;
+    let mut short = [0u8; 64];
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+
+    // numLimits = 0 -> OK no-op.
+    let mut empty = build_e0af(&[]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut empty),
+        status::OK
+    );
+    assert_eq!(locked, LockedGpcRange::UNLOCKED);
+
+    // numLimits = 256 (> 0xff) -> INVALID_ARGUMENT.
+    let mut too_many = build_e0af(&[]);
+    too_many[0..4].copy_from_slice(&256u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut too_many),
+        status::INVALID_ARGUMENT
+    );
+
+    // `-lgc 1000,1425` (exact nvidia-smi payload) + unknown limitId skipped cleanly.
+    let mut lgc = build_e0af(&[
+        (min_id, ty_freq, 1_000_000, gpc),
+        (0x1234, ty_freq, 999_000, 0x99),
+        (max_id, ty_freq, 1_425_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut lgc),
+        status::OK
+    );
+    assert_eq!(
+        locked,
+        LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_425_000),
+        }
+    );
+
+    // Atomic batch rejection: reversed/invalid min > max leaves previous state intact.
+    let mut bad_order = build_e0af(&[
+        (min_id, ty_freq, 1_500_000, gpc),
+        (max_id, ty_freq, 1_200_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_order),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+    assert_eq!(locked.max_khz, Some(1_425_000));
+
+    // Ceilings below the enforceable active P0 minimum (555 MHz) are rejected atomically.
+    let mut bad_ceil = build_e0af(&[
+        (min_id, ty_freq, 300_000, gpc),
+        (max_id, ty_freq, 300_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_ceil),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+    assert_eq!(locked.max_khz, Some(1_425_000));
+
+    // Non-GPC clock domain -> INVALID_ARGUMENT without partial mutation.
+    let mut bad_dom = build_e0af(&[
+        (min_id, ty_freq, 900_000, gpc),
+        (max_id, ty_freq, 1_200_000, 0x20),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_dom),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+
+    // Invalid input.type (7) and PSTATE point > 4 -> INVALID_ARGUMENT; valid PSTATE/VPSTATE -> NOT_SUPPORTED.
+    let mut bad_ty = build_e0af(&[(min_id, 7, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_ty),
+        status::INVALID_ARGUMENT
+    );
+    let mut bad_pstate = build_e0af(&[(min_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_PSTATE, 0, 5)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_pstate),
+        status::INVALID_ARGUMENT
+    );
+    let mut unsup_pstate = build_e0af(&[(min_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_PSTATE, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut unsup_pstate),
+        status::NOT_SUPPORTED
+    );
+    let mut unsup_vp = build_e0af(&[(max_id, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_VPSTATE, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut unsup_vp),
+        status::NOT_SUPPORTED
+    );
+
+    // Reversed entry order (MAX before MIN) with `-lgc 0,9999` succeeds cleanly.
+    let mut wide = build_e0af(&[(max_id, ty_freq, 9_999_000, gpc), (min_id, ty_freq, 0, gpc)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut wide),
+        status::OK
+    );
+    assert_eq!(
+        locked,
+        LockedGpcRange {
+            min_khz: Some(0),
+            max_khz: Some(9_999_000),
+        }
+    );
+
+    // `-rgc`: clears both min and max.
+    let mut rgc = build_e0af(&[(min_id, ty_dis, 0, 0), (max_id, ty_dis, 0, 0)]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut rgc),
+        status::OK
+    );
+    assert_eq!(locked, LockedGpcRange::UNLOCKED);
+
+    // 2) Full RM control dispatch through Node/Server.
+    let cmd = CMD_PERF_LIMITS_SET_STATUS_V2;
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut req = build_e0af(&[
+        (min_id, ty_freq, 1_425_000, gpc),
+        (max_id, ty_freq, 1_425_000, gpc),
+    ]);
+
+    // Non-admin caller must be denied with INSUFFICIENT_PERMISSIONS (0x1b).
+    gv100.who.admin = false;
+    assert_eq!(
+        gv100.control(cmd, &mut req),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    assert_eq!(gv100.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+
+    // Admin caller succeeds and updates locked_gpc_range, then `-rgc` clears it.
+    gv100.who.admin = true;
+    assert_eq!(gv100.control(cmd, &mut req), 0);
+    assert_eq!(
+        gv100.facts().locked_gpc_range,
+        LockedGpcRange {
+            min_khz: Some(1_425_000),
+            max_khz: Some(1_425_000),
+        }
+    );
+    let mut reset = build_e0af(&[(min_id, ty_dis, 0, 0), (max_id, ty_dis, 0, 0)]);
+    assert_eq!(gv100.control(cmd, &mut reset), 0);
+    assert_eq!(gv100.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+
+    // Companion `0x2080206f` (`_nv058510rm`, 12 B) called by `nvidia-smi -rgc` after `0x2080e0af`:
+    // client in 1..=4 + mode 0 -> OK, flags > 1 cleared to 0, client 0/5 -> INVALID_ARGUMENT.
+    let mut p206f = std::vec![0u8; 12];
+    p206f[0..4].copy_from_slice(&2u32.to_le_bytes());
+    p206f[8..12].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f), 0);
+    assert_eq!(word(&p206f, 8), 0);
+    p206f[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::NOT_SUPPORTED.0
+    );
+    p206f[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::INVALID_ARGUMENT.0
+    );
+    p206f[0..4].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext6::CMD_PERF20_206F, &mut p206f),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // GSP-RM GPUs (GA100, AD106) and non-GV100 Pre-GSP GPUs (GP100, GV11B) refuse locally.
+    for (boot0, pci) in [
+        (0x1700_00a1u32, 0x20f1_10deu32),
+        (0x1960_00a1, 0x2860_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x15b0_00a2, 0x15b0_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            other.control(cmd, &mut req),
+            status::NOT_SUPPORTED.0,
+            "boot0 {boot0:#x} must reject local 0x2080e0af"
+        );
+        assert_eq!(other.facts().locked_gpc_range, LockedGpcRange::UNLOCKED);
+    }
 }
 
 #[test]
@@ -23019,18 +23737,21 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
     }
 }
 
-/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
-/// if a P-state 4.0 value was parsed.
+/// GM20x uses the same VBIOS P-state Table 4.0 clock domain 3 MCLK path (`_nv058431rm` ->
+/// `_nv050458rm` -> `_nv050425rm`) and reports its P0 memory clock (e.g., 3,505,000 kHz on
+/// MSI GeForce GTX 980 Ti, GM200, VBIOS 84.00.36.00.07).
 #[test]
-fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm20x() {
     let clocks = super::nvml_ctrl::VbiosP0Clocks {
         base_gpc_khz: 0,
         boost_gpc_khz: 0,
         cuda_max_gpc_khz: 0,
-        p0_mclk_khz: 900_000,
+        p0_mclk_khz: 3_505_000,
     };
-    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
-    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+    for (boot0, device_id) in [(0x1200_80a1u32, 0x17c8u16), (0x1240_00a1, 0x13c2)] {
+        let got = maxwell_vp_clocks(boot0, device_id, clocks, &[0x0000_0400, 0x0001_0000]);
+        assert!(got.iter().all(|&(_, mclk)| mclk == 3_505_000), "{got:?}");
+    }
 }
 
 /// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
@@ -23074,4 +23795,51 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+/// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
+/// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
+/// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
+#[test]
+fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
+    let caps = crate::gpu::cpu_rm_info::LinkCaps {
+        gpu: 0x0045_4103,              // Device Max Gen 3 x16
+        root: 0x0041_2083,             // Host Max Gen 3 x8
+        gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
+        root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
+    };
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    sub.facts().pcie_link_caps = Some(caps);
+
+    let indices: [(u32, u32); 11] = [
+        (0x03, caps.gpu),
+        (0x04, caps.root),
+        (0x05, caps.gpu),
+        (0x06, caps.root),
+        (0x07, caps.gpu_ctrl_status),
+        (0x08, caps.root_ctrl_status),
+        (0x09, caps.gpu_ctrl_status),
+        (0x0a, caps.root_ctrl_status),
+        (0x16, caps.gpu),
+        (0x17, caps.gpu_ctrl_status),
+        (0x2d, 0x0020_2000), // Max Gen3 (2), Current Gen1 (0), Cap Max Gen3 (2)
+    ];
+    let mut p = std::vec![0u8; 420];
+    p[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (i, &(idx, _)) in indices.iter().enumerate() {
+        p[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut p), 0);
+    for (i, &(idx, want)) in indices.iter().enumerate() {
+        assert_eq!(word(&p, 8 + 8 * i), want, "bus_info_v2 idx {idx:#x}");
+    }
+
+    // PCIEGENCLK (0x0020_0000) reports the live PCIe generation (1) instead of hardcoded Gen3.
+    let mut clk = std::vec![0u8; 1544];
+    clk[4..8].copy_from_slice(&1u32.to_le_bytes());
+    clk[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut clk), 0);
+    assert_eq!(word(&clk, 16), 1);
+    assert_eq!(word(&clk, 20), 1);
+    assert_eq!(word(&clk, 28), 1);
 }

@@ -953,21 +953,22 @@ mod tests {
         );
     }
 
+    /// BAR0 PROM word reader over a ROM image: the word at `addr - PROM_BASE`, or zero when the
+    /// address is below the PROM window or the word does not fit in the image.
+    fn prom_rd32(rom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
+        move |addr| {
+            addr.checked_sub(PROM_BASE)
+                .and_then(|off| usize::try_from(off).ok())
+                .and_then(|off| rom.get(off..)?.first_chunk::<4>())
+                .map_or(0, |word| u32::from_le_bytes(*word))
+        }
+    }
+
     #[test]
     fn read_prom_dcb_board_info_parses_real_tu106_rom() {
         const ROM: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
-        let rd32 = |addr: u64| -> u32 {
-            let Some(off) = addr.checked_sub(PROM_BASE) else {
-                return 0;
-            };
-            let off = off as usize;
-            if off + 4 <= ROM.len() {
-                u32::from_le_bytes([ROM[off], ROM[off + 1], ROM[off + 2], ROM[off + 3]])
-            } else {
-                0
-            }
-        };
-        let info = read_prom_dcb_board_info(rd32).expect("valid TU106 DCB from PROM reader");
+        let info =
+            read_prom_dcb_board_info(prom_rd32(ROM)).expect("valid TU106 DCB from PROM reader");
         assert_eq!(info.outputs.output_count(), 8);
         assert_eq!(info.outputs.connector_count(), 5);
         assert_eq!(info.supported_display_mask(), 0xff);
@@ -1281,5 +1282,281 @@ mod tests {
             );
             assert_eq!(info.outputs.output_count(), 1);
         }
+    }
+
+    /// The 750 Ti slice of `enumerates_real_gm107_750ti_desktop_dcb` through the PROM reader: its CCB 4.0 table (version 0x40, 15
+    /// entries) routes each output to the port stock `_nv021796rm` assigns. CCB 0/8/6 are I2C
+    /// access entries `0x05000080`/`0x05000588`/`0x05000186` (port 3:0, speed code 8 in 7:4);
+    /// the DP output's CCB 10 is the DP AUX access entry `0x06000d00` (AUX 0).
+    #[test]
+    fn read_prom_gm107_750ti_ccb40_routes_ddc_and_aux_ports() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm107-750ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5480;
+        const CCB_OFFSET: usize = 0x551b;
+        // Rounded up so the reader's aligned 32-bit reads of the last table bytes stay inside.
+        let mut rom = [0u8; (DCB_OFFSET + SLICE.len() + 3) & !3];
+        rom[DCB_OFFSET..DCB_OFFSET + SLICE.len()].copy_from_slice(SLICE);
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
+        fn rd(img: &[u8], limit: usize) -> impl FnMut(u32) -> Result<u32, ()> + '_ {
+            move |off: u32| {
+                let o = off as usize;
+                if o + 4 <= limit.min(img.len()) {
+                    Ok(u32::from_le_bytes([
+                        img[o],
+                        img[o + 1],
+                        img[o + 2],
+                        img[o + 3],
+                    ]))
+                } else {
+                    Err(())
+                }
+            }
+        }
+
+        let mut info = BoardDisplayInfo::empty();
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            rd(&rom, rom.len())
+        ));
+        assert!(info.ccb_present);
+        // (DDC port, AUX port) per output: DVI-I TMDS, DVI-I CRT, HDMI, DP, DP-partnered TMDS.
+        let expected = [
+            (Some(0), None),
+            (Some(0), None),
+            (Some(8), None),
+            (None, Some(0)),
+            (Some(6), None),
+        ];
+        for (i, &(ddc, aux)) in expected.iter().enumerate() {
+            assert_eq!(info.pmgr_i2c_port_for_output(i), ddc, "output {i} DDC port");
+            assert_eq!(info.aux_port_for_output(i), aux, "output {i} AUX port");
+        }
+        assert_eq!(info.ddc_display_mask(), 0x1f);
+        let hybrid = info.i2c_ports[8].expect("CCB 8");
+        assert_eq!((hybrid.raw, hybrid.speed_khz), (0x0500_0588, 300));
+
+        // A failed CCB read fails cleanly and leaves the info empty. Only the first read of the
+        // selected aligned word fails: the CCB header word (version 0x40 at 0x551b) or the word
+        // of CCB entry 8 (0x5540). Every earlier read succeeds, including the connector table at
+        // 0x5631, which the reader parses before the CCB. The reader must stop at that read.
+        // Later reads of the word succeed (0x5518 also holds the last DCB device entry), so a
+        // reader that ignores the CCB error parses on and returns true.
+        const CONN_WORD: usize = 0x5630;
+        let mut whole = rd(&rom, rom.len());
+        for fault in [CCB_OFFSET & !3, CCB_OFFSET + 5 + 4 * 8] {
+            let mut conn_read = false;
+            let mut fault_after_conn = false;
+            let mut faulted = false;
+            let mut last = None;
+            assert!(!read_prom_dcb_board_info_checked_into(
+                &mut info,
+                |off: u32| {
+                    let o = off as usize;
+                    last = Some(o);
+                    conn_read |= o == CONN_WORD;
+                    if o == fault && !faulted {
+                        faulted = true;
+                        fault_after_conn = conn_read;
+                        Err(())
+                    } else {
+                        whole(off)
+                    }
+                }
+            ));
+            assert!(
+                fault_after_conn,
+                "fault {fault:#x}: connector table not read first"
+            );
+            assert_eq!(
+                last,
+                Some(fault),
+                "fault {fault:#x}: reader went on past the CCB read"
+            );
+            assert_eq!(info, BoardDisplayInfo::empty());
+        }
+    }
+
+    /// Real VBIOS DCB slice from an EVGA GeForce GTX 750 Ti (GM107, `10de:1380`, subsystem
+    /// `3842:3751`, VBIOS 82.07.32.00.50), a desktop board with DVI-I, HDMI and DisplayPort.
+    /// The slice is bytes `0x5480..0x5676` of the 166,912-byte ROM and keeps its absolute
+    /// offsets: DCB 4.0 header (27 bytes, 16 entries of 8 bytes), five device entries and
+    /// eleven `0x0f` unused entries, then the CCB, spread-spectrum, I2C-device and connector
+    /// tables. Unlike the TU106 fixture, one connector also carries an analog (CRT) entry.
+    #[test]
+    fn enumerates_real_gm107_750ti_desktop_dcb() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm107-750ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5480;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM107 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 5);
+        assert_eq!(board.connector_count(), 3);
+
+        // (dev_type, connector_index, connector_type, location, hotplug_mask, i2c_port, or_mask)
+        // Device types: 0 = CRT, 2 = TMDS, 6 = DP. Connector types: 0x30 = DVI-I,
+        // 0x61 = HDMI-A, 0x46 = DisplayPort.
+        let expected: [(u8, u8, u8, u8, u8, u8, u8); 5] = [
+            (2, 0, 0x30, 0, 0x01, 0, 0x1),
+            (0, 0, 0x30, 0, 0x01, 0, 0x2),
+            (2, 1, 0x61, 1, 0x04, 8, 0x8),
+            (6, 2, 0x46, 2, 0x02, 10, 0x2),
+            (2, 2, 0x46, 2, 0x02, 6, 0x2),
+        ];
+        for (i, &(dev, conn_idx, conn_type, loc, hp, i2c, or_mask)) in expected.iter().enumerate() {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, i2c, "output {i} I2C port");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(5).is_none());
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell1)),
+            Ok(())
+        );
+    }
+
+    /// Real VBIOS DCB and GPIO slices from an MSI GeForce RTX 5080 (GB203, `10de:2c02`,
+    /// subsystem `1462:5310`, VBIOS 98.03.6C.00.28), a desktop board with three DisplayPort
+    /// connectors and one HDMI connector. Both slices keep their absolute offsets in the
+    /// 162,304-byte ROM: the GPIO 4.1 table (6-byte header, 36 entries of 6 bytes) is bytes
+    /// `0x4835..0x4913`, and bytes `0x53cf..0x557e` hold the DCB 4.1 header (35 bytes, 16
+    /// entries of 8 bytes), the CCB 4.1 table, the I2C-device table and the connector table.
+    /// The image starts with `55 AA` and its legacy word at `0x36` is `0x53cf`; those four
+    /// bytes are written here, the rest of the ROM is left zero.
+    const GB203_RTX5080_DCB_OFFSET: usize = 0x53cf;
+    const GB203_RTX5080_DCB: &[u8] = include_bytes!("../../tests/fixtures/gb203-rtx5080-dcb.bin");
+
+    fn gb203_rtx5080_rom() -> [u8; GB203_RTX5080_DCB_OFFSET + GB203_RTX5080_DCB.len()] {
+        const GPIO: &[u8] = include_bytes!("../../tests/fixtures/gb203-rtx5080-gpio.bin");
+        const GPIO_OFFSET: usize = 0x4835;
+        let mut rom = [0u8; GB203_RTX5080_DCB_OFFSET + GB203_RTX5080_DCB.len()];
+        rom[..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x36..0x38].copy_from_slice(&(GB203_RTX5080_DCB_OFFSET as u16).to_le_bytes());
+        rom[GPIO_OFFSET..GPIO_OFFSET + GPIO.len()].copy_from_slice(GPIO);
+        rom[GB203_RTX5080_DCB_OFFSET..].copy_from_slice(GB203_RTX5080_DCB);
+        rom
+    }
+
+    /// (dev_type, connector_index, connector_type, location, hotplug_mask, ccb_index, or_mask,
+    /// sor_link_mask). Device types: 2 = TMDS, 6 = DP. Connector types: 0x46 = DisplayPort,
+    /// 0x61 = HDMI-A. Each DisplayPort connector carries a DP entry and a TMDS entry.
+    const GB203_RTX5080_OUTPUTS: [(u8, u8, u8, u8, u8, u8, u8, u8); 7] = [
+        (6, 0, 0x46, 0, 0x08, 6, 0x2, 2),
+        (2, 0, 0x46, 0, 0x08, 6, 0x2, 2),
+        (6, 1, 0x46, 1, 0x04, 5, 0x2, 1),
+        (2, 1, 0x46, 1, 0x04, 5, 0x2, 1),
+        (6, 2, 0x46, 2, 0x02, 4, 0x1, 2),
+        (2, 2, 0x46, 2, 0x02, 4, 0x1, 2),
+        (2, 3, 0x61, 3, 0x01, 3, 0x1, 1),
+    ];
+
+    #[test]
+    fn enumerates_real_gb203_rtx5080_desktop_dcb() {
+        let rom = gb203_rtx5080_rom();
+        let board = BoardOutputs::enumerate(&rom, GB203_RTX5080_DCB_OFFSET as u32)
+            .expect("valid GB203 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 7);
+        assert_eq!(board.connector_count(), 4);
+
+        for (i, &(dev, conn_idx, conn_type, loc, hp, ccb, or_mask, link)) in
+            GB203_RTX5080_OUTPUTS.iter().enumerate()
+        {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.entry.dev_type, dev, "output {i} device type");
+            assert_eq!(out.is_dp(), dev == 6, "output {i} DP flag");
+            assert_eq!(out.is_tmds(), dev == 2, "output {i} TMDS flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            assert_eq!(out.entry.i2c_port, ccb, "output {i} CCB index");
+            assert_eq!(out.entry.or_mask, or_mask, "output {i} OR mask");
+            assert_eq!(out.entry.sor_link_mask, link, "output {i} SOR link mask");
+            assert_eq!(out.entry.head_mask, 0xf, "output {i} head mask");
+            assert!(!out.entry.boot_device, "output {i} boot flag");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+        assert!(board.get(7).is_none());
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Blackwell2)),
+            Ok(())
+        );
+    }
+
+    /// The same board through the PROM reader, which starts from the legacy word at `0x36`.
+    /// CCB 4.1 entries 3..=6 are (I2C 3, AUX 0), (I2C 4, AUX 1), (I2C 5, AUX 2) and
+    /// (I2C 6, AUX 3). The GPIO table gives HOTPLUG_A..D on pins 27, 17, 18 and 24, all
+    /// active low.
+    #[test]
+    fn read_prom_dcb_board_info_parses_real_gb203_rtx5080_rom() {
+        let rom = gb203_rtx5080_rom();
+        let info =
+            read_prom_dcb_board_info(prom_rd32(&rom)).expect("valid GB203 DCB from PROM reader");
+        assert_eq!(
+            Ok(info.outputs),
+            BoardOutputs::enumerate(&rom, GB203_RTX5080_DCB_OFFSET as u32)
+        );
+        assert!(info.ccb_present);
+        assert_eq!(info.supported_display_mask(), 0x7f);
+        assert_eq!(info.ddc_display_mask(), 0x7f);
+        assert_eq!(info.boot_display_mask(), 0);
+
+        // (aux_port, pmgr_i2c_port, hpd_pin, sor_protocol) per output.
+        let expected: [(u8, u8, u8, u32); 7] = [
+            (3, 6, 24, SOR_PROTOCOL_DP_B),
+            (3, 6, 24, SOR_PROTOCOL_SINGLE_TMDS_B),
+            (2, 5, 18, SOR_PROTOCOL_DP_A),
+            (2, 5, 18, SOR_PROTOCOL_SINGLE_TMDS_A),
+            (1, 4, 17, SOR_PROTOCOL_DP_B),
+            (1, 4, 17, SOR_PROTOCOL_SINGLE_TMDS_B),
+            (0, 3, 27, SOR_PROTOCOL_SINGLE_TMDS_A),
+        ];
+        for (i, &(aux, i2c, pin, protocol)) in expected.iter().enumerate() {
+            assert_eq!(
+                info.aux_port_for_output(i),
+                Some(aux),
+                "output {i} aux port"
+            );
+            assert_eq!(
+                info.pmgr_i2c_port_for_output(i),
+                Some(i2c),
+                "output {i} PMGR I2C port"
+            );
+            assert_eq!(
+                info.hpd_gpio_for_output(i),
+                Some(HpdGpioPin {
+                    valid: true,
+                    pin,
+                    active_low: true
+                }),
+                "output {i} HPD GPIO"
+            );
+            assert_eq!(
+                info.or_protocol_for_output(i),
+                protocol,
+                "output {i} protocol"
+            );
+        }
+        assert_eq!(info.aux_port_mask(), 0x0f);
+        assert!(info.hpd_gpios[4..].iter().all(|pin| !pin.valid));
     }
 }

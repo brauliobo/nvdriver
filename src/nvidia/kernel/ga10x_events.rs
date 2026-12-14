@@ -779,6 +779,19 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     let e = unsafe { &*ctx.cast::<Events>() };
     e.irqs.fetch_add(1, Ordering::Relaxed);
+    // First few interrupts only: how many deliveries the single MSI really carried. A session that
+    // never sees a display interrupt then differs from one whose MSI stopped after N deliveries.
+    let n = e.irqs.load(Ordering::Relaxed);
+    if n <= 8 {
+        ga10x_gsp::note(
+            e.pci,
+            b"events: msi#, top, nleaf\0",
+            n,
+            u64::from(e.top),
+            e.nleaf as u64,
+            0,
+        );
+    }
     let cfg = Ga10xTopConfig {
         vecs: &e.vec,
         leaves: &e.leaf[..e.nleaf],
@@ -1716,8 +1729,11 @@ impl Gv100 {
         let (mut got, mut stuck) = (0u32, 0u32);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
-            if s != u32::MAX && s & 2 != 0 {
-                wr(pci, 0x40_0120, 2);
+            // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
+            // `SEMAPHORE` bit 1, etc.) so a non-semaphore GR non-stall interrupt does not leave
+            // a residual bit that permanently quarantines `gr_bit`.
+            if s != 0 && s != u32::MAX {
+                wr(pci, 0x40_0120, s);
                 got |= 1;
             } else {
                 stuck |= 1 << self.gr_bit;
@@ -1857,8 +1873,11 @@ unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if r == 0 && e.mask.load(Ordering::Acquire) != 0 {
-            e.unmask_hw();
+        if e.mask.load(Ordering::Acquire) != 0 {
+            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
+            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
+            // line armed so healthy GV100 non-stall RM completion events keep firing.
+            return e.unmask_hw();
         }
         r
     }
