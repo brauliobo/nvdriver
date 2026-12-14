@@ -399,7 +399,7 @@ impl Slot {
         if pending_hbm != 0 && ga10x_gsp::retry_ga100_hbm_baseline_restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
-        if gmc && !matches!(rm, Err(BootRmError::Setup(_))) {
+        if gmc {
             gmc_rearm(
                 gpu_id,
                 self.dsn.load(Ordering::Relaxed),
@@ -3411,11 +3411,12 @@ fn open_with(
         Some(generation) => generation,
         None => boot_fn()?,
     };
+    let runtime_kthread = is_runtime_kthread();
     let published = publish_fn(pci, gpu_id, generation).and_then(|published| {
-        if published || level == 8 { Ok(()) } else { Err(ENODEV) }
+        if published || !runtime_kthread { Ok(()) } else { Err(ENODEV) }
     });
     sync_acpi_fn(pci);
-    if level >= 9 && (self_booted || is_runtime_kthread()) {
+    if level >= 9 && (self_booted || runtime_kthread) {
         let park_err = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
             EIO
         } else if published.is_ok() {
@@ -5001,10 +5002,10 @@ mod tests {
 
         let gpu_id = 0x10d;
         let dsn = 11u64;
-        for (rm, can_rearm) in [
-            (Ok(()), true),
-            (Err(BootRmError::OrderlyRemoval), true),
-            (Err(BootRmError::Setup(EIO)), false),
+        for (rm, expected_ret, can_rearm) in [
+            (Ok(()), EIO, true),
+            (Err(BootRmError::OrderlyRemoval), EIO, true),
+            (Err(BootRmError::Setup(ENOMEM)), ENOMEM, true),
         ] {
             let pci = unsafe { fixture_pci_create() };
             let slot = &SLOTS[0];
@@ -5039,7 +5040,7 @@ mod tests {
             let writes = test_with_pci_register_writes(pci, regs, None, || {
                 ret = slot.retire_lost_boot(gpu, gpu_id, 0, rm, None);
             });
-            assert_eq!(ret, EIO);
+            assert_eq!(ret, expected_ret);
 
             // Clean teardown unloaded GSP/SEC2 falcons, cleared sysmem flush, released the slot to
             // FREE with no quarantine, re-armed GMC, and closed all DMA leases cleanly.
@@ -5870,6 +5871,122 @@ mod tests {
     }
 
     #[test]
+    fn direct_level9_open_accepts_unlisted_rmapi_facts_when_operational_and_clean() {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x115;
+        let slot = &SLOTS[0];
+        let clean_regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (0x11_03c0, 0),
+            (0x11_010c, 0),
+            (0x84_03c0, 0),
+            (0x84_010c, 0),
+        ];
+
+        // 1. Direct level-9 open with Ok(false) from facts publication (e.g. GPU omitted from
+        // RMAPI inventory) succeeds when the operational PCI check and teardown both succeed,
+        // and propagates an operational PCI check failure (park_err < 0) or teardown failure.
+        for (park_rc, clean_teardown, expected) in [
+            (0, true, Ok(())),
+            (EIO, true, Err(EIO)),
+            (0, false, Err(EIO)),
+        ] {
+            let pci = unsafe { fixture_pci_create() };
+            let mut parked = false;
+            let regs = if clean_teardown {
+                clean_regs
+            } else {
+                [
+                    (0, u32::MAX),
+                    (0x1f_a828, 0),
+                    (0x11_03c0, 0),
+                    (0x11_010c, 0),
+                    (0x84_03c0, 0),
+                    (0x84_010c, 0),
+                ]
+            };
+            test_with_pci_register_writes(pci, regs, None, || {
+                let result = open_with(
+                    pci,
+                    gpu_id,
+                    9,
+                    || {
+                        let generation = slot.reserve(pci, gpu_id, 63, 1);
+                        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+                        gpu.get().gpu_id = gpu_id;
+                        gpu.get().pci = pci;
+                        gpu.get().gsp = Ga10xGsp::test_booted_state_for_unload(
+                            pci, gpu_id, generation, false, 0, true,
+                        )
+                        .into_raw();
+                        assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
+                        Ok(generation)
+                    },
+                    |_, _, _| Ok(false),
+                    |_| {},
+                    || false,
+                    || {
+                        parked = true;
+                        park_rc
+                    },
+                    |_, _| true,
+                );
+                assert_eq!(result, expected);
+            });
+            assert!(parked);
+            if clean_teardown {
+                assert_slot_released(slot);
+            } else {
+                finish_remove(gpu_id);
+                assert!(retry_retained_dma(pci));
+                assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
+            }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+            reset_native_quarantine_for_test();
+        }
+
+        // 2. Concurrent direct level-9 open joining an already-active session also accepts
+        // Ok(false) while still enforcing the operational PCI check.
+        let pci = unsafe { fixture_pci_create() };
+        let generation = slot.reserve(pci, gpu_id, 64, 1);
+        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu.get().gpu_id = gpu_id;
+        gpu.get().pci = pci;
+        gpu.get().gsp =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true)
+                .into_raw();
+        assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
+        for (recovering, expected) in [(false, Ok(())), (true, Err(EIO))] {
+            let result = open_with(
+                pci,
+                gpu_id,
+                9,
+                || panic!("booted GPU must reuse its active generation"),
+                |_, _, _| Ok(false),
+                |pci| unsafe { fixture_pci_set_aer_recovering(pci, recovering) },
+                || false,
+                || panic!("concurrent direct open never parks"),
+                |_, _| true,
+            );
+            assert_eq!(result, expected);
+        }
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        test_with_pci_register_writes(pci, clean_regs, None, || {
+            assert_eq!(end(gpu_id, true), Ok(()));
+        });
+        assert_slot_released(slot);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
     fn drained_stop_refusal_survives_hbm_recovery_and_invalid_dsn() {
         use crate::gsp_bringup::test_with_pci_register_writes;
         use nv_rs_core::gpu::hbm_clock::PROFILE_GA100;
@@ -6037,7 +6154,7 @@ mod tests {
     }
 
     #[test]
-    fn pci_recovery_rearms_gmc_rm_setup_only_for_a_recorded_abort_with_clean_teardown() {
+    fn pci_recovery_rearms_gmc_rm_setup_only_after_confirmed_stop() {
         use crate::gsp_bringup::test_with_pci_register_writes;
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
@@ -6045,7 +6162,12 @@ mod tests {
         reset_native_quarantine_for_test();
         reset_slots_for_test();
         let (gpu_id, dsn) = (0x1002, 70);
-        for (aborted, stopped) in [(false, true), (true, true), (true, false)] {
+        for (aborted, stopped, setup_err, expected_ret) in [
+            (false, true, ENOMEM, ENOMEM),
+            (false, false, ENOMEM, ENODEV),
+            (true, true, EIO, EIO),
+            (true, false, EIO, ENODEV),
+        ] {
             let pci = unsafe { fixture_pci_create() };
             let slot = &SLOTS[0];
             let generation = slot.reserve(pci, gpu_id, dsn, 1);
@@ -6056,7 +6178,7 @@ mod tests {
             if aborted {
                 assert_eq!(gsp.get().test_with_live_boot(|| panic!("AER admitted the boot operation")), Err(EIO));
             }
-            let rm = BootRmError::from_setup(gsp.get(), EIO);
+            let rm = BootRmError::from_setup(gsp.get(), setup_err);
             assert_eq!(matches!(rm, BootRmError::PciRecovery), aborted);
             let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
             gpu.get().gpu_id = gpu_id;
@@ -6068,9 +6190,9 @@ mod tests {
                 (0x84_00f4, 0x8000_0000), (0x84_0048, 0), (0x84_03c0, 0), (0x84_0100, 0x10), (0x84_1668, 0),
             ];
             test_with_pci_register_writes(pci, regs, None, || {
-                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm), None), if stopped { EIO } else { ENODEV });
+                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm), None), expected_ret);
             });
-            assert_eq!(gmc_tried_before(gpu_id, dsn, 1), !(aborted && stopped));
+            assert_eq!(gmc_tried_before(gpu_id, dsn, 1), !stopped);
             gmc_rearm(gpu_id, dsn, 1);
             if !stopped {
                 finish_remove(gpu_id);
