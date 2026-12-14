@@ -2817,6 +2817,77 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn prepare_runtime_hold_engines(
+    io: &mut PmuIo<'_, '_>,
+    nvlink_ready: bool,
+    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
+) -> bool {
+    if nvlink_ready {
+        let fused_off = nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(io.registers);
+        let topo = if fused_off {
+            &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
+                [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_PCIE_IDX]
+        } else {
+            &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
+                [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_DEFAULT_NVLINK_IDX]
+        };
+        if !apply_gv100_ce_pce2lce_setup(io.registers, topo, runtime_result, |us| unsafe {
+            nv_rs_os_busy_us(us)
+        }) {
+            return false;
+        }
+    } else if unsafe { nv_rs_nvlink_enabled() }
+        && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(io.registers)
+    {
+        nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(io.registers);
+    }
+    let video_mask = runtime_video_mask(io.parts.records);
+    if let Ok(vrep) =
+        nv_rs_core::gpu::video_falcon::boot_selected_video_engines(io.registers, video_mask)
+    {
+        io.parts.notes.note(0x5649_0001, vrep.ready_mask);
+    }
+    let mut pmu_stack = nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
+    let _ = pmu_stack.mark_stage_loaded(nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe);
+    io.parts
+        .notes
+        .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
+    true
+}
+
+#[inline(never)]
+fn runtime_boot_media_and_nvlink(
+    io: &mut PmuIo<'_, '_>,
+    nvdec_wpr_addr: Option<u64>,
+    firmware: Option<&LoadedPack>,
+) -> bool {
+    if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
+        runtime_nvdec_boot(io, nvdec_wpr_addr);
+    }
+    if let Some(firmware) = firmware {
+        runtime_nvenc_boot_all(
+            io.registers,
+            firmware,
+            io.parts.computed.usable,
+            io.parts.records,
+        );
+        return runtime_nvlink_boot(io.registers, firmware);
+    }
+    false
+}
+
+#[inline(never)]
+fn read_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
+    let pwm0 = regs
+        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
+        .unwrap_or(u32::MAX);
+    let pwm1 = regs
+        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
+        .unwrap_or(u32::MAX);
+    nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1)
+}
+
+#[inline(never)]
 fn run_runtime_engines(
     io: &mut PmuIo<'_, '_>,
     nvdec_wpr_addr: Option<u64>,
@@ -2825,19 +2896,8 @@ fn run_runtime_engines(
     reload: &mut gr_bringup::GrReloadState<'_>,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) {
-                                if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
-                                    runtime_nvdec_boot(io, nvdec_wpr_addr);
-                                }
-                                let mut nvlink_ready = false;
-                                if let Some(firmware) = firmware {
-                                    runtime_nvenc_boot_all(
-                                        io.registers,
-                                        firmware,
-                                        io.parts.computed.usable,
-                                        io.parts.records,
-                                    );
-                                    nvlink_ready = runtime_nvlink_boot(io.registers, firmware);
-                                }
+                                let nvlink_ready =
+                                    runtime_boot_media_and_nvlink(io, nvdec_wpr_addr, firmware);
                                 let main_ctx_size = u64::from(field!(io, sizes).sizes[0]);
                                 let plan = io.parts.plan;
                                 let computed = io.parts.computed;
@@ -2879,19 +2939,7 @@ fn run_runtime_engines(
                                 //    PMU VOLT load or the mandatory pre-SET `VOLT_RAIL`
                                 //    `GET_STATUS` gate fails, falls back safely to the boot-rail
                                 //    GPC cap (`1290 MHz` / `172`) so all silicon bins stay stable.
-                                let boot_volt_cap = {
-                                    let pwm0 = io
-                                        .registers
-                                        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
-                                        .unwrap_or(u32::MAX);
-                                    let pwm1 = io
-                                        .registers
-                                        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
-                                        .unwrap_or(u32::MAX);
-                                    nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(
-                                        pwm0, pwm1,
-                                    )
-                                };
+                                let boot_volt_cap = read_boot_volt_cap(io.registers);
                                 let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
                                 let mut pmu_volt_loaded = false;
                                 let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
@@ -4549,66 +4597,7 @@ fn run_runtime_engines(
                                  -> bool {
                                     runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                 };
-                                let mut ce_ready = true;
-                                if nvlink_ready {
-                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
-                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
-                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
-                                    let fused_off =
-                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                            io.registers,
-                                        );
-                                    let topo = if fused_off {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
-                                            [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_PCIE_IDX]
-                                    } else {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
-                                            [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_DEFAULT_NVLINK_IDX]
-                                    };
-                                    // Hold the CEs in reset if the map changes: a GPU handed over
-                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
-                                    // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if !apply_gv100_ce_pce2lce_setup(
-                                        io.registers,
-                                        topo,
-                                        runtime_result,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        // Do not enter runtime hold with CE0..CE8 left disabled;
-                                        // fall through to normal teardown so clocks/SEC2 unwind.
-                                        ce_ready = false;
-                                    }
-                                } else if unsafe { nv_rs_nvlink_enabled() }
-                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                        io.registers,
-                                    )
-                                {
-                                    // Clear any prebonded entry-4 map when NVLink boot did not
-                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
-                                }
-                                if ce_ready {
-                                    // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
-                                    // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
-                                    let video_mask = runtime_video_mask(io.parts.records);
-                                    if let Ok(vrep) = nv_rs_core::gpu::video_falcon::boot_selected_video_engines(
-                                        io.registers,
-                                        video_mask,
-                                    ) {
-                                        io.parts.notes.note(0x5649_0001, vrep.ready_mask);
-                                    }
-                                    {
-                                        let mut pmu_stack =
-                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
-                                        let _ = pmu_stack.mark_stage_loaded(
-                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe,
-                                        );
-                                        io.parts
-                                            .notes
-                                            .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
-                                    }
+                                if prepare_runtime_hold_engines(io, nvlink_ready, runtime_result) {
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
@@ -5665,6 +5654,7 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 /// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn log_hbm_outcome(
     session: &nv_rs_core::gpu::hbm_clock::HbmSession,
     outcome: nv_rs_core::gpu::hbm_clock::HbmOutcome,
@@ -5808,6 +5798,7 @@ fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
     }
 }
 
+#[inline(never)]
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
     // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
