@@ -3,7 +3,7 @@
 use super::{
     registers::RegisterIo,
     rom::{PromSelection, PROM_BASE},
-    rom_descriptors::{Descriptor, Descriptors},
+    rom_descriptors::{self, Descriptor, Descriptors},
     rom_validate::SafetyError,
 };
 use nv_rs_abi::NvStatus;
@@ -62,44 +62,18 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 (1u64 << (width * 8)) - 1
             }) as u32)
     }
-    fn signature(&mut self, offset: u32) -> Result<bool, Error> {
-        Ok([0xaa55, 0x4e56, 0xbb77].contains(&self.read(offset, 2)?))
+    /// `read` as the shared decoders' accessor.
+    fn accessor(&mut self) -> impl FnMut(u32, u32) -> Result<u32, Error> + '_ {
+        move |offset, width| self.read(offset, width)
     }
     /// Actual059939 always reads0,4,8, including non-NVGI images.
     /// Returned NVstatus is separate from OS/MMIO/safety errors.
     pub fn lookup_base(&mut self) -> Result<Result<u32, NvStatus>, Error> {
-        let magic = self.read(0, 4)?;
-        let header = self.read(4, 4)?;
-        let pointer = self.read(8, 4)?;
-        let mut base = 0;
-        if magic == 0x4947564e {
-            match (header >> 8) as u8 {
-                1 | 2 => base = self.read(((header >> 16) & 0x7fff) + 4, 4)?,
-                3 => {
-                    let pointer = self.read(pointer & 0xfffff, 4)?;
-                    if self.read(add(pointer, 0x1000)?, 4)? != 0x44524652 {
-                        return Ok(Err(NvStatus(0x25)));
-                    }
-                    base = self.read(add(pointer, 0x1008)?, 4)?;
-                }
-                _ => return Ok(Err(NvStatus::NOT_SUPPORTED)),
-            }
-            if base & 3 != 0 {
-                return Ok(Err(NvStatus(0x1e)));
-            }
-        }
-        Ok(Ok(base))
+        rom_descriptors::lookup_base(true, &mut self.accessor())
     }
     /// Original constructor's separate header check after the size probe.
     pub fn copy_base(&mut self) -> Result<Option<u32>, Error> {
-        if self.signature(0)? {
-            return Ok(Some(0));
-        }
-        let base = match self.lookup_base()? {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        };
-        Ok(self.signature(base)?.then_some(base))
+        Ok(rom_descriptors::signed_base(true, &mut self.accessor())?.ok())
     }
     fn npde(&mut self, header: u32, blocks: u32, mut last: u8) -> Result<(u32, u8, u8), Error> {
         let relative = self.read(add(header, 0xa)?, 2)?;
@@ -127,16 +101,10 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     /// Fresh list only. Caller must implement existing-list/GPU921 bypass
     /// before calling. Selected VBIOS168=060195 is false on this binding.
     pub fn descriptors<const N: usize>(&mut self) -> Result<Descriptors<N>, Error> {
-        let mut base = 0;
-        if !self.signature(0)? {
-            let valid = match self.lookup_base()? {
-                Ok(value) => {
-                    base = value;
-                    self.signature(base)?
-                }
-                Err(_) => false,
-            };
-            if !valid {
+        let signed = rom_descriptors::signed_base(true, &mut self.accessor())?;
+        let base = match signed {
+            Ok(base) => base,
+            Err(base) => {
                 // Original error path still performs these metadata reads.
                 let relative = self.read(add(base, 0x18)?, 2)?;
                 let header = add(base, relative)?;
@@ -144,7 +112,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 self.read(add(header, 0x10)?, 2)?;
                 return Err(Error::InvalidData(0x24));
             }
-        }
+        };
         let mut result = Descriptors {
             image_base: base,
             entries: [Descriptor::default(); N],

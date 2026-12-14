@@ -1912,7 +1912,32 @@ impl Ga10xGpu {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
-            self.internal_control(0x2080_1112, &mut b[..len])?;
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            match self.rm_control_with_copyback(c, s, 0x2080_1112, &mut b[..len])? {
+                (0, true) => {}
+                (0, false) => {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"internal control missing output (command, base)\0",
+                        0x2080_1112,
+                        u64::from(base),
+                        0,
+                        0,
+                    );
+                    return Err(EREMOTEIO);
+                }
+                (st, _) => {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"internal control failed (command, status)\0",
+                        0x2080_1112,
+                        u64::from(st),
+                        0,
+                        0,
+                    );
+                    return Err(EREMOTEIO);
+                }
+            }
             let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
                 b, nv_rs_core::gpu::gsp_device_info::PageLayout {
                     stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
@@ -1977,23 +2002,31 @@ impl Ga10xGpu {
     /// Turing, GA100 and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
     /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
-    /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
+    /// without a physical engine are not exposed. Returns `true` only when a complete status-zero mask reply was
+    /// copied back.
     #[inline(never)]
-    fn ce_class_db(&mut self) {
+    fn ce_class_db(&mut self) -> bool {
         let mut p = [0u8; 4];
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-        let r = self.rm_control(c, s, 0x2080_2a06, &mut p);
-        if r == Ok(0) {
+        let r = self.rm_control_with_copyback(c, s, 0x2080_2a06, &mut p);
+        let confirmed = matches!(r, Ok((0, true)));
+        if confirmed {
             self.mem.ce_stubbed = u32::from_le_bytes(p);
         }
+        let (st, err) = match r {
+            Ok((st, true)) => (u64::from(st), 0u64),
+            Ok((st, false)) => (u64::from(st), EREMOTEIO as u32 as u64),
+            Err(e) => (u64::from(u32::MAX), e as u32 as u64),
+        };
         ga10x_gsp::note(
             self.pci,
             b"CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
             u64::from(self.mem.ce_stubbed),
-            u64::from(r.unwrap_or(u32::MAX)),
-            r.err().unwrap_or(0) as u64,
+            st,
+            err,
             u64::from(self.mem.info.engine_caps[0]),
         );
+        confirmed
     }
     /// GA100: the PCE-LCE map NVIDIA's kernel side sends GSP-RM at load (`kceTopLevelPceLceMappingsUpdate_IMPL`,
     /// kernel_ce.c:708; [`fw::ga100_pce_lce_map`]), so GSP-RM exposes the copy engines stock exposes (LCE 0-4,
@@ -2081,7 +2114,9 @@ impl Ga10xGpu {
         // Query GSP-RM's stubbed CE mask (`NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`, `kceUpdateClassDB_KERNEL`)
         // on Turing+ (including GA102/GA106 Ampere, where unmapped LCEs such as CE4 have no PCE assigned),
         // and GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock.
-        self.mem.ce_class_db = ga100
+        // On non-GA100 Ampere (GA102/GA106), keep the conservative `LegacySplit` policy until a complete
+        // successful `CE_UPDATE_CLASS_DB` mask reply is confirmed so a failed query cannot expose COPY4.
+        let query_ce_class_db = ga100
             || matches!(
                 arch,
                 Some(
@@ -2091,6 +2126,8 @@ impl Ga10xGpu {
                         | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
                 )
             );
+        let conservative_ampere_fallback =
+            !ga100 && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ampere);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory from, to, kernel-side from, to\0",
@@ -2172,14 +2209,17 @@ impl Ga10xGpu {
         if ga100 {
             self.ce_pce_lce_update();
         }
-        if self.mem.ce_class_db {
-            self.ce_class_db();
-            // Only copy-engine flags affect copy-engine admission.
-            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
-                self.mem.ce_stubbed,
-                &self.mem.info.engine_caps,
-                &self.runlist_valid,
-            );
+        if query_ce_class_db {
+            let ce_mask_confirmed = self.ce_class_db();
+            if ce_mask_confirmed || !conservative_ampere_fallback {
+                self.mem.ce_class_db = true;
+                // Only copy-engine flags affect copy-engine admission.
+                self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
+                    self.mem.ce_stubbed,
+                    &self.mem.info.engine_caps,
+                    &self.runlist_valid,
+                );
+            }
             ga10x_gsp::note(
                 self.pci,
                 b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",

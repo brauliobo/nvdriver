@@ -1281,6 +1281,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     clear_pending_roots_gpu(gpu);
     clear_deferred_root_retry(gpu);
     clear_deferred_root_probe_cooldown(gpu);
+    clear_sync_gpu_device_cursor(gpu);
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu {
@@ -5875,6 +5876,42 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_media_class(class)
 }
 
+/// Whether `post_alloc` creates a firmware object for `(class, par_mirror, params)` and therefore
+/// must retry any retired device tree whose handle collides with `object`. Host-only allocations
+/// (`NV_MEMORY_MAPPER`, `NV50_MEMORY_VIRTUAL`, `NV01_CONTEXT_DMA`, RUSD, non-stall subdevice
+/// events, and unmirrored classes) do not allocate a firmware handle.
+fn post_alloc_creates_firmware_object(
+    class: u32,
+    par_mirror: Option<Mirror>,
+    params: &[u8],
+) -> bool {
+    let is_host_only_event = matches!(class, 0x05 | 0x78 | 0x79 | 0x7e)
+        && par_mirror.is_some_and(|m| m.class == 0x2080)
+        && params.len() >= 16
+        && (rd(params, 12) & 0x0800_0000) != 0;
+    match class {
+        0x80 | 0x2080 | 0x90f1 => true,
+        c if matches!(c, 0xa06c | 0x9067 | 0x9072)
+            || is_gsp_channel_class(c)
+            || is_gsp_gr_class(c)
+            || is_gsp_copy_class(c)
+            || is_gsp_2d_i2m_class(c)
+            || is_gsp_media_class(c) =>
+        {
+            true
+        }
+        0x05 | 0x78 | 0x79 | 0x7e | 0x83de => !is_host_only_event,
+        c if c == 0x2081
+            || c == 0xa080
+            || is_gsp_display_class(c)
+            || is_gsp_sync_export_class(c) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
 #[inline(never)]
 fn post_alloc(
@@ -5887,16 +5924,12 @@ fn post_alloc(
     owner: u64,
 ) -> Option<u32> {
     let par_mirror = (class != 0x80).then(|| find(client, parent)).flatten();
-    let is_host_only_event = matches!(class, 0x05 | 0x78 | 0x79 | 0x7e)
-        && par_mirror.is_some_and(|m| m.class == 0x2080)
-        && params.len() >= 16
-        && (rd(params, 12) & 0x0800_0000) != 0;
     let dst_gpu = if class == 0x80 {
         node.classes.find(client, object).map(|c| c.gpu_id)
     } else {
         par_mirror.map(|m| m.gpu)
     };
-    if !is_host_only_event
+    if post_alloc_creates_firmware_object(class, par_mirror, params)
         && let Some(gpu) = dst_gpu
         && let Some(st) = retry_retired(&mut node.gpu_nice, || {
             owned_retired_device(owner, Some(gpu), client, object)
@@ -9209,6 +9242,54 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
     }
 }
 
+#[derive(Clone, Copy)]
+struct SyncGpuDeviceCursor {
+    used: bool,
+    gpu: u32,
+    cursor: usize,
+}
+
+const EMPTY_SYNC_GPU_DEVICE_CURSOR: SyncGpuDeviceCursor = SyncGpuDeviceCursor {
+    used: false,
+    gpu: 0,
+    cursor: 0,
+};
+
+static mut SYNC_GPU_DEVICE_CURSORS: [SyncGpuDeviceCursor; ga10x::MAX_GPUS] =
+    [EMPTY_SYNC_GPU_DEVICE_CURSOR; ga10x::MAX_GPUS];
+
+fn sync_gpu_device_cursor(gpu: u32) -> usize {
+    let slots = unsafe { &*core::ptr::addr_of!(SYNC_GPU_DEVICE_CURSORS) };
+    slots
+        .iter()
+        .find(|s| s.used && s.gpu == gpu)
+        .map_or(0, |s| s.cursor)
+}
+
+fn set_sync_gpu_device_cursor(gpu: u32, cursor: usize) {
+    let slots = unsafe { &mut *core::ptr::addr_of_mut!(SYNC_GPU_DEVICE_CURSORS) };
+    if let Some(slot) = slots.iter_mut().find(|s| s.used && s.gpu == gpu) {
+        slot.cursor = cursor;
+        return;
+    }
+    if let Some(slot) = slots.iter_mut().find(|s| !s.used) {
+        *slot = SyncGpuDeviceCursor {
+            used: true,
+            gpu,
+            cursor,
+        };
+    }
+}
+
+fn clear_sync_gpu_device_cursor(gpu: u32) {
+    let slots = unsafe { &mut *core::ptr::addr_of_mut!(SYNC_GPU_DEVICE_CURSORS) };
+    for slot in slots.iter_mut() {
+        if slot.used && slot.gpu == gpu {
+            *slot = EMPTY_SYNC_GPU_DEVICE_CURSOR;
+        }
+    }
+}
+
 /// The last device-file close of `gpu` (`gpu_release_with`): the mirrors of the objects nvdriver destroyed on its own
 /// go, so a client reopening the GPU can use the same handles again, and every retired tree of the GPU gets its FREE
 /// retried. A retired device's native object is already gone, so a native object under a reused handle never holds
@@ -9218,18 +9299,37 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
     let Some(g) = ga10x::get(gpu) else { return false };
     let mut released = false;
     let mut stopped = false;
-    for i in 0..mirror_hi() {
-        let m = table()[i];
-        if m.is_device_of(gpu) && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none()) {
-            if stopped {
-                // GSP-RM stopped answering: retire the remaining orphaned device without an RPC
-                // so owner-triggered ALLOC/DUP/FREE and the next last close can retry it.
-                mark_retiring(&mut node.gpu_nice, Some(&mut *g), m);
-                continue;
+    let mut next_cursor_on_timeout: Option<usize> = None;
+    let hi = mirror_hi();
+    if hi == 0 {
+        clear_sync_gpu_device_cursor(gpu);
+    } else {
+        let saved = sync_gpu_device_cursor(gpu);
+        let start = if saved < hi { saved } else { 0 };
+        for step in 0..hi {
+            let i = (start + step) % hi;
+            let m = table()[i];
+            if m.is_device_of(gpu)
+                && (m.retired.is_some() || node.classes.find(m.client, m.object).is_none())
+            {
+                if stopped {
+                    // GSP-RM stopped answering: retire the remaining orphaned device without an RPC
+                    // so owner-triggered ALLOC/DUP/FREE and the next last close can retry it.
+                    mark_retiring(&mut node.gpu_nice, Some(&mut *g), m);
+                    continue;
+                }
+                let r = free_device(&mut node.gpu_nice, g, m);
+                released |= r.is_ok_and(gone_from_gsp_rm);
+                if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
+                    stopped = true;
+                    next_cursor_on_timeout = Some((i + 1) % hi);
+                }
             }
-            let r = free_device(&mut node.gpu_nice, g, m);
-            released |= r.is_ok_and(gone_from_gsp_rm);
-            stopped |= matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT));
+        }
+        if let Some(next) = next_cursor_on_timeout {
+            set_sync_gpu_device_cursor(gpu, next);
+        } else {
+            clear_sync_gpu_device_cursor(gpu);
         }
     }
     if !stopped {
@@ -13171,10 +13271,13 @@ mod tests {
         let (gpu, owner, client) = (7, 1, 0xc1d0_004e);
         let (src_client, src_handle) = (0xc1d0_004f, 0x5000_0002u32);
         let freed = [0u8; 16];
+        let alloc_ok = [0u8; 28];
         let dup_ok = [0u8; 28];
         let replies = [
-            // 1. `post_alloc` confirms the retired device FREE (device 3 holding handle 5).
+            // 1. `post_alloc` confirms the retired device FREE (device 3 holding handle 5),
+            //    then allocates a firmware-backed object (`0x2081`) under parent device 9.
             (func::FREE, 0u32, &freed[..]),
+            (func::GSP_RM_ALLOC, 0u32, &alloc_ok[..]),
             // 2. `post_dup_object` confirms the second retired device FREE (device 6 holding handle 8),
             //    then duplicates `src_handle` into `(client, 8)`.
             (func::FREE, 0u32, &freed[..]),
@@ -13208,7 +13311,7 @@ mod tests {
                     class: 0x80,
                     ..EMPTY
                 }));
-                let _ = post_alloc(&mut node, client, 9, 5, 0x9999, &mut [], owner);
+                let _ = post_alloc(&mut node, client, 9, 5, 0x2081, &mut [], owner);
                 let after_alloc =
                     crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
                 assert_eq!(after_alloc, 1);
@@ -15755,5 +15858,109 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    #[test]
+    fn host_only_allocations_skip_retired_device_free_retry() {
+        let subdev_mirror = Some(Mirror {
+            class: 0x2080,
+            ..EMPTY
+        });
+        let dev_mirror = Some(Mirror {
+            class: 0x0080,
+            ..EMPTY
+        });
+        let mut nonstall_event_params = [0u8; 16];
+        wr(&mut nonstall_event_params, 12, 0x0800_0000);
+        let stall_event_params = [0u8; 16];
+
+        // Host-only allocations must not retry a firmware FREE.
+        assert!(!post_alloc_creates_firmware_object(0x00fe, dev_mirror, &[]));
+        assert!(!post_alloc_creates_firmware_object(0x50a0, dev_mirror, &[]));
+        assert!(!post_alloc_creates_firmware_object(0x0002, dev_mirror, &[]));
+        assert!(!post_alloc_creates_firmware_object(
+            rusd::CLASS,
+            subdev_mirror,
+            &[0u8; 8],
+        ));
+        assert!(!post_alloc_creates_firmware_object(
+            0x0079,
+            subdev_mirror,
+            &nonstall_event_params,
+        ));
+
+        // Firmware-backed allocations (including stall events) keep the retry.
+        assert!(post_alloc_creates_firmware_object(
+            0x0079,
+            subdev_mirror,
+            &stall_event_params,
+        ));
+        assert!(post_alloc_creates_firmware_object(0x0080, None, &[]));
+        assert!(post_alloc_creates_firmware_object(0x2080, dev_mirror, &[]));
+        assert!(post_alloc_creates_firmware_object(0x90f1, dev_mirror, &[]));
+        assert!(post_alloc_creates_firmware_object(0xa06c, dev_mirror, &[]));
+        assert!(post_alloc_creates_firmware_object(0xa080, dev_mirror, &[]));
+    }
+
+    #[test]
+    fn sync_gpu_advances_cursor_past_timed_out_device() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner) = (7, 91);
+        let client_a = 0xc1d0_0c91;
+        let client_b = 0xc1d0_0c92;
+        let freed = [0u8; 24];
+        let has_retired = |c: u32, o: u32| {
+            table()[..mirror_hi()]
+                .iter()
+                .any(|m| m.used && m.client == c && m.object == o && m.retired.is_some())
+        };
+
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_sync_gpu_device_cursor(gpu);
+        add_device_tree(gpu, owner, client_a, [0x11, 0x12, 0x13]);
+        add_device_tree(gpu, owner, client_b, [0x21, 0x22, 0x23]);
+
+        let mut node = Node::new();
+
+        // Pass 1: device A times out -> stops after 1 timeout, retires device B without an RPC,
+        // and saves cursor after device A.
+        let pass1 = [(func::FREE, ST_TIMEOUT, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&pass1, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(has_retired(client_a, 0x11));
+        assert!(has_retired(client_b, 0x21));
+
+        // Pass 2: resumes at device B (frees B!), then wraps to device A (which times out again).
+        let pass2 = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, ST_TIMEOUT, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&pass2, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(!has_retired(client_b, 0x21));
+        assert!(has_retired(client_a, 0x11));
+
+        // Pass 3: device A finally succeeds and cursor resets cleanly.
+        let pass3 = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&pass3, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(!has_retired(client_a, 0x11));
+        assert_eq!(sync_gpu_device_cursor(gpu), 0);
+
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_sync_gpu_device_cursor(gpu);
     }
 }
