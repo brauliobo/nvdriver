@@ -920,9 +920,22 @@ pub(crate) fn provision_vf_vmmu(
     drop(pci);
 
     let _lock = NodeLockGuard::acquire();
+    finish_provision_vf_vmmu(gpu_id, gfid, slot, reservation, scrubbed)
+}
+
+fn finish_provision_vf_vmmu(
+    gpu_id: u32,
+    gfid: Gfid,
+    slot: VfVmmuSlot,
+    reservation: &'static VfReservation,
+    scrubbed: bool,
+) -> VfProvision {
     let Some(gpu) = pf(gpu_id).filter(|gpu| matches_reservation(&gpu.vf, gfid, reservation)) else {
         return if reservation.released() { VfProvision::Rejected } else { VfProvision::Retiring };
     };
+    if reservation.state() != VF_RESERVATION_SCRUBBING {
+        return if reservation.released() { VfProvision::Rejected } else { VfProvision::Retiring };
+    }
     reservation.set_state(VF_RESERVATION_OWNED);
     if !scrubbed || !gpu.fecs_event_allows_vgpu_host() || !publish_vf_vmmu(gpu, gfid, slot) {
         return if retire_vf_vmmu(gpu, gfid) { VfProvision::Rejected } else { VfProvision::Retiring };
@@ -931,6 +944,7 @@ pub(crate) fn provision_vf_vmmu(
     VfProvision::Ready
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VfProvision {
     Ready,
     Rejected,
@@ -2931,6 +2945,9 @@ fn alloc_vf_channel(
     guest_chid: u32,
     guest: &[u8],
 ) -> Result<u32, NvStatus> {
+    if !is_gpfifo_class(class) {
+        return Err(status::INVALID_CLASS);
+    }
     if guest.len() < 0xd8 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -8816,6 +8833,82 @@ mod tests {
                         };
                     }
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn cancelled_vf_scrub_after_last_window_does_not_publish() {
+        static RESERVATION: VfReservation = VfReservation(AtomicU32::new(VF_RESERVATION_SCRUBBING));
+        const GPU: u32 = 0x710b;
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                RESERVATION.set_state(VF_RESERVATION_SCRUBBING);
+                let slot = VfVmmuSlot {
+                    reservation: Some(&RESERVATION),
+                    ready: false,
+                    scrub_flush_pending: true,
+                    ..ready_slot()
+                };
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    gpu.vf.slots[G1] = slot;
+                    // Quarantine or teardown cancels scrubs after the last zero window completes.
+                    gpu.vf.cancel_scrubs();
+                    assert_eq!(RESERVATION.state(), VF_RESERVATION_OWNED);
+                }
+                assert!(pf(GPU).is_some());
+                assert_eq!(
+                    finish_provision_vf_vmmu(GPU, G1, slot, &RESERVATION, true),
+                    VfProvision::Retiring
+                );
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                assert!(gpu.vf.slot(G1).is_none());
+                assert!(!gpu.vf.slots[G1].ready);
+                assert!(matches_reservation(&gpu.vf, G1, &RESERVATION));
+                assert!(!RESERVATION.released());
+                gpu.vf.slots[G1].finish_retirement();
+            });
+        });
+    }
+
+    #[test]
+    fn typed_channel_alloc_rejects_non_gpfifo_classes_before_firmware_rpc() {
+        const GPU: u32 = 0x710c;
+        const ROOT: u32 = 0xc1d0_1201;
+        const DEV: u32 = 0x0080_1201;
+        const CH: u32 = 0xc76f_1201;
+        // Confirm every translated Ada/Hopper channel class is accepted by the classifier.
+        for gpfifo in [0xc56f, 0xc76f, 0xc86f, 0xc96f, 0xca6f, 0xcb6f] {
+            assert!(is_gpfifo_class(gpfifo));
+        }
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    gpu.vf.slots[G1] = ready_slot();
+                    gpu.vf.clients[0] = VfClient {
+                        handle: ROOT,
+                        guest: ROOT,
+                        device: DEV,
+                        gfid: G1,
+                        root_lifetime: RmObjectLifetime::Live,
+                        device_lifetime: RmObjectLifetime::Live,
+                        pending_device: VfChildObject::EMPTY,
+                        temporary_vas: VfChildObject::EMPTY,
+                    };
+                }
+                assert!(pf(GPU).is_some());
+                for non_channel in [0xa06c, 0x90f1, 0x0040, 0x0080, 0xc7b5] {
+                    assert_eq!(
+                        vf_alloc_channel_dma_gsp(GPU, G1, ROOT, DEV, CH, non_channel, 0, &[0; 0xd8]),
+                        Some((status::INVALID_CLASS, 0))
+                    );
+                }
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                assert!(gpu.vf.channels.of(G1).iter().all(|ch| ch.client == 0));
             });
         });
     }
