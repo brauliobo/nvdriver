@@ -837,9 +837,7 @@ pub trait VgpuHostBackend {
 
     /// Consumes a terminal `INVALID_ADDRESS` result preserved by the PF when channel cleanup
     /// cleared a pending channel publication whose USERD had already been discovered invalid.
-    fn take_retired_control_publication_invalid_address(&mut self) -> bool {
-        false
-    }
+    fn take_retired_control_publication_invalid_address(&mut self) -> bool;
 
     fn rm_dup_object(
         &mut self,
@@ -4019,7 +4017,10 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn rm_free(&mut self, client: u32, _parent: u32, object: u32) -> u32 {
         self.free_count += 1;
         if self.free_status == rpc_result::SUCCESS {
-            if (client, object) == self.publication_owner {
+            if self.publication_pending
+                && self.publication_owner.0 == client
+                && (object == self.publication_owner.1 || object == client)
+            {
                 self.publication_pending = false;
                 self.retired_control_publication_invalid_address =
                     core::mem::take(&mut self.userd_lost);
@@ -4051,6 +4052,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
     fn complete_control_publication(&mut self) -> Result<(), i32> {
         if self.publication_pending {
+            if self.userd_lost {
+                return Err(CONTROL_PUBLICATION_INVALID_ADDRESS);
+            }
             if self.control_publication_error != 0 {
                 if self.control_publication_error == CONTROL_PUBLICATION_INVALID_ADDRESS {
                     self.userd_lost = true;
@@ -7605,6 +7609,9 @@ mod tests {
             fn complete_control_publication(&mut self) -> Result<(), i32> {
                 Ok(())
             }
+            fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+                false
+            }
             fn rm_control(&mut self, _c: u32, _o: u32, _cmd: u32, params: &mut [u8]) -> u32 {
                 self.ctrl_calls += 1;
                 if self.ctrl_calls != 1 {
@@ -9454,78 +9461,106 @@ mod tests {
             (vgpu_func::GSP_RM_CONTROL, 0x28usize, 0x0cusize),
             (vgpu_func::RM_API_CONTROL, 0x20usize, 0x1cusize),
         ] {
-            let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
-            let mut backend = MockVgpuHostBackend::new(BASE_GPA);
-            setup_test_session(&mut session, &mut backend);
+            for free_object in [0x22u32, 0x11u32] {
+                let mut session =
+                    VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+                let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+                setup_test_session(&mut session, &mut backend);
 
-            let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
-            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
-            let frame = &mut frame_buf[..frame_len];
-            RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
-                .encode(&mut frame[..RPC_HEADER_BYTES])
-                .unwrap();
-            wr_u32(frame, RPC_HEADER_BYTES, 0x11);
-            wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
-            wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
-            if func == vgpu_func::GSP_RM_CONTROL {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
-            } else {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+                let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
+                let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+                let frame = &mut frame_buf[..frame_len];
+                RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+                    .encode(&mut frame[..RPC_HEADER_BYTES])
+                    .unwrap();
+                wr_u32(frame, RPC_HEADER_BYTES, 0x11);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1101);
+                if func == vgpu_func::GSP_RM_CONTROL {
+                    wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+                } else {
+                    wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+                }
+
+                // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
+                backend.control_publication_error = -5;
+                assert_eq!(ring(&mut session, &mut backend, Some(frame), 41), Err(-5));
+                assert!(backend.control_publication_pending());
+                assert!(session.has_pending_rpc_reply());
+                assert_eq!(backend.control_count, 1);
+
+                // 2. A work-submit doorbell discovers CONTROL_PUBLICATION_INVALID_ADDRESS on the PF
+                //    (setting `userd_lost` and returning EIO/-5) without updating the mediator's owed
+                //    SUCCESS reply yet. Once recorded, clearing `control_publication_error` must not
+                //    clear `userd_lost` or let publication succeed before owner FREE.
+                backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+                assert_eq!(
+                    backend.complete_control_publication().map_err(|_| -5),
+                    Err(-5)
+                );
+                assert!(backend.userd_lost);
+                backend.control_publication_error = 0;
+                assert_eq!(
+                    backend.complete_control_publication(),
+                    Err(CONTROL_PUBLICATION_INVALID_ADDRESS)
+                );
+                assert!(backend.userd_lost);
+                assert!(backend.control_publication_pending());
+                assert!(session.has_pending_rpc_reply());
+
+                // 3. An unrelated FREE does not clear the publication latch or retire `userd_lost`.
+                let mut unrelated_free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+                RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 8, 1)
+                    .encode(&mut unrelated_free[..RPC_HEADER_BYTES])
+                    .unwrap();
+                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES, 0x11);
+                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 4, 0);
+                wr_u32(&mut unrelated_free, RPC_HEADER_BYTES + 8, 0x99);
+                assert_eq!(
+                    ring(&mut session, &mut backend, Some(&unrelated_free), 42),
+                    Ok(())
+                );
+                assert_eq!(backend.free_count, 1);
+                assert!(backend.control_publication_pending());
+                assert!(backend.userd_lost);
+                assert!(session.has_pending_rpc_reply());
+
+                // 4. The owner's FREE (either the channel itself or the owner root) clears the PF
+                //    latch while preserving the terminal INVALID_ADDRESS result, and its responseId
+                //    write fails (-14). The mediator rewrites CONTROL 41's owed reply to
+                //    INVALID_ADDRESS instead of dropping it.
+                let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+                RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
+                    .encode(&mut free[..RPC_HEADER_BYTES])
+                    .unwrap();
+                wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
+                wr_u32(&mut free, RPC_HEADER_BYTES + 4, 0);
+                wr_u32(&mut free, RPC_HEADER_BYTES + 8, free_object);
+                backend.write_guest_mem(MSG_GPA, &free).unwrap();
+                backend.fail_write_gpa = Some(RESP_GPA);
+                assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
+                assert_eq!(backend.free_count, 2);
+                assert!(!backend.control_publication_pending());
+                assert!(session.has_pending_rpc_reply());
+
+                // 5. Retrying CONTROL 41 still delivers INVALID_ADDRESS without resending CONTROL.
+                backend.fail_write_gpa = None;
+                assert_eq!(ring(&mut session, &mut backend, None, 41), Ok(()));
+                assert_eq!(backend.control_count, 1);
+                let (resp_id, reply_hdr) = answered(&mut backend);
+                assert_eq!(resp_id, 41);
+                assert_eq!(reply_hdr.rpc_result, rpc_result::INVALID_ADDRESS);
+                assert_eq!(reply_hdr.rpc_result_private, rpc_result::INVALID_ADDRESS);
+                let mut reply_payload_buf = [0u8; 0x28];
+                let reply_payload = &mut reply_payload_buf[..hdr_len];
+                backend
+                    .read_guest_mem(MSG_GPA + RPC_HEADER_BYTES as u64, reply_payload)
+                    .unwrap();
+                assert_eq!(
+                    rd_u32(reply_payload, status_off),
+                    rpc_result::INVALID_ADDRESS
+                );
             }
-
-            // 1. CONTROL 41 succeeds in firmware, but initial publication fails transiently (-5).
-            backend.control_publication_error = -5;
-            assert_eq!(ring(&mut session, &mut backend, Some(frame), 41), Err(-5));
-            assert!(backend.control_publication_pending());
-            assert!(session.has_pending_rpc_reply());
-            assert_eq!(backend.control_count, 1);
-
-            // 2. A work-submit doorbell discovers CONTROL_PUBLICATION_INVALID_ADDRESS on the PF
-            //    (setting `userd_lost` and returning EIO/-5) without updating the mediator's owed
-            //    SUCCESS reply yet.
-            backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
-            assert_eq!(
-                backend.complete_control_publication().map_err(|_| -5),
-                Err(-5)
-            );
-            assert!(backend.userd_lost);
-            assert!(backend.control_publication_pending());
-            assert!(session.has_pending_rpc_reply());
-
-            // 3. The owner's FREE clears the PF latch while preserving the terminal
-            //    INVALID_ADDRESS result, and its responseId write fails (-14). The mediator
-            //    rewrites CONTROL 41's owed reply to INVALID_ADDRESS instead of dropping it.
-            let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-            RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 9, 1)
-                .encode(&mut free[..RPC_HEADER_BYTES])
-                .unwrap();
-            wr_u32(&mut free, RPC_HEADER_BYTES, 0x11);
-            wr_u32(&mut free, RPC_HEADER_BYTES + 4, 0);
-            wr_u32(&mut free, RPC_HEADER_BYTES + 8, 0x22);
-            backend.write_guest_mem(MSG_GPA, &free).unwrap();
-            backend.fail_write_gpa = Some(RESP_GPA);
-            assert_eq!(ring(&mut session, &mut backend, None, 43), Err(-14));
-            assert_eq!(backend.free_count, 1);
-            assert!(!backend.control_publication_pending());
-            assert!(session.has_pending_rpc_reply());
-
-            // 4. Retrying CONTROL 41 still delivers INVALID_ADDRESS without resending CONTROL.
-            backend.fail_write_gpa = None;
-            assert_eq!(ring(&mut session, &mut backend, None, 41), Ok(()));
-            assert_eq!(backend.control_count, 1);
-            let (resp_id, reply_hdr) = answered(&mut backend);
-            assert_eq!(resp_id, 41);
-            assert_eq!(reply_hdr.rpc_result, rpc_result::INVALID_ADDRESS);
-            assert_eq!(reply_hdr.rpc_result_private, rpc_result::INVALID_ADDRESS);
-            let mut reply_payload_buf = [0u8; 0x28];
-            let reply_payload = &mut reply_payload_buf[..hdr_len];
-            backend
-                .read_guest_mem(MSG_GPA + RPC_HEADER_BYTES as u64, reply_payload)
-                .unwrap();
-            assert_eq!(
-                rd_u32(reply_payload, status_off),
-                rpc_result::INVALID_ADDRESS
-            );
         }
     }
 }
