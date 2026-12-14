@@ -255,30 +255,52 @@ struct nv_rs_ga10x_pci_info {
     u8 pad3[5];
 };
 
-/* kbifCacheVFInfo_TU102: TotalVFs, First VF Offset and the first VF's BAR0, BAR1 and BAR2 (VF BARs 0, 1 and 3) from
+/* kbifCacheVFInfo_TU102: TotalVFs, First VF Offset and the first VF's BAR0, BAR1 and BAR2 from
  * the PF's SR-IOV capability, which the GA10x reveal exposes during PCI discovery. */
 static void nv_rs_ga10x_vf_info(struct pci_dev *pdev, struct nv_rs_ga10x_pci_info *out)
 {
-    static const u8 bar_reg[3] = { PCI_SRIOV_BAR, PCI_SRIOV_BAR + 4, PCI_SRIOV_BAR + 12 };
     int pos = pdev->is_physfn ? pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV) : 0;
     u32 lo, hi;
-    u16 word;
+    u16 total_vfs, first_vf_offset;
+    int bar_off = PCI_SRIOV_BAR;
     int i;
 
     if (!pos)
         return;
-    pci_read_config_word(pdev, pos + PCI_SRIOV_TOTAL_VF, &word);
-    out->total_vfs = word;
-    pci_read_config_word(pdev, pos + PCI_SRIOV_VF_OFFSET, &word);
-    out->first_vf_offset = word;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_TOTAL_VF, &total_vfs) || total_vfs == U16_MAX)
+        return;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_VF_OFFSET, &first_vf_offset) || first_vf_offset == U16_MAX)
+        return;
     for (i = 0; i < 3; i++) {
-        pci_read_config_dword(pdev, pos + bar_reg[i], &lo);
+        bool wide;
+
+        if (bar_off > PCI_SRIOV_BAR + 20)
+            goto fail;
+        if (pci_read_config_dword(pdev, pos + bar_off, &lo) || lo == U32_MAX)
+            goto fail;
+        wide = (lo & PCI_BASE_ADDRESS_SPACE) == PCI_BASE_ADDRESS_SPACE_MEMORY &&
+               (lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64;
         hi = 0;
-        if (i > 0)
-            pci_read_config_dword(pdev, pos + bar_reg[i] + 4, &hi);
+        if (wide) {
+            if (bar_off + 4 > PCI_SRIOV_BAR + 20)
+                goto fail;
+            if (pci_read_config_dword(pdev, pos + bar_off + 4, &hi) || hi == U32_MAX)
+                goto fail;
+            bar_off += 8;
+        } else {
+            bar_off += 4;
+        }
         out->vf_bar[i] = ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK);
-        out->vf_bar_64b[i] = i > 0 && (lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64;
+        out->vf_bar_64b[i] = wide;
     }
+    out->total_vfs = total_vfs;
+    out->first_vf_offset = first_vf_offset;
+    return;
+fail:
+    out->total_vfs = 0;
+    out->first_vf_offset = 0;
+    memset(out->vf_bar, 0, sizeof(out->vf_bar));
+    memset(out->vf_bar_64b, 0, sizeof(out->vf_bar_64b));
 }
 
 /* Match 580.178.04 hypervisor.c:_hypervisorDetection_HVM & nv-hypervisor.h:

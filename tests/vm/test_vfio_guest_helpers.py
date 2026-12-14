@@ -1128,6 +1128,38 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             args = mock_run.call_args[0][0]
             self.assertEqual(args, ["sudo", "-n", "kill", f"-{int(vfio.signal.SIGKILL)}", "--", "-4242"])
 
+    def test_run_qemu_streaming_stops_child_if_reader_thread_start_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            pid_file = Path(td) / "qemu.pid"
+            child_script = (
+                "import os, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                "time.sleep(60)"
+            )
+            with mock.patch.object(
+                vfio.ThreadPoolExecutor,
+                "submit",
+                side_effect=RuntimeError("can't start new thread"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                    vfio.run_qemu_streaming(
+                        [sys.executable, "-c", child_script],
+                        log_out,
+                        timeout=5.0,
+                    )
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text().strip())
+                deadline = vfio.time.monotonic() + 2.0
+                alive = True
+                while vfio.time.monotonic() < deadline:
+                    if not self._pid_is_live_non_zombie(child_pid):
+                        alive = False
+                        break
+                    vfio.time.sleep(0.05)
+                self.assertFalse(alive, f"child pid {child_pid} survived reader thread start failure")
+
 
 if __name__ == "__main__":
     unittest.main()

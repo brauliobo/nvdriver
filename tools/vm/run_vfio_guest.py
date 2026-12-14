@@ -1316,9 +1316,6 @@ def run_qemu_streaming(
                 _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
                 raise
 
-        reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
-        output = reader.submit(_pump)
-
         def _stop() -> None:
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 if proc.poll() is not None:
@@ -1332,7 +1329,10 @@ def run_qemu_streaming(
             # pipe or VFIO device open after the direct wrapper process exits.
             _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
 
+        output = None
         try:
+            reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
+            output = reader.submit(_pump)
             if profile is not None and listener is not None:
                 try:
                     resume_with_profile(listener, *profile, min(deadline, time.monotonic() + 30.0))
@@ -1345,7 +1345,8 @@ def run_qemu_streaming(
                 timed_out = True
         finally:
             _stop()
-            output.result()
+            if output is not None:
+                output.result()
             proc.stdout.close()
         rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
