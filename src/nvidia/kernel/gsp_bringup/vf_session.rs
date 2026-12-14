@@ -2244,10 +2244,15 @@ impl VfSession {
 
 /// Disables an enabled channel and reads the disable back. `written` records a disable issued, landed or not.
 fn hold_channel(ram: &impl ChannelRam, reg: u32, written: &mut bool) -> Result<UserdHold, i32> {
-    if ram.read(reg)? & CHRAM_ENABLE != 0 {
+    let state = ram.read(reg)?;
+    if state == u32::MAX {
+        return Err(EIO);
+    }
+    if state & CHRAM_ENABLE != 0 {
         *written = true;
         ram.write(reg, CHRAM_UPDATE_DISABLE_CHANNEL)?;
-        if ram.read(reg)? & CHRAM_ENABLE != 0 {
+        let after = ram.read(reg)?;
+        if after == u32::MAX || after & CHRAM_ENABLE != 0 {
             return Err(EIO);
         }
     }
@@ -3061,7 +3066,13 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     let slot = gpu.vf.slot(gfid).ok_or(ENODEV)?;
     if let Some((client, handle)) = slot.control_publication {
         let ch = gpu.vf.channel(gfid, client, handle).ok_or(ENODEV)?;
-        ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+        if ch.check_live(&gpu.objs).is_err() {
+            return Err(if ch.userd_lost {
+                nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS
+            } else {
+                EIO
+            });
+        }
         if ch.userd_lost
             || ch.userd_update != UserdUpdate::Followed
             || matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
@@ -6368,22 +6379,31 @@ mod tests {
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert!(vf.channels[i].userd_hold == UserdHold::Open && ram.state.get() == CHRAM_ENABLE);
 
-        // A channel RAM that cannot be read leaves the hold unconfirmed; once it reads the channel disabled, nothing
-        // was issued, so the channel is not ours to enable.
+        // A channel RAM that cannot be read or returns all ones leaves the hold unconfirmed without
+        // claiming hold ownership; once it reads the channel disabled, nothing was issued, so the
+        // channel is not ours to enable.
         ram.fail_read.set(true);
         assert_eq!(hold(vf), UserdHold::Unconfirmed { written: false });
         ram.fail_read.set(false);
+        ram.state.set(u32::MAX);
+        assert_eq!(hold(vf), UserdHold::Unconfirmed { written: false });
+        assert_eq!(ram.writes.get(), 5);
         ram.state.set(0);
         assert_eq!(hold(vf), UserdHold::Open);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Ok(()));
         assert_eq!((ram.state.get(), ram.writes.get()), (0, 5));
 
-        // A disable whose write fails, or that does not take, stays unconfirmed and is issued again; a disable that
-        // landed despite a failed write is still ours to enable again.
+        // A disable whose write fails, or that does not take, stays unconfirmed and is issued again;
+        // an all-ones read while already unconfirmed-written preserves `written` without issuing a
+        // new write, and a disable that landed despite a failed write is still ours to enable again.
         ram.state.set(CHRAM_ENABLE);
         ram.ignore_write.set(true);
         assert_eq!(hold(vf), UserdHold::Unconfirmed { written: true });
         assert_eq!(ram.state.get(), CHRAM_ENABLE);
+        ram.state.set(u32::MAX);
+        assert_eq!(hold(vf), UserdHold::Unconfirmed { written: true });
+        assert_eq!(ram.writes.get(), 6);
+        ram.state.set(CHRAM_ENABLE);
         ram.ignore_write.set(false);
         ram.fail_write.set(true);
         assert_eq!(hold(vf), UserdHold::Unconfirmed { written: true });
@@ -7224,24 +7244,26 @@ mod tests {
         let replies: [(u32, u32, &[u8]); 0] = [];
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             crate::ga10x::with_test_control_gpu(GPU, gsp, || {
-                let gpu = crate::ga10x::get(GPU).unwrap();
-                let slot = ready_slot();
-                gpu.vf.slots[G1] = slot;
-                gpu.vf.clients[0] = VfClient { gfid: G1, guest: ROOT, handle: ROOT, ..gpu.vf.clients[0] };
-                let userd = VfChannelBacking { gpa: 0x1000, spa: slot.base + 0x1000, bytes: VF_CHANNEL_USERD_BYTES };
-                let instance = VfChannelBacking { gpa: 0x2000, spa: slot.base + 0x2000, bytes: 0x1000 };
-                let idx = VfChannels::partition(G1).start;
-                gpu.vf.channels[idx] = VfChannel {
-                    gfid: G1,
-                    client: ROOT,
-                    handle: CHANNEL,
-                    userd,
-                    instance,
-                    userd_update: UserdUpdate::Followed,
-                    userd_lost: true,
-                    ..gpu.vf.channels[idx]
-                };
-                gpu.vf.slots[G1].set_control_publication(Some((ROOT, CHANNEL)));
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    let slot = ready_slot();
+                    gpu.vf.slots[G1] = slot;
+                    gpu.vf.clients[0] = VfClient { gfid: G1, guest: ROOT, handle: ROOT, ..gpu.vf.clients[0] };
+                    let userd = VfChannelBacking { gpa: 0x1000, spa: slot.base + 0x1000, bytes: VF_CHANNEL_USERD_BYTES };
+                    let instance = VfChannelBacking { gpa: 0x2000, spa: slot.base + 0x2000, bytes: 0x1000 };
+                    let idx = VfChannels::partition(G1).start;
+                    gpu.vf.channels[idx] = VfChannel {
+                        gfid: G1,
+                        client: ROOT,
+                        handle: CHANNEL,
+                        userd,
+                        instance,
+                        userd_update: UserdUpdate::Followed,
+                        userd_lost: true,
+                        ..gpu.vf.channels[idx]
+                    };
+                    gpu.vf.slots[G1].set_control_publication(Some((ROOT, CHANNEL)));
+                }
 
                 // 1. Work-submit doorbell hits the pending publication with `userd_lost` and
                 //    returns EIO without submitting work.
@@ -7254,17 +7276,53 @@ mod tests {
                     Err(EIO)
                 );
                 assert!(!submitted);
-                assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                }
                 assert!(!take_vf_retired_control_publication_invalid_address(GPU, G1));
 
-                // 2. Channel teardown clears the latch and preserves the terminal INVALID_ADDRESS
+                // 2. While the channel's FREE is unconfirmed, `complete_vf_control_publication`
+                //    still surfaces the known INVALID_ADDRESS error without clearing the latch,
+                //    whereas a non-live channel without `userd_lost` returns EIO.
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    let idx = VfChannels::partition(G1).start;
+                    gpu.vf.channels[idx].lifetime = RmObjectLifetime::FreeUnconfirmed;
+                }
+                assert_eq!(
+                    complete_vf_control_publication(GPU, G1),
+                    Err(nv_rs_core::vgpu_mediator::CONTROL_PUBLICATION_INVALID_ADDRESS)
+                );
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                    let idx = VfChannels::partition(G1).start;
+                    gpu.vf.channels[idx].userd_lost = false;
+                }
+                assert_eq!(complete_vf_control_publication(GPU, G1), Err(EIO));
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    assert_eq!(gpu.vf.slots[G1].control_publication, Some((ROOT, CHANNEL)));
+                    let idx = VfChannels::partition(G1).start;
+                    gpu.vf.channels[idx].userd_lost = true;
+                    gpu.vf.channels[idx].lifetime = RmObjectLifetime::Live;
+                }
+
+                // 3. Channel teardown clears the latch and preserves the terminal INVALID_ADDRESS
                 //    result until the mediator consumes it once.
-                release_vf_subtree_channels(gpu, ROOT, CHANNEL);
-                assert_eq!(gpu.vf.slots[G1].control_publication, None);
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    release_vf_subtree_channels(gpu, ROOT, CHANNEL);
+                    assert_eq!(gpu.vf.slots[G1].control_publication, None);
+                }
                 assert!(take_vf_retired_control_publication_invalid_address(GPU, G1));
                 assert!(!take_vf_retired_control_publication_invalid_address(GPU, G1));
 
-                gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
+                {
+                    let gpu = crate::ga10x::get(GPU).unwrap();
+                    gpu.vf.clients[0] = VfClient { handle: 0, ..gpu.vf.clients[0] };
+                }
             });
         });
     }
