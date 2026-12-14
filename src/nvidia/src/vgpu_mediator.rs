@@ -4094,15 +4094,14 @@ struct MockEngineSelector(u32);
 struct MockRunlistId(u32);
 
 impl MockEngineSelector {
-    const fn resolve_runlist(self, tsg_engine: Option<Self>) -> MockRunlistId {
-        let effective = match self.0 {
+    const fn effective(self, tsg_engine: Option<Self>) -> Self {
+        match self.0 {
             0 => match tsg_engine {
-                Some(e) if e.0 != 0 => e.0,
-                _ => 1,
+                Some(e) => e,
+                None => Self(1),
             },
-            x => x,
-        };
-        MockRunlistId(effective)
+            _ => self,
+        }
     }
 }
 
@@ -4185,6 +4184,13 @@ pub struct MockVgpuHostBackend {
     live_channels: [Option<MockLiveChannel>; 64],
     /// Guest clients allocated via `NV01_ROOT` or `NV01_ROOT_CLIENT` (16-slot capacity matching PF).
     registered_clients: [u32; 16],
+    /// Explicit PF engine-selector -> runlist topology table (64 entries matching `Ga10xGpu::runlist`).
+    /// `None` marks an unavailable engine selector; strict channel allocation rejects unmapped
+    /// selectors (and selectors `>= 64`) with `INVALID_STATE` before reserving a CHID.
+    engine_runlists: [Option<MockRunlistId>; 64],
+    /// VF framebuffer reservation size in bytes used by strict channel instance-backing validation
+    /// (defaults to `self.fb_mem.len() as u64`).
+    pub fb_limit_bytes: u64,
     /// When set, non-root allocs and controls enforce client registration before dispatch,
     /// matching `vf_session::forward_guest_escape`.
     pub enforce_registered_clients: bool,
@@ -4195,6 +4201,8 @@ pub struct MockVgpuHostBackend {
 
 impl MockVgpuHostBackend {
     pub const fn new(base_gpa: u64) -> Self {
+        let mut engine_runlists = [None; 64];
+        engine_runlists[1] = Some(MockRunlistId(0));
         Self {
             guest_mem: [0u8; 32 * 1024],
             fb_mem: [0u8; 32 * 1024],
@@ -4244,8 +4252,17 @@ impl MockVgpuHostBackend {
             promoted_tsgs: [(0, 0, 0, MockEngineSelector(0)); crate::gpu_nice::MAX_TRACKED_TSGS],
             live_channels: [None; 64],
             registered_clients: [0; 16],
+            engine_runlists,
+            fb_limit_bytes: 32 * 1024,
             enforce_registered_clients: false,
             enforce_live_channels: false,
+        }
+    }
+
+    /// Configures the runlist ID for an engine selector (`0..64`) in the strict mock topology.
+    pub fn set_engine_runlist(&mut self, engine: usize, runlist: Option<u32>) {
+        if let Some(slot) = self.engine_runlists.get_mut(engine) {
+            *slot = runlist.map(MockRunlistId);
         }
     }
 
@@ -4838,10 +4855,14 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     ) -> u32 {
         self.alloc_chan_count += 1;
         self.last_alloc_host_class = host_class;
-        if self.enforce_registered_clients
-            && (client == 0 || !self.registered_clients.contains(&client))
-        {
+        if (self.enforce_registered_clients || self.enforce_live_channels) && client == 0 {
             return crate::rmapi::status::INVALID_CLIENT.0;
+        }
+        if self.enforce_registered_clients && !self.registered_clients.contains(&client) {
+            return crate::rmapi::status::INVALID_CLIENT.0;
+        }
+        if self.enforce_live_channels && channel == client {
+            return crate::rmapi::status::INSERT_DUPLICATE_NAME.0;
         }
         if self.enforce_live_channels && !crate::rmapi::gpu::is_gpfifo_class(host_class) {
             return crate::rmapi::status::INVALID_CLASS.0;
@@ -4888,7 +4909,24 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         } else {
             0
         });
-        let runlist = raw_engine.resolve_runlist(resolved_tsg.map(|t| t.3));
+        let effective_engine = raw_engine.effective(resolved_tsg.map(|t| t.3));
+        let runlist = if self.enforce_live_channels {
+            let Some(rl) = self
+                .engine_runlists
+                .get(effective_engine.0 as usize)
+                .copied()
+                .flatten()
+            else {
+                return crate::rmapi::status::INVALID_STATE.0;
+            };
+            rl
+        } else {
+            self.engine_runlists
+                .get(effective_engine.0 as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(MockRunlistId(effective_engine.0))
+        };
         let (assigned_phys_chid, assigned_chid) = if self.enforce_live_channels {
             const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
             const VF_CHIDS: u32 = 256;
@@ -4939,9 +4977,12 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             if inst_aperture != ADDR_FBMEM {
                 return crate::rmapi::status::NOT_SUPPORTED.0;
             }
+            let Some(inst_end) = inst_gpa.checked_add(inst_bytes) else {
+                return crate::rmapi::status::INVALID_ADDRESS.0;
+            };
             if inst_bytes < VF_CHANNEL_INSTANCE_BYTES
                 || !inst_gpa.is_multiple_of(VF_CHANNEL_INSTANCE_BYTES)
-                || inst_gpa.checked_add(inst_bytes).is_none()
+                || inst_end > self.fb_limit_bytes
             {
                 return crate::rmapi::status::INVALID_ADDRESS.0;
             }
@@ -12099,7 +12140,8 @@ mod tests {
 
         let mut ch_alloc_params = [0u8; 0xd8];
         wr_u32(&mut ch_alloc_params, 0x30, 1);
-        // Client resolution must run before class or parameter-length checks (matching PF).
+        backend.fb_limit_bytes = 0x2000;
+        // Client resolution must run before root-name, class, or parameter-length checks (matching PF).
         let mut unreg_chid = 0xdead_beefu32;
         assert_eq!(
             backend.rm_alloc_channel_dma(
@@ -12128,9 +12170,60 @@ mod tests {
         );
         assert_eq!(unreg_chid, 0xdead_beef);
 
-        // Missing, undersized, misaligned, or non-framebuffer instance backing must fail before
-        // taking a slot or mutating chid_out.
-        let mut no_inst_chid = 0u32;
+        // Channel handle matching the guest root must fail with INSERT_DUPLICATE_NAME immediately
+        // after client resolution and before class, length, or parent validation.
+        let mut root_dup_chid = u32::MAX;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x11,
+                rm_class::KEPLER_CHANNEL_GROUP_A,
+                0,
+                &mut [],
+                &mut root_dup_chid,
+            ),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(root_dup_chid, u32::MAX);
+        let mut root_dup_parent_params = ch_alloc_params;
+        wr_u64(&mut root_dup_parent_params, 0x38, 0x1000);
+        wr_u64(&mut root_dup_parent_params, 0x40, 0x1000);
+        wr_u32(&mut root_dup_parent_params, 0x48, 2); // ADDR_FBMEM
+        wr_u32(&mut root_dup_parent_params, 0x98, 0x7f00_0001);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x11,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut root_dup_parent_params,
+                &mut root_dup_chid,
+            ),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(root_dup_chid, u32::MAX);
+        wr_u32(&mut root_dup_parent_params, 0x98, 0);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x11,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut root_dup_parent_params,
+                &mut root_dup_chid,
+            ),
+            crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(root_dup_chid, u32::MAX);
+        assert_eq!(backend.live_channels.iter().flatten().count(), 0);
+
+        // Missing, undersized, misaligned, out-of-bounds, or non-framebuffer instance backing must
+        // fail before taking a slot or mutating chid_out (use automatic CHID u32::MAX so any early
+        // CHID write would clobber it to 0).
+        let mut no_inst_chid = u32::MAX;
         assert_eq!(
             backend.rm_alloc_channel_dma(
                 0x11,
@@ -12143,7 +12236,7 @@ mod tests {
             ),
             crate::rmapi::status::INVALID_ADDRESS.0
         );
-        assert_eq!(no_inst_chid, 0);
+        assert_eq!(no_inst_chid, u32::MAX);
         // Non-framebuffer (sysmem) aperture must fail with NOT_SUPPORTED.
         wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
         wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
@@ -12160,7 +12253,7 @@ mod tests {
             ),
             crate::rmapi::status::NOT_SUPPORTED.0
         );
-        assert_eq!(no_inst_chid, 0);
+        assert_eq!(no_inst_chid, u32::MAX);
         // Nonzero undersized framebuffer descriptor (< 0x1000) must fail with INVALID_ADDRESS.
         wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
         wr_u64(&mut ch_alloc_params, 0x40, 1);
@@ -12177,7 +12270,7 @@ mod tests {
             ),
             crate::rmapi::status::INVALID_ADDRESS.0
         );
-        assert_eq!(no_inst_chid, 0);
+        assert_eq!(no_inst_chid, u32::MAX);
         // Misaligned framebuffer base must fail with INVALID_ADDRESS.
         wr_u64(&mut ch_alloc_params, 0x38, 0x1001);
         wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
@@ -12194,10 +12287,80 @@ mod tests {
             ),
             crate::rmapi::status::INVALID_ADDRESS.0
         );
-        assert_eq!(no_inst_chid, 0);
+        assert_eq!(no_inst_chid, u32::MAX);
+        // Framebuffer descriptor extending past fb_limit_bytes (0x2000) must fail with
+        // INVALID_ADDRESS without mutating chid_out or inserting a channel.
+        wr_u64(&mut ch_alloc_params, 0x38, 0x2000);
+        wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
+        wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut no_inst_chid,
+            ),
+            crate::rmapi::status::INVALID_ADDRESS.0
+        );
+        assert_eq!(no_inst_chid, u32::MAX);
+        assert_eq!(backend.live_channels.iter().flatten().count(), 0);
+        // Descriptor ending exactly at fb_limit_bytes (0x1000 + 0x1000 == 0x2000) is valid.
         wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
         wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
         wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
+
+        // Unmapped engine selector (>= 64 or absent from engine_runlists) must fail with
+        // INVALID_STATE before reserving a CHID, leaving chid_out and channel table unchanged.
+        let mut unmapped_eng_params = ch_alloc_params;
+        wr_u32(&mut unmapped_eng_params, 0x30, 0x40);
+        let mut unmapped_chid = u32::MAX;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut unmapped_eng_params,
+                &mut unmapped_chid,
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert_eq!(unmapped_chid, u32::MAX);
+        wr_u32(&mut unmapped_eng_params, 0x30, 2);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut unmapped_eng_params,
+                &mut unmapped_chid,
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert_eq!(unmapped_chid, u32::MAX);
+        assert_eq!(backend.live_channels.iter().flatten().count(), 0);
+        // Confirm physical CHID 0 was not consumed by rejected unmapped-engine requests.
+        let mut first_auto_chid = u32::MAX;
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut first_auto_chid,
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(first_auto_chid, 0);
+        assert_eq!(backend.rm_free(0x11, 0x22, 0x34), rpc_result::SUCCESS);
 
         // Reserved temporary VAS handle as hChannelGroup must fail with INVALID_STATE without
         // consuming a CHID or channel slot.
@@ -12326,7 +12489,26 @@ mod tests {
                     crate::rmapi::status::INSERT_DUPLICATE_NAME.0
                 );
                 assert_eq!(dup_chid, 0);
-                // A genuinely distinct runlist (engine 2) may reuse the same explicit CHID 0.
+                // Two distinct engine selectors mapped to the same runlist (engine 3 -> runlist 0)
+                // collide on explicit CHID 0.
+                backend.set_engine_runlist(3, Some(0));
+                let mut shared_rl_params = ch_alloc_params;
+                wr_u32(&mut shared_rl_params, 0x30, 3);
+                assert_eq!(
+                    backend.rm_alloc_channel_dma(
+                        0x11,
+                        0x22,
+                        0x903,
+                        rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                        0,
+                        &mut shared_rl_params,
+                        &mut dup_chid,
+                    ),
+                    crate::rmapi::status::INSERT_DUPLICATE_NAME.0
+                );
+                assert_eq!(dup_chid, 0);
+                // A genuinely distinct mapped runlist (engine 2 -> runlist 1) may reuse explicit CHID 0.
+                backend.set_engine_runlist(2, Some(1));
                 let mut other_rl_params = ch_alloc_params;
                 wr_u32(&mut other_rl_params, 0x30, 2);
                 let mut other_rl_chid = 0u32;
@@ -12344,6 +12526,54 @@ mod tests {
                 );
                 assert_eq!(other_rl_chid, 0);
                 assert_eq!(backend.rm_free(0x11, 0x22, 0x902), rpc_result::SUCCESS);
+                // A tracked TSG with engineType == 0 preserves engine 0 when channel selector is 0
+                // (never falling back to engine 1): unmapped engine 0 fails with INVALID_STATE, and
+                // mapping engine 0 to distinct runlist 2 allows explicit CHID 0.
+                let mut tsg0_params = [0u8; 0x20];
+                wr_u32(&mut tsg0_params, 12, 0); // engineType = 0
+                assert_eq!(
+                    backend.rm_alloc(
+                        0x11,
+                        0x22,
+                        0x904,
+                        rm_class::KEPLER_CHANNEL_GROUP_A,
+                        &mut tsg0_params
+                    ),
+                    rpc_result::SUCCESS
+                );
+                let mut tsg0_ch_params = ch_alloc_params;
+                wr_u32(&mut tsg0_ch_params, 0x30, 0);
+                wr_u32(&mut tsg0_ch_params, 0x98, 0x904);
+                let mut tsg0_chid = 0u32;
+                assert_eq!(
+                    backend.rm_alloc_channel_dma(
+                        0x11,
+                        0x22,
+                        0x905,
+                        rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                        0,
+                        &mut tsg0_ch_params,
+                        &mut tsg0_chid,
+                    ),
+                    crate::rmapi::status::INVALID_STATE.0
+                );
+                assert_eq!(tsg0_chid, 0);
+                backend.set_engine_runlist(0, Some(2));
+                assert_eq!(
+                    backend.rm_alloc_channel_dma(
+                        0x11,
+                        0x22,
+                        0x905,
+                        rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                        0,
+                        &mut tsg0_ch_params,
+                        &mut tsg0_chid,
+                    ),
+                    rpc_result::SUCCESS
+                );
+                assert_eq!(tsg0_chid, 0);
+                assert_eq!(backend.rm_free(0x11, 0x22, 0x904), rpc_result::SUCCESS);
+                backend.set_engine_runlist(0, None);
             }
         }
         let mut overflow_chid = 64u32;
@@ -12509,8 +12739,19 @@ mod tests {
             ),
             rpc_result::SUCCESS
         );
-        // Non-TSG hChannelGroup must NOT be recorded as a TSG parent, so freeing that unrelated
-        // handle preserves the channel and its pending publication.
+        // Non-TSG hChannelGroup must NOT be recorded as a TSG parent, so freeing that allocated
+        // non-TSG object preserves the channel and its pending publication.
+        let mut non_tsg_obj_params = [0u8; 40];
+        assert_eq!(
+            backend.rm_alloc(
+                0x11,
+                0x24,
+                0x9999,
+                rm_class::FERMI_VASPACE_A,
+                &mut non_tsg_obj_params
+            ),
+            rpc_result::SUCCESS
+        );
         let mut non_tsg_params = ch_alloc_params;
         wr_u32(&mut non_tsg_params, 0x98, 0x9999);
         let mut non_tsg_chid = 77u32;
@@ -12651,52 +12892,77 @@ mod tests {
         );
         assert_eq!(reused_tsg_chid, 100);
 
-        // With enforce_registered_clients=false and enforce_live_channels=true, a client==0
-        // allocation still occupies a slot and participates in duplicate CHID checks.
-        let mut zero_client_backend = MockVgpuHostBackend::new(BASE_GPA);
-        zero_client_backend.enforce_live_channels = true;
-        let mut z_chid1 = 5u32;
+        // With enforce_registered_clients=false and enforce_live_channels=true, client==0 must be
+        // rejected (matching FIFO_UPDATE_CHANNEL_INFO), while a nonzero synthetic client occupies
+        // slots, participates in duplicate CHID checks, and resolves in FIFO_UPDATE_CHANNEL_INFO.
+        let mut synth_backend = MockVgpuHostBackend::new(BASE_GPA);
+        synth_backend.enforce_live_channels = true;
+        let mut z_chid0 = u32::MAX;
         assert_eq!(
-            zero_client_backend.rm_alloc_channel_dma(
+            synth_backend.rm_alloc_channel_dma(
                 0,
                 0x22,
                 0x100,
                 rm_class::AMPERE_CHANNEL_GPFIFO_A,
                 0,
                 &mut ch_alloc_params,
-                &mut z_chid1,
+                &mut z_chid0,
+            ),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+        assert_eq!(z_chid0, u32::MAX);
+        assert_eq!(synth_backend.live_channels.iter().flatten().count(), 0);
+        let mut s_chid1 = 5u32;
+        assert_eq!(
+            synth_backend.rm_alloc_channel_dma(
+                0x77,
+                0x22,
+                0x100,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut ch_alloc_params,
+                &mut s_chid1,
             ),
             rpc_result::SUCCESS
         );
-        let mut z_chid_dup = 5u32;
+        let mut s_chid_dup = 5u32;
         assert_eq!(
-            zero_client_backend.rm_alloc_channel_dma(
-                0,
+            synth_backend.rm_alloc_channel_dma(
+                0x77,
                 0x22,
                 0x101,
                 rm_class::AMPERE_CHANNEL_GPFIFO_A,
                 0,
                 &mut ch_alloc_params,
-                &mut z_chid_dup,
+                &mut s_chid_dup,
             ),
             crate::rmapi::status::INSERT_DUPLICATE_NAME.0
         );
-        let mut z_chid2 = 6u32;
+        let mut s_chid2 = 6u32;
         assert_eq!(
-            zero_client_backend.rm_alloc_channel_dma(
-                0,
+            synth_backend.rm_alloc_channel_dma(
+                0x77,
                 0x22,
                 0x102,
                 rm_class::AMPERE_CHANNEL_GPFIFO_A,
                 0,
                 &mut ch_alloc_params,
-                &mut z_chid2,
+                &mut s_chid2,
             ),
             rpc_result::SUCCESS
         );
+        assert_eq!(synth_backend.live_channels.iter().flatten().count(), 2);
+        let mut update_synth = [0u8; 0x20];
+        wr_u32(&mut update_synth, 0, 0x77);
+        wr_u32(&mut update_synth, 4, 0x100);
         assert_eq!(
-            zero_client_backend.live_channels.iter().flatten().count(),
-            2
+            synth_backend.rm_control(
+                0x77,
+                0x22,
+                CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO,
+                &mut update_synth
+            ),
+            rpc_result::SUCCESS
         );
     }
 }
