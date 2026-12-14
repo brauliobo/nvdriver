@@ -4910,12 +4910,14 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             0
         });
         let effective_engine = raw_engine.effective(resolved_tsg.map(|t| t.3));
+        const VF_RUNLIST_SLOTS: u32 = 16;
         let runlist = if self.enforce_live_channels {
             let Some(rl) = self
                 .engine_runlists
                 .get(effective_engine.0 as usize)
                 .copied()
                 .flatten()
+                .filter(|rl| rl.0 < VF_RUNLIST_SLOTS)
             else {
                 return crate::rmapi::status::INVALID_STATE.0;
             };
@@ -12136,6 +12138,20 @@ mod tests {
             crate::rmapi::status::INVALID_CLIENT.0
         );
         assert_eq!(unreg_chid, 0xdead_beef);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x99,
+                0x22,
+                0x99,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut [],
+                &mut unreg_chid,
+            ),
+            crate::rmapi::status::INVALID_CLIENT.0
+        );
+        assert_eq!(unreg_chid, 0xdead_beef);
+        assert_eq!(backend.live_channels.iter().flatten().count(), 0);
 
         // Channel handle matching the guest root must fail with INSERT_DUPLICATE_NAME immediately
         // after client resolution and before class, length, or parent validation.
@@ -12238,8 +12254,8 @@ mod tests {
             crate::rmapi::status::INVALID_ADDRESS.0
         );
         assert_eq!(no_inst_chid, u32::MAX);
-        // Misaligned framebuffer base must fail with INVALID_ADDRESS.
-        wr_u64(&mut ch_alloc_params, 0x38, 0x1001);
+        // Misaligned framebuffer base within fb_limit_bytes must fail with INVALID_ADDRESS.
+        wr_u64(&mut ch_alloc_params, 0x38, 0x1);
         wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
         wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
         assert_eq!(
@@ -12255,10 +12271,10 @@ mod tests {
             crate::rmapi::status::INVALID_ADDRESS.0
         );
         assert_eq!(no_inst_chid, u32::MAX);
-        // Framebuffer descriptor extending past fb_limit_bytes (0x2000) must fail with
-        // INVALID_ADDRESS without mutating chid_out or inserting a channel.
-        wr_u64(&mut ch_alloc_params, 0x38, 0x2000);
-        wr_u64(&mut ch_alloc_params, 0x40, 0x1000);
+        // Framebuffer descriptor starting inside and extending past fb_limit_bytes (0x2000) must
+        // fail with INVALID_ADDRESS without mutating chid_out or inserting a channel.
+        wr_u64(&mut ch_alloc_params, 0x38, 0x1000);
+        wr_u64(&mut ch_alloc_params, 0x40, 0x2000);
         wr_u32(&mut ch_alloc_params, 0x48, 2); // ADDR_FBMEM
         assert_eq!(
             backend.rm_alloc_channel_dma(
@@ -12311,7 +12327,25 @@ mod tests {
             crate::rmapi::status::INVALID_STATE.0
         );
         assert_eq!(unmapped_chid, u32::MAX);
+        // Mapped runlist outside the PF's 16-slot VF runlist table must also fail with
+        // INVALID_STATE before reserving a CHID, leaving chid_out and channel table unchanged.
+        backend.set_engine_runlist(3, Some(16));
+        wr_u32(&mut unmapped_eng_params, 0x30, 3);
+        assert_eq!(
+            backend.rm_alloc_channel_dma(
+                0x11,
+                0x22,
+                0x34,
+                rm_class::AMPERE_CHANNEL_GPFIFO_A,
+                0,
+                &mut unmapped_eng_params,
+                &mut unmapped_chid,
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert_eq!(unmapped_chid, u32::MAX);
         assert_eq!(backend.live_channels.iter().flatten().count(), 0);
+        backend.set_engine_runlist(3, None);
         // Confirm physical CHID 0 was not consumed by rejected unmapped-engine requests.
         let mut first_auto_chid = u32::MAX;
         assert_eq!(
@@ -12708,7 +12742,7 @@ mod tests {
         );
         // Non-TSG hChannelGroup must NOT be recorded as a TSG parent, so freeing that allocated
         // non-TSG object preserves the channel and its pending publication.
-        let mut non_tsg_obj_params = [0u8; 40];
+        let mut non_tsg_obj_params = [0u8; 56];
         assert_eq!(
             backend.rm_alloc(
                 0x11,
