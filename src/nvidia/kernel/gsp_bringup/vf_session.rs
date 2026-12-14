@@ -2816,7 +2816,7 @@ fn copy_server_reserved_pdes(
     } else {
         NvStatus::OK
     };
-    if (st == NvStatus::OK || unconfirmed) && let Some(index) = index {
+    if reconcile && let Some(index) = index {
         let rev = gpu.vf.next_vas_backing_rev();
         let (space, pending_write) = if object == 0 {
             (
@@ -9577,5 +9577,98 @@ mod tests {
         assert_eq!(memory[0], 0x1111_2222_3333_4444u64);
         assert_eq!(memory[1], gpa_entry);
         assert!(!pending_write.active);
+    }
+
+    #[test]
+    fn ambiguous_copy_preserves_surviving_alias_revision_and_replay() {
+        use crate::ga10x_mem::PraminFixture;
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        let target_vas = 3u32;
+        let alias_vas = 4u32;
+        let slot = ready_slot();
+        let pde = (slot.base >> 4) | VIDEO_APERTURE;
+        let mut pramin = PraminFixture {
+            pde,
+            read_error_at: u32::MAX,
+            ..PraminFixture::default()
+        };
+        let replies = [(
+            func::GSP_RM_CONTROL,
+            status::TIMEOUT.0,
+            &[0; RM_CONTROL_HEADER_BYTES][..],
+        )];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                let pde3 = slot.base;
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+
+                // Seed two same-root aliases sharing `(gfid, pde3)` with an active replay on the alias.
+                let old_rev = gpu.vf.next_vas_backing_rev();
+                let mut old_levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
+                old_levels[0] = (pde3, 8, 29);
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    client,
+                    handle: target_vas,
+                    pde3,
+                    gfid,
+                    backing_rev: old_rev,
+                    reserved_va_lo: 0x1000_0000,
+                    reserved_levels: [(0, 0, 0); COPY_PDE_LEVELS],
+                };
+                store_reserved_pde_levels(&mut gpu.vf.va_spaces[0].reserved_levels, &old_levels);
+                gpu.vf.va_spaces[1] = GspVaSpace {
+                    client,
+                    handle: alias_vas,
+                    pde3,
+                    gfid,
+                    backing_rev: old_rev,
+                    reserved_va_lo: 0x1000_0000,
+                    reserved_levels: [(0, 0, 0); COPY_PDE_LEVELS],
+                };
+                store_reserved_pde_levels(&mut gpu.vf.va_spaces[1].reserved_levels, &old_levels);
+                let saved_replay = PendingPdbWrite {
+                    addr: pde3,
+                    value: 0xdead_beef_cafe_0003,
+                    rev: old_rev,
+                    active: true,
+                };
+                gpu.vf.pending_vas_pde_writes[1] = saved_replay;
+
+                // Send a COPY on `target_vas` with same root GPA `0` and different reserved span/shift
+                // that times out ambiguously.
+                let mut request = [0u8; COPY_PDES_BYTES];
+                wr64(&mut request, 0x10, 0x2000_0000);
+                wr32(&mut request, 0x20, 1);
+                wr64(&mut request, 0x28, 0);
+                wr64(&mut request, 0x30, 8);
+                wr32(&mut request, 0x38, 1);
+                request[0x3c] = 38;
+                let st = forward_vf_copy_server_reserved_pdes(
+                    gpu,
+                    0,
+                    slot,
+                    target_vas,
+                    &mut VfParams(&mut request),
+                );
+                assert_eq!(st, status::BUSY_RETRY);
+                assert!(gpu.vf.pending_pde_copies[gfid].active());
+
+                // Surviving alias must retain its old revision, levels, and pending replay until
+                // backing replacement is confirmed.
+                assert_eq!(gpu.vf.va_spaces[1].backing_rev, old_rev);
+                assert_eq!(gpu.vf.va_spaces[1].reserved_va_lo, 0x1000_0000);
+                assert_eq!(gpu.vf.va_spaces[1].reserved_levels[0], old_levels[0]);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[1].active, saved_replay.active);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[1].addr, saved_replay.addr);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[1].value, saved_replay.value);
+                assert_eq!(gpu.vf.pending_vas_pde_writes[1].rev, saved_replay.rev);
+                gpu.vf.pending_pde_copies[gfid].clear();
+            });
+        });
     }
 }
