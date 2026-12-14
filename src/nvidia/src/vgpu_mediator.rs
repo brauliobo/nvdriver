@@ -9305,19 +9305,19 @@ mod tests {
             let mut backend = MockVgpuHostBackend::new(BASE_GPA);
             setup_test_session(&mut session, &mut backend);
 
-            let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
-            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+            let frame_len = RPC_HEADER_BYTES + hdr_len + 0x20;
+            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
             let frame = &mut frame_buf[..frame_len];
-            RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+            RpcHeader::request(func, (hdr_len + 0x20) as u32, 7, 1)
                 .encode(&mut frame[..RPC_HEADER_BYTES])
                 .unwrap();
             wr_u32(frame, RPC_HEADER_BYTES, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
             wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
             if func == vgpu_func::GSP_RM_CONTROL {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 0x20);
             } else {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 0x20);
             }
             wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
@@ -9354,8 +9354,9 @@ mod tests {
             );
 
             // 3. Subsequent non-FREE request stays fenced until channel teardown.
+            let next_len = RPC_HEADER_BYTES + hdr_len + 16;
             let mut next_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
-            let next = &mut next_buf[..frame_len];
+            let next = &mut next_buf[..next_len];
             RpcHeader::request(func, (hdr_len + 16) as u32, 8, 1)
                 .encode(&mut next[..RPC_HEADER_BYTES])
                 .unwrap();
@@ -9377,19 +9378,19 @@ mod tests {
             let mut backend = MockVgpuHostBackend::new(BASE_GPA);
             setup_test_session(&mut session, &mut backend);
 
-            let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
-            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+            let frame_len = RPC_HEADER_BYTES + hdr_len + 0x20;
+            let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
             let frame = &mut frame_buf[..frame_len];
-            RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+            RpcHeader::request(func, (hdr_len + 0x20) as u32, 7, 1)
                 .encode(&mut frame[..RPC_HEADER_BYTES])
                 .unwrap();
             wr_u32(frame, RPC_HEADER_BYTES, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
             wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
             if func == vgpu_func::GSP_RM_CONTROL {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x10, 0x20);
             } else {
-                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+                wr_u32(frame, RPC_HEADER_BYTES + 0x18, 0x20);
             }
             wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
             wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
@@ -9405,8 +9406,9 @@ mod tests {
             //    during staging: it is still refused, and CONTROL 41's owed reply is rewritten
             //    to INVALID_ADDRESS.
             backend.control_publication_error = CONTROL_PUBLICATION_INVALID_ADDRESS;
+            let other_len = RPC_HEADER_BYTES + hdr_len + 16;
             let mut other_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
-            let other = &mut other_buf[..frame_len];
+            let other = &mut other_buf[..other_len];
             RpcHeader::request(func, (hdr_len + 16) as u32, 8, 1)
                 .encode(&mut other[..RPC_HEADER_BYTES])
                 .unwrap();
@@ -9476,19 +9478,19 @@ mod tests {
                 let mut backend = MockVgpuHostBackend::new(BASE_GPA);
                 setup_test_session(&mut session, &mut backend);
 
-                let frame_len = RPC_HEADER_BYTES + hdr_len + 16;
-                let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+                let frame_len = RPC_HEADER_BYTES + hdr_len + 0x20;
+                let mut frame_buf = [0u8; RPC_HEADER_BYTES + 0x28 + 0x20];
                 let frame = &mut frame_buf[..frame_len];
-                RpcHeader::request(func, (hdr_len + 16) as u32, 7, 1)
+                RpcHeader::request(func, (hdr_len + 0x20) as u32, 7, 1)
                     .encode(&mut frame[..RPC_HEADER_BYTES])
                     .unwrap();
                 wr_u32(frame, RPC_HEADER_BYTES, 0x11);
                 wr_u32(frame, RPC_HEADER_BYTES + 0x04, 0x22);
                 wr_u32(frame, RPC_HEADER_BYTES + 0x08, 0x2080_1116);
                 if func == vgpu_func::GSP_RM_CONTROL {
-                    wr_u32(frame, RPC_HEADER_BYTES + 0x10, 16);
+                    wr_u32(frame, RPC_HEADER_BYTES + 0x10, 0x20);
                 } else {
-                    wr_u32(frame, RPC_HEADER_BYTES + 0x18, 16);
+                    wr_u32(frame, RPC_HEADER_BYTES + 0x18, 0x20);
                 }
                 wr_u32(frame, RPC_HEADER_BYTES + hdr_len, 0x11);
                 wr_u32(frame, RPC_HEADER_BYTES + hdr_len + 0x04, 0x33);
