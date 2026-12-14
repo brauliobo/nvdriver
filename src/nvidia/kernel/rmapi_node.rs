@@ -7675,8 +7675,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             // releases backing as a native free does.
             let mut released = false;
             if freed > 0 || last_open_gpu == Some(gpu_id) {
-                released = crate::gsp_route::sync_gpu(&mut *node, gpu_id);
-                crate::gsp_route::rusd_reconcile(&mut *node);
+                let sync = crate::gsp_route::sync_gpu(&mut *node, gpu_id);
+                released = sync.released;
+                crate::gsp_route::rusd_reconcile_except(
+                    &mut *node,
+                    sync.timed_out.then_some(gpu_id),
+                );
             }
             freed > 0 || released
         } else {
