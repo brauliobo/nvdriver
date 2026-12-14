@@ -180,6 +180,7 @@ extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool o
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         u32 *ch_out, u32 *tsg_out, u32 *diag_out);
+extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
@@ -6323,6 +6324,21 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
         nv_rs_rmapi_alloc_destroy(alloc, charge);
 }
 
+static bool nv_rs_dev_has_translating_iommu(struct device *dev)
+{
+#ifdef CONFIG_IOMMU_API
+    if (dev) {
+        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
+            return true;
+    }
+#else
+    (void)dev;
+#endif
+    return false;
+}
+
 #ifndef NV_RS_PCI_TEST_EDU
 /* Registers CPU-mappable KMS fallback system pages under `(client, device, handle)` as a
  * real page-backed `0x0071` (`Backing::UserPages`) RM allocation.
@@ -6359,13 +6375,7 @@ int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
         return -EOPNOTSUPP;
     }
     {
-        bool has_translating_iommu = false;
-#ifdef CONFIG_IOMMU_API
-        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
-            has_translating_iommu = true;
-#endif
+        bool has_translating_iommu = nv_rs_dev_has_translating_iommu(dev);
         if (!has_translating_iommu) {
             u64 mask = dma_get_mask(dev);
             u64 limit = dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
@@ -10565,7 +10575,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
-        .reserved = desc->primary,
+        .reserved = (desc->primary & 0x1)
+            | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -10911,6 +10922,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
+    }
+    {
+        u32 reclaim_gpu_id = (((u32)domain & 0xffffU) << 16) |
+                             ((u32)bus << 8) | (u32)slot;
+        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, reclaim_gpu_id);
+        mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
