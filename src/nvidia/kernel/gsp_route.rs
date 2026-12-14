@@ -6530,13 +6530,10 @@ fn retry_device_free(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, m: Mirro
 
 /// Whether ending a retired device tree of `(gpu, client)` removed the last retired tree blocking an eligible
 /// orphaned pending root of that client.
-fn has_unblocked_deferred_orphaned_pending_root_for(gpu: u32, client: u32) -> bool {
+fn has_unblocked_deferred_orphaned_pending_root_on(g: &Ga10xGpu, gpu: u32, client: u32) -> bool {
     if has_retired_trees_of(gpu, client) {
         return false;
     }
-    let Some(g) = ga10x::get(gpu) else {
-        return false;
-    };
     if g.vf.owns_client_handle(client) {
         return false;
     }
@@ -6553,6 +6550,15 @@ fn has_unblocked_deferred_orphaned_pending_root_for(gpu: u32, client: u32) -> bo
         }
     }
     false
+}
+
+/// Whether ending a retired device tree of `(gpu, client)` removed the last retired tree blocking an eligible
+/// orphaned pending root of that client.
+fn has_unblocked_deferred_orphaned_pending_root_for(gpu: u32, client: u32) -> bool {
+    let Some(g) = ga10x::get(gpu) else {
+        return false;
+    };
+    has_unblocked_deferred_orphaned_pending_root_on(g, gpu, client)
 }
 
 #[inline]
@@ -9337,6 +9343,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
     let Some(g) = ga10x::get(gpu) else { return false };
     let mut released = false;
     let mut devices_released = false;
+    let mut root_unblocked = false;
     let mut stopped = false;
     let mut next_cursor_on_timeout: Option<usize> = None;
     let hi = mirror_hi();
@@ -9361,6 +9368,13 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
                 let freed_dev = r.is_ok_and(gone_from_gsp_rm);
                 devices_released |= freed_dev;
                 released |= freed_dev;
+                if m.retired.is_some()
+                    && !freed_dev
+                    && !leaves_retired(r)
+                    && has_unblocked_deferred_orphaned_pending_root_on(g, gpu, m.client)
+                {
+                    root_unblocked = true;
+                }
                 if matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(ST_TIMEOUT)) {
                     stopped = true;
                     next_cursor_on_timeout = Some((i + 1) % hi);
@@ -9418,6 +9432,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
             if slot.not_before_ns == 0
                 && (!slot.probe
                     || devices_released
+                    || root_unblocked
                     || has_fresh_pending_root_slot(gpu)
                     || has_deferred_retryable_orphaned_overflow_root_for(g, gpu, retry_limit))
             {
@@ -9429,7 +9444,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> bool {
             }
             crate::uvm_interface_ffi::schedule_retirement_retry(true);
         } else if deferred_root_cooldown_active(gpu) {
-            if devices_released {
+            if devices_released || root_unblocked {
                 let ready_at_ns = deferred_root_probe_cooldown_for(gpu)
                     .and_then(|cd| cd.disarmed_at_ns)
                     .map_or(0, |t| t.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS));
@@ -17779,10 +17794,31 @@ mod tests {
         );
 
         // 3. Unrelated client_d confirmed device FREE notifies backing reclaim, but does NOT
-        //    promote client_a's queued quota probe or schedule extra root recovery.
+        //    promote client_a's queued quota probe or schedule extra root recovery. Keep an
+        //    eligible orphaned pending root for client_a, fill the remaining pending-root quota,
+        //    and arm the probe through the real quota-blocked `ensure_client` path so a regression
+        //    to a GPU-wide eligibility check would promote the probe and fail the assertion.
         clear_client_mirrors(client_a);
+        clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
-        assert!(arm_deferred_root_retry_probe(gpu));
+        assert!(record_pending_root(gpu, client_a, other_owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+        for i in 1..MAX_PENDING_ROOTS_PER_GPU {
+            assert!(record_pending_root(
+                gpu,
+                0xc1d5_0100 + i as u32,
+                other_owner,
+                false
+            ));
+        }
+        let fresh_client = 0xc1d5_0200;
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!ensure_client(ga10x::get(gpu).unwrap(), fresh_client, owner));
+            });
+        });
         let probe_before = deferred_root_retry_for(gpu).unwrap();
         assert!(probe_before.probe);
         assert!(probe_before.cancel_on_quota_open);
@@ -17829,5 +17865,112 @@ mod tests {
         clear_all_deferred_root_retries();
         clear_client_mirrors(client_a);
         clear_client_mirrors(client_d);
+    }
+
+    #[test]
+    fn sync_gpu_schedules_post_cooldown_retry_when_refused_device_free_unblocks_root_without_backing_release() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner, other_owner) = (7, 110, 111);
+        let client_a = 0xc1d5_0020;
+        let client_b = 0xc1d5_0021;
+        let freed = [0u8; 24];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+
+        let mut node = Node::new();
+        // 1. Orphaned root for client_a is blocked by one retired device tree while GPU is in
+        //    stall cooldown with no worker armed. Definite device FREE refusal ends the retired
+        //    tree without confirming device release; synchronous root FREE then times out.
+        assert!(record_pending_root(gpu, client_a, other_owner, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+        add_device_tree(gpu, owner, client_a, [31, 32, 33]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_a, 31).unwrap());
+
+        let disarmed_at = 1_000_000u64;
+        set_test_deferred_root_now_ns(disarmed_at);
+        record_deferred_root_probe_cooldown(gpu, Some(disarmed_at), idx_a);
+        set_test_deferred_root_now_ns(disarmed_at + 1_000);
+
+        let refused_then_timeout = [
+            (func::FREE, ST_INVALID_STATE, &[0; 16][..]),
+            (func::FREE, ST_TIMEOUT, &[][..]),
+        ];
+        let retries_before =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&refused_then_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(
+                    !sync_gpu(&mut node, gpu),
+                    "refused device FREE must not report a backing release"
+                );
+            });
+        });
+
+        let slot = deferred_root_retry_for(gpu)
+            .expect("refused device FREE that unblocks a root during cooldown must arm delayed retry");
+        assert!(!slot.probe);
+        assert_eq!(
+            slot.not_before_ns,
+            disarmed_at.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS)
+        );
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before + 1
+        );
+        assert!(find_pending_root(gpu, client_a).is_some());
+
+        // Once cooldown expires, the deferred worker frees the newly unblocked root.
+        set_test_deferred_root_now_ns(disarmed_at + DEFERRED_ROOT_PROBE_COOLDOWN_NS);
+        let worker_reply = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&worker_reply, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(Some(&mut node.gpu_nice)));
+            });
+        });
+        assert!(find_pending_root(gpu, client_a).is_none());
+
+        // 2. An unrelated refused device FREE during cooldown (for client_b, which has no
+        //    orphaned root) must NOT arm a retry for client_a's already-unblocked root.
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        assert!(record_pending_root(gpu, client_a, other_owner, false));
+        let idx_a2 = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a2].orphaned = true;
+        add_device_tree(gpu, owner, client_b, [41, 42, 43]);
+        mark_retiring(&mut node.gpu_nice, None, find(client_b, 41).unwrap());
+
+        set_test_deferred_root_now_ns(disarmed_at);
+        record_deferred_root_probe_cooldown(gpu, Some(disarmed_at), idx_a2);
+        set_test_deferred_root_now_ns(disarmed_at + 1_000);
+
+        let retries_before_unrel =
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get());
+        crate::ga10x_gsp::with_test_rpc_replies(&refused_then_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!sync_gpu(&mut node, gpu));
+            });
+        });
+        assert!(
+            deferred_root_retry_for(gpu).is_none(),
+            "unrelated refused device FREE during cooldown must not arm root retry"
+        );
+        assert_eq!(
+            crate::uvm_interface_ffi::TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()),
+            retries_before_unrel
+        );
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
     }
 }
