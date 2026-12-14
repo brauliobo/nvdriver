@@ -3481,16 +3481,9 @@ fn open_with(
         if published || !runtime_kthread { Ok(()) } else { Err(ENODEV) }
     });
     sync_acpi_fn(pci);
-    if level >= 9 && (self_booted || runtime_kthread) {
-        let park_err = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
-            EIO
-        } else if published.is_ok() {
-            park_fn()
-        } else {
-            0
-        };
+    let retire_generation = || {
         let mut node_guard = Some(crate::gsp_bringup::NodeLockGuard::acquire());
-        let end_res = end_with(gpu_id, Some(generation), false, restore_fn, |slot, restore| {
+        let end_res = end_with(gpu_id, Some(generation), false, &restore_fn, |slot, restore| {
             let Some(mut gpu) = claim_active_for_teardown(slot, gpu_id) else {
                 return Ga10xEndOutcome::Quarantined;
             };
@@ -3509,16 +3502,35 @@ fn open_with(
             crate::gsp_route::forget_gpu(gpu_id, None);
         }
         drop(node_guard);
+        end_res
+    };
+    if level >= 9 && (self_booted || runtime_kthread) {
+        let park_err = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+            EIO
+        } else if published.is_ok() {
+            park_fn()
+        } else {
+            0
+        };
+        let end_res = retire_generation();
         published?;
         if park_err < 0 {
             return Err(park_err);
         }
         end_res.result()?;
     } else {
-        published?;
-        let rc = unsafe { nv_rs_pci_call_while_operational(pci, None, ptr::null_mut()) };
-        if rc != 0 {
-            return Err(rc);
+        let err = match published {
+            Err(e) => Some(e),
+            Ok(()) => {
+                let rc = unsafe { nv_rs_pci_call_while_operational(pci, None, ptr::null_mut()) };
+                (rc != 0).then_some(rc)
+            }
+        };
+        if let Some(e) = err {
+            if self_booted {
+                let _ = retire_generation();
+            }
+            return Err(e);
         }
     }
     Ok(())

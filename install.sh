@@ -790,7 +790,7 @@ if [ "$preflight_status" = 2 ]; then
   journal_kind=disk
 fi
 sudo rm -rf -- "$configuration_snapshot"
-if [ "$previous_core_instance" != - ] || [ "$preflight_status" = 0 ]; then
+if [ "$previous_core_instance" != - ] || [ -d /sys/module/nvidia_rs_dma_retention ] || [ "$preflight_status" = 0 ]; then
   activation_loader --snapshot "$restore_dir" "$INSTALL_DIR" \
     "$stage_dir/nvidia_rs_dma_retention.ko" "$INSTALL_DIR/nvidia_rs.ko"
   previous_core_instance=$(sudo cat "$(activation_snapshot_root "$restore_dir")/core-instance")

@@ -183,6 +183,8 @@ struct RevocationCheckedPciRegIo<'a> {
     write_failed: Option<&'a Cell<bool>>,
     boot_aer_aborted: Option<&'a Cell<bool>>,
     gmc_tx_deadline: Option<u64>,
+    gmc_rx_deadline: Option<u64>,
+    gmc_rx_within_deadline: bool,
     gmc_status_boot: Option<BootTransport<'a>>,
 }
 
@@ -203,6 +205,8 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
             write_failed,
             boot_aer_aborted: None,
             gmc_tx_deadline: None,
+            gmc_rx_deadline: None,
+            gmc_rx_within_deadline: true,
             gmc_status_boot: None,
         }
     }
@@ -773,16 +777,33 @@ impl msgq_gmc::Regs for RevocationCheckedPciRegIo<'_> {
 
     fn write_checked(&mut self, reg: u32, value: u32, before_write: impl FnOnce()) -> Result<(), i32> {
         let boot = self.gmc_status_boot;
+        let rx_deadline = self.gmc_rx_deadline;
+        let mut rx_within_deadline = true;
         let write = || {
             crate::gsp_bringup::pci_write32_after_unless_revoked_until(
-                self.pci, reg, value, before_write, true, self.gmc_tx_deadline,
-            ).inspect_err(|&rc| {
+                self.pci,
+                reg,
+                value,
+                || {
+                    if let Some(end) = rx_deadline {
+                        rx_within_deadline = now_ns() <= end;
+                    }
+                    before_write();
+                },
+                true,
+                self.gmc_tx_deadline,
+            )
+            .inspect_err(|&rc| {
                 if rc != ETIMEDOUT {
                     self.record_write_failure(rc);
                 }
             })
         };
-        if let Some(boot) = boot { boot.commit(write) } else { write() }
+        let res = if let Some(boot) = boot { boot.commit(write) } else { write() };
+        if res.is_ok() {
+            self.gmc_rx_within_deadline = rx_within_deadline;
+        }
+        res
     }
 }
 
@@ -1202,10 +1223,14 @@ impl Ga10xGsp {
         status
     }
 
-    fn flcn_select(&self, b: u32) -> Result<(), i32> {
+    fn flcn_select(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
         let bcr = b + RV + 0x668;
         if self.read_bar0_checked(bcr)? & 0x10 != 0 {
-            self.fwr_unless_revoked(b, RV + 0x668, 0)?;
+            if gate_boot {
+                self.launch_write(b + RV + 0x668, 0)?;
+            } else {
+                self.fwr_unless_revoked(b, RV + 0x668, 0)?;
+            }
             if !self.poll_bar0_checked(bcr, 10_000, |v| v & 1 != 0)? {
                 return Err(ETIMEDOUT);
             }
@@ -1221,30 +1246,44 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn flcn_set_reset(&self, b: u32, reset: u32) -> Result<(), i32> {
+    fn flcn_set_reset(&self, b: u32, reset: u32, gate_boot: bool) -> Result<(), i32> {
         let engine = self.read_bar0_checked(b + 0x3c0)?;
-        self.fwr_unless_revoked(b, 0x3c0, (engine & !1) | reset)
+        let value = (engine & !1) | reset;
+        if gate_boot {
+            self.launch_write(b + 0x3c0, value)
+        } else {
+            self.fwr_unless_revoked(b, 0x3c0, value)
+        }
+    }
+
+    fn flcn_reset_eng_with(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
+        // kflcnPreResetWait_GA102 allows RESET_READY to time out before asserting reset.
+        let _ = self.poll_bar0_checked(b + 0x0f4, 150, |v| v & 0x8000_0000 != 0)?;
+        self.flcn_set_reset(b, 1, gate_boot)?;
+        busy_us(10);
+        self.flcn_set_reset(b, 0, gate_boot)?;
+        self.flcn_wait_scrub(b)
     }
 
     fn flcn_reset_eng(&self, b: u32) -> Result<(), i32> {
-        // kflcnPreResetWait_GA102 allows RESET_READY to time out before asserting reset.
-        let _ = self.poll_bar0_checked(b + 0x0f4, 150, |v| v & 0x8000_0000 != 0)?;
-        self.flcn_set_reset(b, 1)?;
-        busy_us(10);
-        self.flcn_set_reset(b, 0)?;
-        self.flcn_wait_scrub(b)
+        self.flcn_reset_eng_with(b, true)
     }
+
     #[inline(never)]
-    fn flcn_reset(&self, b: u32) -> Result<(), i32> {
-        self.flcn_select(b)?;
+    fn flcn_reset_with(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
+        self.flcn_select(b, gate_boot)?;
         self.fmask(b, 0x048, 3, 0);
         self.fwr(b, 0x014, 0xffff_ffff);
-        self.flcn_reset_eng(b)?;
-        self.flcn_reset_eng(b)?;
-        self.flcn_select(b)?;
+        self.flcn_reset_eng_with(b, gate_boot)?;
+        self.flcn_reset_eng_with(b, gate_boot)?;
+        self.flcn_select(b, gate_boot)?;
         self.flcn_wait_scrub(b)?;
         self.fwr(b, 0x084, self.rd(0));
         Ok(())
+    }
+
+    fn flcn_reset(&self, b: u32) -> Result<(), i32> {
+        self.flcn_reset_with(b, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1323,9 +1362,9 @@ impl Ga10xGsp {
     /// after each write, `kflcnWaitForResetToFinish_TU102` waits for DMACTL's DMEM / IMEM scrubbing, and
     /// `FALCON_RM` gets `PMC_BOOT_0`. Turing has no core select: this is also `kflcnResetIntoRiscv_TU102`.
     #[inline(never)]
-    fn tu_reset(&self, b: u32) -> Result<(), i32> {
+    fn tu_reset_with(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
         for v in [1, 0] {
-            self.flcn_set_reset(b, v)?;
+            self.flcn_set_reset(b, v, gate_boot)?;
             for _ in 0..10 {
                 self.read_bar0_checked(b + 0x3c0)?;
             }
@@ -1337,13 +1376,21 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    fn tu_reset(&self, b: u32) -> Result<(), i32> {
+        self.tu_reset_with(b, true)
+    }
+
     /// `kflcnReset_HAL` of this GPU.
-    fn reset(&self, b: u32) -> Result<(), i32> {
+    fn reset_with(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
         if self.tu_falcons() {
-            self.tu_reset(b)
+            self.tu_reset_with(b, gate_boot)
         } else {
-            self.flcn_reset(b)
+            self.flcn_reset_with(b, gate_boot)
         }
+    }
+
+    fn reset(&self, b: u32) -> Result<(), i32> {
+        self.reset_with(b, true)
     }
 
     /// `kflcnDisableCtxReq_TU102`: `FBIF_CTL.ALLOW_PHYS_NO_CTX`, `DMACTL` 0.
@@ -3283,8 +3330,8 @@ impl Ga10xGsp {
         let mut records = 0usize;
         while records < 64 && (self.posted_count as usize) < POSTED_EVENT_RING {
             records += 1;
-            let t = match self.recv_gmc(Some(Self::aer_recovering)) {
-                Ok(GmcRx::Record(t)) => t,
+            let t = match self.recv_gmc(None, Some(Self::aer_recovering)) {
+                Ok(GmcRx::Record(t, _)) => t,
                 Ok(GmcRx::Aborted) | Err(EAGAIN) => return drained,
                 Ok(GmcRx::Empty | GmcRx::Incomplete) | Err(_) => break,
             };
@@ -4339,11 +4386,12 @@ impl Ga10xGsp {
 
     fn take_fsp_launch_reply(&self, io: &mut RevocationCheckedPciRegIo<'_>) -> Result<fsp::Reply, i32> {
         let pending = io.poll(5_000_000, || self.is_boot_cancelled(), fsp::poll_reply)?;
-        let reply = pending.read(io).map_err(|_| io.errno(EIO))?;
         #[cfg(test)]
         tests::run_boot_checkpoint(self, tests::BootCheckpoint::FspReply);
         self.with_live_boot(|| {
-            reply.take(|tail, head, cursor| self.fsp_write_pair(io, (tail, cursor), (head, cursor)))
+            let reply = pending.read(io).map_err(|_| io.errno(EIO))?;
+            reply
+                .take(|tail, head, cursor| self.fsp_write_pair(io, (tail, cursor), (head, cursor)))
                 .map_err(|_| io.errno(EIO))
         })
     }
@@ -5130,7 +5178,7 @@ impl Ga10xGsp {
             return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
         }
         let reset_and_halt = |base| {
-            self.reset(base)?;
+            self.reset_with(base, false)?;
             if self.falcon_halted(base)? { Ok(()) } else { Err(EIO) }
         };
         let gsp = reset_and_halt(GSP);
@@ -5421,8 +5469,9 @@ const ELEM_PAYLOAD: usize = 0x18;
 /// What `recv_gmc` found at the head of the status queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GmcRx {
-    /// A record was read into the element scratch: its NVDM type.
-    Record(u8),
+    /// A record was read into the element scratch: its NVDM type and whether its tail commit
+    /// completed by the caller's deadline (if any).
+    Record(u8, bool),
     Empty,
     /// The head record is not yet published whole: left queued.
     Incomplete,
@@ -5543,7 +5592,17 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         })
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
-        self.gsp.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
+        let was_cancelled = self.gsp.boot_cancelled.get();
+        self.gsp.flcn_reset(GSP).map_err(|e| {
+            if e == EIO
+                && !was_cancelled
+                && self.gsp.boot_cancelled.get()
+                && self.gsp.is_clean_boot_cancellation()
+            {
+                self.boot_cancelled = true;
+            }
+            if e == ETIMEDOUT { NV_ERR_TIMEOUT } else { 0x55u32 }
+        })
     }
     fn start_cpu(&mut self) -> Result<(), u32> {
         let was_cancelled = self.gsp.boot_cancelled.get();
@@ -5728,7 +5787,10 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn recv_gmc_head(&mut self) -> Result<msgq_gmc::Received, msgq_gmc::QueueError> {
+    fn recv_gmc_head(
+        &mut self,
+        end: Option<u64>,
+    ) -> Result<(msgq_gmc::Received, bool), msgq_gmc::QueueError> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let mut mem = ShmMem {
@@ -5745,6 +5807,7 @@ impl Ga10xGsp {
         );
         let booting = self.boot_generation != 0 && !self.tearing_down;
         regs.boot_aer_aborted = booting.then_some(&self.boot_aer_aborted);
+        regs.gmc_rx_deadline = end;
         regs.gmc_status_boot = booting.then_some(BootTransport {
             pci: self.pci,
             gpu_id: self.gpu_id,
@@ -5753,11 +5816,12 @@ impl Ga10xGsp {
             cancelled: &self.boot_cancelled,
             aer_aborted: &self.boot_aer_aborted,
         });
-        msgq_gmc::receive_status_whole(&mut self.mq, &mut regs, &mut mem, elem)
+        let received = msgq_gmc::receive_status_whole(&mut self.mq, &mut regs, &mut mem, elem)?;
+        Ok((received, regs.gmc_rx_within_deadline))
     }
 
     #[inline(never)]
-    fn recv_gmc(&mut self, abort: Option<fn(&Self) -> bool>) -> Result<GmcRx, i32> {
+    fn recv_gmc(&mut self, end: Option<u64>, abort: Option<fn(&Self) -> bool>) -> Result<GmcRx, i32> {
         if abort.is_some_and(|check| check(self)) {
             return Ok(GmcRx::Aborted);
         }
@@ -5766,28 +5830,28 @@ impl Ga10xGsp {
         }
         let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
         let received = loop {
-            match self.recv_gmc_head() {
-                Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => {
+            match self.recv_gmc_head(end) {
+                Ok((msgq_gmc::Received::Stale, _)) if seen_ignores != 0 => {
                     seen_ignores -= 1;
                     if abort.is_some_and(|check| check(self)) {
                         return Ok(GmcRx::Aborted);
                     }
                 }
-                Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
+                Ok((msgq_gmc::Received::Stale, _)) => break Err(msgq_gmc::QueueError::InvalidData),
                 result => break result,
             }
         };
         match received {
-            Ok(msgq_gmc::Received::Stale) => unreachable!(),
-            Ok(msgq_gmc::Received::Record(t)) => {
+            Ok((msgq_gmc::Received::Stale, _)) => unreachable!(),
+            Ok((msgq_gmc::Received::Record(t), within_deadline)) => {
                 self.gmc_rx_stalls = 0;
-                Ok(GmcRx::Record(t))
+                Ok(GmcRx::Record(t, within_deadline))
             }
-            Ok(msgq_gmc::Received::Empty) => {
+            Ok((msgq_gmc::Received::Empty, _)) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Empty)
             }
-            Ok(msgq_gmc::Received::Incomplete) => {
+            Ok((msgq_gmc::Received::Incomplete, _)) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
                 if self.gmc_rx_stalls == 0 {
                     self.note(
@@ -5841,7 +5905,7 @@ impl Ga10xGsp {
     #[cold]
     #[inline(never)]
     fn gmc_head_settled(&mut self, abort: fn(&Self) -> bool) -> Result<(), i32> {
-        if abort(self) {
+        if abort(self) || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
             return Err(EIO);
         }
         if self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
@@ -5852,7 +5916,10 @@ impl Ga10xGsp {
         loop {
             let mut out = DrainOut::default();
             let r = self.drain_gmc(u32::MAX, 0, end, &mut out, Some(abort));
-            if r == Err(EAGAIN) || abort(self) {
+            if r == Err(EAGAIN)
+                || abort(self)
+                || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
+            {
                 return Err(EIO);
             }
             if r.is_ok() && (out.records > 0 || out.empty) {
@@ -5897,18 +5964,23 @@ impl Ga10xGsp {
             if abort.is_some_and(|check| check(self)) || ((abort.is_some() || out.records > 0) && now_ns() > end) {
                 return Ok(false);
             }
-            let t = match self.recv_gmc(abort).inspect_err(|&error| out.rx_failed = error != EAGAIN)? {
-                GmcRx::Record(t) if !abort.is_some_and(|check| check(self)) => t,
+            let (t, within_deadline) = match self
+                .recv_gmc(Some(end), abort)
+                .inspect_err(|&error| out.rx_failed = error != EAGAIN)?
+            {
+                GmcRx::Record(t, within_deadline) if !abort.is_some_and(|check| check(self)) => {
+                    (t, within_deadline)
+                }
                 GmcRx::Empty => {
                     out.empty = true;
                     return Ok(false);
                 }
-                GmcRx::Record(_) | GmcRx::Incomplete | GmcRx::Aborted => return Ok(false),
+                GmcRx::Record(_, _) | GmcRx::Incomplete | GmcRx::Aborted => return Ok(false),
             };
             out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
-                StatusRecord::Awaited => return Ok(now_ns() <= end),
+                StatusRecord::Awaited => return Ok(within_deadline),
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
@@ -7720,7 +7792,7 @@ mod tests {
             assert_eq!(pci_read32(pci, head), Ok(4));
             assert_eq!(pci_read32(pci, tail), Ok(20));
         });
-        assert_eq!(writes, [(ememc, 0x0200_0000)]);
+        assert!(writes.is_empty());
         assert!(gsp.boot_cancelled.get());
         assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
         reset_slots_for_test();
@@ -8507,7 +8579,7 @@ mod tests {
                 stat_tail,
                 0,
                 move || test_revoke_pci_for_suspend(pci),
-                || assert!(matches!(gsp.recv_gmc(None), Err(EIO))),
+                || assert!(matches!(gsp.recv_gmc(None, None), Err(EIO))),
             );
             assert_eq!(gsp.shm.rd32(&gsp.dma, first), MCTP_MAGIC);
             test_clear_pci_suspend_revoked(pci);
@@ -8516,9 +8588,9 @@ mod tests {
         });
         assert_eq!(refused_tail, None);
         let tail = test_with_pci_registers(pci, [(stat_head, 1)], None, || {
-            assert!(matches!(gsp.recv_gmc(None), Ok(GmcRx::Record(0x55))));
+            assert!(matches!(gsp.recv_gmc(None, None), Ok(GmcRx::Record(0x55, true))));
             assert_eq!(gsp.shm.rd32(&gsp.dma, first), MCTP_MAGIC_SEEN);
-            assert!(matches!(gsp.recv_gmc(None), Ok(GmcRx::Empty)));
+            assert!(matches!(gsp.recv_gmc(None, None), Ok(GmcRx::Empty)));
         });
         assert_eq!(tail, Some((stat_tail, 1)));
         gsp.elem = ptr::null_mut();

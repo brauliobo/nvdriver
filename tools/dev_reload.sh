@@ -21,6 +21,10 @@
 # (/run/nvdriver-activation.pending is kept) until finalized: bind/repair the device nodes, verify
 # tools/dev_health.sh post, then rerun this script once to roll back the pending activation (which
 # restores the previous pair and exits) and run it a second time to reload the new build.
+# If the replacement build lacks the activation_id parameter, rollback refuses to unload a core
+# that cannot present the journal's token: manually unbind and rmmod that tokenless replacement
+# first (after confirming ownership; see interrupted rollback in docs/INSTALL.md), then rerun
+# this script to restore the previous pair.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 . tools/dma_retention_module.sh

@@ -2423,6 +2423,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertIn(f"options nvidia_rs {' '.join(expected)}\n", config)
 
     def test_managed_activation_preserves_tab_separated_dyndbg_through_real_kmod(self):
+        depmod = shutil.which("depmod")
+        if not depmod:
+            self.skipTest("requires installed depmod")
         _, _, _, config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
         tab_value = "module\tnvidia_rs\t+p"
         _, _, loaded, _, _ = self.exercise(
@@ -2432,19 +2435,31 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIn(f'dyndbg="{tab_value}"', loaded)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            conf = tmp_path / "nvdriver.conf"
-            probe = tmp_path / "probe.sh"
-            out = tmp_path / "args.txt"
-            probe.write_text(f'#!/bin/sh\nfor a do printf "%s\\n" "$a"; done > "{out}"\n')
+            release = "9.9.9-fixture"
+            modules = tmp_path / "lib/modules" / release
+            modules.mkdir(parents=True)
+            (tmp_path / "usr/lib").mkdir(parents=True)
+            (tmp_path / "usr/lib/modules").symlink_to(tmp_path / "lib/modules", target_is_directory=True)
+            for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+                (modules / name).touch()
+            core, _ = self.module_with_build_id(tmp_path, "nvidia_rs")
+            shutil.move(core, modules / core.name)
+            subprocess.run([depmod, "-b", str(tmp_path), release], check=True)
+            probe_dir = tmp_path / "probe dir"
+            probe_dir.mkdir()
+            conf = probe_dir / "nvdriver.conf"
+            probe = probe_dir / "probe.sh"
+            out = probe_dir / "args.txt"
+            probe.write_text(f'#!/bin/sh\nfor a do printf "%s\\n" "$a"; done > {shlex.quote(str(out))}\n')
             probe.chmod(0o755)
             install_line = next(line for line in config.splitlines() if line.startswith("install nvidia_rs "))
             rewritten = install_line.replace(
                 'helper=$dir/load_nvdriver_module.sh;',
-                f'helper={probe};',
+                f'helper={shlex.quote(str(probe))};',
             )
             conf.write_text(rewritten + "\n")
             res = subprocess.run(
-                [self.modprobe, "-C", str(conf), "nvidia_rs",
+                [self.modprobe, "-d", str(tmp_path), "-S", release, "-C", str(conf), "nvidia_rs",
                  f'dyndbg="{tab_value}"', "runtime_engines=1", "activation_id=test-tab"],
                 capture_output=True, text=True, timeout=15,
             )

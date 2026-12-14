@@ -200,13 +200,23 @@ DMA configuration.
 
 A core built before `activation_id` may already be loaded if the installer stopped while restoring
 it. A failed teardown can also leave the old core loaded without its saved bindings. If the
-installer reports either condition, stop GPU clients and run the following from the checkout.
-These steps unload the core while keeping the module files, staging directory, and rollback journal
-available for the same boot.
+installer reports either condition, **first verify ownership before stopping services or unbinding
+any PCI device**: confirm that the loaded `nvidia_rs` core and every PCI function currently under
+`/sys/bus/pci/drivers/nvidia_rs/` belong to the pending rollback (for example, check
+`/sys/module/nvidia_rs/parameters/activation_id` or build ID, and inspect each bound BDF's
+vendor/device/subsystem identity via `lspci -nn -s <bdf>` or sysfs). Do not unbind devices by PCI
+address alone — if a replacement GPU now occupies a saved BDF or ownership cannot be confirmed,
+stop without unbinding anything and run `./install.sh --recover-disk-only` instead.
+
+Once ownership of the loaded core and every bound function is confirmed, stop GPU clients and run
+the following from the checkout. These steps unload the core while keeping the module files,
+staging directory, and rollback journal available for the same boot.
 
 ```sh
 (
     set -e
+    # Verify /sys/bus/pci/drivers/nvidia_rs/????:*:*.* identities match the pending rollback
+    # before running this block; stop and use --recover-disk-only if ownership is uncertain.
     if systemctl is-active --quiet nvidia-persistenced; then
         sudo systemctl stop nvidia-persistenced
     fi
@@ -237,9 +247,14 @@ created by an earlier installer can replay only the addresses it recorded. Confi
 still hold the original GPUs before resuming an earlier journal.
 
 Disk rollback restores the previous modules, dependency metadata, and configuration before
-checking PCI identities for device replay. If the original PCI function is permanently gone,
-run `./install.sh --recover-disk-only` to finish recovery and discard the saved device replay.
-This leaves the currently loaded modules, bindings, and services in their current state.
+checking PCI identities for device replay. If a failed replacement acquired a DMA claim that pins
+its newer `nvidia_rs_dma_retention` image, disk rollback restores the previous files separately and
+reports pending device recovery, while safely refusing to replace the pinned retention image with
+the old one. Restored files on disk do not by themselves mean GPU service is restored: retry
+recovery after the DMA claim clears, or reboot under a verified boot policy. If the original PCI
+function is permanently gone, run `./install.sh --recover-disk-only` to finish recovery and discard
+the saved device replay. This leaves the currently loaded modules, bindings, and services in their
+current state.
 
 If a development reload was interrupted after `pci_target` moved the binding to another GPU,
 rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the
