@@ -1000,6 +1000,7 @@ enum ReplyBody {
     Saved(usize),
     Free(usize),
     Error([u8; RPC_HEADER_BYTES]),
+    FrameError(usize),
 }
 
 impl ReplyBody {
@@ -1014,7 +1015,7 @@ impl ReplyBody {
 
     const fn frame(&self) -> Option<usize> {
         match *self {
-            Self::Saved(frame) | Self::Free(frame) => Some(frame),
+            Self::Saved(frame) | Self::Free(frame) | Self::FrameError(frame) => Some(frame),
             Self::Error(_) => None,
         }
     }
@@ -2353,7 +2354,7 @@ impl VgpuSession {
             return Ok(());
         };
         let bytes = match &owed.body {
-            ReplyBody::Saved(frame) | ReplyBody::Free(frame) => {
+            ReplyBody::Saved(frame) | ReplyBody::Free(frame) | ReplyBody::FrameError(frame) => {
                 &self.frames[*frame][..reply.reply_len]
             }
             ReplyBody::Error(header) => &header[..],
@@ -2615,6 +2616,14 @@ impl VgpuSession {
         };
         if !request_frame_valid(h.function, h.length as usize, msg_buf_bytes) {
             return Ok(false);
+        }
+        if h.function == vgpu_func::CONTINUATION_RECORD {
+            return Ok(self.large_rpc_active
+                && h.sequence == self.large_rpc_next_seq
+                && self.request_may_settle_publication(self.large_rpc_hdr.function));
+        }
+        if h.function == vgpu_func::FREE {
+            return Ok(free_frame_valid(h.length as usize, msg_buf_bytes));
         }
         if matches!(
             h.function,
@@ -3141,6 +3150,38 @@ impl VgpuSession {
                     rpc.function,
                     rpc.sequence,
                     rpc_result::INVALID_ARGUMENT,
+                );
+            }
+        }
+
+        if rpc.function == vgpu_func::SET_GUEST_SYSTEM_INFO && payload_len >= 8 {
+            let payload =
+                &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            if (rd_u32(payload, 0), rd_u32(payload, 4))
+                < (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+            {
+                rpc.rpc_result = rpc_result::NOT_SUPPORTED;
+                rpc.rpc_result_private = rpc_result::NOT_SUPPORTED;
+                let _ = rpc.encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES]);
+                let reply = PendingRpcReply {
+                    request_id,
+                    reply_len: effective_len,
+                    stat_func: rpc.function,
+                    stat_seq: rpc.sequence,
+                    status: rpc_result::NOT_SUPPORTED,
+                };
+                let slot = self
+                    .replies
+                    .record(reply, ReplyBody::FrameError(self.staging))?;
+                self.large_rpc_active = false;
+                return self.publish_owed_reply(
+                    slot,
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
                 );
             }
         }
@@ -6973,7 +7014,7 @@ mod tests {
                 (
                     o.reply.request_id,
                     o.body.frame(),
-                    matches!(o.body, ReplyBody::Error(_)),
+                    matches!(o.body, ReplyBody::Error(_) | ReplyBody::FrameError(_)),
                 )
             })
         })
@@ -10100,5 +10141,207 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fragmented_dma_set_continuation_bypasses_pending_pd_hold() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        session.msg_buf_bytes = 8192;
+        backend.control_publication_error = -5;
+
+        // 1. Original SET_PAGE_DIRECTORY returns TIMEOUT and fails responseId write -> owed reply
+        //    with pending page-directory hold.
+        let mut orig_set = [0u8; RPC_HEADER_BYTES + 0x30];
+        RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 1, 1)
+            .encode(&mut orig_set[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut orig_set, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut orig_set, RPC_HEADER_BYTES + 0x04, 0x22);
+        backend.fail_write_gpa = Some(RESP_GPA);
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&orig_set), 1001),
+            Err(-14)
+        );
+        assert!(backend.control_publication_pending());
+
+        // 2. Fragmented GSP_RM_CONTROL for DMA_SET_PAGE_DIRECTORY: first 4096-byte chunk declares
+        //    params_size = 4096 (total 4096 + 0x28 + 32 > 4096), followed by final CONTINUATION_RECORD.
+        let total_params = 4096u32;
+        let mut first_chunk = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (VGPU_MAX_SINGLE_RPC_BYTES - RPC_HEADER_BYTES) as u32,
+            2,
+            1,
+        )
+        .encode(&mut first_chunk[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(&mut first_chunk, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut first_chunk, RPC_HEADER_BYTES + 0x04, 0x22);
+        wr_u32(
+            &mut first_chunk,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut first_chunk, RPC_HEADER_BYTES + 0x10, total_params);
+
+        backend.fail_write_gpa = None;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&first_chunk), 1002),
+            Ok(())
+        );
+        assert!(session.large_rpc_active);
+
+        const REMAINING: usize = (RPC_HEADER_BYTES + 0x28 + 4096) - VGPU_MAX_SINGLE_RPC_BYTES;
+        let mut cont = [0u8; RPC_HEADER_BYTES + REMAINING];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, REMAINING as u32, 3, 1)
+            .encode(&mut cont[..RPC_HEADER_BYTES])
+            .unwrap();
+        let before = backend.control_count;
+        assert_eq!(ring(&mut session, &mut backend, Some(&cont), 1003), Ok(()));
+        assert_eq!(backend.control_count, before + 1);
+        let (ack_id, reply_hdr) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, reply_hdr.function, reply_hdr.rpc_result),
+            (1003, vgpu_func::GSP_RM_CONTROL, rpc_result::SUCCESS)
+        );
+    }
+
+    #[test]
+    fn full_queue_complete_free_returns_ebusy_instead_of_generic_completion_error() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        backend.fail_write_gpa = Some(RESP_GPA);
+        backend.control_status = 0x0000_0065;
+
+        let mut orig_set = [0u8; RPC_HEADER_BYTES + 0x30];
+        RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 1, 1)
+            .encode(&mut orig_set[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut orig_set, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut orig_set, RPC_HEADER_BYTES + 0x04, 0x22);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&orig_set), 1101),
+            Err(-14)
+        );
+
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free_frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 1102),
+            Err(-14)
+        );
+
+        let mut bad_rm_api = [0u8; RPC_HEADER_BYTES + 0x20];
+        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20, 3, 1)
+            .encode(&mut bad_rm_api[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut bad_rm_api,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut bad_rm_api, RPC_HEADER_BYTES + 0x18, 0x1000_0000);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&bad_rm_api), 1103),
+            Err(-14)
+        );
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&bad_rm_api), 1104),
+            Err(-14)
+        );
+
+        // Queue is now full (4/4 owed replies) with 1 spare frame left.
+        // A validated complete FREE must return -16 (capacity refusal), not -5.
+        let frees_before = backend.free_count;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 1105),
+            Err(-16)
+        );
+        assert_eq!(backend.free_count, frees_before);
+
+        // A malformed (short) FREE remains outside the recovery exception and hits -5.
+        let mut short_free = [0u8; RPC_HEADER_BYTES + 4];
+        RpcHeader::request(vgpu_func::FREE, 4, 4, 1)
+            .encode(&mut short_free[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&short_free), 1106),
+            Err(-5)
+        );
+    }
+
+    #[test]
+    fn unsupported_vgx_version_preserves_owed_free_until_acknowledged() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. FREE succeeds, but responseId write fails -> FREE reply stays owed.
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 1, 1)
+            .encode(&mut free_frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, 0x22);
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 1201),
+            Err(-14)
+        );
+        assert_eq!(backend.free_count, 1);
+
+        // 2. SET_GUEST_SYSTEM_INFO with unsupported VGX (0x30, 0x0b) also fails responseId write.
+        let mut old_vgx = [0u8; RPC_HEADER_BYTES + 8];
+        RpcHeader::request(vgpu_func::SET_GUEST_SYSTEM_INFO, 8, 2, 1)
+            .encode(&mut old_vgx[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut old_vgx, RPC_HEADER_BYTES, 0x30);
+        wr_u32(&mut old_vgx, RPC_HEADER_BYTES + 4, 0x0b);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&old_vgx), 1202),
+            Err(-14)
+        );
+
+        // 3. Retrying the FREE request ID still delivers the original FREE reply without re-running it.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 1201), Ok(()));
+        assert_eq!(backend.free_count, 1);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (1201, vgpu_func::FREE, rpc_result::SUCCESS)
+        );
+
+        // 4. Retrying the SET_GUEST_SYSTEM_INFO request ID delivers NOT_SUPPORTED with original version fields.
+        assert_eq!(ring(&mut session, &mut backend, None, 1202), Ok(()));
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (
+                ack_id,
+                resp.function,
+                resp.rpc_result,
+                resp.rpc_result_private
+            ),
+            (
+                1202,
+                vgpu_func::SET_GUEST_SYSTEM_INFO,
+                rpc_result::NOT_SUPPORTED,
+                rpc_result::NOT_SUPPORTED
+            )
+        );
+        let mut ver = [0u8; 8];
+        backend
+            .read_guest_mem(MSG_GPA + RPC_HEADER_BYTES as u64, &mut ver)
+            .unwrap();
+        assert_eq!((rd_u32(&ver, 0), rd_u32(&ver, 4)), (0x30, 0x0b));
     }
 }
