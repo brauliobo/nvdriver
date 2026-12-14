@@ -2830,6 +2830,9 @@ pub(crate) fn vf_alloc_memory_gsp(
     let hdr = if gmc { 0x40 } else { 0x38 };
     let ptes = pte_bytes.len() / 8;
     let fbmem = matches!(class, 0x0040 | 0x00c2 | 0x00c3);
+    if idr != 0 {
+        return Some(NvStatus::NOT_SUPPORTED);
+    }
     if ptes != 0 && !fbmem {
         return Some(NvStatus::NOT_SUPPORTED);
     }
@@ -2856,7 +2859,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     } else {
         0x30
     };
-    wr32(p, desc, (idr & 3) | ((ptes as u32) << 16));
+    wr32(p, desc, (ptes as u32) << 16);
     for i in 0..ptes {
         let pfn = rd64(pte_bytes, i * 8);
         let Some(spa) = pfn
@@ -9141,6 +9144,68 @@ mod tests {
         });
 
         // Matching page_count == ptes proceeds to ALLOC_MEMORY RPC.
+        let ok_reply = [(func::ALLOC_MEMORY, 0u32, &[0u8; 0x38][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                assert_eq!(
+                    vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 1, 0, 0, 0, &one_pte),
+                    Some(NvStatus::OK)
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn vf_alloc_memory_rejects_nonzero_idr_before_rpc() {
+        const GPU: u32 = 0x710f;
+        const ROOT: u32 = 0xc1d0_1302;
+        const DEV: u32 = 0x0080_1302;
+        const MEM: u32 = 0x0040_1302;
+        let one_pte = 1u64.to_le_bytes();
+
+        // Any nonzero PTE indirection (`idr`) must fail with NOT_SUPPORTED before sending an RPC,
+        // even when `page_count` matches the supplied PTE entry count.
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                for idr in [1u32, 2, 3, 4] {
+                    assert_eq!(
+                        vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 1, 0, 0, idr, &one_pte),
+                        Some(NvStatus::NOT_SUPPORTED)
+                    );
+                    assert_eq!(
+                        vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 0, 0, 0, idr, &[]),
+                        Some(NvStatus::NOT_SUPPORTED)
+                    );
+                }
+            });
+        });
+
+        // Direct flat PTE descriptor (`idr == 0`) proceeds to ALLOC_MEMORY RPC.
         let ok_reply = [(func::ALLOC_MEMORY, 0u32, &[0u8; 0x38][..])];
         crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
             crate::ga10x::with_test_control_gpu(GPU, gsp, || {
