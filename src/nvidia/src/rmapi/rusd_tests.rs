@@ -654,3 +654,34 @@ fn reconcile_gpu_polls_only_requested_gpu_and_preserves_other_dirty_buffers() {
     assert!(!t.needs_reconcile_gpu(GPU));
     assert!(t.needs_reconcile_gpu(OTHER));
 }
+
+#[test]
+fn reconcile_gpu_deferred_preserves_foreground_budget_and_clears_on_ok() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+
+    // Repeated deferred failures must not consume the foreground retry budget.
+    for _ in 0..(RECONCILE_RETRIES + 2) {
+        t.reconcile_gpu_deferred(GPU, |_, _| UNCONFIRMED);
+        assert!(t.needs_reconcile_gpu(GPU));
+    }
+
+    // Foreground reconcile still has its full retry budget and succeeds once the GPU responds.
+    let mut sent = std::vec::Vec::new();
+    t.reconcile(|gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+
+    // A confirmed deferred poll also clears the outstanding update.
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    t.reconcile_gpu_deferred(GPU, |_, _| status::OK);
+    assert!(!t.needs_reconcile_gpu(GPU));
+}
