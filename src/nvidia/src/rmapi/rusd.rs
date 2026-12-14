@@ -669,6 +669,31 @@ impl<A: RmAlloc> Table<A> {
         self.reconcile_except(&[], send);
     }
 
+    fn reconcile_buffer_at(
+        &mut self,
+        i: usize,
+        gpu: u32,
+        consume_budget: bool,
+        send: &mut impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            b.dirty = false;
+        }
+        let st = self.helper(gpu, send);
+        if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            if st == status::OK {
+                b.reconcile_failures = 0;
+            } else if consume_budget {
+                b.reconcile_failures = b.reconcile_failures.saturating_add(1);
+                b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
+            } else {
+                // Deferred attempts track their own bounded worker budget; keep the buffer
+                // eligible for foreground reconciliation until a poll is confirmed.
+                b.dirty = true;
+            }
+        }
+    }
+
     /// Same as [`Self::reconcile`], except any dirty buffer whose `gpu` is in `skip_gpus` is left
     /// dirty and untouched so a later close can retry it without sending another synchronous RPC
     /// to a GPU that already timed out during this close.
@@ -678,48 +703,38 @@ impl<A: RmAlloc> Table<A> {
         mut send: impl FnMut(u32, PollRequest) -> NvStatus,
     ) {
         for i in 0..self.buffers.len() {
-            let gpu = match self.buffers.as_mut_slice()[i].as_mut() {
-                Some(b) if b.dirty && !skip_gpus.contains(&b.gpu) => {
-                    b.dirty = false;
-                    b.gpu
-                }
+            let gpu = match self.buffers.as_slice()[i] {
+                Some(b) if b.dirty && !skip_gpus.contains(&b.gpu) => b.gpu,
                 _ => continue,
             };
-            let st = self.helper(gpu, &mut send);
-            if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
-                if st == status::OK {
-                    b.reconcile_failures = 0;
-                } else {
-                    b.reconcile_failures = b.reconcile_failures.saturating_add(1);
-                    b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
-                }
-            }
+            self.reconcile_buffer_at(i, gpu, true, &mut send);
         }
     }
 
     /// Reconciles only `gpu`'s dirty buffer, leaving other GPUs' dirty buffers untouched.
     pub fn reconcile_gpu(&mut self, gpu: u32, mut send: impl FnMut(u32, PollRequest) -> NvStatus) {
         for i in 0..self.buffers.len() {
-            let matched = match self.buffers.as_mut_slice()[i].as_mut() {
-                Some(b) if b.dirty && b.gpu == gpu => {
-                    b.dirty = false;
-                    true
-                }
-                _ => false,
-            };
-            if !matched {
-                continue;
+            if matches!(self.buffers.as_slice()[i], Some(b) if b.dirty && b.gpu == gpu) {
+                self.reconcile_buffer_at(i, gpu, true, &mut send);
+                break;
             }
-            let st = self.helper(gpu, &mut send);
-            if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
-                if st == status::OK {
-                    b.reconcile_failures = 0;
-                } else {
-                    b.reconcile_failures = b.reconcile_failures.saturating_add(1);
-                    b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
-                }
+        }
+    }
+
+    /// Reconciles only `gpu`'s dirty buffer on behalf of a deferred worker without consuming the
+    /// foreground [`RECONCILE_RETRIES`] budget. A confirmed poll still clears `dirty` and resets
+    /// failure accounting; an unconfirmed/failed poll leaves the buffer dirty for foreground
+    /// escapes even if the caller's deferred retry budget expires.
+    pub fn reconcile_gpu_deferred(
+        &mut self,
+        gpu: u32,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        for i in 0..self.buffers.len() {
+            if matches!(self.buffers.as_slice()[i], Some(b) if b.dirty && b.gpu == gpu) {
+                self.reconcile_buffer_at(i, gpu, false, &mut send);
+                break;
             }
-            break;
         }
     }
 
