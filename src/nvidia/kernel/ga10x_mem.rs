@@ -307,6 +307,12 @@ impl Ga10xMem {
         self.regs.rd(a)
     }
 
+    pub fn rd32_checked(&self, fb: u64) -> Result<u32, i32> {
+        let pramin = self.pramin().lock();
+        let a = pramin.window_confirmed(fb)?;
+        self.regs.rd_checked(a).map_err(|_| EIO)
+    }
+
     pub fn wr32(&self, fb: u64, v: u32) {
         let pramin = self.pramin().lock();
         let a = pramin.window(fb);
@@ -370,6 +376,22 @@ impl Ga10xMem {
         let pramin = self.pramin().lock();
         let a = pramin.window(fb);
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
+    }
+
+    pub fn rd64_checked(&self, fb: u64) -> Result<u64, i32> {
+        if (fb & 7) == 0 {
+            if let Some(rel) = self.pt_wc_off(fb, 8) {
+                let mut v = 0u64;
+                if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, rel, &mut v) } == 0 {
+                    return Ok(v);
+                }
+            }
+        }
+        let pramin = self.pramin().lock();
+        let a = pramin.window_confirmed(fb)?;
+        let lo = self.regs.rd_checked(a).map_err(|_| EIO)?;
+        let hi = self.regs.rd_checked(a + 4).map_err(|_| EIO)?;
+        Ok(u64::from(lo) | (u64::from(hi) << 32))
     }
 
     pub fn wr64(&self, fb: u64, v: u64) {

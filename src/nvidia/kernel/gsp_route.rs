@@ -8140,7 +8140,12 @@ fn free_client_inner(
             continue;
         }
         if !pr.from_free && has_retired_trees_of(pr.gpu, client) {
-            pending_roots()[idx].orphaned = true;
+            if timed_out.is_some() {
+                pending_roots()[idx].orphaned = true;
+            }
+            if status == 0 {
+                status = ST_BUSY_RETRY;
+            }
             continue;
         }
         if let Some(g) = ga10x::get(pr.gpu) {
@@ -12946,7 +12951,6 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::func;
         use nv_rs_core::rmapi::status;
 
-        RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
         let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004e, 0x8000_009a);
         let freed = [0u8; 16];
         let replies_a = [
@@ -12966,6 +12970,7 @@ mod tests {
         crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
             crate::ga10x_gsp::with_test_rpc_replies(&replies_b, |gsp_b| {
                 ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
                     clear_client_mirrors(client);
                     assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
                     assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
@@ -13002,7 +13007,6 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::func;
         use nv_rs_core::rmapi::status;
 
-        RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
         let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004f, 0x8000_009b);
         let freed = [0u8; 16];
         let replies_a = [
@@ -13025,6 +13029,7 @@ mod tests {
         crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
             crate::ga10x_gsp::with_test_rpc_replies(&replies_b, |gsp_b| {
                 ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    RETAINED_TSG_RETRY_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
                     clear_client_mirrors(client);
                     assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
                     assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
@@ -15190,5 +15195,78 @@ mod tests {
         clear_pending_roots_gpu(gpu);
         clear_client_mirrors(overflow_client);
         clear_all_deferred_root_retries();
+    }
+
+    #[test]
+    fn explicit_free_client_does_not_orphan_or_report_ok_when_retired_tree_blocks_pending_root() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let (gpu, owner, client, dev) = (7, 42, 0xc1d0_0911, 0x0002_0001);
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        let freed = [0u8; 16];
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+
+        // 1. Explicit RM_FREE (`free_client`) must NOT return 0 and must NOT orphan the pending
+        //    root while the retired device tree is still held.
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client);
+                assert!(add(Mirror {
+                    gpu,
+                    owner: owner + 1,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x0080,
+                    retired: Some(RetiredTree::next(gpu)),
+                    ..EMPTY
+                }));
+                assert!(record_pending_root(gpu, client, owner, false));
+                let idx = find_pending_root(gpu, client).unwrap();
+                assert!(!pending_roots()[idx].orphaned);
+
+                let st = free_client(&mut gpu_nice, client, owner);
+                assert_eq!(st, ST_BUSY_RETRY);
+                assert_eq!(find_owned_pending_root_any(client, owner), Some(idx));
+                assert!(!pending_roots()[idx].orphaned);
+
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client);
+            });
+        });
+
+        // 2. Once the retired device tree clears, the owner's explicit RM_FREE retry finds the
+        //    pending root, issues firmware FREE, clears the record, and returns 0.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client);
+                assert!(record_pending_root(gpu, client, owner, false));
+                let st = free_client(&mut gpu_nice, client, owner);
+                assert_eq!(st, 0);
+                assert!(find_pending_root(gpu, client).is_none());
+
+                // 3. File close (`close`) still orphans a pending root blocked by a retired device tree.
+                assert!(add(Mirror {
+                    gpu,
+                    owner: owner + 1,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x0080,
+                    retired: Some(RetiredTree::next(gpu)),
+                    ..EMPTY
+                }));
+                assert!(record_pending_root(gpu, client, owner, false));
+                let idx2 = find_pending_root(gpu, client).unwrap();
+                close(&mut gpu_nice, owner);
+                assert!(pending_roots()[idx2].used && pending_roots()[idx2].orphaned);
+
+                clear_pending_roots_gpu(gpu);
+                clear_client_mirrors(client);
+            });
+        });
     }
 }
