@@ -3468,4 +3468,58 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn vas_release_detaches_leftover_tsg_ctx_map_root_before_device_tsgs_free() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+        }
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        let pci = unsafe { fixture_pci_create() };
+        unsafe { fixture_mmio_enable() };
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(9, gsp, || {
+                let g = crate::ga10x::get(9).unwrap();
+                g.pci = pci;
+                g.mem.regs = crate::ga10x_gsp::Regs(pci);
+                const CLIENT: u32 = 0xc1d0_9911;
+                const DEV: u32 = 0x0002_0001;
+                const TSG: u32 = 0x8000_0077;
+                const ROOT_PA: u64 = 0x0010_0000;
+
+                // Seed a device default VA root and a leftover non-implicit TSG whose context
+                // buffers were mapped into that root.
+                g.objs.vas[0] = Vas {
+                    client: CLIENT,
+                    parent: CLIENT,
+                    handle: DEV,
+                    gsp_handle: DEV,
+                    retained: false,
+                    root: ROOT_PA,
+                    space_id: 1,
+                };
+                g.objs.test_seed_tsg(0, CLIENT, DEV, TSG);
+                g.objs.tsg[0].context.root = ROOT_PA;
+
+                // Releasing the device VA root must detach `context.root` from the leftover TSG
+                // before `device_tsgs_free` -> `tsg_release` runs.
+                release_kernel_vas(g, CLIENT, DEV);
+                assert_eq!(g.objs.vas[0].handle, 0);
+                assert_eq!(g.objs.tsg[0].context.root, 0);
+
+                // Even if a stale `context.root` remained without a live `Vas`, `device_tsgs_free`
+                // must clear the TSG cleanly without walking an unowned root.
+                device_tsgs_free(g, CLIENT, DEV);
+                assert_eq!(g.objs.tsg[0].handle, 0);
+                assert_eq!(g.objs.tsg[0].context.root, 0);
+            });
+        });
+        unsafe {
+            fixture_mmio_disable();
+            let _ = fixture_pci_close(pci);
+        }
+    }
 }
