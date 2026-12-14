@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1238,6 +1239,29 @@ def resume_with_profile(listener: socket.socket, active_profile: Path, expected:
         execute("cont")
 
 
+def _signal_process_group(pid: int, sig: signal.Signals, use_sudo: bool) -> None:
+    """Signal every process in `pid`'s process group, falling back to `sudo -n kill`
+    when the group is root-owned (e.g. QEMU launched through `sudo -n`)."""
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        if use_sudo:
+            try:
+                subprocess.run(
+                    ["sudo", "-n", "kill", f"-{int(sig)}", "--", f"-{pid}"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    except OSError:
+        pass
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
@@ -1253,6 +1277,7 @@ def run_qemu_streaming(
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
+    use_sudo = bool(cmd) and Path(cmd[0]).name == "sudo"
     with ExitStack() as stack:
         listener = None
         if profile is not None:
@@ -1263,7 +1288,12 @@ def run_qemu_streaming(
             listener.listen(1)
             cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
         log_f = stack.enter_context(log_out.open("wb", buffering=0))
-        proc = subprocess.Popen(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         deadline = time.monotonic() + timeout
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -1283,21 +1313,24 @@ def run_qemu_streaming(
                     chunks.append(data)
                     _write_all(data)
             except BaseException:
-                proc.kill()
+                _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
                 raise
 
         reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
         output = reader.submit(_pump)
 
         def _stop() -> None:
-            for signal_proc in (proc.terminate, proc.kill):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 if proc.poll() is not None:
-                    return
+                    break
+                _signal_process_group(proc.pid, sig, use_sudo)
                 try:
-                    signal_proc()
                     proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
+                except subprocess.TimeoutExpired:
                     pass
+            # Ensure no surviving descendant (e.g. QEMU under sudo) keeps the stdout
+            # pipe or VFIO device open after the direct wrapper process exits.
+            _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
 
         try:
             if profile is not None and listener is not None:
