@@ -2720,12 +2720,30 @@ impl VgpuSession {
         if rpc.function == vgpu_func::ALLOC_OBJECT && payload_len >= 24 {
             let payload =
                 &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
-            let host_class = translate_guest_class_to_host(rd_u32(payload, 0x0c));
             let declared_param_len = rd_u32(payload, 0x10) as usize;
             let avail_param_len = payload_len - 24;
-            if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
-                && declared_param_len > avail_param_len
-            {
+            if declared_param_len > avail_param_len {
+                return self.write_rpc_error_and_ack(
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                    request_id,
+                    rpc,
+                    rpc.function,
+                    rpc.sequence,
+                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
+                );
+            }
+        }
+        if rpc.function == vgpu_func::GSP_RM_CONTROL && payload_len >= 0x28 {
+            let payload =
+                &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            let declared_params_size = rd_u32(payload, 0x10) as usize;
+            let avail_params_size = payload_len - 0x28;
+            if declared_params_size > avail_params_size {
                 return self.write_rpc_error_and_ack(
                     backend,
                     msg_ap,
@@ -2964,13 +2982,11 @@ impl VgpuSession {
                 let guest_class = rd_u32(payload, 0x0c);
                 let declared_param_len = rd_u32(payload, 0x10) as usize;
                 let avail_param_len = payload.len().saturating_sub(24);
-                let param_len = declared_param_len.min(avail_param_len);
-                let host_class = Self::map_class(&mut self.stats, guest_class);
-                if host_class == rm_class::KEPLER_CHANNEL_GROUP_A
-                    && declared_param_len > avail_param_len
-                {
+                if declared_param_len > avail_param_len {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
+                let param_len = declared_param_len;
+                let host_class = Self::map_class(&mut self.stats, guest_class);
                 if host_class == rm_class::FERMI_VASPACE_A && param_len >= 32 {
                     // Repack `alloc_object_FERMI_VASPACE_A_v2B_04` (40 B) -> SDK `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B).
                     let wire = &mut payload[24..24 + param_len];
@@ -3108,8 +3124,12 @@ impl VgpuSession {
                 let h_client = rd_u32(payload, 0x00);
                 let h_object = rd_u32(payload, 0x04);
                 let cmd = rd_u32(payload, 0x08);
-                let params_size =
-                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(0x28));
+                let declared_params_size = rd_u32(payload, 0x10) as usize;
+                let avail_params_size = payload.len().saturating_sub(0x28);
+                if declared_params_size > avail_params_size {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let params_size = declared_params_size;
                 let st = Self::handle_rm_control(
                     &self.profile,
                     backend,
@@ -3784,8 +3804,6 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
     fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
-        self.publication_pending = self.control_publication_error != 0;
-        self.publication_owner = (client, object);
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS {
@@ -3795,6 +3813,8 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 rpc_result::INVALID_OBJECT_HANDLE
             };
         }
+        self.publication_pending = self.control_publication_error != 0;
+        self.publication_owner = (client, object);
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
         } else if cmd == CTRL_CMD_CH_GPFIFO_SCHEDULE && params.len() >= 3 {
@@ -7898,6 +7918,144 @@ mod tests {
                 rpc_result::RPC_INVALID_MESSAGE_FORMAT
             )
         );
+        assert_eq!(backend.alloc_count, 0);
+    }
+
+    #[test]
+    fn mock_rejected_promotion_does_not_latch_control_publication() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        backend.control_publication_error = -5;
+
+        // 1. Send a promotion request for an untracked TSG handle.
+        let mut promo = [0u8; RPC_HEADER_BYTES + 8 + 0x54];
+        let mut phdr = RpcHeader::request(
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            (8 + 0x54) as u32,
+            1,
+            1,
+        );
+        phdr.rpc_result = rpc_result::RPC_PENDING;
+        phdr.rpc_result_private = rpc_result::RPC_PENDING;
+        phdr.encode(&mut promo[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut promo, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut promo, RPC_HEADER_BYTES + 4, 0x0000_0099);
+        wr_u32(&mut promo, RPC_HEADER_BYTES + 8 + 0x50, 1);
+        assert_eq!(ring(&mut session, &mut backend, Some(&promo), 600), Ok(()));
+        assert_eq!(backend.control_count, 1);
+        assert!(!backend.control_publication_pending());
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.rpc_result),
+            (600, rpc_result::INVALID_OBJECT_HANDLE)
+        );
+
+        // 2. Next non-FREE request must still dispatch instead of failing with -5.
+        let mut nop = [0u8; RPC_HEADER_BYTES];
+        let mut nhdr = RpcHeader::request(vgpu_func::NOP, 0, 2, 1);
+        nhdr.rpc_result = rpc_result::RPC_PENDING;
+        nhdr.rpc_result_private = rpc_result::RPC_PENDING;
+        nhdr.encode(&mut nop[..RPC_HEADER_BYTES]).unwrap();
+        assert_eq!(ring(&mut session, &mut backend, Some(&nop), 601), Ok(()));
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!((ack_id, resp.rpc_result), (601, rpc_result::SUCCESS));
+    }
+
+    #[test]
+    fn truncated_gsp_rm_control_and_non_tsg_alloc_rejected_before_admission_preserving_owed_reply()
+    {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. Create an owed FREE reply by failing responseId write.
+        let mut free_frame = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        let mut fhdr = RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 1, 1);
+        fhdr.rpc_result = rpc_result::RPC_PENDING;
+        fhdr.rpc_result_private = rpc_result::RPC_PENDING;
+        fhdr.encode(&mut free_frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 4, 0xc1d0_0001);
+        wr_u32(&mut free_frame, RPC_HEADER_BYTES + 8, 0x0000_0080);
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_frame), 700),
+            Err(-14)
+        );
+        assert_eq!(backend.free_count, 1);
+
+        // 2. Send a truncated GSP_RM_CONTROL with the 0x28-byte prefix declaring paramsSize = 16
+        //    but carrying 0 parameter bytes.
+        let mut trunc_ctrl = [0u8; RPC_HEADER_BYTES + 0x28];
+        let mut chdr = RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28, 2, 1);
+        chdr.rpc_result = rpc_result::RPC_PENDING;
+        chdr.rpc_result_private = rpc_result::RPC_PENDING;
+        chdr.encode(&mut trunc_ctrl[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut trunc_ctrl, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut trunc_ctrl, RPC_HEADER_BYTES + 4, 0x0000_0042);
+        wr_u32(
+            &mut trunc_ctrl,
+            RPC_HEADER_BYTES + 8,
+            CTRL_CMD_MC_GET_ARCH_INFO,
+        );
+        wr_u32(&mut trunc_ctrl, RPC_HEADER_BYTES + 0x10, 16);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&trunc_ctrl), 701),
+            Err(-14)
+        );
+        assert_eq!(backend.control_count, 0);
+
+        // 3. Send a truncated non-TSG ALLOC_OBJECT (FERMI_VASPACE_A) declaring 40 param bytes
+        //    but carrying 0 parameter bytes.
+        let mut trunc_alloc = [0u8; RPC_HEADER_BYTES + 24];
+        let mut ahdr = RpcHeader::request(vgpu_func::ALLOC_OBJECT, 24, 3, 1);
+        ahdr.rpc_result = rpc_result::RPC_PENDING;
+        ahdr.rpc_result_private = rpc_result::RPC_PENDING;
+        ahdr.encode(&mut trunc_alloc[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut trunc_alloc, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut trunc_alloc, RPC_HEADER_BYTES + 0x04, 0x0000_0080);
+        wr_u32(&mut trunc_alloc, RPC_HEADER_BYTES + 0x08, 0x0000_0091);
+        wr_u32(
+            &mut trunc_alloc,
+            RPC_HEADER_BYTES + 0x0c,
+            rm_class::FERMI_VASPACE_A,
+        );
+        wr_u32(&mut trunc_alloc, RPC_HEADER_BYTES + 0x10, 40);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&trunc_alloc), 702),
+            Err(-14)
+        );
+        assert_eq!(backend.alloc_count, 0);
+
+        // 4. Owed FREE reply and both rejected error replies must remain retrievable.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 700), Ok(()));
+        assert_eq!(backend.free_count, 1);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.sequence, resp.rpc_result),
+            (700, vgpu_func::FREE, 1, rpc_result::SUCCESS)
+        );
+
+        for (req_id, expected_fn, expected_seq) in [
+            (701, vgpu_func::GSP_RM_CONTROL, 2),
+            (702, vgpu_func::ALLOC_OBJECT, 3),
+        ] {
+            assert_eq!(ring(&mut session, &mut backend, None, req_id), Ok(()));
+            let (ack_id, resp) = answered(&mut backend);
+            assert_eq!(
+                (ack_id, resp.function, resp.sequence, resp.rpc_result),
+                (
+                    req_id,
+                    expected_fn,
+                    expected_seq,
+                    rpc_result::RPC_INVALID_MESSAGE_FORMAT
+                )
+            );
+        }
+        assert_eq!(backend.control_count, 0);
         assert_eq!(backend.alloc_count, 0);
     }
 }
