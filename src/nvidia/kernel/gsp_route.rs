@@ -1792,14 +1792,24 @@ fn reconcile_retained_tsg(
     target_gpu: Option<u32>,
 ) -> Option<u32> {
     let mut result = None;
+    let mut timed_out = false;
     ga10x::each_active(|g| {
+        if timed_out {
+            return;
+        }
         if (target_gpu.is_none() || result.is_none())
             && target_gpu.is_none_or(|id| id == g.gpu_id)
             && find_root(g.gpu_id, client).is_some_and(|root| root.owner == owner)
-            && let Some(st) = objs::retry_tsg_free(g, client, object).map(status)
-            && (result.is_none() || (result == Some(0) && st != 0))
+            && let Some(r) = objs::retry_tsg_free(g, client, object)
         {
-            result = Some(st);
+            let is_timeout = is_root_free_timeout(r);
+            let st = if is_timeout { ST_TIMEOUT } else { status(r) };
+            if is_timeout {
+                timed_out = true;
+            }
+            if result.is_none() || (result == Some(0) && st != 0) || is_timeout {
+                result = Some(st);
+            }
         }
     });
     result
@@ -12953,6 +12963,69 @@ mod tests {
                     // Retrying again retires GPU B and now returns NV_OK.
                     assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), Some(0));
                     assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_b)), None);
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), None);
+                    clear_client_mirrors(client);
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn reconcile_retained_tsg_unscoped_stops_after_first_timeout() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu_a, gpu_b, owner, client, h_tsg) = (7, 8, 1, 0xc1d0_004f, 0x8000_009b);
+        let freed = [0u8; 16];
+        let replies_a = [
+            // Initial `free_tsg` times out, leaving GPU A's TSG slot retained.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // First unscoped sweep hits GPU A and times out: must stop before GPU B.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // Second unscoped sweep hits GPU A with a prompt non-timeout error: must continue to GPU B.
+            (func::FREE, status::BUSY_RETRY.0, &[][..]),
+            // Third unscoped sweep succeeds on GPU A.
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        let replies_b = [
+            // Initial `free_tsg` times out, leaving GPU B's TSG slot retained.
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            // GPU B is NOT called during the first sweep; it is retired during the second sweep.
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies_a, |gsp_a| {
+            crate::ga10x_gsp::with_test_rpc_replies(&replies_b, |gsp_b| {
+                ga10x::with_two_test_control_gpus(gpu_a, gsp_a, gpu_b, gsp_b, || {
+                    clear_client_mirrors(client);
+                    assert!(add(Mirror { gpu: gpu_a, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror { gpu: gpu_b, owner, client, object: client, ..EMPTY }));
+
+                    let g_a = ga10x::get(gpu_a).unwrap();
+                    g_a.objs.test_seed_tsg(0, client, 3, h_tsg);
+                    assert_eq!(objs::free_tsg(g_a, client, h_tsg), Some(Ok(status::TIMEOUT.0)));
+
+                    let g_b = ga10x::get(gpu_b).unwrap();
+                    g_b.objs.test_seed_tsg(0, client, 3, h_tsg);
+                    assert_eq!(objs::free_tsg(g_b, client, h_tsg), Some(Ok(status::TIMEOUT.0)));
+
+                    let seq_b_before = g_b.test_gsp().test_rpc_seq();
+                    // First unscoped sweep times out on GPU A and stops without touching GPU B.
+                    assert_eq!(
+                        reconcile_retained_tsg(owner, client, h_tsg, None),
+                        Some(status::TIMEOUT.0)
+                    );
+                    assert_eq!(ga10x::get(gpu_b).unwrap().test_gsp().test_rpc_seq(), seq_b_before);
+
+                    // Second unscoped sweep gets a prompt error from GPU A, so it continues to GPU B
+                    // and retires GPU B while preserving GPU A's non-zero status.
+                    assert_eq!(
+                        reconcile_retained_tsg(owner, client, h_tsg, None),
+                        Some(status::BUSY_RETRY.0)
+                    );
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, Some(gpu_b)), None);
+
+                    // Third unscoped sweep retires GPU A and returns NV_OK.
+                    assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), Some(0));
                     assert_eq!(reconcile_retained_tsg(owner, client, h_tsg, None), None);
                     clear_client_mirrors(client);
                 });
