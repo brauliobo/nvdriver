@@ -4102,7 +4102,7 @@ pub(crate) fn populate_vgpu_static_blobs(
     ); // INTERNAL_MEMSYS_GET_STATIC_CONFIG
 
     // CE_GET_ALL_CAPS (0x20802a0a) and the v2E_0A blob have caps at +0x00 and present at +0x80.
-    let ce_stubbed = gpu.mem.ce_stubbed;
+    let ce_stubbed = gpu.mem.effective_ce_stubbed();
     {
         let Ok(mut p) = ga10x_mem::params(136) else {
             return false;
@@ -4489,6 +4489,27 @@ mod tests {
         encode_vf_ce_caps(&p, 1 << 4, &mut sd);
         assert_eq!(rd32(&sd, 0xbf90), 0x0f);
         assert_eq!(&sd[0xaf30 + 4 * 8..0xaf30 + 5 * 8], &[0; 8]);
+    }
+
+    #[test]
+    fn effective_ce_stubbed_hides_legacy_split_copy4_when_ce_class_db_unconfirmed() {
+        let replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(0x710b, gsp, || {
+                let gpu = ga10x::get(0x710b).unwrap();
+                gpu.mem.info.engine_caps = [0x0000_3e02, 0, 0];
+                gpu.mem.ce_class_db = false;
+                gpu.mem.ce_stubbed = 1 << 2;
+                assert!(!gpu.mem.exposed_engines().contains(0xd));
+                assert_eq!(
+                    gpu.mem.effective_ce_stubbed(),
+                    (1 << 2) | nv_rs_core::gpu::gsp_split_turing::LEGACY_SPLIT_STUBBED_CE_MASK
+                );
+                gpu.mem.ce_class_db = true;
+                assert!(gpu.mem.exposed_engines().contains(0xd));
+                assert_eq!(gpu.mem.effective_ce_stubbed(), 1 << 2);
+            });
+        });
     }
 
     #[test]
