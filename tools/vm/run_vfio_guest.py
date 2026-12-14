@@ -126,8 +126,8 @@ _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 
 
 def privileged_exists(path: Path) -> bool:
-    """Whether `path` exists, looked up as root: /boot may be searchable only by root."""
-    cmd = ["test", "-e", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "test", "-e", str(path)]
+    """Whether `path` exists and is non-empty, looked up as root: /boot may be searchable only by root."""
+    cmd = ["test", "-s", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "test", "-s", str(path)]
     return subprocess.run(cmd, check=False).returncode == 0
 
 
@@ -143,11 +143,13 @@ def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exist
 def guest_vmlinuz(kver: str) -> Path:
     """The host kernel's image staged for the guest, one per release, so a host kernel change stages its own."""
     staged = ROOT / f"target/vm/vmlinuz-{kver}"
-    if not staged.exists():
+    if not (staged.is_file() and staged.stat().st_size > 0):
         staged.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
             partial = Path(tmp) / staged.name
             sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            if not (partial.is_file() and partial.stat().st_size > 0):
+                raise RuntimeError(f"Staged kernel image for {kver} is empty")
             partial.replace(staged)
     return staged
 
