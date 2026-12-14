@@ -3917,6 +3917,7 @@ pub struct MockVgpuHostBackend {
     pub idle_chan_count: u32,
     pub control_count: u32,
     pub control_publication_error: i32,
+    pub page_directory_transport_ambiguous: bool,
     /// Status every control returns.
     control_status: u32,
     publication_pending: bool,
@@ -3972,6 +3973,7 @@ impl MockVgpuHostBackend {
             idle_chan_count: 0,
             control_count: 0,
             control_publication_error: 0,
+            page_directory_transport_ambiguous: false,
             control_status: rpc_result::SUCCESS,
             publication_pending: false,
             publication_owner: (0, 0),
@@ -4235,7 +4237,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             };
             if let Some(held) = self.page_directory_hold {
                 if !held.covered_by(client, object, vaspace, all_channels, ch_id) {
-                    return rpc_result::INVALID_STATE;
+                    return crate::rmapi::status::INVALID_STATE.0;
                 }
                 if self.control_status == rpc_result::SUCCESS {
                     self.page_directory_hold = None;
@@ -4244,7 +4246,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             }
             if self.control_status == 0x0000_0065
                 || (self.control_status != rpc_result::SUCCESS
-                    && self.control_publication_error != 0)
+                    && self.page_directory_transport_ambiguous)
             {
                 self.page_directory_hold = Some(MockPageDirectoryHold {
                     client,
@@ -9211,7 +9213,7 @@ mod tests {
             (
                 911,
                 vgpu_func::SET_PAGE_DIRECTORY,
-                rpc_result::INVALID_STATE
+                crate::rmapi::status::INVALID_STATE.0
             )
         );
         assert!(!session.has_pending_rpc_reply());
@@ -9590,15 +9592,15 @@ mod tests {
             wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x04, 0x22);
             wr_u32(
                 &mut rpc,
-                RPC_HEADER_BYTES + 0x14,
+                RPC_HEADER_BYTES + 0x1c,
                 if all_channels {
                     SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS
                 } else {
                     0
                 },
             );
-            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x18, 0x44);
-            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x1c, ch_id);
+            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x20, 0x44);
+            wr_u32(&mut rpc, RPC_HEADER_BYTES + 0x24, ch_id);
             rpc
         };
 
@@ -9615,7 +9617,16 @@ mod tests {
             Err(-14)
         );
         assert_eq!(backend.control_count, 1);
-        assert!(backend.page_directory_hold.is_some());
+        assert_eq!(
+            backend.page_directory_hold,
+            Some(MockPageDirectoryHold {
+                client: 0x11,
+                device: 0x22,
+                vaspace: 0x44,
+                all_channels: false,
+                ch_id: 7,
+            })
+        );
 
         // 2. A covering all-channel SET succeeds at the PF (clearing the hold), but its
         //    responseId write also fails after writing SUCCESS into msgBuf.
@@ -9686,7 +9697,9 @@ mod tests {
             })
         );
 
-        // 2. Definite rejection of covering all-channel SET keeps the narrower channel-7 hold.
+        // 2. Definite rejection of covering all-channel SET keeps the narrower channel-7 hold
+        //    even when channel-publication completion error is nonzero.
+        backend.control_publication_error = -5;
         backend.control_status = rpc_result::INVALID_ARGUMENT;
         assert_eq!(
             backend.rm_control(
@@ -9697,7 +9710,16 @@ mod tests {
             ),
             rpc_result::INVALID_ARGUMENT
         );
-        assert!(!backend.page_directory_hold.unwrap().all_channels);
+        assert_eq!(
+            backend.page_directory_hold,
+            Some(MockPageDirectoryHold {
+                client: 0x11,
+                device: 0x22,
+                vaspace: 0x44,
+                all_channels: false,
+                ch_id: 7,
+            })
+        );
 
         // 3. Ambiguous timeout of covering all-channel SET replaces the hold with all-channel scope.
         backend.control_status = 0x0000_0065;
@@ -9712,11 +9734,11 @@ mod tests {
         );
         assert!(backend.page_directory_hold.unwrap().all_channels);
 
-        // 4. A narrower channel-7 SET is now rejected with INVALID_STATE (matching PF).
+        // 4. A narrower channel-7 SET is now rejected with PF status::INVALID_STATE (0x40).
         backend.control_status = rpc_result::SUCCESS;
         assert_eq!(
             backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut ch7_params),
-            rpc_result::INVALID_STATE
+            crate::rmapi::status::INVALID_STATE.0
         );
         assert!(backend.page_directory_hold.is_some());
 
