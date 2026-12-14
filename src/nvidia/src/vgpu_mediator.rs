@@ -2457,15 +2457,20 @@ impl VgpuSession {
     /// A continuation record is read into the partly read continuation's frame, and any other request into a frame
     /// neither an owed reply nor that continuation holds, so each stays intact (for a retry of its own request, or for
     /// the continuation's next record) until the new request is admitted or answered. With no such frame the request
-    /// waits (`-16`) and the publication stays as it is. Before an ordinary request is read, the saved reply's control
-    /// publication must complete at the PF; until it does, the request is refused unread with that error. A candidate
-    /// confirming page-directory request stages into a spare frame without requiring generic completion first so it
-    /// can reach PF admission while a `TIMEOUT` reply is still owed.
+    /// waits (`-16`) before any payload probe and the publication stays as it is. Before an ordinary request is read,
+    /// the saved reply's control publication must complete at the PF; until it does, the request is refused unread with
+    /// that error. A candidate confirming page-directory request stages into a spare frame without requiring generic
+    /// completion first so it can reach PF admission while a `TIMEOUT` reply is still owed.
+    #[allow(clippy::too_many_arguments)]
     fn stage_beside_owed_replies<B: VgpuHostBackend>(
         &mut self,
-        backend: &mut B,
+        decoded_hdr: Option<RpcHeader>,
         continuing: bool,
-        allow_pending_publication: bool,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
     ) -> Result<(), i32> {
         let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
         if let (true, Some(frame)) = (continuing, continuation) {
@@ -2477,9 +2482,16 @@ impl VgpuSession {
                 .find(|&f| Some(f) != continuation)
                 .ok_or(-16)?;
         }
-        if !allow_pending_publication
-            && self.replies.saved().is_some()
+        if self.replies.saved().is_some()
             && backend.control_publication_pending()
+            && !self.header_may_settle_publication(
+                decoded_hdr,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                backend,
+            )?
         {
             backend.complete_control_publication()?;
         }
@@ -2557,20 +2569,30 @@ impl VgpuSession {
     /// Admits a fully validated request for dispatch. Any control publication still pending at the PF completes
     /// first, except for a FREE or confirming page-directory control, which the PF admits while a compatible
     /// hold is pending and which retires that hold. Only that publication or the PF's confirmed FREE/control
-    /// clears the PF-owned latch. An admitted request supersedes every owed reply and any partly read continuation.
+    /// clears the PF-owned latch. An ordinary admitted request supersedes every owed reply and any partly read
+    /// continuation; a recovery candidate bypassing a pending PF publication while replies are owed verifies
+    /// reply capacity first and returns `Ok(true)` so owed replies stay intact until the PF clears the hold
+    /// or the guest acknowledges the candidate's response.
     fn admit_request<B: VgpuHostBackend>(
         &mut self,
         function: u32,
         backend: &mut B,
-    ) -> Result<(), i32> {
-        if !self.request_may_settle_publication(function) && backend.control_publication_pending() {
+    ) -> Result<bool, i32> {
+        let may_settle = self.request_may_settle_publication(function);
+        let pub_pending = backend.control_publication_pending();
+        if !may_settle && pub_pending {
             backend.complete_control_publication()?;
         }
-        if self.replies.clear() {
+        let retain_owed = may_settle && pub_pending && self.replies.pending();
+        if retain_owed {
+            if !self.replies.has_room() {
+                return Err(-16);
+            }
+        } else if self.replies.clear() {
             self.had_abandoned_rpc_reply = true;
         }
         self.large_rpc_active = false;
-        Ok(())
+        Ok(retain_owed)
     }
 
     fn service_message_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
@@ -2637,15 +2659,15 @@ impl VgpuSession {
         }
         let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         let continuing = decoded_hdr.is_some_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
-        let may_settle_publication = self.header_may_settle_publication(
+        self.stage_beside_owed_replies(
             decoded_hdr,
+            continuing,
             msg_ap,
             msg_gpa,
             msg_bar2_off,
             msg_buf_bytes,
             backend,
         )?;
-        self.stage_beside_owed_replies(backend, continuing, may_settle_publication)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -2737,9 +2759,11 @@ impl VgpuSession {
                         [self.large_rpc_received..self.large_rpc_received + chunk_len],
                 )?;
             }
-            if chunk_len == remaining {
-                self.admit_request(self.large_rpc_hdr.function, backend)?;
-            }
+            let retain_owed = if chunk_len == remaining {
+                self.admit_request(self.large_rpc_hdr.function, backend)?
+            } else {
+                false
+            };
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
 
@@ -2751,6 +2775,9 @@ impl VgpuSession {
             let mut primary_hdr = self.large_rpc_hdr;
             let payload_len = self.large_rpc_received.saturating_sub(RPC_HEADER_BYTES);
             let status = self.dispatch_vrpc(&mut primary_hdr, payload_len, backend);
+            if retain_owed && !backend.control_publication_pending() && self.replies.clear() {
+                self.had_abandoned_rpc_reply = true;
+            }
 
             primary_hdr.rpc_result = status;
             if primary_hdr.rpc_result_private == rpc_result::RPC_PENDING {
@@ -3025,8 +3052,11 @@ impl VgpuSession {
             }
         }
 
-        self.admit_request(rpc.function, backend)?;
+        let retain_owed = self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
+        if retain_owed && !backend.control_publication_pending() && self.replies.clear() {
+            self.had_abandoned_rpc_reply = true;
+        }
 
         rpc.rpc_result = status;
         if rpc.rpc_result_private == rpc_result::RPC_PENDING {
@@ -3808,6 +3838,8 @@ pub struct MockVgpuHostBackend {
     publication_pending: bool,
     /// The (client, object) whose FREE retires the pending publication.
     publication_owner: (u32, u32),
+    /// Active page-directory hold `(client, object)`, distinct from channel `publication_pending`.
+    page_directory_hold: Option<(u32, u32)>,
     /// Status a FREE returns; a refused FREE retires nothing, so it leaves a pending publication pending.
     free_status: u32,
     /// A guest read at this address fails, as an unmapped page would.
@@ -3858,6 +3890,7 @@ impl MockVgpuHostBackend {
             control_status: rpc_result::SUCCESS,
             publication_pending: false,
             publication_owner: (0, 0),
+            page_directory_hold: None,
             free_status: rpc_result::SUCCESS,
             fail_read_gpa: None,
             fail_write_gpa: None,
@@ -4035,6 +4068,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             if (client, object) == self.publication_owner {
                 self.publication_pending = false;
             }
+            if self.page_directory_hold == Some((client, object)) {
+                self.page_directory_hold = None;
+            }
             for slot in &mut self.promoted_tsgs {
                 if *slot == (client, object) || (object == client && slot.0 == client) {
                     *slot = (0, 0);
@@ -4045,14 +4081,23 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     }
 
     fn control_publication_pending(&self) -> bool {
-        self.publication_pending
+        self.publication_pending || self.page_directory_hold.is_some()
     }
 
     fn complete_control_publication(&mut self) -> Result<(), i32> {
-        if self.control_publication_error != 0 {
-            return Err(self.control_publication_error);
+        if self.publication_pending {
+            if self.control_publication_error != 0 {
+                return Err(self.control_publication_error);
+            }
+            self.publication_pending = false;
         }
-        self.publication_pending = false;
+        if self.page_directory_hold.is_some() {
+            return Err(if self.control_publication_error != 0 {
+                self.control_publication_error
+            } else {
+                -16
+            });
+        }
         Ok(())
     }
 
@@ -4070,10 +4115,26 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         if matches!(
             cmd,
             CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
-        ) && self.control_status == rpc_result::SUCCESS
-        {
-            self.publication_pending = false;
-            return rpc_result::SUCCESS;
+        ) {
+            // An unrelated channel publication still pending cannot be cleared by page-directory
+            // recovery controls; the PF refuses them before dispatch.
+            if self.publication_pending {
+                return rpc_result::INVALID_STATE;
+            }
+            if let Some(held) = self.page_directory_hold {
+                if held != (client, object) {
+                    return rpc_result::INVALID_STATE;
+                }
+                if self.control_status == rpc_result::SUCCESS {
+                    self.page_directory_hold = None;
+                    return rpc_result::SUCCESS;
+                }
+                return self.control_status;
+            }
+            if self.control_status != rpc_result::SUCCESS && self.control_publication_error != 0 {
+                self.page_directory_hold = Some((client, object));
+            }
+            return self.control_status;
         }
         self.publication_pending = self.control_publication_error != 0;
         self.publication_owner = (client, object);
@@ -8677,78 +8738,106 @@ mod tests {
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
 
-        // Latch a pending PF control publication with a delivered error reply (no owed reply).
+        let build_rm_api = |cmd: u32, client: u32, obj: u32, params_size: u32, seq: u32| {
+            let mut buf = [0u8; RPC_HEADER_BYTES + 0x20 + 32];
+            RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + params_size, seq, 1)
+                .encode(&mut buf[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut buf, RPC_HEADER_BYTES, client);
+            wr_u32(&mut buf, RPC_HEADER_BYTES + 0x04, obj);
+            wr_u32(&mut buf, RPC_HEADER_BYTES + 0x08, cmd);
+            wr_u32(&mut buf, RPC_HEADER_BYTES + 0x18, params_size);
+            buf
+        };
+
+        // 1. Unrelated channel publication pending: unrelated RM_API_CONTROL stays behind the
+        //    mediator gate, while a page-directory RM_API_CONTROL reaches the PF, is refused, and
+        //    leaves the unrelated channel publication pending.
         backend.control_publication_error = -5;
         backend.control_status = rpc_result::INVALID_STATE;
         assert_eq!(
             ring(&mut session, &mut backend, Some(&arch_info_control(1)), 800),
             Ok(())
         );
-        assert!(backend.control_publication_pending() && !session.has_pending_rpc_reply());
+        assert!(backend.publication_pending && backend.page_directory_hold.is_none());
+        assert!(!session.has_pending_rpc_reply());
         assert_eq!(backend.control_count, 1);
 
-        // An unrelated RM_API_CONTROL stays behind the publication gate.
-        let mut unrelated = [0u8; RPC_HEADER_BYTES + 0x20 + 16];
-        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + 16, 2, 1)
-            .encode(&mut unrelated[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut unrelated,
-            RPC_HEADER_BYTES + 0x08,
-            CTRL_CMD_MC_GET_ARCH_INFO,
-        );
-        wr_u32(&mut unrelated, RPC_HEADER_BYTES + 0x18, 16);
+        let unrelated = build_rm_api(CTRL_CMD_MC_GET_ARCH_INFO, 0x11, 0x22, 16, 2);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&unrelated), 801),
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&unrelated[..RPC_HEADER_BYTES + 0x20 + 16]),
+                801
+            ),
             Err(-5)
         );
         assert_eq!(backend.control_count, 1);
 
-        // A confirming RM_API_CONTROL with SET_PAGE_DIRECTORY reaches the PF backend.
         backend.control_status = rpc_result::SUCCESS;
-        let mut set_rm_api = [0u8; RPC_HEADER_BYTES + 0x20 + 32];
-        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + 32, 3, 1)
-            .encode(&mut set_rm_api[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut set_rm_api,
-            RPC_HEADER_BYTES + 0x08,
-            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
-        );
-        wr_u32(&mut set_rm_api, RPC_HEADER_BYTES + 0x18, 32);
+        let set_rm_api = build_rm_api(CTRL_CMD_DMA_SET_PAGE_DIRECTORY, 0x11, 0x22, 32, 3);
         assert_eq!(
             ring(&mut session, &mut backend, Some(&set_rm_api), 802),
             Ok(())
         );
         assert_eq!(backend.control_count, 2);
-        assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
+        assert_eq!(
+            answered(&mut backend).1.rpc_result,
+            rpc_result::INVALID_STATE
+        );
+        assert!(backend.publication_pending && backend.control_publication_pending());
+
+        // Clear the unrelated channel publication before testing page-directory hold recovery.
+        backend.control_publication_error = 0;
+        backend.complete_control_publication().unwrap();
         assert!(!backend.control_publication_pending());
 
-        // Re-latch publication pending, then confirm UNSET_PAGE_DIRECTORY via RM_API_CONTROL also
-        // bypasses the gate and clears it.
-        backend.control_status = rpc_result::INVALID_STATE;
+        // 2. Seed a matching page-directory hold (distinct from channel publication).
+        backend.control_publication_error = -5;
+        backend.page_directory_hold = Some((0x11, 0x22));
+        assert!(!backend.publication_pending && backend.control_publication_pending());
+
+        // An unrelated RM_API_CONTROL stays behind the publication gate.
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&arch_info_control(4)), 803),
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&unrelated[..RPC_HEADER_BYTES + 0x20 + 16]),
+                803
+            ),
+            Err(-5)
+        );
+        assert_eq!(backend.control_count, 2);
+
+        // A confirming RM_API_CONTROL with SET_PAGE_DIRECTORY for the held (client, device)
+        // bypasses the gate and clears the page-directory hold.
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&set_rm_api), 804),
             Ok(())
         );
-        assert!(backend.control_publication_pending());
-        backend.control_status = rpc_result::SUCCESS;
-        let mut unset_rm_api = [0u8; RPC_HEADER_BYTES + 0x20 + 8];
-        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + 8, 5, 1)
-            .encode(&mut unset_rm_api[..RPC_HEADER_BYTES])
-            .unwrap();
-        wr_u32(
-            &mut unset_rm_api,
-            RPC_HEADER_BYTES + 0x08,
-            CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
-        );
-        wr_u32(&mut unset_rm_api, RPC_HEADER_BYTES + 0x18, 8);
+        assert_eq!(backend.control_count, 3);
+        assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
+        assert_eq!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
+        assert!(!backend.control_publication_pending());
+
+        // Re-seed the page-directory hold, then confirm UNSET_PAGE_DIRECTORY via RM_API_CONTROL
+        // also bypasses the gate and clears it.
+        backend.page_directory_hold = Some((0x11, 0x22));
+        let unset_rm_api = build_rm_api(CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, 0x11, 0x22, 8, 5);
         assert_eq!(
-            ring(&mut session, &mut backend, Some(&unset_rm_api), 804),
+            ring(
+                &mut session,
+                &mut backend,
+                Some(&unset_rm_api[..RPC_HEADER_BYTES + 0x20 + 8]),
+                805
+            ),
             Ok(())
         );
         assert_eq!(backend.control_count, 4);
         assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+        assert_eq!(answered(&mut backend).1.rpc_result, rpc_result::SUCCESS);
         assert!(!backend.control_publication_pending());
     }
 
@@ -8758,8 +8847,8 @@ mod tests {
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
         setup_test_session(&mut session, &mut backend);
 
-        // 1. First SET_PAGE_DIRECTORY returns TIMEOUT, leaves PF publication pending, and its
-        //    responseId write fails so the Saved error reply remains owed.
+        // 1. First SET_PAGE_DIRECTORY returns TIMEOUT, leaves PF page-directory hold pending,
+        //    and its responseId write fails so the Saved error reply remains owed.
         backend.control_publication_error = -5;
         backend.control_status = 0x0000_0065; // NV_ERR_TIMEOUT
         backend.fail_write_gpa = Some(RESP_GPA);
@@ -8767,11 +8856,14 @@ mod tests {
         RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 1, 1)
             .encode(&mut set_rpc[..RPC_HEADER_BYTES])
             .unwrap();
+        wr_u32(&mut set_rpc, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x04, 0x22);
         assert_eq!(
             ring(&mut session, &mut backend, Some(&set_rpc), 900),
             Err(-14)
         );
         backend.fail_write_gpa = None;
+        assert!(backend.page_directory_hold == Some((0x11, 0x22)));
         assert!(backend.control_publication_pending() && session.has_pending_rpc_reply());
         assert_eq!(backend.control_count, 1);
 
@@ -8788,6 +8880,8 @@ mod tests {
         RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 3, 1)
             .encode(&mut confirm_set[..RPC_HEADER_BYTES])
             .unwrap();
+        wr_u32(&mut confirm_set, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut confirm_set, RPC_HEADER_BYTES + 0x04, 0x22);
         backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
         assert_eq!(
             ring(&mut session, &mut backend, Some(&confirm_set), 902),
@@ -8806,10 +8900,205 @@ mod tests {
         );
         assert_eq!(backend.control_count, 2);
         assert_eq!(backend.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
+        assert!(!backend.control_publication_pending());
         let (ack_id, resp) = answered(&mut backend);
         assert_eq!(
             (ack_id, resp.function, resp.rpc_result),
             (902, vgpu_func::SET_PAGE_DIRECTORY, rpc_result::SUCCESS)
         );
+    }
+
+    #[test]
+    fn refused_page_directory_recovery_preserves_owed_timeout_reply() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        let build_set = |client: u32, device: u32, seq: u32| {
+            let mut buf = [0u8; RPC_HEADER_BYTES + 0x30];
+            RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, seq, 1)
+                .encode(&mut buf[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut buf, RPC_HEADER_BYTES, client);
+            wr_u32(&mut buf, RPC_HEADER_BYTES + 0x04, device);
+            buf
+        };
+
+        // 1. Original SET_PAGE_DIRECTORY for (0x11, 0x22) times out and its responseId write fails.
+        backend.control_publication_error = -5;
+        backend.control_status = 0x0000_0065; // NV_ERR_TIMEOUT
+        backend.fail_write_gpa = Some(RESP_GPA);
+        let orig_set = build_set(0x11, 0x22, 1);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&orig_set), 910),
+            Err(-14)
+        );
+        assert_eq!(backend.page_directory_hold, Some((0x11, 0x22)));
+        assert_eq!(backend.control_count, 1);
+
+        // 2. A non-covering SET_PAGE_DIRECTORY for (0x11, 0x99) reaches the PF, is refused with
+        //    INVALID_STATE, and its responseId write also fails. Both replies stay owed.
+        backend.control_status = rpc_result::SUCCESS;
+        let non_covering = build_set(0x11, 0x99, 2);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&non_covering), 911),
+            Err(-14)
+        );
+        assert_eq!(backend.control_count, 2);
+        assert_eq!(backend.page_directory_hold, Some((0x11, 0x22)));
+
+        // 3. Writes recover: retrying the original request ID replays the TIMEOUT reply without
+        //    re-dispatching to the PF.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 910), Ok(()));
+        assert_eq!(backend.control_count, 2);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (910, vgpu_func::SET_PAGE_DIRECTORY, 0x0000_0065)
+        );
+
+        // 4. Retrying the refusal's request ID replays INVALID_STATE without re-dispatching.
+        assert_eq!(ring(&mut session, &mut backend, None, 911), Ok(()));
+        assert_eq!(backend.control_count, 2);
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (
+                911,
+                vgpu_func::SET_PAGE_DIRECTORY,
+                rpc_result::INVALID_STATE
+            )
+        );
+        assert!(!session.has_pending_rpc_reply());
+
+        // 5. Repeat refusal with failed ack, then confirm a covering SET_PAGE_DIRECTORY still
+        //    recovers without acknowledging either older reply first.
+        backend.fail_write_gpa = Some(RESP_GPA);
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&orig_set), 912),
+            Err(-14)
+        );
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&non_covering), 913),
+            Err(-14)
+        );
+        backend.fail_write_gpa = None;
+        let covering = build_set(0x11, 0x22, 3);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&covering), 914),
+            Ok(())
+        );
+        assert_eq!(backend.page_directory_hold, None);
+        assert!(!session.has_pending_rpc_reply());
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (914, vgpu_func::SET_PAGE_DIRECTORY, rpc_result::SUCCESS)
+        );
+
+        // 6. When all 4 owed-reply slots are full (even with a spare frame left), a recovery
+        //    candidate returns -16 before dispatching to the PF so no owed reply is lost.
+        backend.fail_write_gpa = Some(RESP_GPA);
+        backend.control_status = 0x0000_0065;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&orig_set), 915),
+            Err(-14)
+        );
+        // Slot 2: FREE behind pending hold (uses frame 1).
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_of(0x99, 4)), 916),
+            Err(-14)
+        );
+        // Slots 3 & 4: malformed RM_API_CONTROL(SET_PAGE_DIRECTORY) with oversized paramsSize
+        // produces header-only Error replies (no frames held, frame 2 stays spare).
+        let mut bad_rm_api = [0u8; RPC_HEADER_BYTES + 0x20];
+        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20, 5, 1)
+            .encode(&mut bad_rm_api[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut bad_rm_api,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut bad_rm_api, RPC_HEADER_BYTES + 0x18, 0x1000_0000);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&bad_rm_api), 917),
+            Err(-14)
+        );
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&bad_rm_api), 918),
+            Err(-14)
+        );
+        let dispatches_before = backend.control_count;
+        backend.control_status = rpc_result::SUCCESS;
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&covering), 919),
+            Err(-16)
+        );
+        assert_eq!(backend.control_count, dispatches_before);
+        // Original TIMEOUT reply 915 is still retrievable once writes recover.
+        backend.fail_write_gpa = None;
+        assert_eq!(ring(&mut session, &mut backend, None, 915), Ok(()));
+        let (ack_id, resp) = answered(&mut backend);
+        assert_eq!(
+            (ack_id, resp.function, resp.rpc_result),
+            (915, vgpu_func::SET_PAGE_DIRECTORY, 0x0000_0065)
+        );
+    }
+
+    #[test]
+    fn control_command_probe_checks_frame_availability_before_reading_payload() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. Hold frame 0 with an owed TIMEOUT reply from SET_PAGE_DIRECTORY.
+        backend.control_publication_error = -5;
+        backend.control_status = 0x0000_0065;
+        backend.fail_write_gpa = Some(RESP_GPA);
+        let mut set_rpc = [0u8; RPC_HEADER_BYTES + 0x30];
+        RpcHeader::request(vgpu_func::SET_PAGE_DIRECTORY, 0x30, 1, 1)
+            .encode(&mut set_rpc[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut set_rpc, RPC_HEADER_BYTES, 0x11);
+        wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x04, 0x22);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&set_rpc), 920),
+            Err(-14)
+        );
+
+        // 2. Hold frames 1 and 2 with two owed FREE replies so all 3 frames are occupied.
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_of(0x99, 2)), 921),
+            Err(-14)
+        );
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&free_of(0x98, 3)), 922),
+            Err(-14)
+        );
+        backend.fail_write_gpa = None;
+        assert_eq!(backend.control_count, 1);
+
+        // 3. An RM_API_CONTROL whose header is readable but command word is unreadable must return
+        //    -16 (no spare frame) without probing the payload.
+        let mut rm_api = [0u8; RPC_HEADER_BYTES + 0x20 + 32];
+        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + 32, 4, 1)
+            .encode(&mut rm_api[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut rm_api,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut rm_api, RPC_HEADER_BYTES + 0x18, 32);
+        backend.fail_read_gpa = Some(MSG_GPA + (RPC_HEADER_BYTES + 0x08) as u64);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&rm_api), 923),
+            Err(-16)
+        );
+        assert_eq!(backend.control_count, 1);
     }
 }
