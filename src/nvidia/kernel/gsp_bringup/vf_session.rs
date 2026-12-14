@@ -495,10 +495,6 @@ struct VfChannel {
     /// Whether the scheduler is held off the channel while its runlist entry may name a USERD the record no longer
     /// follows; a held channel is enabled again once the entry names the followed USERD.
     userd_hold: UserdHold,
-    /// Interrupted 64-bit PDB rewrite (`wr32_words_confirmed` writes low then high dword without rollback):
-    /// recorded before writing and cleared only after the confirmed write succeeds, so a retry repairs a
-    /// half-written mixed entry even if its decoded SPA no longer falls inside the VF slot range.
-    pending_pdb_write: PendingPdbWrite,
     owned_method: u64,
     owned_method_bytes: u64,
     pdb_scan_on_submit: bool,
@@ -603,6 +599,9 @@ pub(crate) struct VfSession {
     vmmu_ownership: VmmuOwnership,
     clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
     channels: VfChannels,
+    /// Interrupted 64-bit PDB rewrites indexed parallel to `channels.0`, kept out of `VfChannel`
+    /// so `VfChannel` stays small enough to copy without LLVM emitting `memcpy`.
+    pending_pdb_writes: [PendingPdbWrite; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
     pending_pde_copies: PerGfid<PendingPdeCopy>,
@@ -770,6 +769,7 @@ impl VfSession {
         ch.lifetime = lifetime;
         ch.phase = if lifetime == RmObjectLifetime::Live { VfChannelPhase::Allocated } else { VfChannelPhase::Retiring };
         self.channels[slot] = ch;
+        self.pending_pdb_writes[slot] = PendingPdbWrite::NONE;
         if st == NvStatus::OK { Ok(()) } else { Err(st) }
     }
 
@@ -1366,6 +1366,7 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
             gpu.release_late_reply(mark);
         }
         gpu.vf.channels[i].client = 0;
+        gpu.vf.pending_pdb_writes[i] = PendingPdbWrite::NONE;
     }
 }
 
@@ -3013,7 +3014,6 @@ fn alloc_vf_channel(
         userd_lost: false,
         userd_update: UserdUpdate::Followed,
         userd_hold: UserdHold::Open,
-        pending_pdb_write: PendingPdbWrite::NONE,
         owned_method: 0,
         owned_method_bytes: 0,
         pdb_scan_on_submit: true,
@@ -3247,7 +3247,7 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32
     };
     let mut scratch_pending = PendingPdbWrite::NONE;
     let pending_write = match ch_idx {
-        Some(idx) => &mut gpu.vf.channels[idx].pending_pdb_write,
+        Some(idx) => &mut gpu.vf.pending_pdb_writes[idx],
         None => &mut scratch_pending,
     };
     let pdb_flush_pending = &mut gpu.vf.slots[ch.gfid].pdb_flush_pending;
