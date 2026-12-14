@@ -123,6 +123,7 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
+void nv_rs_uvm_cond_resched(void);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -456,6 +457,11 @@ void *nv_rs_uvm_kvzalloc(size_t size)
 void nv_rs_uvm_kvfree(void *ptr)
 {
     kvfree(ptr);
+}
+
+void nv_rs_uvm_cond_resched(void)
+{
+    cond_resched();
 }
 
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)

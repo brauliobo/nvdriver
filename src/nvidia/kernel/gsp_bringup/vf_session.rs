@@ -2781,7 +2781,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     if ptes != 0 && !fbmem {
         return Some(NvStatus::NOT_SUPPORTED);
     }
-    if ptes > u16::MAX as usize || !pte_bytes.len().is_multiple_of(8) {
+    if ptes > u16::MAX as usize || !pte_bytes.len().is_multiple_of(8) || page_count as usize != ptes {
         return Some(NvStatus::INVALID_ARGUMENT);
     }
     let total = hdr + pte_bytes.len();
@@ -9036,5 +9036,68 @@ mod tests {
         );
         assert!(!pending_write.active);
         assert_eq!(memory[1], gpa_entry);
+    }
+
+    #[test]
+    fn vf_alloc_memory_rejects_mismatched_page_count_before_rpc() {
+        const GPU: u32 = 0x710d;
+        const ROOT: u32 = 0xc1d0_1301;
+        const DEV: u32 = 0x0080_1301;
+        const MEM: u32 = 0x0040_1301;
+        let one_pte = 1u64.to_le_bytes();
+
+        // Mismatched page_count must fail with INVALID_ARGUMENT before sending any RPC.
+        let no_replies: [(u32, u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rpc_replies(&no_replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                assert_eq!(
+                    vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 1, 0, 0, 0, &[]),
+                    Some(NvStatus::INVALID_ARGUMENT)
+                );
+                assert_eq!(
+                    vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 0, 0, 0, 0, &one_pte),
+                    Some(NvStatus::INVALID_ARGUMENT)
+                );
+                assert_eq!(
+                    vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 2, 0, 0, 0, &one_pte),
+                    Some(NvStatus::INVALID_ARGUMENT)
+                );
+            });
+        });
+
+        // Matching page_count == ptes proceeds to ALLOC_MEMORY RPC.
+        let ok_reply = [(func::ALLOC_MEMORY, 0u32, &[0u8; 0x38][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&ok_reply, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = crate::ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.clients[0] = VfClient {
+                    handle: ROOT,
+                    guest: ROOT,
+                    device: DEV,
+                    gfid: G1,
+                    root_lifetime: RmObjectLifetime::Live,
+                    device_lifetime: RmObjectLifetime::Live,
+                    pending_device: VfChildObject::EMPTY,
+                    temporary_vas: VfChildObject::EMPTY,
+                };
+                assert_eq!(
+                    vf_alloc_memory_gsp(GPU, G1, ROOT, DEV, MEM, 0x40, 0, 0, 0, 0x1000, 1, 0, 0, 0, &one_pte),
+                    Some(NvStatus::OK)
+                );
+            });
+        });
     }
 }
