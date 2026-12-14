@@ -8555,6 +8555,7 @@ struct DeferredRootRetry {
     not_before_ns: u64,
     delayed_continuation: bool,
     follow_up_after_cutoff: bool,
+    cutoff_followup: bool,
 }
 
 const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
@@ -8568,6 +8569,7 @@ const EMPTY_DEFERRED_ROOT_RETRY: DeferredRootRetry = DeferredRootRetry {
     not_before_ns: 0,
     delayed_continuation: false,
     follow_up_after_cutoff: false,
+    cutoff_followup: false,
 };
 
 #[derive(Clone, Copy)]
@@ -8781,7 +8783,10 @@ fn arm_deferred_root_retry_with_followup(gpu: u32, allow_followup: bool) -> bool
     let mut free_idx = None;
     for (idx, slot) in slots.iter_mut().enumerate() {
         if slot.used && slot.gpu == gpu {
-            if slot.probe || slot.not_before_ns != 0 {
+            if slot.cutoff_followup {
+                // Keep a post-cutoff follow-up on its five-second cooldown and untried-only scope;
+                // newly orphaned roots already have 0 attempts and will run once the deadline passes.
+            } else if slot.probe || slot.not_before_ns != 0 {
                 let cursor = if slot.probe {
                     deferred_root_probe_cooldown_for(gpu)
                         .and_then(|cd| cd.cursor)
@@ -8800,6 +8805,7 @@ fn arm_deferred_root_retry_with_followup(gpu: u32, allow_followup: bool) -> bool
                     not_before_ns: 0,
                     delayed_continuation: false,
                     follow_up_after_cutoff: false,
+                    cutoff_followup: false,
                 };
                 reset_deferred_root_retry_counts(gpu);
             } else if allow_followup && has_deferred_retryable_orphaned_root(gpu, true) {
@@ -8830,6 +8836,7 @@ fn arm_deferred_root_retry_with_followup(gpu: u32, allow_followup: bool) -> bool
             not_before_ns: 0,
             delayed_continuation: false,
             follow_up_after_cutoff: false,
+            cutoff_followup: false,
         };
         reset_deferred_root_retry_counts(gpu);
         DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
@@ -8869,6 +8876,7 @@ fn arm_deferred_root_retry_after(gpu: u32, not_before_ns: u64) -> bool {
             not_before_ns,
             delayed_continuation: not_before_ns != 0,
             follow_up_after_cutoff: false,
+            cutoff_followup: false,
         };
         DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
         true
@@ -8877,33 +8885,8 @@ fn arm_deferred_root_retry_after(gpu: u32, not_before_ns: u64) -> bool {
     }
 }
 
-/// Arms a rate-limited, single-pass bounded probe for a disarmed GPU whose pending-root quota is
-/// full of orphaned roots. Returns `true` only when a fresh probe slot was armed and the caller
-/// should schedule the retirement worker.
-fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
-    let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
-    let mut free_idx = None;
-    for (idx, slot) in slots.iter().enumerate() {
-        if slot.used && slot.gpu == gpu {
-            // Already armed: preserve its active timeout streak, remaining budget, and counts.
-            return false;
-        }
-        if !slot.used && free_idx.is_none() {
-            free_idx = Some(idx);
-        }
-    }
-    let Some(idx) = free_idx else {
-        return false;
-    };
-    let now = deferred_root_now_ns();
-    let cooldown = deferred_root_probe_cooldown_for(gpu);
-    if let Some(cd) = cooldown
-        && let Some(disarmed_at_ns) = cd.disarmed_at_ns
-        && now.saturating_sub(disarmed_at_ns) < DEFERRED_ROOT_PROBE_COOLDOWN_NS
-    {
-        return false;
-    }
-    let probe_cursor = cooldown.map_or(0, |cd| {
+fn deferred_root_probe_cursor(cooldown: Option<DeferredRootProbeCooldown>) -> usize {
+    cooldown.map_or(0, |cd| {
         if let Some(probe_cursor) = cd.probe_cursor {
             probe_cursor
         } else if let Some(normal_cursor) = cd.cursor
@@ -8913,7 +8896,64 @@ fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
         } else {
             0
         }
-    });
+    })
+}
+
+fn make_cutoff_followup_slot(gpu: u32, cursor: usize, not_before_ns: u64) -> DeferredRootRetry {
+    DeferredRootRetry {
+        used: true,
+        gpu,
+        remaining: 0,
+        consecutive_timeouts: 0,
+        cursor,
+        probe: false,
+        cancel_on_quota_open: false,
+        not_before_ns,
+        delayed_continuation: true,
+        follow_up_after_cutoff: false,
+        cutoff_followup: true,
+    }
+}
+
+/// Arms a rate-limited, single-pass bounded probe for a disarmed GPU whose pending-root quota is
+/// full of orphaned roots. Returns `true` only when a fresh probe slot was armed and the caller
+/// should schedule the retirement worker.
+fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
+    let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+    let mut existing_followup_idx = None;
+    let mut free_idx = None;
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.used && slot.gpu == gpu {
+            if slot.cutoff_followup {
+                existing_followup_idx = Some(idx);
+                break;
+            }
+            // Already armed: preserve its active timeout streak, remaining budget, and counts.
+            return false;
+        }
+        if !slot.used && free_idx.is_none() {
+            free_idx = Some(idx);
+        }
+    }
+    let Some(idx) = existing_followup_idx.or(free_idx) else {
+        return false;
+    };
+    let now = deferred_root_now_ns();
+    if existing_followup_idx.is_some()
+        && slots[idx].not_before_ns != 0
+        && now < slots[idx].not_before_ns
+    {
+        return false;
+    }
+    let cooldown = deferred_root_probe_cooldown_for(gpu);
+    if let Some(cd) = cooldown
+        && let Some(disarmed_at_ns) = cd.disarmed_at_ns
+        && now.saturating_sub(disarmed_at_ns) < DEFERRED_ROOT_PROBE_COOLDOWN_NS
+    {
+        return false;
+    }
+    let preserve_followup = existing_followup_idx.is_some();
+    let probe_cursor = deferred_root_probe_cursor(cooldown);
     slots[idx] = DeferredRootRetry {
         used: true,
         gpu,
@@ -8924,9 +8964,12 @@ fn arm_deferred_root_retry_probe(gpu: u32) -> bool {
         cancel_on_quota_open: true,
         not_before_ns: 0,
         delayed_continuation: false,
-        follow_up_after_cutoff: false,
+        follow_up_after_cutoff: preserve_followup,
+        cutoff_followup: false,
     };
-    reset_deferred_root_retry_counts(gpu);
+    if !preserve_followup {
+        reset_deferred_root_retry_counts(gpu);
+    }
     DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
     true
 }
@@ -9140,15 +9183,26 @@ fn retry_orphaned_roots_locked(
         if is_probe && slots[idx].cancel_on_quota_open && has_fresh_pending_root_slot(gpu) {
             // A pending-root slot opened before the worker ran; cancel this quota-only probe
             // without sending an unnecessary firmware FREE or starting a cooldown.
+            let restore_followup = slots[idx].follow_up_after_cutoff
+                && has_deferred_retryable_orphaned_root_for(g, gpu, Some(1));
             if has_deferred_retryable_orphaned_root_for(g, gpu, None) {
                 record_deferred_root_cooldown(gpu, None, slots[idx].cursor, true);
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
-            slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            if restore_followup {
+                let followup_cursor = deferred_root_probe_cooldown_for(gpu)
+                    .and_then(|cd| cd.cursor)
+                    .unwrap_or(0);
+                slots[idx] = make_cutoff_followup_slot(gpu, followup_cursor, 0);
+            } else {
+                slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            }
             continue;
         }
-        let entry_max = if only_untried {
+        let entry_max = if is_probe && slots[idx].follow_up_after_cutoff {
+            None
+        } else if only_untried {
             Some(1)
         } else {
             Some(DEFERRED_ROOT_RETRY_MAX)
@@ -9159,6 +9213,9 @@ fn retry_orphaned_roots_locked(
             has_deferred_retryable_orphaned_root_for(g, gpu, entry_max)
         };
         if !has_eligible {
+            let restore_followup = is_probe
+                && slots[idx].follow_up_after_cutoff
+                && has_deferred_retryable_orphaned_root_for(g, gpu, Some(1));
             if has_deferred_retryable_orphaned_root_for(g, gpu, None) {
                 let disarmed_at = if slots[idx].not_before_ns != 0
                     || slots[idx].delayed_continuation
@@ -9166,6 +9223,8 @@ fn retry_orphaned_roots_locked(
                     // Canceling a delayed continuation without issuing any firmware FREE must
                     // preserve the original cooldown deadline rather than restarting it.
                     deferred_root_probe_cooldown_for(gpu).and_then(|cd| cd.disarmed_at_ns)
+                } else if restore_followup {
+                    None
                 } else {
                     Some(deferred_root_now_ns())
                 };
@@ -9173,7 +9232,14 @@ fn retry_orphaned_roots_locked(
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
-            slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            if restore_followup {
+                let followup_cursor = deferred_root_probe_cooldown_for(gpu)
+                    .and_then(|cd| cd.cursor)
+                    .unwrap_or(0);
+                slots[idx] = make_cutoff_followup_slot(gpu, followup_cursor, 0);
+            } else {
+                slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            }
             continue;
         }
         if slots[idx].not_before_ns != 0 {
@@ -9181,6 +9247,44 @@ fn retry_orphaned_roots_locked(
                 continue;
             }
             slots[idx].not_before_ns = 0;
+        }
+        // When the pending-root table is full at cooldown expiry, give a pending-slot probe
+        // priority over an overflow cutoff follow-up so a stalling overflow FREE cannot delay
+        // quota recovery by another cooldown; preserve the follow-up for a later pass.
+        if slots[idx].cutoff_followup
+            && !has_fresh_pending_root_slot(gpu)
+            && has_deferred_retryable_orphaned_pending_root_for(g, gpu, None)
+        {
+            let followup_cursor = slots[idx].cursor;
+            let mut probe_cursor = deferred_root_probe_cursor(deferred_root_probe_cooldown_for(gpu));
+            let (released, _stopped) = sweep_orphaned_roots(
+                g,
+                gpu,
+                gpu_nice.as_deref_mut(),
+                &mut probe_cursor,
+                None,
+                true,
+            );
+            released_any |= released;
+            let now = deferred_root_now_ns();
+            if has_deferred_retryable_orphaned_root_for(g, gpu, None) {
+                let cooldown_at = if released { None } else { Some(now) };
+                record_deferred_root_cooldown(gpu, cooldown_at, probe_cursor, true);
+            } else {
+                clear_deferred_root_probe_cooldown(gpu);
+            }
+            if has_deferred_retryable_orphaned_root_for(g, gpu, Some(1)) {
+                let next_not_before = if released {
+                    0
+                } else {
+                    now.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS)
+                };
+                slots[idx] = make_cutoff_followup_slot(gpu, followup_cursor, next_not_before);
+            } else {
+                slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
+            }
+            *gpu_cursor = (idx + 1) % ga10x::MAX_GPUS;
+            break;
         }
         let was_delayed = slots[idx].delayed_continuation;
         let mut root_cursor = slots[idx].cursor;
@@ -9213,6 +9317,9 @@ fn retry_orphaned_roots_locked(
             || !has_deferred_retryable_orphaned_root_for(g, gpu, next_max)
         {
             let hit_cutoff = !is_probe && slots[idx].consecutive_timeouts >= DEFERRED_ROOT_RETRY_MAX;
+            let preserve_probe_followup = is_probe
+                && slots[idx].follow_up_after_cutoff
+                && has_deferred_retryable_orphaned_root_for(g, gpu, Some(1));
             let carry_followup = hit_cutoff
                 && slots[idx].follow_up_after_cutoff
                 && has_deferred_retryable_orphaned_root_for(g, gpu, Some(1));
@@ -9233,19 +9340,22 @@ fn retry_orphaned_roots_locked(
             } else {
                 clear_deferred_root_probe_cooldown(gpu);
             }
-            if carry_followup {
-                slots[idx] = DeferredRootRetry {
-                    used: true,
-                    gpu,
-                    remaining: 0,
-                    consecutive_timeouts: 0,
-                    cursor: slots[idx].cursor,
-                    probe: false,
-                    cancel_on_quota_open: false,
-                    not_before_ns: now.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS),
-                    delayed_continuation: true,
-                    follow_up_after_cutoff: false,
+            if preserve_probe_followup {
+                let followup_cursor = deferred_root_probe_cooldown_for(gpu)
+                    .and_then(|cd| cd.cursor)
+                    .unwrap_or(0);
+                let next_not_before = if released {
+                    0
+                } else {
+                    now.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS)
                 };
+                slots[idx] = make_cutoff_followup_slot(gpu, followup_cursor, next_not_before);
+            } else if carry_followup {
+                slots[idx] = make_cutoff_followup_slot(
+                    gpu,
+                    slots[idx].cursor,
+                    now.saturating_add(DEFERRED_ROOT_PROBE_COOLDOWN_NS),
+                );
             } else {
                 slots[idx] = EMPTY_DEFERRED_ROOT_RETRY;
             }
@@ -10404,6 +10514,20 @@ pub(crate) fn ga10x_page_directory(
         err(r.map_err(|(errno, _)| errno)),
     );
     Some(r)
+}
+
+/// Resolves the live GSP-RM channel's `(gpu_id, instance_id)` when `(client, object)` is a live
+/// GA10x channel mirror matching `expected_gpu`.
+pub(crate) fn ga10x_channel_identity(
+    expected_gpu: Option<u32>,
+    client: u32,
+    object: u32,
+) -> Option<(u32, u64)> {
+    let m = find(client, object)?;
+    if !is_gsp_channel_class(m.class) || expected_gpu.is_some_and(|gpu| m.gpu != gpu) {
+        return None;
+    }
+    Some((m.gpu, m.instance_id))
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with
@@ -19586,5 +19710,228 @@ mod tests {
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
         clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
+    fn close_during_cutoff_followup_cooldown_keeps_deadline_and_counts() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let (owner_a, owner_b, owner_c) = (140, 141, 142);
+        let client_a = 0xc1d5_1001;
+        let client_b = 0xc1d5_1002;
+        let client_c = 0xc1d5_1003;
+        let freed = [0u8; 24];
+        let mut node = Node::new();
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_c);
+
+        // Advance active window on orphan A to 7 timeouts.
+        assert!(record_pending_root(gpu, client_a, owner_a, false));
+        let idx_a = find_pending_root(gpu, client_a).unwrap();
+        pending_roots()[idx_a].orphaned = true;
+
+        let t0 = 10_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        assert!(arm_deferred_root_retry(gpu));
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        for _ in 0..7 {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(None));
+                });
+            });
+        }
+
+        // Owner B closes before the 8th timeout so cutoff carries an untried-only follow-up.
+        assert!(record_pending_root(gpu, client_b, owner_b, false));
+        let short_fail = [(func::FREE, 0u32, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&short_fail, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_b);
+            });
+        });
+
+        set_deferred_root_cursor(gpu, idx_a);
+        let cutoff_time = t0 + 1_000_000;
+        let deadline = cutoff_time + DEFERRED_ROOT_PROBE_COOLDOWN_NS;
+        set_test_deferred_root_now_ns(cutoff_time);
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        let a_retries_at_cutoff = pending_roots()[idx_a].deferred_retries;
+        assert_eq!(a_retries_at_cutoff, DEFERRED_ROOT_RETRY_MAX);
+
+        // Owner C closes mid-cooldown with an unconfirmed root FREE: the waiting cutoff follow-up
+        // must keep its five-second deadline and must not reset A's attempt count.
+        set_test_deferred_root_now_ns(cutoff_time + 1_000_000);
+        assert!(record_pending_root(gpu, client_c, owner_c, false));
+        crate::ga10x_gsp::with_test_rpc_replies(&short_fail, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_c);
+            });
+        });
+
+        let after_c = deferred_root_retry_for(gpu).expect("cutoff follow-up still waiting");
+        assert!(after_c.cutoff_followup);
+        assert_eq!(after_c.not_before_ns, deadline);
+        assert_eq!(after_c.remaining, 0);
+        assert_eq!(pending_roots()[idx_a].deferred_retries, a_retries_at_cutoff);
+
+        // Still before deadline: worker must stay quiescent (0 RPCs).
+        set_test_deferred_root_now_ns(deadline - 1);
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+
+        // At deadline: untried-only follow-up frees both B and C, skipping already-tried A.
+        set_test_deferred_root_now_ns(deadline);
+        let two_ok = [
+            (func::FREE, 0u32, &freed[..]),
+            (func::FREE, 0u32, &freed[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&two_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+                assert!(!retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(find_pending_root(gpu, client_b).is_none());
+        assert!(find_pending_root(gpu, client_c).is_none());
+        assert!(find_pending_root(gpu, client_a).is_some());
+        assert!(deferred_root_retry_for(gpu).is_none());
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_a);
+        clear_client_mirrors(client_b);
+        clear_client_mirrors(client_c);
+    }
+
+    #[test]
+    fn full_pending_table_prioritizes_pending_probe_over_overflow_cutoff_followup() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let (owner_p, owner_ovf) = (150, 151);
+        let base_client = 0xc1d6_0000u32;
+        let overflow_client = 0xc1d6_9001u32;
+        let freed = [0u8; 24];
+        let mut node = Node::new();
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(overflow_client);
+
+        // Fill all 64 pending-root slots on `gpu`: first 8 are orphaned, remaining 56 are live.
+        for i in 0..MAX_PENDING_ROOTS_PER_GPU {
+            let c = base_client + i as u32;
+            assert!(record_pending_root(gpu, c, owner_p, false));
+            if i < DEFERRED_ROOT_RETRY_MAX as usize {
+                let idx = find_pending_root(gpu, c).unwrap();
+                pending_roots()[idx].orphaned = true;
+            }
+        }
+        assert!(!has_fresh_pending_root_slot(gpu));
+
+        let t0 = 20_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        assert!(arm_deferred_root_retry(gpu));
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        for _ in 0..7 {
+            crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(retry_orphaned_roots_locked(None));
+                });
+            });
+        }
+
+        // Before the 8th timeout, an overflow root is orphaned on close and requests a follow-up.
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: overflow_client,
+            parent: 0,
+            object: overflow_client,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            ..EMPTY
+        }));
+        let short_fail = [(func::FREE, 0u32, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&short_fail, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                close(&mut node.gpu_nice, owner_ovf);
+            });
+        });
+
+        // 8th timeout hits cutoff and carries the overflow follow-up onto the 5s cooldown.
+        let cutoff_time = t0 + 1_000_000;
+        let deadline = cutoff_time + DEFERRED_ROOT_PROBE_COOLDOWN_NS;
+        set_test_deferred_root_now_ns(cutoff_time);
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(deferred_root_retry_for(gpu).is_some_and(|s| s.cutoff_followup));
+
+        // Before cooldown expiry, quota probe is still blocked.
+        set_test_deferred_root_now_ns(deadline - 1);
+        assert!(!arm_deferred_root_retry_probe(gpu));
+
+        // At cooldown expiry, quota recovery prioritizes a pending-only probe without resetting
+        // the tried pending roots' retry counts or losing the overflow follow-up.
+        set_test_deferred_root_now_ns(deadline);
+        assert!(arm_deferred_root_retry_probe(gpu));
+        let armed_probe = deferred_root_retry_for(gpu).expect("probe armed");
+        assert!(armed_probe.probe);
+        assert!(armed_probe.follow_up_after_cutoff);
+        let idx_0 = find_pending_root(gpu, base_client).unwrap();
+        assert_eq!(pending_roots()[idx_0].deferred_retries, 1);
+
+        // Pass 1 (single FREE): pending root 0 is freed, restoring pending-table capacity, while
+        // the overflow follow-up is preserved for the next pass (one FREE per pass).
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(find_pending_root(gpu, base_client).is_none());
+        assert!(has_fresh_pending_root_slot(gpu));
+        assert!(find_retired_root(gpu, overflow_client).is_some());
+        let restored = deferred_root_retry_for(gpu).expect("overflow follow-up preserved");
+        assert!(restored.cutoff_followup);
+        assert_eq!(restored.not_before_ns, 0);
+
+        // Pass 2: with pending table capacity restored, the preserved overflow follow-up frees
+        // the overflow root and disarms without retrying already-tried pending roots 1..7.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(!retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(find_retired_root(gpu, overflow_client).is_none());
+        assert!(deferred_root_retry_for(gpu).is_none());
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(overflow_client);
     }
 }
