@@ -2647,7 +2647,14 @@ impl Ga10xGsp {
         let boot = !self.tearing_down && (boot_wait || self.boot_generation != 0);
         #[cfg(test)]
         tests::run_boot_checkpoint(self, tests::BootCheckpoint::LegacyStatusCommit);
-        let retire = || self.store_queue_word(self.queues.msgq_read_ptr(), next, true);
+        let retire = || {
+            self.store_queue_word(self.queues.msgq_read_ptr(), next, true)
+                .inspect_err(|&rc| {
+                    if boot && rc == EIO && !self.boot_transport().pci_invalidated() {
+                        record_boot_aer_abort(self.pci, &self.boot_aer_aborted);
+                    }
+                })
+        };
         if boot { self.with_live_boot(retire) } else { retire() }
     }
 
@@ -7943,6 +7950,116 @@ mod tests {
                 assert_eq!(gsp.recv(0, boot_wait).unwrap().map(|rpc| rpc.function), (!malformed).then_some(opcode));
                 assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), rptr + 1);
             }
+        });
+    }
+
+    #[test]
+    fn legacy_status_cursor_store_aer_refusal_records_boot_abort_and_classifies_failure() {
+        use crate::ga10x::{reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{
+            test_aer_at_queue_store, test_clear_pci_suspend_revoked, test_quarantine_lock,
+            test_revoke_at_queue_store, test_with_pci_register_writes,
+        };
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+
+        // 1. AER starts after BootTransport::commit's boot gate, refusing the cursor store with
+        // EIO: wait() returns EIO with boot_aer_aborted set, so finish_boot_failure returns
+        // ENODEV when cleanup is unconfirmed and EIO when cleanup is confirmed.
+        {
+            let _guard = test_quarantine_lock();
+            for confirmed_stop in [false, true] {
+                reset_slots_for_test();
+                let pci = unsafe { fixture_pci_create() };
+                let gpu_id = 0x3a10;
+                let generation = test_reserve_boot_slot(pci, gpu_id);
+                let mut state =
+                    Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, false);
+                let queues = fw::Queues::new(QUEUE_BYTES);
+                let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+                let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+                {
+                    let gsp = state.get();
+                    gsp.fw_family = GspFirmwareChipFamily::Gb20x;
+                    gsp.queues = queues;
+                    gsp.shm_cpu = shm.as_mut_ptr().cast();
+                    gsp.shm_bytes = shm.len() * 4;
+                    gsp.elem = elem.as_mut_ptr();
+                    let mut record = [0u8; GSP_PAGE as usize];
+                    let len = fw::frame_element_abi(
+                        &mut record,
+                        function::EVENT_GSP_INIT_DONE,
+                        &[0x19],
+                        1,
+                        0,
+                        RPC_ABI,
+                    )
+                    .unwrap();
+                    let hdr = fw::element_header_bytes(RPC_ABI);
+                    fw::wr32(&mut record, hdr + 16, 0).unwrap();
+                    gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
+                    gsp.store_queue_word(queues.msgq_write_ptr(), 1, false).unwrap();
+
+                    test_aer_at_queue_store();
+                    let mut rx = [0u8; 64];
+                    assert_eq!(
+                        gsp.wait(function::EVENT_GSP_INIT_DONE, 1, &mut rx, 100),
+                        Err(EIO)
+                    );
+                    assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 0);
+                    assert!(gsp.boot_aer_aborted.get());
+                    gsp.shm_cpu = ptr::null_mut();
+                    gsp.shm_bytes = 0;
+                    gsp.elem = ptr::null_mut();
+                }
+                let regs = if confirmed_stop {
+                    [(0, 0x1b00_00a1), (0x11_1388, 0x10)]
+                } else {
+                    [(0, u32::MAX), (0x11_1388, 0x10)]
+                };
+                test_with_pci_register_writes(pci, regs, None, || {
+                    let mut failed = finish_boot_failure(state, pci, 0, EIO);
+                    assert_eq!(failed.error, if confirmed_stop { EIO } else { ENODEV });
+                    assert_eq!(failed.dma_leaked, !confirmed_stop);
+                    assert_eq!(failed.cancelled_cleanly, confirmed_stop);
+                    if let Some(mut retained) = failed.retained.take() {
+                        retained.get().dma.close_in_place().unwrap();
+                    }
+                });
+                unsafe { fixture_pci_set_aer_recovering(pci, false) };
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+                reset_slots_for_test();
+            }
+        }
+
+        // 2. Suspend-revocation at the cursor store stays distinct from AER abort.
+        with_legacy_queues(|gsp, queues| {
+            reset_slots_for_test();
+            gsp.boot_generation = test_reserve_boot_slot(gsp.pci, gsp.gpu_id);
+            let mut record = [0u8; GSP_PAGE as usize];
+            let len = fw::frame_element_abi(
+                &mut record,
+                function::EVENT_GSP_INIT_DONE,
+                &[0x19],
+                1,
+                0,
+                RPC_ABI,
+            )
+            .unwrap();
+            let hdr = fw::element_header_bytes(RPC_ABI);
+            fw::wr32(&mut record, hdr + 16, 0).unwrap();
+            gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
+            gsp.store_queue_word(queues.msgq_write_ptr(), 1, false).unwrap();
+
+            test_revoke_at_queue_store();
+            let mut rx = [0u8; 64];
+            assert_eq!(
+                gsp.wait(function::EVENT_GSP_INIT_DONE, 1, &mut rx, 100),
+                Err(EIO)
+            );
+            assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 0);
+            assert!(!gsp.boot_aer_aborted.get());
+            test_clear_pci_suspend_revoked(gsp.pci);
+            reset_slots_for_test();
         });
     }
 

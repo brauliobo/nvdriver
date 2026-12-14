@@ -3360,6 +3360,7 @@ std::thread_local! {
     static TEST_REVOKED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
     static TEST_REMOVED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
     static TEST_REVOKE_AT_QUEUE_STORE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_AER_AT_QUEUE_STORE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static TEST_AFTER_QUEUE_STORE: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
 }
 
@@ -3395,6 +3396,11 @@ pub(crate) fn test_pci_is_removed(pci: *mut c_void) -> bool {
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_revoke_at_queue_store() {
     TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.set(true));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_aer_at_queue_store() {
+    TEST_AER_AT_QUEUE_STORE.with(|flag| flag.set(true));
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3439,6 +3445,12 @@ pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32, 
             return Err(-19);
         }
         test_queue_commit_gate(pci)?;
+        if reject_aer && TEST_AER_AT_QUEUE_STORE.with(|flag| flag.replace(false)) {
+            unsafe extern "C" {
+                fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+            }
+            unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        }
         if reject_aer && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }

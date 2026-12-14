@@ -333,12 +333,45 @@ impl Slot {
     #[inline(never)]
     fn retire_lost_boot(
         &self,
+        gpu: Heap<Ga10xGpu>,
+        gpu_id: u32,
+        suspend_gen: u64,
+        rm: Result<(), BootRmError>,
+        publish_guard: Option<crate::gsp_bringup::NodeLockGuard>,
+    ) -> i32 {
+        self.retire_lost_boot_with(
+            gpu,
+            gpu_id,
+            suspend_gen,
+            rm,
+            publish_guard,
+            |gpu, hardware_live| crate::ga10x_events::stop(gpu, hardware_live),
+        )
+    }
+
+    #[inline(never)]
+    fn retire_lost_boot_with(
+        &self,
         mut gpu: Heap<Ga10xGpu>,
         gpu_id: u32,
         suspend_gen: u64,
         rm: Result<(), BootRmError>,
+        publish_guard: Option<crate::gsp_bringup::NodeLockGuard>,
+        stop_events: impl FnOnce(&Ga10xGpu, bool) -> bool,
     ) -> i32 {
         let pci = gpu.get().pci;
+        // Clear any pointer stored by `publish_booted` and keep the slot hidden in `BOOTING_LOST`
+        // before dropping `nv_rs_rmapi_lock` to join the event IRQ thread.
+        self.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+        self.publish(gpu_id, BOOTING_LOST);
+        let can_teardown_before = !self.boot_teardown_skipped.load(Ordering::Relaxed)
+            && !pci_is_removed(pci)
+            && !unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) };
+        let had_lock = publish_guard.is_some();
+        drop(publish_guard);
+        let events_closed = stop_events(gpu.as_ref(), can_teardown_before);
+        let _publish_guard = had_lock.then(crate::gsp_bringup::NodeLockGuard::acquire);
+
         let can_teardown = !self.boot_teardown_skipped.load(Ordering::Relaxed)
             && !pci_is_removed(pci)
             && !unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) };
@@ -347,14 +380,11 @@ impl Slot {
             self.quarantine_lost_gpu(gpu_id);
             return ENODEV;
         }
-        // Clear any pointer stored by `publish_booted` before tearing down and dropping `gpu`.
-        self.gpu.store(ptr::null_mut(), Ordering::Relaxed);
         let gmc = gpu.get().gmc();
         let (dma_leaked, mut pending_hbm) = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
-            let events_closed = stop_events_for_aer(gpu.get());
             gpu.get().teardown_without_dma(events_closed)
         } else {
-            gpu.get().teardown()
+            gpu.get().teardown_with_prestopped_events(events_closed)
         };
         if dma_leaked {
             self.pending_hbm_baseline
@@ -2624,6 +2654,12 @@ impl Ga10xGpu {
     }
 
     #[inline(never)]
+    fn teardown_with_prestopped_events(&mut self, events_closed: bool) -> (bool, u32) {
+        let allow_dma = self.prepare_dma_teardown();
+        self.teardown_with_events(Some(events_closed), allow_dma)
+    }
+
+    #[inline(never)]
     fn teardown_without_dma(&mut self, events_closed: bool) -> (bool, u32) {
         self.rusd_linked = false;
         self.teardown_with_events(Some(events_closed), false)
@@ -3196,7 +3232,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
         Ok((h, rm))
     })();
     #[cfg(not(test))]
-    let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let publish_guard = Some(crate::gsp_bringup::NodeLockGuard::acquire());
+    #[cfg(test)]
+    let publish_guard: Option<crate::gsp_bringup::NodeLockGuard> = None;
     match r {
         Ok((mut h, rm)) => {
             if slot.snapshot().kind() != BOOTING
@@ -3206,7 +3244,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
                 || pci_is_removed(pci)
                 || unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) }
             {
-                return Err(slot.retire_lost_boot(h, gpu_id, suspend_gen, rm));
+                return Err(slot.retire_lost_boot(h, gpu_id, suspend_gen, rm, publish_guard));
             }
             if let Err(BootRmError::Setup(e)) = rm {
                 ga10x_gsp::error(
@@ -3228,10 +3266,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
             let booted_ver = gsp.booted_driver_version();
             gsp.complete_boot();
             if !slot.publish_booted(h.get(), pci, gpu_id, suspend_gen) {
-                return Err(slot.retire_lost_boot(h, gpu_id, suspend_gen, Ok(())));
+                return Err(slot.retire_lost_boot(h, gpu_id, suspend_gen, Ok(()), publish_guard));
             }
             let _ = h.into_raw();
-            #[cfg(not(test))]
             drop(publish_guard);
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
@@ -4972,7 +5009,7 @@ mod tests {
             ];
             let mut ret = 0;
             let writes = test_with_pci_register_writes(pci, regs, None, || {
-                ret = slot.retire_lost_boot(gpu, gpu_id, 0, rm);
+                ret = slot.retire_lost_boot(gpu, gpu_id, 0, rm, None);
             });
             assert_eq!(ret, EIO);
 
@@ -5329,7 +5366,7 @@ mod tests {
 
             let mut ret = 0;
             let writes = test_with_pci_register_writes(pci, regs, None, || {
-                ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()));
+                ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()), None);
             });
             assert_eq!(ret, ENODEV);
             match cause {
@@ -5395,7 +5432,7 @@ mod tests {
                 (0x84_010c, 0),
             ];
             let writes = test_with_pci_register_writes(pci, regs, None, || {
-                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Ok(())), result);
+                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()), None), result);
             });
             assert!(writes.contains(&(0x11_03c0, 1)));
             assert_eq!(slot.snapshot().kind(), state);
@@ -5447,7 +5484,7 @@ mod tests {
         ];
         let mut ret = 0;
         test_with_pci_register_writes(pci, dma_leak_regs, None, || {
-            ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()));
+            ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()), None);
         });
         assert_eq!(ret, ENODEV);
         assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
@@ -5485,7 +5522,7 @@ mod tests {
         ];
         let mut ret = 0;
         test_with_pci_register_writes(pci, hbm_fail_regs, None, || {
-            ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()));
+            ret = slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()), None);
         });
         assert_eq!(ret, ENODEV);
         assert_eq!(slot.snapshot().kind(), QUARANTINED);
@@ -5711,7 +5748,7 @@ mod tests {
             test_with_pci_read_hook(
                 pci, mailbox, 1,
                 || panic!("AER must not poll the unload RPC mailbox"),
-                || assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Ok(())), EIO),
+                || assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Ok(()), None), EIO),
             );
         });
         assert_eq!(writes, [(0x008a_1d5c, 0), (0x008a_1d58, 0)]);
@@ -6003,7 +6040,7 @@ mod tests {
                 (0x84_00f4, 0x8000_0000), (0x84_0048, 0), (0x84_03c0, 0), (0x84_0100, 0x10), (0x84_1668, 0),
             ];
             test_with_pci_register_writes(pci, regs, None, || {
-                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm)), if stopped { EIO } else { ENODEV });
+                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm), None), if stopped { EIO } else { ENODEV });
             });
             assert_eq!(gmc_tried_before(gpu_id, dsn, 1), !(aborted && stopped));
             gmc_rearm(gpu_id, dsn, 1);
@@ -6312,6 +6349,86 @@ mod tests {
         assert_slot_released(slot);
         assert_eq!(unsafe { fixture_live_dma() }, 0);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn retire_lost_boot_stops_events_without_node_lock_for_aer_and_non_aer() {
+        use crate::gsp_bringup::{test_with_pci_register_writes, NodeLockGuard};
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        unsafe extern "C" {
+            fn fixture_live_dma() -> u32;
+        }
+
+        let _guard = test_quarantine_lock();
+        for aer in [true, false] {
+            reset_native_quarantine_for_test();
+            reset_slots_for_test();
+            let gpu_id = 0x1006;
+            let pci = unsafe { fixture_pci_create() };
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, 75, 1);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            let mut gsp =
+                Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true);
+            if aer {
+                gsp.get().fw_family = GspFirmwareChipFamily::Gb20x;
+                gsp.get().running = true;
+            }
+            gpu.get().gsp = gsp.into_raw();
+
+            if aer {
+                unsafe { fixture_pci_set_aer_recovering(pci, true) };
+                assert!(!slot.publish_booted(gpu.get(), pci, gpu_id, 0));
+                assert_eq!(slot.snapshot().kind(), BOOTING);
+            } else {
+                assert_eq!(end(gpu_id, true), Err(EIO));
+                assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+            }
+
+            let regs = [
+                (0, if aer { 0x1b00_00a1 } else { 0x1700_00a1 }),
+                (0x1f_a828, 0),
+                (0x11_1388, 0x10),
+                (0x11_03c0, 0),
+                (0x11_010c, 0),
+                (0x84_03c0, 0),
+                (0x84_010c, 0),
+            ];
+            let mut stopped = false;
+            test_with_pci_register_writes(pci, regs, None, || {
+                let publish_guard = NodeLockGuard::acquire();
+                assert!(!NodeLockGuard::test_available());
+                let rc = slot.retire_lost_boot_with(
+                    gpu,
+                    gpu_id,
+                    0,
+                    Ok(()),
+                    Some(publish_guard),
+                    |gpu, hardware_live| {
+                        stopped = true;
+                        assert!(hardware_live);
+                        assert!(NodeLockGuard::test_available());
+                        let _irq_post = NodeLockGuard::acquire();
+                        assert!(get(gpu_id).is_none());
+                        assert!(slot.gpu.load(Ordering::Relaxed).is_null());
+                        assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+                        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_BOOT_IN_PROGRESS);
+                        assert!(!gpu.gsp.is_null());
+                        assert_eq!(unsafe { fixture_live_dma() }, 1);
+                        true
+                    },
+                );
+                assert_eq!(rc, EIO);
+            });
+            assert!(stopped);
+            assert!(NodeLockGuard::test_available());
+            assert_slot_released(slot);
+            assert_eq!(unsafe { fixture_live_dma() }, 0);
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+        reset_slots_for_test();
     }
 
     #[test]
