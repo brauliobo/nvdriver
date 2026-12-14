@@ -9378,6 +9378,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(os.kernel_read_u64(1, 0x00), Some(15));
     assert!(!os.event_reserved);
     assert_eq!(os.posted_event, user.owner);
+    os.posted_event = 0;
 
     let target = Caller {
         owner: user.owner + 1,
