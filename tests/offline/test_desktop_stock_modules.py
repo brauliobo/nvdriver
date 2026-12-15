@@ -13,14 +13,20 @@ ROOT = Path(__file__).resolve().parents[2]
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopStockModulesTests(unittest.TestCase):
     def test_stage1_loads_stock_modules_in_their_installed_format(self):
-        # Render the same here-document as the installer without installing its units or boot files.
+        # Run the installer's own hook renderer (the `{ ... } > /usr/local/sbin/nvidia-rs-boot.sh` block) for the 580
+        # form, with tools/desktop_release.sh loaded for the helpers it embeds through `declare -f`, without installing
+        # its units or boot files.
         installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
-        template = installer.split("cat > /usr/local/sbin/nvidia-rs-boot.sh <<EOF\n", 1)[1]
-        template = template.split("\nEOF\n", 1)[0]
+        renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
+        renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
+        renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+        script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            loader = subprocess.check_output(["bash", "-c", "cat <<EOF\n" + template + "\nEOF\n"],
-                                             env=dict(os.environ, PCI_BDF="0000:01:00.0"), text=True)
+            loader = subprocess.check_output(
+                ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
+            self.assertIn("nv_rs_load_stock_deps ()", loader)
+            self.assertIn("nv_rs_stock_580_ko ()", loader)
             (work / "loader").write_text(loader)
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580-open"

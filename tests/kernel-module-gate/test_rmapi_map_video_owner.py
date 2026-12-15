@@ -82,6 +82,17 @@ class TestMapVideoOwner(unittest.TestCase):
                 self.assertLess(refusal.start(), insert.start(), "the refusal precedes the insert")
                 self.assertIn("NV_RS_STATUS_INVALID_STATE", body[refusal.end():insert.start()])
 
+    def test_each_map_function_calls_fget_once(self):
+        for name in MAPS:
+            with self.subTest(name=name):
+                body = c_body(self.src, name)
+                fgets = re.findall(r"\bfget\s*\(", body)
+                self.assertEqual(
+                    len(fgets),
+                    1,
+                    f"{name} must resolve the file descriptor with a single fget() (found {len(fgets)})",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

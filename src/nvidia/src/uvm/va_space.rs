@@ -282,6 +282,15 @@ pub fn map_external_host_pages(
     Ok(())
 }
 
+/// Result of `Backend::create_gpu_va_space`: either a freshly created GPU VA space
+/// owned by this registration (`New(token)`), or an already-live tree for the same RM
+/// VA space (`Borrowed`) that must not be destroyed or re-bound by a duplicate registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreatedGpuVaSpace {
+    New(u64),
+    Borrowed,
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -295,12 +304,12 @@ pub trait Backend {
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
-    /// and the page tree with its directory. Returns a name for the GPU VA space.
+    /// and the page tree with its directory.
     fn create_gpu_va_space(
         &mut self,
         gpu: u8,
         rm: &RmUserObject,
-    ) -> Result<Result<u64, NvStatus>, Unavailable>;
+    ) -> Result<Result<CreatedGpuVaSpace, NvStatus>, Unavailable>;
     /// `uvm_gpu_va_space_set_page_dir`: `SetPageDirectory`.
     fn set_page_directory(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable>;
     /// `destroy_gpu_va_space`: `UnsetPageDirectory` if set, tree teardown,
@@ -1448,15 +1457,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ));
         }
         // create_gpu_va_space runs before the VA space is checked.
-        let token = match backend.create_gpu_va_space(id, &rm)? {
-            Ok(token) => token,
+        let tree = match backend.create_gpu_va_space(id, &rm)? {
+            Ok(tree) => tree,
             Err(result) => return Ok(result),
         };
         // check_gpu_va_space, once before and once after the page directory is set.
         if gpu.va_space.is_some() {
-            backend.destroy_gpu_va_space(token)?;
+            if let CreatedGpuVaSpace::New(token) = tree {
+                backend.destroy_gpu_va_space(token)?;
+            }
             return Ok(status::INVALID_DEVICE);
         }
+        let CreatedGpuVaSpace::New(token) = tree else {
+            return Ok(status::NOT_SUPPORTED);
+        };
         let result = backend.set_page_directory(token)?;
         if result != status::OK {
             backend.destroy_gpu_va_space(token)?;
