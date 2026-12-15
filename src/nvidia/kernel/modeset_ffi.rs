@@ -502,9 +502,10 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
 }
 
 /// Dispatches a deferred display IRQ only if `gpu_id` is still active at `generation` when
-/// checked under `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`, holding both locks across the
-/// generation check and modeset IRQ state update so AER / teardown slot retirement cannot
-/// interleave. Callbacks still run strictly outside all locks.
+/// checked under `nv_rs_rm_api_lock` -> `ga10x_slot_gen_lock`, holding the leaf slot-generation
+/// spinlock across the generation check and in-memory modeset IRQ state update so AER / teardown
+/// slot retirement cannot interleave without ever waiting on `nv_rs_rmapi_lock` (which another
+/// GPU may hold across a slow firmware RPC). Callbacks still run strictly outside all locks.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn dispatch_irq_for_generation(
@@ -515,15 +516,20 @@ pub(crate) fn dispatch_irq_for_generation(
     generation: u64,
 ) -> u32 {
     unsafe {
-        // Strict lock order: `nv_rs_rm_api_lock` (`guard`) -> `nv_rs_rmapi_lock` (`node_guard`).
-        // Hold `nv_rs_rmapi_lock` across both the generation check and modeset IRQ state update
-        // so AER / teardown slot retirement cannot interleave between checking the generation
-        // and mutating vblank/hotplug state or collecting callbacks. Both locks are released
-        // inside `dispatch_irq_locked` before invoking any callback.
+        // Strict lock order: `nv_rs_rm_api_lock` (`guard`) -> `ga10x_slot_gen_lock` (`gen_guard`).
+        // `ga10x_slot_gen_lock` is a strict leaf spinlock that only guards O(1) slot state
+        // retirement transitions and in-memory modeset IRQ state updates/callback collection;
+        // it is never held across firmware RPCs or `nv_rs_rmapi_lock`, so unrelated GPU firmware
+        // waits cannot block display IRQ delivery. Both locks are released inside
+        // `dispatch_irq_locked` before invoking any callback.
         let guard = LockGuard::acquire();
-        let node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        #[cfg(test)]
+        if let Some(hook) = TEST_BEFORE_GEN_LOCK.take() {
+            hook();
+        }
+        let gen_guard = crate::ga10x::SlotGenLockGuard::acquire();
         if !crate::ga10x::is_active_generation(gpu_id, generation) {
-            drop(node_guard);
+            drop(gen_guard);
             drop(guard);
             return 0;
         }
@@ -533,7 +539,7 @@ pub(crate) fn dispatch_irq_for_generation(
         }
         dispatch_irq_locked(
             guard,
-            Some(node_guard),
+            Some(gen_guard),
             ev,
             gpu_id,
             head_or_dpy,
@@ -544,7 +550,13 @@ pub(crate) fn dispatch_irq_for_generation(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
+    static TEST_BEFORE_GEN_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
     static TEST_AFTER_GEN_CHECK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_before_gen_lock_hook(hook: Option<fn()>) {
+    TEST_BEFORE_GEN_LOCK.set(hook);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -584,7 +596,7 @@ pub(crate) fn try_dispatch_irq(
 #[inline(never)]
 unsafe fn dispatch_irq_locked(
     guard: LockGuard,
-    #[cfg(not(nv_rs_edu_guest))] node_guard: Option<crate::gsp_bringup::NodeLockGuard>,
+    #[cfg(not(nv_rs_edu_guest))] gen_guard: Option<crate::ga10x::SlotGenLockGuard>,
     ev: DispIrqEventKind,
     gpu_id: u32,
     head_or_dpy: u32,
@@ -650,7 +662,7 @@ unsafe fn dispatch_irq_locked(
                 slot += 1;
             }
             #[cfg(not(nv_rs_edu_guest))]
-            drop(node_guard);
+            drop(gen_guard);
             drop(guard);
         }
         let mut i = 0;

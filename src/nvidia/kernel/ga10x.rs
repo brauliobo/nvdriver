@@ -199,12 +199,80 @@ impl DetachedQuarantine {
     }
 }
 
+/// Leaf spinlock guard serializing GA10x slot-state retirement transitions with deferred
+/// modeset IRQ generation checks and in-memory IRQ state updates.
+///
+/// Lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `ga10x_slot_gen_lock` (strict leaf).
+/// Never held across firmware RPCs, allocations, sleeping, or other locks.
+#[cfg(not(test))]
+pub(crate) struct SlotGenLockGuard {
+    flags: usize,
+}
+
+#[cfg(not(test))]
+impl SlotGenLockGuard {
+    #[inline]
+    pub(crate) fn acquire() -> Self {
+        unsafe extern "C" {
+            fn nv_rs_ga10x_slot_gen_lock() -> usize;
+        }
+        Self {
+            flags: unsafe { nv_rs_ga10x_slot_gen_lock() },
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for SlotGenLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_ga10x_slot_gen_unlock(flags: usize);
+        }
+        unsafe { nv_rs_ga10x_slot_gen_unlock(self.flags) };
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SlotGenLockGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static TEST_SLOT_GEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_IN_RETIRE_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl SlotGenLockGuard {
+    pub(crate) fn acquire() -> Self {
+        Self {
+            _guard: TEST_SLOT_GEN_LOCK.lock().unwrap(),
+        }
+    }
+
+    pub(crate) fn try_acquire() -> Option<Self> {
+        TEST_SLOT_GEN_LOCK
+            .try_lock()
+            .ok()
+            .map(|guard| Self { _guard: guard })
+    }
+
+    pub(crate) fn test_available() -> bool {
+        Self::try_acquire().is_some()
+    }
+}
+
 impl Slot {
     fn snapshot(&self) -> SlotState {
         SlotState(self.state.load(Ordering::Acquire))
     }
 
     fn publish(&self, gpu_id: u32, state: u32) {
+        let _gen_guard = SlotGenLockGuard::acquire();
         self.state
             .store(pack_slot_state(state, gpu_id), Ordering::SeqCst);
     }
@@ -349,11 +417,19 @@ impl Slot {
     }
 
     fn publish_teardown(&self, gpu_id: u32, next: u32) {
-        let previous = SlotState(
-            self.state
-                .swap(pack_slot_state(next, gpu_id), Ordering::SeqCst),
-        );
-        self.kcb.store(ptr::null_mut(), Ordering::SeqCst);
+        let previous = {
+            let _gen_guard = SlotGenLockGuard::acquire();
+            #[cfg(test)]
+            if let Some(hook) = TEST_IN_RETIRE_LOCK.take() {
+                hook();
+            }
+            let prev = SlotState(
+                self.state
+                    .swap(pack_slot_state(next, gpu_id), Ordering::SeqCst),
+            );
+            self.kcb.store(ptr::null_mut(), Ordering::SeqCst);
+            prev
+        };
         #[cfg(not(any(test, feature = "host")))]
         if matches!(previous.kind(), BOOTING_LOST | ENDING) {
             unsafe { nv_rs_pci_notify_boot_ended() };
@@ -4052,9 +4128,12 @@ fn claim_active_for_teardown(slot: &Slot, gpu_id: u32) -> Option<Heap<Ga10xGpu>>
         slot.quarantine_lost_gpu(gpu_id);
         return None;
     }
-    slot.state
-        .store(pack_slot_state(ENDING, gpu_id), Ordering::SeqCst);
-    slot.kcb.store(ptr::null_mut(), Ordering::SeqCst);
+    {
+        let _gen_guard = SlotGenLockGuard::acquire();
+        slot.state
+            .store(pack_slot_state(ENDING, gpu_id), Ordering::SeqCst);
+        slot.kcb.store(ptr::null_mut(), Ordering::SeqCst);
+    }
     let p = slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
     Some(unsafe { Heap::from_raw(p) }.expect("active GA10x slot owns a GPU"))
 }
@@ -7309,10 +7388,11 @@ mod tests {
         reset_native_quarantine_for_test();
 
         // Part 1: AER teardown races `dispatch_irq_locked()` right between the generation check
-        // and the vblank counter update. Because `dispatch_irq_locked()` holds `nv_rs_rmapi_lock`
-        // across both the check and the vblank update, AER teardown cannot retire the slot until
-        // after the state update completes, while the vblank callback itself still runs strictly
-        // outside `nv_rs_rmapi_lock` (proven by waiting for AER teardown inside the callback).
+        // and the vblank counter update. Because `dispatch_irq_locked()` holds the leaf
+        // `SlotGenLockGuard` across both the check and the vblank update (without holding
+        // `nv_rs_rmapi_lock`), AER teardown cannot retire the slot until after the state update
+        // completes, while the vblank callback itself still runs strictly outside all locks
+        // (proven by waiting for AER teardown inside the callback).
         {
             type HookState = (
                 u32,
@@ -7328,8 +7408,12 @@ mod tests {
 
             fn after_gen_check() {
                 assert!(
-                    !NodeLockGuard::test_available(),
-                    "dispatch_irq_locked must hold nv_rs_rmapi_lock between generation check and vblank update"
+                    !SlotGenLockGuard::test_available(),
+                    "dispatch_irq_locked must hold SlotGenLockGuard between generation check and vblank update"
+                );
+                assert!(
+                    NodeLockGuard::test_available(),
+                    "dispatch_irq_for_generation must not hold nv_rs_rmapi_lock"
                 );
                 let (gpu_id, generation, head, before, aer_go_tx, aer_done_rx) = HOOK_STATE
                     .lock()
@@ -7347,7 +7431,7 @@ mod tests {
                 assert_eq!(
                     aer_done_rx.recv_timeout(Duration::from_millis(25)),
                     Err(RecvTimeoutError::Timeout),
-                    "AER slot retirement must block on nv_rs_rmapi_lock until after the vblank update"
+                    "AER slot retirement must block on SlotGenLockGuard until after the vblank update"
                 );
                 assert!(
                     is_active_generation(gpu_id, generation),
@@ -7364,8 +7448,8 @@ mod tests {
                     .unwrap()
                     .take()
                     .expect("callback wait receiver must be armed");
-                // Waiting for AER teardown (which acquires `nv_rs_rmapi_lock`) inside the
-                // callback proves callbacks run strictly outside `nv_rs_rmapi_lock`.
+                // Waiting for AER teardown (which acquires `SlotGenLockGuard`) inside the
+                // callback proves callbacks run strictly outside `SlotGenLockGuard`.
                 aer_done_rx
                     .recv_timeout(Duration::from_secs(5))
                     .expect("AER teardown must complete while vblank callback runs unlocked");
@@ -7373,7 +7457,7 @@ mod tests {
                     !is_active_generation(gpu_id, generation),
                     "AER teardown must have retired the slot"
                 );
-                assert!(NodeLockGuard::test_available());
+                assert!(SlotGenLockGuard::test_available());
                 CB_HITS.fetch_add(1, Ordering::Relaxed);
             }
 
@@ -7414,7 +7498,9 @@ mod tests {
             CB_HITS.store(0, Ordering::Relaxed);
 
             let aer_thread = std::thread::spawn(move || {
-                aer_go_rx.recv().expect("dispatcher must trigger AER thread");
+                aer_go_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("dispatcher must trigger AER thread");
                 let outcome =
                     quiesce_without_dma_with(gpu_id, Some(generation), |_, _| true, |_| true, None);
                 aer_done_tx
@@ -7433,6 +7519,15 @@ mod tests {
             );
             crate::modeset_ffi::test_set_after_gen_check_hook(None);
 
+            // If dispatch returned without firing `after_gen_check`, clear `HOOK_STATE` to drop
+            // `aer_go_tx` before joining so the worker exits immediately instead of hanging.
+            if HOOK_STATE.lock().unwrap().take().is_some() {
+                let _ = aer_thread.join();
+                panic!(
+                    "dispatch_irq_for_generation returned {dispatched} without triggering after_gen_check hook"
+                );
+            }
+
             let aer_outcome = aer_thread.join().unwrap();
             assert_eq!(dispatched, 1);
             assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
@@ -7450,14 +7545,61 @@ mod tests {
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         }
 
-        // Part 2: AER slot retirement wins `nv_rs_rmapi_lock` first; a racing
-        // `dispatch_irq_for_generation()` waits on the lock, observes the retired generation,
-        // and skips both the vblank counter update and callback invocation.
+        // Part 2: AER slot retirement wins `SlotGenLockGuard` first; a racing
+        // `dispatch_irq_for_generation()` reaches the contended `SlotGenLockGuard::acquire()`
+        // boundary while the slot is still active, waits for retirement to finish, observes the
+        // retired generation, and skips both the vblank counter update and callback invocation.
         {
             static CB_HITS_RETIRED: AtomicUsize = AtomicUsize::new(0);
+            static BEFORE_GEN_LOCK_TX: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+            static RETIRE_ARGS: Mutex<Option<(u32, u64, u32)>> = Mutex::new(None);
+            static DISPATCH_HANDLE: Mutex<Option<std::thread::JoinHandle<u32>>> = Mutex::new(None);
 
             extern "C" fn vblank_cb_retired(_user_data: usize, _head: u32) {
                 CB_HITS_RETIRED.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn before_gen_lock() {
+                if let Some(tx) = BEFORE_GEN_LOCK_TX.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+
+            fn in_retire_lock() {
+                let (gpu_id, generation, head) = RETIRE_ARGS
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("retire args must be armed");
+                assert!(
+                    !SlotGenLockGuard::test_available(),
+                    "publish_teardown must hold SlotGenLockGuard during slot retirement"
+                );
+                assert!(
+                    is_active_generation(gpu_id, generation),
+                    "slot must still be active when racing dispatch enters"
+                );
+                let (at_lock_tx, at_lock_rx) = mpsc::sync_channel::<()>(1);
+                *BEFORE_GEN_LOCK_TX.lock().unwrap() = Some(at_lock_tx);
+                let handle = std::thread::spawn(move || {
+                    crate::modeset_ffi::test_set_before_gen_lock_hook(Some(before_gen_lock));
+                    let dispatched = crate::modeset_ffi::dispatch_irq_for_generation(
+                        DispIrqEventKind::Vblank,
+                        gpu_id,
+                        head,
+                        0,
+                        generation,
+                    );
+                    crate::modeset_ffi::test_set_before_gen_lock_hook(None);
+                    // Drop any unsent sender so the retirement hook wakes immediately on regression.
+                    let _ = BEFORE_GEN_LOCK_TX.lock().unwrap().take();
+                    dispatched
+                });
+                let reached = at_lock_rx.recv_timeout(Duration::from_secs(5));
+                *DISPATCH_HANDLE.lock().unwrap() = Some(handle);
+                reached.expect(
+                    "dispatch_irq_for_generation must reach SlotGenLockGuard::acquire before retirement",
+                );
             }
 
             let gpu_id = 0x2011;
@@ -7492,26 +7634,22 @@ mod tests {
             let before = crate::modeset_ffi::test_vblank_counter(head);
             CB_HITS_RETIRED.store(0, Ordering::Relaxed);
 
-            let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
-            let node_guard = NodeLockGuard::acquire();
-            let dispatch_thread = std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                crate::modeset_ffi::dispatch_irq_for_generation(
-                    DispIrqEventKind::Vblank,
-                    gpu_id,
-                    head,
-                    0,
-                    generation,
-                )
-            });
-            started_rx.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-            // Retire the slot under `nv_rs_rmapi_lock` before releasing it.
-            mark_suspend_teardown_skipped(gpu_id);
-            assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
-            drop(node_guard);
+            *RETIRE_ARGS.lock().unwrap() = Some((gpu_id, generation, head));
+            {
+                let _node_guard = NodeLockGuard::acquire();
+                TEST_IN_RETIRE_LOCK.set(Some(in_retire_lock));
+                mark_suspend_teardown_skipped(gpu_id);
+                TEST_IN_RETIRE_LOCK.set(None);
+                assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+            }
 
-            let dispatched = dispatch_thread.join().unwrap();
+            let dispatched = DISPATCH_HANDLE
+                .lock()
+                .unwrap()
+                .take()
+                .expect("retire hook must spawn dispatch thread")
+                .join()
+                .unwrap();
             assert_eq!(dispatched, 0);
             assert_eq!(CB_HITS_RETIRED.load(Ordering::Relaxed), 0);
             assert_eq!(
@@ -7527,6 +7665,76 @@ mod tests {
                 let _node_guard = NodeLockGuard::acquire();
                 finish_remove(gpu_id);
             }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+
+        // Part 3: An unrelated GPU holding `nv_rs_rmapi_lock` (e.g. waiting on a firmware RPC)
+        // must not block `dispatch_irq_for_generation()` on a healthy GPU.
+        {
+            static CB_HITS_HEALTHY: AtomicUsize = AtomicUsize::new(0);
+
+            extern "C" fn vblank_cb_healthy(_user_data: usize, _head: u32) {
+                CB_HITS_HEALTHY.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let gpu_id = 0x2012;
+            let head = 1;
+            let pci = unsafe { fixture_pci_create() };
+            assert!(!pci.is_null());
+
+            let cb_slot = unsafe {
+                crate::modeset_ffi::nv_rs_modeset_register_irq_callback(
+                    DispIrqEventKind::Vblank as u32,
+                    gpu_id,
+                    head,
+                    0,
+                    vblank_cb_healthy as *const () as usize,
+                    0,
+                )
+            };
+            assert!(cb_slot >= 0);
+
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, 0x0033_4455_6677_8899, 0x2012);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            let kcb = KcbQueue::alloc().unwrap();
+            gpu.get().ev.set_kcb(kcb);
+            gpu.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+            slot.kcb.store(kcb, Ordering::Relaxed);
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            let before = crate::modeset_ffi::test_vblank_counter(head);
+            CB_HITS_HEALTHY.store(0, Ordering::Relaxed);
+
+            let (done_tx, done_rx) = mpsc::sync_channel::<u32>(1);
+            let _node_guard = NodeLockGuard::acquire();
+            let worker = std::thread::spawn(move || {
+                let dispatched = crate::modeset_ffi::dispatch_irq_for_generation(
+                    DispIrqEventKind::Vblank,
+                    gpu_id,
+                    head,
+                    0,
+                    generation,
+                );
+                let _ = done_tx.send(dispatched);
+            });
+            let dispatched = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("dispatch_irq_for_generation must not wait on nv_rs_rmapi_lock");
+            worker.join().unwrap();
+            assert_eq!(dispatched, 1);
+            assert_eq!(CB_HITS_HEALTHY.load(Ordering::Relaxed), 1);
+            assert_eq!(crate::modeset_ffi::test_vblank_counter(head), before + 1);
+
+            mark_suspend_teardown_skipped(gpu_id);
+            finish_remove(gpu_id);
+            drop(_node_guard);
+            assert!(unsafe {
+                crate::modeset_ffi::nv_rs_modeset_unregister_irq_callback(cb_slot as u32)
+            });
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         }
 

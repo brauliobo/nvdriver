@@ -40,6 +40,11 @@ void nv_rs_gsp_sessions_lock(void);
 void nv_rs_gsp_sessions_unlock(void);
 unsigned long nv_rs_gpu_registry_lock(void);
 void nv_rs_gpu_registry_unlock(unsigned long flags);
+/* Dedicated leaf spinlock serializing GA10x slot generation retirement with
+ * deferred modeset IRQ generation check + registry updates (strict leaf:
+ * never held across firmware RPCs, allocations, sleeping, or other locks). */
+unsigned long nv_rs_ga10x_slot_gen_lock(void);
+void nv_rs_ga10x_slot_gen_unlock(unsigned long flags);
 size_t nv_rs_gpu_state_size(void);
 size_t nv_rs_gpu_state_align(void);
 int nv_rs_gpu_prepare(struct nv_rs_pci *, const struct nv_rs_probe_info *, void *storage);

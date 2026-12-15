@@ -75,6 +75,7 @@ struct nv_rs_gpu_owner {
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
+static DEFINE_SPINLOCK(ga10x_slot_gen_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -1450,6 +1451,10 @@ unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
+unsigned long nv_rs_ga10x_slot_gen_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&ga10x_slot_gen_lock,flags);return flags; }
+void nv_rs_ga10x_slot_gen_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&ga10x_slot_gen_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
