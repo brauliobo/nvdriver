@@ -5202,7 +5202,8 @@ mod tests {
         // pending join, releases `rmapi_lock`, and joins the running callback unlocked so the
         // callback can re-enter RMAPI without deadlocking.
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
-        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some(waiting_tx));
+        let ev_addr = unsafe { &(*gpu_ptr).ev as *const crate::ga10x_events::Events as usize };
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some((ev_addr, waiting_tx)));
         let (cancel_done_tx, cancel_done_rx) = std::sync::mpsc::channel();
         let sync_destroyer = std::sync::Arc::clone(&sync);
         let destroyer = std::thread::spawn(move || {
@@ -6218,6 +6219,7 @@ mod tests {
             release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             dup_ran: AtomicU32,
             finished: AtomicBool,
+            wildcard_finished: AtomicBool,
         }
 
         extern "C" fn self_free_kcb(arg: *mut c_void) {
@@ -6235,9 +6237,23 @@ mod tests {
             };
             finish_pending_kcb_joins(&joins);
 
-            // 2. Wildcard client-wide cancel on the executing thread must also skip self-join.
+            // 2. Signal the test to cancel from another thread while this callback is still active.
+            if let Some(tx) = st.self_freed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = st.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            st.finished.store(true, Ordering::Release);
+        }
+
+        extern "C" fn self_free_wildcard_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SelfFreeSync) };
+            // Wildcard client-wide cancel on the executing thread must also drain queued
+            // duplicates and skip self-join.
             let joins_all = {
                 let _lock = st.rmapi_lock.lock().unwrap();
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 1);
                 cancel_kernel_cb_all(st.client, 0);
                 let batch = take_pending_kcb_joins();
                 assert_eq!(batch.mask, 0);
@@ -6245,15 +6261,7 @@ mod tests {
                 batch
             };
             finish_pending_kcb_joins(&joins_all);
-
-            // 3. Signal the test to cancel from another thread while this callback is still active.
-            if let Some(tx) = st.self_freed_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = st.release_rx.lock().unwrap().take() {
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
-            }
-            st.finished.store(true, Ordering::Release);
+            st.wildcard_finished.store(true, Ordering::Release);
         }
 
         extern "C" fn dup_kcb(arg: *mut c_void) {
@@ -6282,6 +6290,7 @@ mod tests {
             release_rx: std::sync::Mutex::new(Some(release_rx)),
             dup_ran: AtomicU32::new(0),
             finished: AtomicBool::new(false),
+            wildcard_finished: AtomicBool::new(false),
         });
         let arg_ptr = std::sync::Arc::as_ptr(&sync) as usize as u64;
         assert!(device.get().ev.queue_kernel_cb(
@@ -6297,7 +6306,7 @@ mod tests {
                 ev_data: [0; 2],
             },
         ));
-        // Queue a duplicate callback for the same event; the self-free must cancel it.
+        // Queue a duplicate callback for the same event; the exact-handle self-free must cancel it.
         assert!(device.get().ev.queue_kernel_cb(
             crate::ga10x_events::PendingKernelCb {
                 client,
@@ -6313,6 +6322,7 @@ mod tests {
         ));
 
         let gpu_ptr = device.into_raw();
+        let ev_addr = unsafe { &(*gpu_ptr).ev as *const crate::ga10x_events::Events as usize };
         slot.gpu.store(gpu_ptr, Ordering::Release);
         slot.gpu_id.store(gpu_id, Ordering::Release);
         slot.state.store(ACTIVE, Ordering::Release);
@@ -6330,7 +6340,7 @@ mod tests {
 
         // A cancel from a different thread must still pin `dispatch_refs` and wait for completion.
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
-        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some(waiting_tx));
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some((ev_addr, waiting_tx)));
         let (other_done_tx, other_done_rx) = std::sync::mpsc::channel();
         let sync_other = std::sync::Arc::clone(&sync);
         let other_canceller = std::thread::spawn(move || {
@@ -6362,6 +6372,44 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("other-thread canceller did not finish after callback returned");
         assert!(sync.finished.load(Ordering::Acquire));
+        assert_eq!(sync.dup_ran.load(Ordering::Acquire), 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+
+        // Separately verify wildcard client-wide self-cancel drains its own queued duplicate
+        // without deadlocking or leaking `dispatch_refs`.
+        assert!(unsafe { &(*gpu_ptr).ev }.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: self_free_wildcard_kcb as *const () as usize as u64,
+                callback_arg: arg_ptr,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        assert!(unsafe { &(*gpu_ptr).ev }.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: dup_kcb as *const () as usize as u64,
+                callback_arg: arg_ptr,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        let mask_wildcard = acquire_pending_kcb_slot(0);
+        assert_eq!(mask_wildcard, 1u32 << 0);
+        let worker_wildcard = std::thread::spawn(move || {
+            dispatch_pending_kcb_slots(mask_wildcard);
+        });
+        worker_wildcard.join().unwrap();
+        assert!(sync.wildcard_finished.load(Ordering::Acquire));
         assert_eq!(sync.dup_ran.load(Ordering::Acquire), 0);
         assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
 

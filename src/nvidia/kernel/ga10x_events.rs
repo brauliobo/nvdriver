@@ -480,7 +480,7 @@ impl Events {
     pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
         while self.kcb_exec_seq.load(Ordering::Acquire) == seq {
             #[cfg(test)]
-            notify_test_kcb_wait_checkpoint();
+            notify_test_kcb_wait_checkpoint(self);
             #[cfg(not(any(test, feature = "host")))]
             ga10x_gsp::sleep_us(50);
             #[cfg(any(test, feature = "host"))]
@@ -2156,18 +2156,23 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
 }
 
 #[cfg(test)]
-static TEST_KCB_WAIT_CHECKPOINT: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+static TEST_KCB_WAIT_CHECKPOINT: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>)>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn test_set_kcb_wait_checkpoint(tx: Option<std::sync::mpsc::Sender<()>>) {
-    *TEST_KCB_WAIT_CHECKPOINT.lock().unwrap() = tx;
+pub(crate) fn test_set_kcb_wait_checkpoint(
+    target: Option<(usize, std::sync::mpsc::Sender<()>)>,
+) {
+    *TEST_KCB_WAIT_CHECKPOINT.lock().unwrap() = target;
 }
 
 #[cfg(test)]
-fn notify_test_kcb_wait_checkpoint() {
-    if let Some(tx) = TEST_KCB_WAIT_CHECKPOINT.lock().unwrap().take() {
-        let _ = tx.send(());
+fn notify_test_kcb_wait_checkpoint(ev: *const Events) {
+    let mut guard = TEST_KCB_WAIT_CHECKPOINT.lock().unwrap();
+    if guard.as_ref().is_some_and(|(addr, _)| *addr == ev as usize) {
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
