@@ -10388,7 +10388,7 @@ mod tests {
 
     #[test]
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
-        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        use nv_rs_core::rmapi::event::{Event, CLASS_OS_EVENT, ESCAPE_BYTES};
         unsafe extern "C" {
             fn nv_rs_test_fast_nonstall_clear_posts();
             fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
@@ -10405,12 +10405,11 @@ mod tests {
         let registered = [(1, file_other, stale, other_gpu), (2, file_ours, live, gpu)];
         for (serial, file, handle, gpu_id) in registered {
             let fd = serial as u32;
-            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
-                client,
-                fd,
-                file,
-                serial,
-            });
+            let mut top = [0u8; ESCAPE_BYTES];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[8..12].copy_from_slice(&fd.to_le_bytes());
+            node.classes.events.alloc_os_event(file, &mut top).unwrap();
+            assert_eq!(u32::from_le_bytes(top[12..16].try_into().unwrap()), 0);
             *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
                 client,
                 handle,

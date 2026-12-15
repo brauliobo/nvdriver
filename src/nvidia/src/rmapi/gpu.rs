@@ -9032,16 +9032,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 } else if anchor_satisfied || current.is_err() {
                     waiter_mask_insert(&mut ready_mask, anchor_idx);
                 }
-                for slot_idx in (anchor_idx + 1)..total {
-                    if waiter_mask_contains(&failed_mask, slot_idx)
-                        || waiter_mask_contains(&visited_mask, slot_idx)
-                    {
+                for slot_idx in 0..total {
+                    if slot_idx == anchor_idx {
                         continue;
                     }
                     let Some(w) = self.semsurf_waiters[slot_idx] else {
                         continue;
                     };
-                    if w.callback_fn != 0 || w.index != anchor_w.index {
+                    if w.index != anchor_w.index {
+                        continue;
+                    }
+                    if w.callback_fn != 0 {
+                        if !transient_read_err
+                            && (w.satisfied || current.is_err())
+                            && self.find_semsurf(w.semsurf_id).is_some_and(|rec| {
+                                Self::semsurf_shares_backing_in(&self.memory, &rec, &anchor_rec)
+                            })
+                        {
+                            waiter_mask_insert(&mut ready_mask, slot_idx);
+                        }
+                        continue;
+                    }
+                    if slot_idx <= anchor_idx
+                        || waiter_mask_contains(&failed_mask, slot_idx)
+                        || waiter_mask_contains(&visited_mask, slot_idx)
+                    {
                         continue;
                     }
                     let Some(rec) = self.find_semsurf(w.semsurf_id) else {
@@ -9075,6 +9090,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     let Some(w) = self.semsurf_waiters[slot_idx] else {
                         continue;
                     };
+                    if w.callback_fn != 0 {
+                        // A satisfied kernel callback waiter precedes any remaining user waiters
+                        // in this (backing, index) group; stop so the kernel poll applies it
+                        // before later user waiters write.
+                        break;
+                    }
                     let Some(rec) = self.find_semsurf(w.semsurf_id) else {
                         self.semsurf_waiters[slot_idx] = None;
                         continue;
