@@ -14596,6 +14596,8 @@ pub(in crate::rmapi) mod pr10_tests {
         bar1_can_retire: bool,
         disp_bind_status: Option<nv_rs_abi::NvStatus>,
         disp_bind_calls: Vec<(u32, u32, u32, u32)>,
+        /// Values stored at the instance block's address limit (0x208).
+        address_limits: Vec<u64>,
     }
 
     impl TestEngine {
@@ -14669,8 +14671,17 @@ pub(in crate::rmapi) mod pr10_tests {
         }
         fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
         fn instance_flush(&mut self, _: u32, _: Instance) {}
-        fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+        fn instance_write64(
+            &mut self,
+            _: u32,
+            _: Instance,
+            offset: u32,
+            value: u64,
+        ) -> nv_rs_abi::NvStatus {
             if self.allow_channel_alloc {
+                if offset == crate::rmapi::channel_image::RAMIN_ADR_LIMIT_LO {
+                    self.address_limits.push(value);
+                }
                 status::OK
             } else {
                 status::NOT_SUPPORTED
@@ -17747,6 +17758,98 @@ pub(in crate::rmapi) mod pr10_tests {
             ),
             status::NOT_SUPPORTED.0
         );
+    }
+
+    /// A channel of a device in single-space mode programs the limit of the device's
+    /// default space at 0x208 whether it names that space with `hVASpace` 0 or with its
+    /// index-3 alias (#1185). Stock resolves both to `pDevice->pVASpace` and
+    /// `kgmmuInstBlkVaLimitGet` stores its `vasLimit | 0xfff`: 40 bits on a version 1
+    /// chip, whose `NV_RAMIN_ADR_LIMIT_HI` is bits 7:0 (gm107 `dev_ram.h`), 49 on GV100.
+    #[test]
+    fn channel_limit_is_the_device_default_for_both_selectors() {
+        for (boot0, device_id, limit) in [
+            (0x1170_00a2u32, 0x13bdu32, 0xff_ffff_ffffu64), // GM107, Tesla M10
+            (0x1400_00a1, 0x1db5, 0x1_ffff_ffff_ffff),      // GV100
+        ] {
+            let mut node = Box::new(Node::new());
+            let mut gpu = v100(0);
+            let mut facts = GpuFacts::new(boot0, device_id << 16 | 0x10de, 0x1249_10de, 0xa1);
+            facts.video = Some(VideoRegion {
+                base: 0x1000_0000,
+                last: 0x1_0fff_ffff,
+            });
+            gpu.facts = Some(facts);
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            let who = caller(10, false, 1);
+            let mut os = TestOs::default();
+            let mut eng = TestEngine::active();
+            eng.allow_channel_alloc = true;
+            let cl = root(&mut node, &who);
+            let mut dev_p = device_block(cl);
+            dev_p[48] = 0; // default VA space
+            let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+            assert_eq!(st, 0);
+            let mut alias_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+            alias_p[0..4].copy_from_slice(&3u32.to_le_bytes()); // index 3: the device default
+            alias_p[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    0x9001,
+                    crate::rmapi::vaspace::CLASS_VASPACE,
+                    &mut alias_p,
+                ),
+                0
+            );
+            let mut userd_p = [0u8; memory::PARAMS];
+            userd_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            userd_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes()); // contiguous VRAM
+            userd_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    0x4001,
+                    memory::CLASS_VIDEO,
+                    &mut userd_p,
+                ),
+                0
+            );
+            for (handle, space) in [(0x5001u32, 0u32), (0x5002, 0x9001)] {
+                let mut ch_p = [0u8; crate::rmapi::channel::CHANNEL_PARAMS];
+                ch_p[4..8].copy_from_slice(&0x4001u32.to_le_bytes()); // hObjectBuffer
+                ch_p[8..16].copy_from_slice(&0x2_0040_0000u64.to_le_bytes()); // gpFifoOffset
+                ch_p[16..20].copy_from_slice(&0x400u32.to_le_bytes()); // gpFifoEntries
+                ch_p[0x1c..0x20].copy_from_slice(&space.to_le_bytes()); // hVASpace
+                ch_p[32..36].copy_from_slice(&0x4001u32.to_le_bytes()); // hUserdMemory[0]
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        dev,
+                        handle,
+                        crate::rmapi::channel::CLASS_CHANNEL,
+                        &mut ch_p,
+                    ),
+                    0,
+                    "boot0 {boot0:#x} hVASpace {space:#x}"
+                );
+            }
+            assert_eq!(eng.address_limits, [limit; 2], "boot0 {boot0:#x}");
+        }
     }
 
     #[test]

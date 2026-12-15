@@ -74,6 +74,26 @@ class GuestReportTests(unittest.TestCase):
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
 
+    def test_nonzero_exit_without_guest_results_reports_process_diagnostics(self):
+        for stderr in ("sudo: interactive authentication is required\n", ""):
+            with self.subTest(stderr=stderr):
+                outcome = subprocess.CompletedProcess([], 1, "", stderr)
+                errors = self.run_fixture(lambda *args, **kwargs: outcome)
+                message = "EDU guest command exited with status 1 without a valid guest result"
+                expected = f"{message}: {stderr.strip()}" if stderr else message
+                self.assertIn(expected, errors)
+                self.assertIn("expected one MSI and one INTx result", errors)
+                report = json.loads(self.report.read_text())
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["guest_results"], [])
+                serial = self.report.with_name("vm-adapter-serial.log").read_text()
+                self.assertEqual(serial, stderr)
+
+    def test_zero_exit_without_guest_results_is_only_a_validation_failure(self):
+        outcome = subprocess.CompletedProcess([], 0, "", "guest diagnostic")
+        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        self.assertEqual(errors, ["expected one MSI and one INTx result"])
+
     def test_non_utf8_diagnostics_replace_the_previous_report(self):
         run = subprocess.run
 
