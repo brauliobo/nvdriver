@@ -55,6 +55,12 @@ unsafe extern "C" {
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
+    fn nv_rs_current_thread_token() -> u64;
+}
+
+#[inline(always)]
+fn current_thread_token() -> u64 {
+    unsafe { nv_rs_current_thread_token() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -205,6 +211,9 @@ pub(crate) struct Events {
     kcb_exec_active: AtomicBool,
     kcb_exec_client: AtomicU32,
     kcb_exec_handle: AtomicU32,
+    /// Non-zero token identifying the thread currently executing the active `0x78`/`0x7e`
+    /// callback (`0` when idle), so a callback freeing its own event skips self-joining.
+    kcb_exec_thread: AtomicU64,
     /// Monotonically incremented whenever a `0x78`/`0x7e` callback finishes executing so
     /// deferred cancel-join waiters outside `nv_rs_rmapi_node_lock` can join that specific
     /// callback execution without deadlocking if the callback re-enters RMAPI.
@@ -430,8 +439,11 @@ impl Events {
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
-    /// executing, returns `Some(seq)` so the caller can pin the slot and join that execution via
-    /// [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    /// If the matching callback is executing on the calling thread (e.g. a callback freeing its
+    /// own event through RMAPI), returns `None` to avoid self-deadlocking while still cancelling
+    /// any queued duplicate entries.
     #[inline(never)]
     pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
         self.lock_kcb();
@@ -448,7 +460,11 @@ impl Events {
         let active = self.kcb_exec_active.load(Ordering::Acquire)
             && self.kcb_exec_client.load(Ordering::Relaxed) == client
             && (h_event == 0 || self.kcb_exec_handle.load(Ordering::Relaxed) == h_event);
-        let seq = if active {
+        let same_thread = active && {
+            let exec_thread = self.kcb_exec_thread.load(Ordering::Relaxed);
+            exec_thread != 0 && exec_thread == current_thread_token()
+        };
+        let seq = if active && !same_thread {
             Some(self.kcb_exec_seq.load(Ordering::Acquire))
         } else {
             None
@@ -570,6 +586,8 @@ impl Events {
                 }
                 self.kcb_exec_client.store(cb.client, Ordering::Relaxed);
                 self.kcb_exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.kcb_exec_thread
+                    .store(current_thread_token(), Ordering::Relaxed);
                 self.kcb_exec_active.store(true, Ordering::Release);
                 self.unlock_kcb();
                 unsafe {
@@ -597,6 +615,7 @@ impl Events {
                 }
                 self.lock_kcb();
                 self.kcb_exec_active.store(false, Ordering::Release);
+                self.kcb_exec_thread.store(0, Ordering::Relaxed);
                 self.kcb_exec_seq.fetch_add(1, Ordering::AcqRel);
                 self.unlock_kcb();
             }
@@ -1365,6 +1384,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     kcb_exec_active: AtomicBool::new(false),
     kcb_exec_client: AtomicU32::new(0),
     kcb_exec_handle: AtomicU32::new(0),
+    kcb_exec_thread: AtomicU64::new(0),
     kcb_exec_seq: AtomicU32::new(0),
     irqs: AtomicU64::new(0),
     seen: [const { AtomicU64::new(0) }; SLOTS],

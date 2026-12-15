@@ -2828,8 +2828,9 @@ pub unsafe extern "C" fn nv_rs_ga10x_finish_pending_kcb_joins(batch: *const NvRs
 /// Cancels queued `0x78`/`0x7e` callbacks for `(client, handle)` (or all callbacks for
 /// `client` when `handle == 0`) on `gpu_id`, including `ENDING` and `QUARANTINED` slots that
 /// still retain `s.gpu` for live callback ownership. If a matching callback is currently
-/// executing, pins `dispatch_refs` and records a deferred join to be completed outside
-/// `nv_rs_rmapi_node_lock` via [`take_pending_kcb_joins`] + [`finish_pending_kcb_joins`].
+/// executing on another thread, pins `dispatch_refs` and records a deferred join to be completed
+/// outside `nv_rs_rmapi_node_lock` via [`take_pending_kcb_joins`] + [`finish_pending_kcb_joins`].
+/// A callback freeing its own event on the executing thread skips self-joining.
 /// Returns `true` if a slot for `gpu_id` was found.
 ///
 /// Caller must hold `nv_rs_rmapi_node_lock`.
@@ -6202,6 +6203,170 @@ mod tests {
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
         assert!(slot.irq_clear.load(Ordering::Acquire));
 
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_kcb_self_free_skips_self_join_while_other_thread_still_waits() {
+        struct SelfFreeSync {
+            rmapi_lock: std::sync::Mutex<()>,
+            gpu_id: u32,
+            client: u32,
+            h_event: u32,
+            self_freed_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            dup_ran: AtomicU32,
+            finished: AtomicBool,
+        }
+
+        extern "C" fn self_free_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SelfFreeSync) };
+            // 1. Self-cancel by `(gpu_id, client, h_event)` on the executing thread must drain
+            //    queued duplicates without recording a pending join or pinning `dispatch_refs`.
+            let joins = {
+                let _lock = st.rmapi_lock.lock().unwrap();
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 1);
+                assert!(cancel_kernel_cb_for_gpu(st.gpu_id, st.client, st.h_event));
+                let batch = take_pending_kcb_joins();
+                assert_eq!(batch.mask, 0);
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 1);
+                batch
+            };
+            finish_pending_kcb_joins(&joins);
+
+            // 2. Wildcard client-wide cancel on the executing thread must also skip self-join.
+            let joins_all = {
+                let _lock = st.rmapi_lock.lock().unwrap();
+                cancel_kernel_cb_all(st.client, 0);
+                let batch = take_pending_kcb_joins();
+                assert_eq!(batch.mask, 0);
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 1);
+                batch
+            };
+            finish_pending_kcb_joins(&joins_all);
+
+            // 3. Signal the test to cancel from another thread while this callback is still active.
+            if let Some(tx) = st.self_freed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = st.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            st.finished.store(true, Ordering::Release);
+        }
+
+        extern "C" fn dup_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SelfFreeSync) };
+            st.dup_ran.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0003_009d;
+        let client = 0xc1d0_009d;
+        let h_event = 0xe000_009d;
+        let slot = &SLOTS[0];
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+
+        let (self_freed_tx, self_freed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sync = std::sync::Arc::new(SelfFreeSync {
+            rmapi_lock: std::sync::Mutex::new(()),
+            gpu_id,
+            client,
+            h_event,
+            self_freed_tx: std::sync::Mutex::new(Some(self_freed_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            dup_ran: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let arg_ptr = std::sync::Arc::as_ptr(&sync) as usize as u64;
+        assert!(device.get().ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: self_free_kcb as *const () as usize as u64,
+                callback_arg: arg_ptr,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        // Queue a duplicate callback for the same event; the self-free must cancel it.
+        assert!(device.get().ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: dup_kcb as *const () as usize as u64,
+                callback_arg: arg_ptr,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+
+        let gpu_ptr = device.into_raw();
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        let mask = acquire_pending_kcb_slot(0);
+        assert_eq!(mask, 1u32 << 0);
+        let worker = std::thread::spawn(move || {
+            dispatch_pending_kcb_slots(mask);
+        });
+
+        self_freed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("self-freeing callback deadlocked or did not complete self-cancel");
+        assert!(!sync.finished.load(Ordering::Acquire));
+
+        // A cancel from a different thread must still pin `dispatch_refs` and wait for completion.
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some(waiting_tx));
+        let (other_done_tx, other_done_rx) = std::sync::mpsc::channel();
+        let sync_other = std::sync::Arc::clone(&sync);
+        let other_canceller = std::thread::spawn(move || {
+            let joins = {
+                let _lock = sync_other.rmapi_lock.lock().unwrap();
+                assert!(cancel_kernel_cb_for_gpu(gpu_id, client, h_event));
+                let batch = take_pending_kcb_joins();
+                assert_eq!(batch.mask, 1u32 << 0);
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 2);
+                batch
+            };
+            finish_pending_kcb_joins(&joins);
+            let _ = other_done_tx.send(());
+        });
+
+        waiting_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("other-thread canceller did not enter wait_kernel_cb_exec");
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(None);
+        assert!(
+            other_done_rx.try_recv().is_err(),
+            "other-thread canceller returned before active callback finished"
+        );
+
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        other_canceller.join().unwrap();
+        other_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("other-thread canceller did not finish after callback returned");
+        assert!(sync.finished.load(Ordering::Acquire));
+        assert_eq!(sync.dup_ran.load(Ordering::Acquire), 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+
+        let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        drop(unsafe { Heap::from_raw(leaked) });
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
