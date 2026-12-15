@@ -2709,6 +2709,7 @@ impl Ga10xGpu {
     }
 
     fn confirm_vf_hardware_reset(&mut self) {
+        crate::gsp_bringup::cancel_vf_scrubs(self);
         crate::gsp_bringup::confirm_pf_vfs_reset(&mut self.vf);
         self.quarantine_skipped_teardown();
     }

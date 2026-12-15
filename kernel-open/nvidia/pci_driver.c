@@ -137,8 +137,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             if (pci_num_vf(pdev) > 0)
                 dev_err(&pdev->dev,
                         "%d SR-IOV VF(s) still enabled: release and unbind all VFs first, "
-                        "then set driver_override=pci-pf-stub, bind pci-pf-stub, write 0 "
-                        "to sriov_numvfs, unbind pci-pf-stub, clear driver_override, and retry\n",
+                        "then run modprobe pci-pf-stub, set driver_override=pci-pf-stub, "
+                        "bind pci-pf-stub, write 0 to sriov_numvfs, unbind pci-pf-stub, "
+                        "clear driver_override, and retry\n",
                         pci_num_vf(pdev));
             else if (vf_state == -EBUSY)
                 dev_err(&pdev->dev,
