@@ -1743,7 +1743,8 @@ fn vf_video_region_free_rejects_pending_bar1_unmap_and_scrub_spans() {
     assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
     assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
 
-    // Active video hold fails closed for any region on that GPU.
+    // Unsettled active video hold fails closed for any region on that GPU.
+    engine.unclean = true;
     assert!(table.hold_video(7));
     assert!(!table.video_region_free_for_vf(&mut engine, 7, upper));
 }
@@ -1793,4 +1794,44 @@ fn vf_video_region_free_collects_completed_scrub_without_manual_collect() {
     engine.sem = 10;
     assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
     assert!(table.has_pinned(7));
+}
+
+#[test]
+fn vf_video_region_free_completes_partial_scrub_recovery() {
+    let (mut table, mut engine) = armed();
+    let total = 2 * channel::RECOVERY_ZERO_BYTES + PAGE_64K;
+    assert!(table.mark_scrubbing(7, 0, total, 1));
+    engine.active = false;
+    engine.fault = Some(true);
+
+    let full = memory::Extent {
+        base: 0,
+        last: total - 1,
+    };
+    let mut calls = 0;
+    loop {
+        let before = engine.zeros.len();
+        let free = table.video_region_free_for_vf(&mut engine, 7, full);
+        let bytes: u64 = engine.zeros[before..].iter().map(|&(_, l)| l).sum();
+        assert!(
+            bytes <= channel::RECOVERY_ZERO_BYTES,
+            "call {calls} zeroed {bytes:#x} bytes"
+        );
+        calls += 1;
+        if free {
+            break;
+        }
+        assert!(table.video_held(7));
+        assert!(calls < 8, "partial scrub recovery did not finish");
+    }
+    assert_eq!(calls, 3);
+    assert!(!table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 0);
+    let mut next = 0;
+    for &(base, len) in &engine.zeros {
+        assert_eq!(base, next, "zeros={:?}", engine.zeros);
+        next = base + len;
+    }
+    assert_eq!(next, total);
+    assert_eq!(engine.rearms, 1);
 }
