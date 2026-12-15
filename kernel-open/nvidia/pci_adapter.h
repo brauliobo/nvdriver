@@ -65,6 +65,8 @@ int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *pci, u32 *boot0);
 int nv_rs_pci_reset_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 /* Disables SR-IOV under the PF's device lock held by the caller: -EBUSY while a VF is assigned or bound to a driver. */
 int nv_rs_pci_disable_sriov(struct pci_dev *pdev);
+/* Returns 0 when hardware SR-IOV VF Enable reads clear, -EBUSY when still set, -EIO on config read failure. */
+int nv_rs_pci_vf_enable_clear(struct pci_dev *pdev);
 /* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
 void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
