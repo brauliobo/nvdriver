@@ -674,7 +674,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     "record {number}: capture holds {} of {len} bytes",
                     params.len()
                 );
-                node.execute_full(
+                node.execute_test_ioctl(
                     &mut os,
                     &mut engine,
                     &call,
