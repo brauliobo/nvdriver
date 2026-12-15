@@ -10,6 +10,7 @@
 use super::channel_stop;
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, put32, put64, MappingAttributes};
+use super::mmu_v3::{va_indices_4k, NUM_VA_BITS};
 use super::status;
 use super::va_space::*;
 use nv_rs_abi::NvStatus;
@@ -33,6 +34,8 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    /// The operation that gives `Err(Unavailable)` instead of running.
+    unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
     known: Vec<[u8; 16]>,
     next_token: u64,
@@ -40,6 +43,8 @@ struct Mock {
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
+    /// `PMC_BOOT_0` implementation for `GpuProperties::for_arch_impl`. `0` matches `for_arch`.
+    implementation: u32,
     /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
     /// EVICT_CTX after it (`Err(errno)`: no answer), sent through
     /// `channel_stop::gsp_stop_channel` as for a graphics channel with a subdevice. `None`:
@@ -55,6 +60,9 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// The live references `pin_external` gave (not logged).
+    pins: Vec<u32>,
+    next_pin: u32,
 }
 
 struct MockTree {
@@ -106,7 +114,12 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
-        Ok(Ok(GpuProperties::for_arch(id as u8, *uuid, self.arch)))
+        Ok(Ok(GpuProperties::for_arch_impl(
+            id as u8,
+            *uuid,
+            self.arch,
+            self.implementation,
+        )))
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
@@ -167,6 +180,18 @@ impl Backend for Mock {
     fn external_map_table_full(&mut self, gpu: u8) {
         self.log.push(format!("external map table full gpu={gpu}"));
     }
+    fn external_alloc_bounds(
+        &mut self,
+        _token: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(("external_alloc_bounds", result)) = self.fail {
+            return Ok(result);
+        }
+        Ok(status::OK)
+    }
     fn map_external(
         &mut self,
         token: u64,
@@ -202,6 +227,9 @@ impl Backend for Mock {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
+        if self.unavailable == Some("unmap_external") {
+            return Err(Unavailable("unmap_external"));
+        }
         let result = self.step(
             "unmap_external",
             format!("unmap_external {token:x} {base:x} {length:x}"),
@@ -211,6 +239,31 @@ impl Backend for Mock {
                 .retain(|&(start, end)| end <= base || start >= base + length);
         }
         Ok(result)
+    }
+    fn pin_external(
+        &mut self,
+        client: u32,
+        object: u32,
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
+        if let Some(("pin_external", result)) = self.fail {
+            return Ok(Err(result));
+        }
+        assert!(
+            client != 0 || self.pins.contains(&object),
+            "pin of a dropped pin"
+        );
+        self.next_pin += 1;
+        self.pins.push(self.next_pin);
+        Ok(Ok(self.next_pin))
+    }
+    fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        let at = self
+            .pins
+            .iter()
+            .position(|&p| p == pin)
+            .expect("unpin of no pin");
+        self.pins.remove(at);
+        Ok(())
     }
     fn retain_channel(
         &mut self,
@@ -479,7 +532,7 @@ fn attributes(uuid: &[u8; 16], types: [u32; 5]) -> Vec<u8> {
     entry
 }
 
-/// UVM_MAP_EXTERNAL_ALLOCATION with the given attribute entries.
+/// UVM_MAP_EXTERNAL_ALLOCATION with the given attribute entries. Offset 0.
 fn map<const R: usize, const C: usize>(
     file: &mut File<R, C>,
     mock: &mut Mock,
@@ -488,10 +541,24 @@ fn map<const R: usize, const C: usize>(
     entries: &[Vec<u8>],
     count: u64,
 ) -> u32 {
+    map_offset(file, mock, base, length, 0, entries, count)
+}
+
+/// Same as [`map`], with the allocation offset at `+0x10`.
+fn map_offset<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    offset: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
     let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
     let mut block = vec![0u8; route.size];
     put64(&mut block, 0, base);
     put64(&mut block, 8, length);
+    put64(&mut block, 0x10, offset);
     for (index, entry) in entries.iter().enumerate() {
         block[0x18 + 0x24 * index..0x18 + 0x24 * (index + 1)].copy_from_slice(entry);
     }
@@ -4287,6 +4354,293 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+/// GB202 (`NV2080_CTRL_MC_ARCH_INFO` architecture `0x1b0`, implementation 2)
+/// reports `mmu_v3::NUM_VA_BITS` and the Blackwell channel limit
+/// `1 << NUM_VA_BITS`. Ampere stays on the Volta window.
+#[test]
+fn blackwell2_uvm_va_matches_the_57_bit_mmu() {
+    let gb202 = GpuProperties::for_arch_impl(0, UUID_A, 0x1b0, 2);
+    assert_eq!(u32::from(gb202.va_bits), NUM_VA_BITS);
+    assert_eq!(gb202.max_channel_va, 1u64 << NUM_VA_BITS);
+    // 512M and 256G stay out: this mask admits SKED, and the kernel maps that as 4 KiB PTEs.
+    assert_eq!(gb202.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+    assert!(gb202.scoped_atomics_supported);
+    assert!(gb202.replayable_faults_supported);
+    let gb20b = GpuProperties::for_arch_impl(0, UUID_A, 0x1b0, 0xb);
+    assert_eq!(gb20b.va_bits, 57);
+    assert_eq!(gb20b.max_channel_va, 1 << 57);
+    assert_eq!(gb20b.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+    let ampere = GpuProperties::for_arch(0, UUID_A, 0x170);
+    assert_eq!(ampere.va_bits, 49);
+    assert_eq!(ampere.max_channel_va, 1 << 40);
+    assert_eq!(ampere.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+}
+
+/// 57-bit `can_address` on arch `0x1b0`: the lower half ends at `1 << 56`, and
+/// the upper canonical half starts at `0xff00_0000_0000_0000`.
+#[test]
+fn blackwell2_can_address_follows_the_57_bit_halves() {
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let default = [attributes(&UUID_A, [0; 5])];
+    for (base, expected) in [
+        ((1u64 << 56) - 0x1000, 0u32),
+        (1u64 << 56, status::OUT_OF_RANGE.0),
+        (0xff00_0000_0000_0000, 0),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0,
+            "{base:x} create"
+        );
+        assert_eq!(
+            map(&mut file, &mut mock, base, 0x1000, &default, 1),
+            expected,
+            "{base:x}"
+        );
+    }
+}
+
+/// GB202 implementation 2 must not admit a 512 MiB or 256 GiB SKED range.
+/// Those lengths used to match `page_sizes` and then became one 4 KiB PTE per page.
+#[test]
+fn blackwell2_sked_refuses_512m_and_256g_pages() {
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            implementation: 2,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    let sked = |file: &mut TestFile, mock: &mut Mock, base: u64, length: u64| {
+        call(
+            file,
+            mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[
+                (0, &base.to_le_bytes()),
+                (8, &length.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0
+    };
+    for (base, length) in [
+        (0x2000_0000u64, 0x2000_0000u64),
+        (0x40_0000_0000, 0x40_0000_0000),
+    ] {
+        assert_eq!(
+            sked(&mut file, &mut mock, base, length),
+            status::INVALID_ADDRESS.0,
+            "{base:x} {length:x}"
+        );
+    }
+    assert!(
+        mock.log.iter().all(|line| !line.starts_with("map_sked")),
+        "{:?}",
+        mock.log
+    );
+    assert_eq!(sked(&mut file, &mut mock, 0x7f8d_fac0_0000, 0x1000), 0);
+    assert_eq!(sked(&mut file, &mut mock, 0x1_0000, 0x1_0000), 0);
+    assert_eq!(sked(&mut file, &mut mock, 0x20_0000, 0x20_0000), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "map_sked 101 7f8dfac00000 1000",
+            "map_sked 101 10000 10000",
+            "map_sked 101 200000 200000",
+        ]
+    );
+}
+
+/// A replacement in the 57-bit upper half must keep the old mapping when the
+/// new object is rejected. Addressability is not that check.
+#[test]
+fn blackwell2_replacement_keeps_the_map_when_bounds_fail() {
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            implementation: 2,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let base = 0xff00_0000_0000_0000u64;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x1000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &attrs, 1), 0);
+    assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
+    mock.taken();
+    mock.fail = Some(("external_alloc_bounds", status::INVALID_ARGUMENT));
+    assert_eq!(
+        map(&mut file, &mut mock, base, 0x1000, &attrs, 1),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
+    assert!(
+        mock.log
+            .iter()
+            .all(|line| !line.starts_with("unmap_external")),
+        "{:?}",
+        mock.log
+    );
+    mock.fail = None;
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &attrs, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 ff00000000000000 1000",
+            "map_external 101 5c000052 ff00000000000000 1000 0 0",
+        ]
+    );
+}
+
+/// A replacement in the 57-bit upper half must keep the old mapping when the
+/// new offset is inside the allocation but not a multiple of 4 KiB. Bounds
+/// do not check that. An aligned offset still replaces.
+#[test]
+fn blackwell2_replacement_keeps_the_map_when_offset_is_unaligned() {
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            implementation: 2,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let base = 0xff00_0000_0000_0000u64;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x1000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &attrs, 1), 0);
+    assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
+    mock.taken();
+    assert_eq!(
+        map_offset(&mut file, &mut mock, base, 0x1000, 0x800, &attrs, 1),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
+    assert!(
+        mock.log
+            .iter()
+            .all(|line| !line.starts_with("unmap_external")),
+        "{:?}",
+        mock.log
+    );
+    mock.taken();
+    assert_eq!(
+        map_offset(&mut file, &mut mock, base, 0x1000, 0x1000, &attrs, 1),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 ff00000000000000 1000",
+            "map_external 101 5c000052 ff00000000000000 1000 1000 0",
+        ]
+    );
+}
+
+/// `mmu_v3::va_indices_4k` keeps bit 56 alone, so a channel window at `1 << 56`
+/// selects the same PTE as the upper canonical half. Registration must refuse
+/// that hole before a range or a PTE exists. A lower-half window still maps.
+/// `max_channel_va` stays `1 << 57`.
+#[test]
+fn blackwell2_channel_refuses_the_noncanonical_hole() {
+    let hole = 1u64 << 56;
+    let upper = 0xff00_0000_0000_0000u64;
+    assert_eq!(va_indices_4k(hole), va_indices_4k(upper));
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            implementation: 2,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            upper,
+            0x1000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, upper, 0x1000, &attrs, 1), 0);
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    mock.taken();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, hole, 0x1000),
+        status::OUT_OF_RANGE.0
+    );
+    assert!(
+        mock.log
+            .iter()
+            .all(|line| !line.starts_with("map_channel_resource")),
+        "{:?}",
+        mock.log
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(mock.mapped(0x101), vec![(upper, upper + 0x1000)]);
+    mock.taken();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x1_0000, 0x10_0000),
+        0
+    );
+    assert!(mock
+        .taken()
+        .iter()
+        .any(|line| line.starts_with("map_channel_resource")));
+}
+
 /// nvidia_rs dma-buf export by GPU address: an external mapping remembers the RM memory object behind it.
 #[test]
 fn external_object_finds_the_rm_memory_of_a_mapped_range() {
@@ -4381,6 +4735,154 @@ fn external_object_follows_a_split_mapping() {
         file.external_object(0x2_0030_0000, 0x1000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
     );
+}
+
+/// Each external mapping holds a reference to its RM memory (the original's
+/// duped handle), so freeing the user's handle cannot free memory the GPU still maps. A split
+/// takes one more reference; an unmap, a free, a failed map and the GPU VA space teardown drop
+/// theirs.
+#[test]
+fn external_mappings_hold_their_rm_memory() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    let unmap = |file: &mut TestFile, mock: &mut Mock, at: u64, len: u64| {
+        call(
+            file,
+            mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &at.to_le_bytes()),
+                (8, &len.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0
+    };
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    // a hole: two pieces, two references
+    assert_eq!(unmap(&mut file, &mut mock, base + 0x10_0000, 0x10_0000), 0);
+    assert_eq!(mock.pins.len(), 2);
+    // a trim keeps the piece and its reference
+    assert_eq!(unmap(&mut file, &mut mock, base + 0x20_0000, 0x1000), 0);
+    assert_eq!(mock.pins.len(), 2);
+    assert_eq!(unmap(&mut file, &mut mock, base, 0x10_0000), 0);
+    assert_eq!(mock.pins.len(), 1);
+    // a map over the rest replaces it: one reference for the new mapping
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert!(mock.pins.is_empty());
+    // no reference: the mapping is undone and the map fails
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    mock.fail = Some(("pin_external", status::INSUFFICIENT_RESOURCES));
+    assert_eq!(
+        map(&mut file, &mut mock, base, size, one, 1),
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    mock.fail = None;
+    assert!(mock.pins.is_empty());
+    let token = mock.trees[0].token;
+    assert_eq!(mock.mapped(token), vec![]);
+    // the GPU VA space teardown drops the references of its mappings
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert!(mock.pins.is_empty());
+}
+
+/// A hole punch takes the tail's reference before it unmaps the hole. When that unmap fails
+/// (`Unavailable`), the tail piece is never stored, so its reference must be dropped again.
+#[test]
+fn failed_hole_punch_unmap_drops_the_tail_pin() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    let route = ioctl::route_of(ioctl::UVM_UNMAP_EXTERNAL).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base + 0x10_0000);
+    put64(&mut block, 8, 0x10_0000);
+    block[0x10..0x20].copy_from_slice(&UUID_A);
+    mock.unavailable = Some("unmap_external");
+    let result = file.ioctl(
+        &ENV,
+        &mut mock,
+        ioctl::UVM_UNMAP_EXTERNAL,
+        &mut block,
+        MmTarget::NotUvm,
+    );
+    mock.unavailable = None;
+    assert!(result.is_err());
+    assert_eq!(mock.pins.len(), 1);
+}
+
+#[test]
+fn kept_gpu_va_space_retains_its_external_memory_pin() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &attrs, 1), 0);
+    let pin = mock.pins[0];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.pins, [pin]);
 }
 
 /// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU
@@ -4797,6 +5299,38 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
     assert_eq!(
         checked_ranges(&file),
         [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
+    );
+}
+
+#[test]
+fn eager_uvm_kernel_pages_have_a_request_cap_and_a_host_budget() {
+    const G: u64 = 1 << 30;
+    let budget = 64 * G; // half of a 128 GiB host
+                         // ordinary pools and managed ranges fit
+    assert!(eager_pages_admit(0, 0x1000, budget));
+    assert!(eager_pages_admit(G, EAGER_MAX_BYTES, budget));
+    // path 1: one 64 GiB UVM_ALLOC_SEMAPHORE_POOL
+    assert!(
+        !eager_pages_admit(0, 64 * G, budget),
+        "64 GiB pool admitted"
+    );
+    assert!(
+        !eager_pages_admit(0, EAGER_MAX_BYTES + 0x1000, budget),
+        "request cap"
+    );
+    // path 2: many 256 MiB mmaps; the live total stops at the budget
+    assert!(eager_pages_admit(
+        budget - EAGER_MAX_BYTES,
+        EAGER_MAX_BYTES,
+        budget
+    ));
+    assert!(
+        !eager_pages_admit(budget - EAGER_MAX_BYTES + 0x1000, EAGER_MAX_BYTES, budget),
+        "budget"
+    );
+    assert!(
+        !eager_pages_admit(u64::MAX - 0x1000, 0x2000, u64::MAX),
+        "overflow"
     );
 }
 
@@ -5659,4 +6193,51 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
     );
     let log_free = mock.taken();
     assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
+}
+
+/// An external mapping whose TLB invalidate is unconfirmed keeps its reference to the memory:
+/// the GPU may still translate to it, so the frames must not return to the allocator. A
+/// confirmed unmap drops the reference.
+#[test]
+fn an_unconfirmed_unmap_keeps_the_external_mapping_pinned() {
+    let (mut file, mut mock) = ready();
+    let timeout = NvStatus(0x65);
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    mock.fail = Some(("unmap_external", timeout));
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    mock.fail = None;
+    assert_eq!(
+        mock.pins.len(),
+        1,
+        "an unconfirmed invalidate dropped the pin"
+    );
+    // A confirmed unmap of a new mapping drops its reference.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 2);
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert_eq!(mock.pins.len(), 1);
 }

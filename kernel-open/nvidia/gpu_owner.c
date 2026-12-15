@@ -192,6 +192,17 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static bool uvm_pma_window = false;
+module_param(uvm_pma_window, bool, 0444);
+MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
+bool nv_rs_uvm_pma_window_enabled(void)
+{
+    if (!uvm_pma_window) {
+        pr_info_once("nvidia_rs: UVM bridge PMA window is disabled by default (fail-closed); "
+                     "pass nvidia_rs.uvm_pma_window=1 to carve PMA frames for nvidia_rs_uvm_bridge\n");
+    }
+    return uvm_pma_window;
+}
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -346,6 +357,13 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             from_khz / 1000, (from_khz % 1000) / 100,
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
+}
+void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
+                           u32 active_ndiv)
+{
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+           (unsigned long long)total_sbe, active_ndiv);
 }
 /*
  * Every GV100 HBM2 session outcome other than a verified unlock, which the two functions above
@@ -1022,8 +1040,11 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
         if (left == 0) {
+            /* The runtime worker already claimed this reset (`state == 2`) and
+             * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
+             * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -EINPROGRESS;
         }
     }
     spin_lock(&owner->runtime_gr_reset_spin);
@@ -1354,6 +1375,7 @@ void nv_rs_firmware_release(void *handle)
     release_firmware(handle);
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
+bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }

@@ -762,12 +762,15 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
-            if !all_zero(v580_in) {
+            if !all_zero(&v580_in[4..]) {
                 // Non-empty license table layout in R620 is not open-header verified; refuse
                 // cleanly rather than corrupting unknown fields.
                 return Err(status::NOT_SUPPORTED.0);
             }
+            // Preserve the 4-byte leading header (bIsVgpu on Open-IOV/vGPU guests) while
+            // keeping the empty licensable-feature table zeroed.
             zero(r620_out);
+            copy(&mut r620_out[..4], &v580_in[..4]);
             Ok(())
         }
         _ => Err(status::INVALID_ARGUMENT.0),
@@ -1456,6 +1459,24 @@ mod tests {
             Err(status::NOT_SUPPORTED.0)
         );
         v580[0x84] = 1;
+        assert_eq!(
+            decode_single_reply(CMD_BINARY_API_108, &v580, &mut r620),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    #[test]
+    fn binapi_108_preserves_vgpu_header_with_zero_license_table() {
+        let mut r620 = vec![0xffu8; SIZE_620_BINAPI_108];
+        let mut v580 = vec![0u8; SIZE_580_BINAPI_108];
+        // Leading 4-byte vGPU/GRID header (bIsVgpu = 1) with an empty license table.
+        wr32(&mut v580, 0, 1);
+        decode_single_reply(CMD_BINARY_API_108, &v580, &mut r620).unwrap();
+        assert_eq!(idx::u32(&r620, 0), 1);
+        assert!(r620[4..].iter().all(|&b| b == 0));
+
+        // Any non-zero byte past the 4-byte header is still refused cleanly.
+        v580[4] = 1;
         assert_eq!(
             decode_single_reply(CMD_BINARY_API_108, &v580, &mut r620),
             Err(status::NOT_SUPPORTED.0)

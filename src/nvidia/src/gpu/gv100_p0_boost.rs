@@ -90,6 +90,192 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
 }
 
+/// Clamps a raw NDIV value into `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
+#[inline]
+const fn clamp_gpc_ndiv(ndiv: u32) -> u16 {
+    if ndiv < MIN_IDLE_GPC_NDIV as u32 {
+        MIN_IDLE_GPC_NDIV
+    } else if ndiv > MAX_SAFE_GPC_NDIV as u32 {
+        MAX_SAFE_GPC_NDIV
+    } else {
+        ndiv as u16
+    }
+}
+
+/// Converts a GV100 GPC clock frequency in kHz to the nearest NAFLL NDIV (`7.5 MHz` step),
+/// clamped to `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
+///
+/// Monotonic: `a <= b` always implies `khz_to_gpc_ndiv(a) <= khz_to_gpc_ndiv(b)`.
+#[inline]
+pub const fn khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz.saturating_add(3_750) / 7_500)
+}
+
+/// Rounds a GV100 GPC floor frequency UP to the lowest NAFLL NDIV `>= khz` (clamped).
+#[inline]
+const fn ceil_khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz.saturating_add(7_499) / 7_500)
+}
+
+/// Rounds a GV100 GPC ceiling frequency DOWN to the highest NAFLL NDIV `<= khz` (clamped).
+#[inline]
+const fn floor_khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz / 7_500)
+}
+
+/// User-configured GV100 GPC locked clock range (`0x2080e0af` / `nvidia-smi -lgc`, `-rgc`),
+/// stored in raw kHz so `Some(0)` stays distinct from unlocked (`None`) and `min <= max`
+/// validation runs before `7.5 MHz` NDIV quantization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockedGpcRange {
+    pub min_khz: Option<u32>,
+    pub max_khz: Option<u32>,
+}
+
+impl LockedGpcRange {
+    pub const UNLOCKED: Self = Self {
+        min_khz: None,
+        max_khz: None,
+    };
+
+    /// Quantizes the kHz bounds into a packed NDIV lock for the GV100 clock governor.
+    ///
+    /// Rounds inward (`min` up, `max` down) whenever at least one `7.5 MHz` hardware step
+    /// lies inside `[min_khz, max_khz]` so a floor is never rounded down nor a ceiling
+    /// rounded up. For narrow sub-step ranges with no exact grid point inside (e.g.
+    /// `nvidia-smi -lgc 1000,1000`), snaps both bounds to the nearest hardware step to
+    /// match stock `nvidia-smi -lgc` behavior.
+    #[inline]
+    pub const fn to_ndiv_lock(self) -> GpcClockLock {
+        match (self.min_khz, self.max_khz) {
+            (None, None) => GpcClockLock::UNLOCKED,
+            (Some(min_khz), None) => GpcClockLock {
+                min_ndiv: ceil_khz_to_gpc_ndiv(min_khz),
+                max_ndiv: 0,
+            },
+            (None, Some(max_khz)) => GpcClockLock {
+                min_ndiv: 0,
+                max_ndiv: floor_khz_to_gpc_ndiv(max_khz),
+            },
+            (Some(min_khz), Some(max_khz)) => {
+                let lo = ceil_khz_to_gpc_ndiv(min_khz);
+                let hi = floor_khz_to_gpc_ndiv(max_khz);
+                if lo <= hi {
+                    GpcClockLock {
+                        min_ndiv: lo,
+                        max_ndiv: hi,
+                    }
+                } else {
+                    let mid = min_khz.saturating_add(max_khz.saturating_sub(min_khz) / 2);
+                    let snap = khz_to_gpc_ndiv(mid);
+                    GpcClockLock {
+                        min_ndiv: snap,
+                        max_ndiv: snap,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Quantized GV100 GPC NAFLL locked clock bounds (`0` = that bound is unlocked; non-zero values
+/// are valid NAFLL NDIVs in `MIN_IDLE_GPC_NDIV..=MAX_SAFE_GPC_NDIV`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpcClockLock {
+    pub min_ndiv: u16,
+    pub max_ndiv: u16,
+}
+
+impl GpcClockLock {
+    pub const UNLOCKED: Self = Self {
+        min_ndiv: 0,
+        max_ndiv: 0,
+    };
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        self.min_ndiv != 0 || self.max_ndiv != 0
+    }
+
+    #[inline]
+    pub const fn pack(self) -> u32 {
+        ((self.min_ndiv as u32) << 16) | (self.max_ndiv as u32)
+    }
+
+    #[inline]
+    pub const fn unpack(packed: u32) -> Self {
+        Self {
+            min_ndiv: (packed >> 16) as u16,
+            max_ndiv: (packed & 0xffff) as u16,
+        }
+    }
+
+    /// True when the locked minimum clock exceeds the P8 low-power ceiling (`MIN_SAFE_GPC_NDIV`,
+    /// `555 MHz`), so the GPU must stay in Active P0 rather than stepping down into P8 idle.
+    #[inline]
+    pub const fn prevent_low_power_idle(self) -> bool {
+        self.min_ndiv > MIN_SAFE_GPC_NDIV
+    }
+
+    /// Applies the locked `[min_ndiv, max_ndiv]` envelope to an Active P0 target NDIV.
+    ///
+    /// Respects `base_ndiv == 0` (explicit `v100_p0_gpc_ndiv=0` disable) and keeps Active P0
+    /// targets within `MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV` so `boost_gv100_p0` always
+    /// receives a safe P0 frequency.
+    #[inline]
+    pub const fn clamp_active_ndiv(self, base_ndiv: u16) -> u16 {
+        if base_ndiv == 0 {
+            return 0;
+        }
+        let hi = if self.max_ndiv == 0 || self.max_ndiv > MAX_SAFE_GPC_NDIV {
+            MAX_SAFE_GPC_NDIV
+        } else if self.max_ndiv < MIN_SAFE_GPC_NDIV {
+            MIN_SAFE_GPC_NDIV
+        } else {
+            self.max_ndiv
+        };
+        let lo_raw = if self.min_ndiv > MIN_SAFE_GPC_NDIV {
+            self.min_ndiv
+        } else {
+            MIN_SAFE_GPC_NDIV
+        };
+        let lo = if lo_raw > hi { hi } else { lo_raw };
+        if base_ndiv < lo {
+            lo
+        } else if base_ndiv > hi {
+            hi
+        } else {
+            base_ndiv
+        }
+    }
+
+    /// Applies the locked `[min_ndiv, max_ndiv]` envelope to a LowPower P8 idle target NDIV
+    /// while respecting the hardware floor (`MIN_IDLE_GPC_NDIV` with V/F, `MIN_SAFE_GPC_NDIV`
+    /// on the static boot rail).
+    #[inline]
+    pub const fn clamp_idle_ndiv(self, base_idle_ndiv: u16, vf_active: bool) -> u16 {
+        let hw_min = if vf_active {
+            MIN_IDLE_GPC_NDIV
+        } else {
+            MIN_SAFE_GPC_NDIV
+        };
+        let mut ndiv = base_idle_ndiv;
+        if self.min_ndiv != 0 && ndiv < self.min_ndiv {
+            ndiv = self.min_ndiv;
+        }
+        if self.max_ndiv != 0 && ndiv > self.max_ndiv {
+            ndiv = self.max_ndiv;
+        }
+        if ndiv < hw_min {
+            hw_min
+        } else if ndiv > MAX_SAFE_GPC_NDIV {
+            MAX_SAFE_GPC_NDIV
+        } else {
+            ndiv
+        }
+    }
+}
+
 /// Decodes the raw GV100 `VOLT_DEVICE_PWM` (`BIT 'P'` `P[27][0]`) LOGIC rail microvolts
 /// from `NV_THERM_VID0_PWM_0` (`period` in `[11:0]`) and `NV_THERM_VID0_PWM_1` (`duty` in `[11:0]`).
 ///
@@ -395,6 +581,18 @@ pub enum ThermalTier {
     Full = 0,
     Warm = 1,
     Hot = 2,
+}
+
+impl ThermalTier {
+    /// Maximum GPC NDIV permitted while in this thermal tier (`u16::MAX` for `Full`).
+    #[inline]
+    pub const fn max_gpc_ndiv(self) -> u16 {
+        match self {
+            Self::Full => u16::MAX,
+            Self::Warm => WARM_GPC_NDIV,
+            Self::Hot => HOT_GPC_NDIV,
+        }
+    }
 }
 
 /// Saved boot state + live dynamic boost state for thermal guard & clean teardown.
@@ -868,8 +1066,14 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// 1 Hz dynamic thermal guard: reads on-die temperature (`0x20400`) and smoothly
-/// adjusts GPC NAFLL & VID0 voltage with hysteresis.
+/// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
+/// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
+/// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
+/// voltage with hysteresis.
+///
+/// When neither sensor returns a valid sample (e.g. `0x20460` bits `[30:29] == 0`
+/// and `0x20400` is `0`, `> 125`, or a PRI/bus error), returns `None` without
+/// modifying `state.tier`, clocks, or voltage (#1469).
 ///
 /// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
 #[inline(never)]
@@ -878,11 +1082,17 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     state: &mut SavedP0State,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
-    let raw = rd(regs, THERM_TEMP_C);
-    if is_bus_error(raw) {
+    let tsense = rd(
+        regs,
+        super::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+    );
+    let i2cs = rd(regs, THERM_TEMP_C);
+    let temp = super::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)?;
+    let whole_c = temp.whole_celsius();
+    if whole_c <= 0 {
         return None;
     }
-    let temp_c = raw & 0x1ff;
+    let temp_c = whole_c as u32;
     let next_tier = match state.tier {
         ThermalTier::Full => {
             if temp_c >= TEMP_HOT_ENTER_C {
@@ -912,11 +1122,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             }
         }
     };
-    let next_ndiv = match next_tier {
-        ThermalTier::Full => state.max_gpc_ndiv,
-        ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
-        ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
-    };
+    let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
@@ -2924,5 +3130,173 @@ mod tests {
             (rd(&mut gpu_up, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             160
         );
+    }
+
+    #[test]
+    fn gpc_clock_lock_quantization_and_clamping() {
+        // Exact 7.5 MHz grid points plus clamping at hardware bounds.
+        assert_eq!(khz_to_gpc_ndiv(0), MIN_IDLE_GPC_NDIV);
+        assert_eq!(khz_to_gpc_ndiv(135_000), 18);
+        assert_eq!(khz_to_gpc_ndiv(300_000), 40);
+        assert_eq!(khz_to_gpc_ndiv(555_000), MIN_SAFE_GPC_NDIV);
+        assert_eq!(khz_to_gpc_ndiv(900_000), 120);
+        assert_eq!(khz_to_gpc_ndiv(1_000_000), 133);
+        assert_eq!(khz_to_gpc_ndiv(1_200_000), 160);
+        assert_eq!(khz_to_gpc_ndiv(1_425_000), DEFAULT_P0_GPC_NDIV);
+        assert_eq!(khz_to_gpc_ndiv(1_530_000), MAX_SAFE_GPC_NDIV);
+        assert_eq!(khz_to_gpc_ndiv(9_999_000), MAX_SAFE_GPC_NDIV);
+
+        // Unlocked range is a pure pass-through.
+        let unlocked = LockedGpcRange::UNLOCKED.to_ndiv_lock();
+        assert!(!unlocked.is_active());
+        assert!(!unlocked.prevent_low_power_idle());
+        assert_eq!(unlocked.pack(), 0);
+        assert_eq!(GpcClockLock::unpack(0), unlocked);
+        assert_eq!(unlocked.clamp_active_ndiv(0), 0);
+        assert_eq!(
+            unlocked.clamp_active_ndiv(DEFAULT_P0_GPC_NDIV),
+            DEFAULT_P0_GPC_NDIV
+        );
+        assert_eq!(
+            unlocked.clamp_idle_ndiv(DEFAULT_IDLE_P8_GPC_NDIV, true),
+            DEFAULT_IDLE_P8_GPC_NDIV
+        );
+        assert_eq!(
+            unlocked.clamp_idle_ndiv(MIN_SAFE_GPC_NDIV, false),
+            MIN_SAFE_GPC_NDIV
+        );
+
+        // `-lgc 1425,1425`: locks P0 at 1425 MHz and prevents P8 low-power idle.
+        let lock_1425 = LockedGpcRange {
+            min_khz: Some(1_425_000),
+            max_khz: Some(1_425_000),
+        }
+        .to_ndiv_lock();
+        assert!(lock_1425.is_active());
+        assert!(lock_1425.prevent_low_power_idle());
+        assert_eq!(GpcClockLock::unpack(lock_1425.pack()), lock_1425);
+        assert_eq!(lock_1425.clamp_active_ndiv(190), 190);
+        assert_eq!(lock_1425.clamp_active_ndiv(160), 190);
+        assert_eq!(lock_1425.clamp_active_ndiv(0), 0); // respects v100_p0_gpc_ndiv=0
+
+        // `-lgc 900,900`: wakes to 900 MHz (not 1425 MHz) and prevents P8 idle.
+        let lock_900 = LockedGpcRange {
+            min_khz: Some(900_000),
+            max_khz: Some(900_000),
+        }
+        .to_ndiv_lock();
+        assert!(lock_900.prevent_low_power_idle());
+        assert_eq!(lock_900.clamp_active_ndiv(190), 120);
+
+        // `-lgc 1530,1530`: raises active request from default 190 to 204.
+        let lock_1530 = LockedGpcRange {
+            min_khz: Some(1_530_000),
+            max_khz: Some(1_530_000),
+        }
+        .to_ndiv_lock();
+        assert_eq!(lock_1530.clamp_active_ndiv(190), 204);
+
+        // `ninfer-serve --gpu-clock-floor 1425` sends `[1425, 1530]`: keeps default 190, blocks P8.
+        let floor_1425 = LockedGpcRange {
+            min_khz: Some(1_425_000),
+            max_khz: Some(1_530_000),
+        }
+        .to_ndiv_lock();
+        assert!(floor_1425.prevent_low_power_idle());
+        assert_eq!(floor_1425.clamp_active_ndiv(190), 190);
+
+        // `-lgc 450,1200`: allows P8 idle raised to 450 MHz (60) and caps P0 active at 1200 MHz (160).
+        let lock_450_1200 = LockedGpcRange {
+            min_khz: Some(450_000),
+            max_khz: Some(1_200_000),
+        }
+        .to_ndiv_lock();
+        assert!(!lock_450_1200.prevent_low_power_idle());
+        assert_eq!(lock_450_1200.clamp_active_ndiv(190), 160);
+        assert_eq!(lock_450_1200.clamp_idle_ndiv(40, true), 60);
+        assert_eq!(lock_450_1200.clamp_idle_ndiv(74, false), 74);
+
+        // `-lgc 135,225`: caps LowPower idle to 225 MHz (30) with V/F, keeps active safe at 555 MHz (74).
+        let lock_low = LockedGpcRange {
+            min_khz: Some(135_000),
+            max_khz: Some(225_000),
+        }
+        .to_ndiv_lock();
+        assert!(!lock_low.prevent_low_power_idle());
+        assert_eq!(lock_low.clamp_idle_ndiv(40, true), 30);
+        assert_eq!(lock_low.clamp_idle_ndiv(74, false), MIN_SAFE_GPC_NDIV);
+        assert_eq!(lock_low.clamp_active_ndiv(190), MIN_SAFE_GPC_NDIV);
+
+        // Off-grid range `[1000, 1205]` MHz rounds strictly inward to `[1005.0, 1200.0]` MHz
+        // (134..=160) so floor never rounds down and ceiling never rounds up.
+        let inward = LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_205_000),
+        }
+        .to_ndiv_lock();
+        assert_eq!(inward.min_ndiv, 134);
+        assert_eq!(inward.max_ndiv, 160);
+        assert!(ndiv_to_khz(inward.min_ndiv) >= 1_000_000);
+        assert!(ndiv_to_khz(inward.max_ndiv) <= 1_205_000);
+
+        // Sub-step single-value lock `-lgc 1000,1000` snaps to nearest 7.5 MHz grid point (133 = 997.5 MHz).
+        let single_offgrid = LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_000_000),
+        }
+        .to_ndiv_lock();
+        assert_eq!(single_offgrid.min_ndiv, 133);
+        assert_eq!(single_offgrid.max_ndiv, 133);
+
+        // Thermal tier ceilings used by thermal ticks, direct retunes, and wake clamping.
+        assert_eq!(ThermalTier::Full.max_gpc_ndiv(), u16::MAX);
+        assert_eq!(ThermalTier::Warm.max_gpc_ndiv(), WARM_GPC_NDIV);
+        assert_eq!(ThermalTier::Hot.max_gpc_ndiv(), HOT_GPC_NDIV);
+    }
+
+    #[test]
+    fn thermal_tick_ignores_invalid_and_zero_sensor_readings() {
+        let mut regs = MockGv100::new(0x1400_00a1);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut regs, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        saved.tier = ThermalTier::Hot;
+        saved.cur_gpc_ndiv = HOT_GPC_NDIV;
+        saved.cur_vid_duty = vid_duty_for_ndiv(HOT_GPC_NDIV);
+
+        // Invalid 0x20460 (bits 30:29 == 0) + zero 0x20400 must NOT relax Hot -> Full (#1469).
+        for (tsense, i2cs) in [
+            (0x0000_0000u32, 0x0000_0000u32),
+            (0x0000_0000, 0xffff_ffff),
+            (0xbadf_5040, 0x0000_0000),
+            (0x0000_0000, 126),
+        ] {
+            regs.regs.insert(
+                crate::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+                tsense,
+            );
+            regs.regs.insert(THERM_TEMP_C, i2cs);
+            assert_eq!(
+                thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {}),
+                None,
+                "tsense={tsense:#x} i2cs={i2cs:#x} must not change tier"
+            );
+            assert_eq!(saved.tier, ThermalTier::Hot);
+            assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        }
+
+        // Valid 0x20460 TSENSE reading (bits 30:29 = 1, 60 C = 60 << 8 >> 3 = 1920 = 0x780 -> << 3 = 0x3c00)
+        // drives tier transition even when 0x20400 is 0.
+        let tsense_60c = (1u32 << 29) | ((60u32 * 32) << 3);
+        regs.regs.insert(
+            crate::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+            tsense_60c,
+        );
+        regs.regs.insert(THERM_TEMP_C, 0);
+        let res = thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {});
+        assert!(res.is_some());
+        assert_eq!(saved.tier, ThermalTier::Full);
     }
 }

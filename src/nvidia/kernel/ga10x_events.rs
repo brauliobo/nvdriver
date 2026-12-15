@@ -30,7 +30,9 @@ use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
+    PDISP_FE_INTR_RETRIGGER_LOW,
 };
+use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -55,7 +57,7 @@ unsafe extern "C" {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     unsafe extern "C" {
         fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
     }
@@ -63,7 +65,7 @@ fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
     mask
 }
 
@@ -222,17 +224,23 @@ const MSI_REARM: u32 = 0x0008_8704;
 const GSP_IRQSCLR: u32 = 0x11_0004;
 const GSP_IRQSTAT: u32 = 0x11_0008;
 const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
-/// NVDisplay v04_01 low-latency interrupt registers (GA102, verified in 580.178.04 `nv-kernel.o_binary`):
+/// NVDisplay v04_01..v05_04 low-latency interrupt registers (verified in `ogkm-620.85.02`
+/// `v03_00`/`v04_01`/`v05_01`/`v05_02` `dev_disp.h` and `kern_disp*.c`/`kernel_head*.c`):
 /// - `0x611800 + 4*head`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (W1C clear; `kheadResetPendingLastData_v03_00`,
 ///   `kheadResetRgLineIntrMask_v03_00`, `kheadHandleRgSemIntr_v04_01`).
 /// - `0x611858`: `NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` (read + W1C; `kdispReadAwakenChannelNumMask_v03_00`).
 /// - `0x61185c`: `NV_PDISP_FE_EVT_STAT_AWAKEN_OTHER` bit 0 = Core (read + W1C; `_kdispHandleAwakenChnMask`).
-/// - `0x611868`: `NV_PDISP_FE_EVT_STAT_WIN_SEM` (read + W1C; `kdispHandleWinSemEvt_v04_01`).
-/// - `0x611a00`: `NV_PDISP_FE_EVT_EN_OTHER` bit 26 (`0x0400_0000`) enables `WIN_SEM`.
+/// - `0x611868`: `NV_PDISP_FE_EVT_STAT_SEM_WIN` (read + W1C; `kdispHandleWinSemEvt_v04_01`).
+/// - `0x611a00`: `NV_PDISP_FE_EVT_DISPATCH` bit 26 (`0x0400_0000`) = `SEM_WIN` pending.
 /// - `0x611c00 + 4*head`: `NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING(head)` (read-only masked status;
 ///   bit 1 = `LAST_DATA` VBLANK, bit 2 = `RG_VBLANK`, bits 5..6 = `RG_LINE_A/B`, bits 16..21 = `RG_SEM[0..5]`).
-/// - `0x611c30`: `NV_PDISP_FE_EVT_DISPATCH` (bit 8 = `AWAKEN`, bit 9 = `WIN_SEM`).
-/// - `0x611d80 + 4*head`: `NV_PDISP_FE_EVT_EN_HEAD_TIMING(head)` (`kheadWriteVblankIntrEnable_KERNEL_v04_00`).
+/// - `0x611c30`: `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` (bit 8 = `AWAKEN`, bit 9 = `WIN_SEM`).
+/// - `0x611d80 + 4*head`: `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`v04_00..v05_01`,
+///   `kheadWriteVblankIntrEnable_KERNEL_v04_00`).
+/// - `0x611ef0 + 4*head`: `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`v05_02+` Blackwell,
+///   `kheadWriteVblankIntrEnable_KERNEL_v05_02`).
+/// - `0x611f34`: `NV_PDISP_FE_INTR_RETRIGGER(1)` (`v05_01+` Blackwell `DISP_INTERRUPT_VECTOR_LOW_LATENCY`,
+///   `kdispIntrRetrigger_v05_01`, `kern_disp.c:1309, 1882`).
 const PDISP_HEAD_TIMING_EVT_STAT_BASE: u32 = 0x61_1800;
 const PDISP_EVT_STAT_AWAKEN_WIN: u32 = 0x61_1858;
 const PDISP_EVT_STAT_AWAKEN_OTHER: u32 = 0x61_185c;
@@ -243,7 +251,6 @@ const PDISP_HEAD_TIMING_STAT_BASE: u32 = 0x61_1c00;
 const PDISP_EVT_DISPATCH: u32 = 0x61_1c30;
 const PDISP_EVT_DISPATCH_AWAKEN_BIT: u32 = 1 << 8;
 const PDISP_EVT_DISPATCH_WIN_SEM_BIT: u32 = 1 << 9;
-const PDISP_HEAD_TIMING_EN_BASE: u32 = 0x61_1d80;
 const PDISP_HEAD_TIMING_VBLANK_BIT: u32 = 0x2;
 const PDISP_HEAD_TIMING_RG_VBLANK_BIT: u32 = 0x4;
 const PDISP_HEAD_TIMING_RG_LINE_MASK: u32 = 0x60;
@@ -520,41 +527,66 @@ impl Events {
         }
     }
 
-    /// Dispatches any pending VBLANK, hotplug, and kernel-callback events outside RM locks.
+    /// Dispatches pending display and kernel callbacks from the IRQ thread.
     ///
     /// # Safety
     /// Caller MUST NOT hold `nv_rs_rmapi_lock` or `nv_rs_rm_api_lock` (strict lock order).
     #[inline(never)]
     pub(crate) fn dispatch_modeset_pending(&self) {
-        let pm = self.take_pending_modeset();
-        dispatch_one_modeset(pm);
+        let pending = self.take_pending_modeset();
+        let gpu_id = pending.gpu_id;
+        let retry = dispatch_modeset_masks(pending, |kind, head_or_dpy, unplug_mask| {
+            crate::modeset_ffi::try_dispatch_irq(kind, gpu_id, head_or_dpy, unplug_mask)
+        });
+        if retry.vblank_heads != 0 || retry.plug_mask != 0 || retry.unplug_mask != 0 {
+            self.vblank_pending.fetch_or(retry.vblank_heads, Ordering::AcqRel);
+            self.queue_hotplug(retry.plug_mask, retry.unplug_mask);
+            // The acknowledged IRQ may be the last one, so kick the RM event worker.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
         self.dispatch_kernel_cbs();
     }
 }
 
-/// Dispatches one GPU's snapshotted VBLANK and hotplug masks to `modeset_ffi` outside all RM locks,
-/// plus any queued `0x78`/`0x7e` kernel callbacks for that GPU.
+/// Returns the undelivered portion of the snapshot after the first busy event.
+fn dispatch_modeset_masks(
+    mut pm: PendingModeset,
+    mut dispatch: impl FnMut(DispIrqEventKind, u32, u32) -> bool,
+) -> PendingModeset {
+    for head in 0..MAX_DISP_HEADS {
+        let bit = 1 << head;
+        if pm.vblank_heads & bit == 0 {
+            continue;
+        }
+        if !dispatch(DispIrqEventKind::Vblank, head, 0) {
+            return pm;
+        }
+        pm.vblank_heads &= !bit;
+    }
+    if (pm.plug_mask != 0 || pm.unplug_mask != 0)
+        && dispatch(DispIrqEventKind::Hotplug, pm.plug_mask, pm.unplug_mask)
+    {
+        pm.plug_mask = 0;
+        pm.unplug_mask = 0;
+    }
+    pm
+}
+
+/// Delivers a snapshot from the RM event worker, which has released the node mutex.
+/// IRQ teardown joins the IRQ thread only, so the worker can wait on `rm_api`.
 #[inline(never)]
 pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
-    if pm.vblank_heads != 0 {
-        for head in 0..MAX_DISP_HEADS {
-            if pm.vblank_heads & (1 << head) != 0 {
-                unsafe {
-                    crate::modeset_ffi::nv_rs_modeset_dispatch_irq(2, pm.gpu_id, head, 0);
-                }
-            }
-        }
-    }
-    if pm.plug_mask != 0 || pm.unplug_mask != 0 {
+    dispatch_modeset_masks(pm, |kind, head_or_dpy, unplug_mask| {
         unsafe {
             crate::modeset_ffi::nv_rs_modeset_dispatch_irq(
-                1,
+                kind as u32,
                 pm.gpu_id,
-                pm.plug_mask,
-                pm.unplug_mask,
+                head_or_dpy,
+                unplug_mask,
             );
         }
-    }
+        true
+    });
     if let Some(g) = crate::ga10x::get(pm.gpu_id) {
         g.ev.dispatch_kernel_cbs();
     }
@@ -691,11 +723,19 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         if vblank_heads != 0 {
             self.e.vblank_pending.fetch_or(vblank_heads, Ordering::AcqRel);
         }
+        let mut masked_storm = false;
         if handled_disp {
             self.e.unhandled_disp.store(0, Ordering::Relaxed);
         } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
-            // Unacknowledged level-triggered display vector: mask its leaf bit so it cannot storm.
+            // Unacknowledged display vector: mask its leaf bit so it cannot storm.
             self.e.mask_slot(SLOT_DISP);
+            masked_storm = true;
+        }
+        if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
+            // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
+            // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
+            // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
+            wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
         }
         (vblank_heads != 0, disp_rm_events)
     }
@@ -704,6 +744,19 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     let e = unsafe { &*ctx.cast::<Events>() };
     e.irqs.fetch_add(1, Ordering::Relaxed);
+    // First few interrupts only: how many deliveries the single MSI really carried. A session that
+    // never sees a display interrupt then differs from one whose MSI stopped after N deliveries.
+    let n = e.irqs.load(Ordering::Relaxed);
+    if n <= 8 {
+        ga10x_gsp::note(
+            e.pci,
+            b"events: msi#, top, nleaf\0",
+            n,
+            u64::from(e.top),
+            e.nleaf as u64,
+            0,
+        );
+    }
     let cfg = Ga10xTopConfig {
         vecs: &e.vec,
         leaves: &e.leaf[..e.nleaf],
@@ -756,6 +809,9 @@ unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
             wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
         }
         wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
+        if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
+            wr(e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+        }
         if e.msi_policy.should_rearm_msi_on_unmask() {
             wr(e.pci, MSI_REARM, 0);
         }
@@ -981,25 +1037,30 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         core::hint::spin_loop();
     }
     if closed {
+        // The IRQ thread can no longer restore undelivered modeset events.
+        e.vblank_pending.store(0, Ordering::Release);
+        e.hotplug_plug_pending.store(0, Ordering::Release);
+        e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
     }
 }
 
-/// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,
-/// `kheadWriteVblankIntrEnable_KERNEL_v04_00`) for `head` (0..4) on a GA10x GPU.
+/// Enables or disables hardware head VBLANK timing interrupts for `head` (0..4) on a GA10x+ GPU:
+/// `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`0x611d80 + 4*head`, `v04_00..v05_01`) or
+/// `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`0x611ef0 + 4*head`, `v05_02+` Blackwell).
 #[inline(never)]
 pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
     if head >= MAX_DISP_HEADS || g.ev.pci.is_null() {
         return;
     }
-    let en_reg = PDISP_HEAD_TIMING_EN_BASE + 4 * head;
+    let en_reg = g.ev.msi_policy.vblank_intr_en_reg(head);
     let cur = rd(g.ev.pci, en_reg);
     if cur == u32::MAX {
         return;
     }
     if enable {
         // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
-        // matching `kheadWriteVblankIntrEnable_KERNEL_v04_00` -> `kheadResetPendingLastData_v03_00`).
+        // matching `kheadWriteVblankIntrEnable_KERNEL_{v04_00,v05_02}` -> `kheadResetPendingLastData_v03_00`).
         wr(
             g.ev.pci,
             PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
@@ -1009,6 +1070,9 @@ pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
         g.ev.unhandled_disp.store(0, Ordering::Relaxed);
         if g.ev.armed.load(Ordering::Acquire) {
             g.ev.unmask_slot(SLOT_DISP);
+            if g.ev.msi_policy.should_retrigger_disp() && g.ev.vec[SLOT_DISP] != u32::MAX {
+                wr(g.ev.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+            }
         }
     } else {
         wr(g.ev.pci, en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT);
@@ -1139,10 +1203,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
         nonstall_bits: 0,
         other_bits: 0,
     },
-    msi_policy: GspSingleMsiPolicy {
-        rearm_msi: false,
-        gsp_retrigger: false,
-    },
+    msi_policy: GspSingleMsiPolicy::ZERO,
     gpu: AtomicU32::new(0),
     on: AtomicBool::new(false),
     armed: AtomicBool::new(false),
@@ -1591,8 +1652,11 @@ impl Gv100 {
         let (mut got, mut stuck) = (0u32, 0u32);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
-            if s != u32::MAX && s & 2 != 0 {
-                wr(pci, 0x40_0120, 2);
+            // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
+            // `SEMAPHORE` bit 1, etc.) so a non-semaphore GR non-stall interrupt does not leave
+            // a residual bit that permanently quarantines `gr_bit`.
+            if s != 0 && s != u32::MAX {
+                wr(pci, 0x40_0120, s);
                 got |= 1;
             } else {
                 stuck |= 1 << self.gr_bit;
@@ -1617,7 +1681,13 @@ impl Gv100 {
             self.stuck.fetch_or(stuck, Ordering::AcqRel);
         }
         if got != 0 {
-            self.pending.fetch_or(got, Ordering::AcqRel);
+            let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
+            if rem != got {
+                self.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem != 0 {
+                self.pending.fetch_or(rem, Ordering::AcqRel);
+            }
         }
         true
     }
@@ -1732,8 +1802,11 @@ unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if r == 0 && e.mask.load(Ordering::Acquire) != 0 {
-            e.unmask_hw();
+        if e.mask.load(Ordering::Acquire) != 0 {
+            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
+            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
+            // line armed so healthy GV100 non-stall RM completion events keep firing.
+            return e.unmask_hw();
         }
         r
     }

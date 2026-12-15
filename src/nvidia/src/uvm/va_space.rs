@@ -149,9 +149,28 @@ impl GpuProperties {
 
     /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
-    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
-    /// GV11B Xavier, or unknown `0`) supports both.
+    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta (`0x140` GV100, `0x150`
+    /// GV11B Xavier, or unknown `0`) keeps the 49-bit window. Blackwell2 (`0x1b0`,
+    /// GB202 and the other GB20x dies) uses the 57-bit MMU already in
+    /// `mmu::Architecture::Blackwell` and `mmu_v3::NUM_VA_BITS`. Stock
+    /// `uvm_hal_blackwell_arch_init_properties` (580.178.04) sets `max_channel_va`
+    /// to `1 << 57`. `can_address` still admits the lower canonical half
+    /// (`end < 1 << 56`) when `va_bits == 57`. `page_sizes` is what
+    /// `map_sked_reflected` admits. Stock `page_sizes_blackwell` also lists
+    /// 512M and 256G, but the kernel writes one 4 KiB SKED PTE per page while
+    /// `nv_rs_uvm_ioctl` holds the RM node lock and `nv_rs_uvm_lock`. A 256 GiB
+    /// length is 67,108,864 iterations, so those two sizes stay out of the
+    /// discrete mask until one large SKED PTE exists. The MMU walker in
+    /// `mmu.rs` still lists them. Implementation `0xb` (GB20B) keeps the
+    /// integrated set, 4K, 64K and 2M, which is also the discrete set here.
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
+        Self::for_arch_impl(id, uuid, arch, 0)
+    }
+
+    /// Same as [`Self::for_arch`], with the `PMC_BOOT_0` implementation nibble.
+    /// GB20B is `0xb`. Discrete Blackwell2, including GB202 implementation 2,
+    /// does not add 512M or 256G to `page_sizes`.
+    pub const fn for_arch_impl(id: u8, uuid: [u8; 16], arch: u32, implementation: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
@@ -163,6 +182,15 @@ impl GpuProperties {
                 props.replayable_faults_supported = true;
             }
             0x140 | 0x150 => {}
+            0x1b0 => {
+                props.va_bits = 57;
+                props.max_channel_va = 1 << 57;
+                // Discrete dies share the integrated sizes. 512M and 256G would
+                // pass the SKED gate and then loop as 4 KiB PTEs under both locks.
+                if implementation != 0xb {
+                    props.page_sizes = 0x1000 | 0x1_0000 | 0x20_0000;
+                }
+            }
             _ => {}
         }
         props
@@ -287,8 +315,20 @@ pub trait Backend {
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
-    /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
-    /// of overlapping mappings: `DupMemory`, placement and size checks,
+    /// Object ownership and backing bounds, before an overlapping external mapping
+    /// is removed. The default accepts. The kernel backend rejects an unauthorized
+    /// object and a range that runs past the allocation.
+    fn external_alloc_bounds(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// `uvm_map_external_allocation_on_gpu` after its address checks, the bounds
+    /// preflight, and the removal of overlapping mappings: placement,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
     fn map_external(
         &mut self,
@@ -307,6 +347,17 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable>;
+    /// nvidia_rs: a reference to the RM memory object `(client, object)` that keeps its memory
+    /// until [`Backend::unpin_external`], as the original's duped handle (`DupMemory`) does.
+    /// `(0, pin)` takes one more reference to what `pin` holds.
+    fn pin_external(
+        &mut self,
+        client: u32,
+        object: u32,
+    ) -> Result<Result<u32, NvStatus>, Unavailable>;
+    /// nvidia_rs: drops a reference [`Backend::pin_external`] gave (`FreeDupedHandle`); the
+    /// memory is freed when nothing else holds it.
+    fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable>;
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -433,6 +484,15 @@ pub trait Backend {
     /// invalidate unconfirmed (meaning the GPU could still hold a cached translation).
     fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
         false
+    }
+    /// Resolves or rejects any pre-existing external-map TLB rollback on `gpu_va_space`
+    /// before acquiring a new external-memory pin, so a retry failure for an earlier
+    /// mapping cannot retain an unrelated allocation's pin.
+    fn flush_pending_external_rollback(
+        &mut self,
+        _gpu_va_space: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
     }
     /// Prevents further GPU access to `gpu_va_space` after an unconfirmed rollback TLB
     /// invalidate (for example by unbinding its page directory when no unstopped channels
@@ -584,6 +644,9 @@ struct ExternalMap {
     client: u32,
     object: u32,
     offset: u64,
+    /// nvidia_rs: the reference [`Backend::pin_external`] gave for this mapping, so freeing
+    /// the user's handle does not free memory the GPU still maps.
+    pin: u32,
 }
 
 const NO_MAP: ExternalMap = ExternalMap {
@@ -593,6 +656,7 @@ const NO_MAP: ExternalMap = ExternalMap {
     client: 0,
     object: 0,
     offset: 0,
+    pin: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -671,6 +735,24 @@ pub struct VaSpace<const R: usize, const C: usize> {
     init_flags_mask: u64,
 }
 
+/// Most bytes one semaphore pool or one managed mmap may take. Both allocate every 4K kernel
+/// page at once, under the RM node lock and the UVM lock.
+pub const EAGER_MAX_BYTES: u64 = 256 << 20;
+
+/// Whether `request` more bytes of eagerly allocated UVM kernel pages (semaphore pools, managed
+/// mmap ranges) may be taken while `in_use` bytes of them are live: one request is at most
+/// `EAGER_MAX_BYTES`, and all of them together at most `budget` (a share of host RAM).
+#[inline]
+pub const fn eager_pages_admit(in_use: u64, request: u64, budget: u64) -> bool {
+    if request > EAGER_MAX_BYTES {
+        return false;
+    }
+    match in_use.checked_add(request) {
+        Some(total) => total <= budget,
+        None => false,
+    }
+}
+
 /// `uvm_api_range_invalid_aligned`.
 fn range_invalid(base: u64, length: u64, alignment: u64) -> bool {
     !base.is_multiple_of(alignment)
@@ -701,6 +783,17 @@ fn can_address(environment: &Environment, gpu: &GpuProperties, address: u64, siz
         (1u64 << shift, u64::MAX)
     };
     end < first || address >= outer
+}
+
+/// A 57-bit channel window must sit in one canonical half. `mmu_v3::va_indices_4k`
+/// keeps bit 56 alone, so `1 << 56` and `0xff00_0000_0000_0000` select the same
+/// PTE. External maps already refuse that hole. Other VA widths keep the numeric
+/// `max_channel_va` check only.
+fn channel_window_canonical(va_bits: u8, base: u64, end: u64) -> bool {
+    if va_bits != 57 {
+        return true;
+    }
+    end < (1u64 << 56) || (base >= 0xff00_0000_0000_0000 && end >= base)
 }
 
 impl<const R: usize, const C: usize> VaSpace<R, C> {
@@ -790,30 +883,41 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
-    /// `[base, end]`, in address order. Returns the first non-OK unmap status when any
-    /// mapping's TLB invalidate could not be confirmed, after clearing remaining entries.
+    /// `[base, end]`, in address order; `unpin` also drops the reference each one holds to
+    /// its memory. Returns the first non-OK unmap status when any mapping's TLB invalidate
+    /// could not be confirmed, after clearing remaining entries. On a backend error the
+    /// entries already released are dropped too, so the table stays sorted.
     fn unmap_maps_within(
         &mut self,
         backend: &mut impl Backend,
         gpu: u8,
         token: Option<u64>,
+        unpin: bool,
         base: u64,
         end: u64,
     ) -> Result<NvStatus, Unavailable> {
         let (first, last) = self.maps_within(gpu, base, end);
         let mut unconfirmed = status::OK;
-        if let Some(token) = token {
-            for index in first..last {
-                let map = self.maps[index];
-                let st = match backend.unmap_external(token, map.start, map.end - map.start + 1) {
-                    Ok(st) => st,
-                    Err(error) => {
-                        self.remove_maps(first, index);
-                        return Err(error);
+        for index in first..last {
+            let map = self.maps[index];
+            let mut released = Ok(status::OK);
+            if let Some(token) = token {
+                released = backend.unmap_external(token, map.start, map.end - map.start + 1);
+            }
+            // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory, so
+            // it stays allocated (a leak on a TLB fault, never a reuse).
+            if released == Ok(status::OK) && unpin {
+                released = backend.unpin_external(map.pin).map(|()| status::OK);
+            }
+            match released {
+                Ok(st) => {
+                    if st != status::OK && unconfirmed == status::OK {
+                        unconfirmed = st;
                     }
-                };
-                if st != status::OK && unconfirmed == status::OK {
-                    unconfirmed = st;
+                }
+                Err(error) => {
+                    self.remove_maps(first, index);
+                    return Err(error);
                 }
             }
         }
@@ -1460,7 +1564,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        let _ = self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        // A kept tree may still be walked: its mappings keep their memory.
+        let _ =
+            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
@@ -1568,6 +1674,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::OUT_OF_RANGE;
                 break;
             }
+            // A rejected object or a range past the allocation must not drop the
+            // mapping that already covers this VA. Addressability alone does not
+            // check either. The 57-bit window reaches this path; the old 49-bit
+            // window returned OUT_OF_RANGE first.
+            let bounds = backend.external_alloc_bounds(token, &memory, length, offset)?;
+            if bounds != status::OK {
+                result = bounds;
+                break;
+            }
+            // Video and system memory reject an offset that is not a multiple of
+            // 4 KiB. That used to run after the unmap below. Base and length
+            // already failed above. Refuse here so the old mapping stays.
+            if !offset.is_multiple_of(PAGE_SIZE_4K) {
+                result = status::INVALID_ARGUMENT;
+                break;
+            }
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
@@ -1583,10 +1705,27 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
+            let ready_status = backend.flush_pending_external_rollback(token)?;
+            if ready_status != status::OK {
+                result = ready_status;
+                break;
+            }
+            let pin = match backend.pin_external(memory.client, memory.object)? {
+                Ok(pin) => pin,
+                Err(failed) => {
+                    result = failed;
+                    break;
+                }
+            };
             result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
             if result != status::OK {
                 if backend.external_map_rollback_pending(token) {
+                    // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
+                    // space and retain the pin so backing cannot be freed while cached GPU
+                    // translations may survive.
                     self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
+                } else {
+                    backend.unpin_external(pin)?;
                 }
                 break;
             }
@@ -1601,6 +1740,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     client: memory.client,
                     object: memory.object,
                     offset,
+                    pin,
                 },
             );
             mapped |= 1 << gpu.id;
@@ -1610,7 +1750,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, base, end)? != status::OK {
+                    if self.unmap_maps_within(backend, gpu, token, true, base, end)? != status::OK {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
                 }
@@ -1660,7 +1800,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, range.start, range.end)?
+                    if self.unmap_maps_within(backend, gpu, token, true, range.start, range.end)?
                         != status::OK
                     {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
@@ -1735,7 +1875,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if self.map_count == R {
                 return Ok(status::NO_MEMORY);
             }
-            let st = backend.unmap_external(token, base, end - base + 1)?;
+            // The piece after the hole holds the memory too.
+            let tail_pin = match backend.pin_external(0, head.pin)? {
+                Ok(pin) => pin,
+                Err(failed) => return Ok(failed),
+            };
+            let st = match backend.unmap_external(token, base, end - base + 1) {
+                Ok(st) => st,
+                Err(error) => {
+                    // The tail piece is not stored: drop its reference, keep the first error.
+                    let _ = backend.unpin_external(tail_pin);
+                    return Err(error);
+                }
+            };
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -1743,6 +1895,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     start: end + 1,
                     // saturating: a bogus offset from user space then fails the export's bounds check
                     offset: head.offset.saturating_add(end + 1 - head.start),
+                    pin: tail_pin,
                     ..head
                 },
             );
@@ -1765,7 +1918,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
-        let st = self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        let st = self.unmap_maps_within(backend, gpu_id, Some(token), true, base, end)?;
         if st != status::OK && unconfirmed == status::OK {
             unconfirmed = st;
         }
@@ -2062,7 +2215,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
             let end = base + length - 1;
-            if end >= gpu.max_channel_va {
+            // The numeric limit stays `1 << 57`. The hole under that limit is not
+            // a distinct address: it selects the upper-canonical PTE.
+            if end >= gpu.max_channel_va || !channel_window_canonical(gpu.va_bits, base, end) {
                 result = status::OUT_OF_RANGE;
             }
             // create_va_ranges.

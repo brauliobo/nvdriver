@@ -23,7 +23,8 @@ pub const PMC_BIT_PFIFO: u32 = 1 << 8; // 0x0100
 pub const PMC_BIT_PGRAPH: u32 = 1 << 12; // 0x1000
 pub const PMC_BIT_THERM: u32 = 1 << 18; // 0x0004_0000
 pub const PMC_BIT_PMU: u32 = 1 << 24; // 0x0100_0000
-pub const PMC_BIT_HUB: u32 = 1 << 27; // 0x0800_0000 (MMU fault + Access Counter)
+/// `NV_PMC_INTR_0` HUB/MMU fault bit (`bit 9`, matching `uvm::replayable_faults::PMC_BIT_HUB`).
+pub const PMC_BIT_HUB: u32 = 1 << 9; // 0x0200 (MMU fault + Access Counter)
 pub const PMC_BIT_NVLINK: u32 = 1 << 28; // 0x1000_0000
 
 const PFIFO_INTR_0: u32 = 0x0000_2100;
@@ -48,6 +49,17 @@ const PGRAPH_EX_SKED: u32 = 1 << 8;
 const PGRAPH_EX_FE_DEBUG: u32 = 1 << 9;
 const PGRAPH_EX_GPC: u32 = 1 << 24;
 const PGRAPH_EX_BE: u32 = 1 << 25;
+/// Non-GPC `NV_PGRAPH_EXCEPTION` (`0x400108`) HWW unit bits that represent fatal
+/// graphics-engine faults requiring Xid 13 Robust Channel recovery.
+pub const PGRAPH_EX_NON_GPC_HWW_MASK: u32 = PGRAPH_EX_FE
+    | PGRAPH_EX_MEMFMT
+    | PGRAPH_EX_PD
+    | PGRAPH_EX_SCC
+    | PGRAPH_EX_DS
+    | PGRAPH_EX_MME
+    | PGRAPH_EX_SKED;
+/// `NV_PGRAPH_PRI_FECS_CURRENT_CTX`: bit 31 = VALID, bits 27:0 = instance-block phys >> 12.
+pub const FECS_CURRENT_CTX: u32 = 0x0040_9b00;
 const PGRAPH_HWW_RESET_BIT30: u32 = 0x4000_0000;
 const PGRAPH_ECC_RESET_BIT31: u32 = 0x8000_0000;
 const FECS_ECC_STATUS: u32 = 0x0040_9678;
@@ -158,6 +170,41 @@ pub struct PgraphExceptionSummary {
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
     pub gpc_detail: u32,
+    /// Non-zero SM0/SM1 `HWW_WARP_ESR & 0xffff` error code captured on a faulting TPC.
+    pub warp_esr: u32,
+    /// Snapshot of `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`0x409b00`) before clearing.
+    pub current_ctx: u32,
+}
+
+impl PgraphExceptionSummary {
+    /// Returns the fatal NVIDIA Xid code (`Xid 13` / `GR_EXCEPTION`) when this PGRAPH
+    /// exception is an unrecoverable graphics-engine fault (non-GPC unit HWW or SM warp
+    /// exception), or `None` for benign/correctable exceptions (e.g. SM/GPC/FECS ECC SBEs).
+    pub const fn fatal_xid_code(self) -> Option<u32> {
+        if self.exception == u32::MAX {
+            return None;
+        }
+        if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0 || (self.warp_esr & 0x0000_ffff) != 0
+        {
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        } else {
+            None
+        }
+    }
+
+    /// Decodes the 4 KiB-aligned faulting channel instance-block address from
+    /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`bit 31 = VALID`, `bits 27:0 = inst_ptr >> 12`).
+    pub const fn faulting_inst_ptr(self) -> Option<u64> {
+        if self.current_ctx == u32::MAX || (self.current_ctx & 0x8000_0000) == 0 {
+            return None;
+        }
+        let ptr = self.current_ctx & 0x0fff_ffff;
+        if ptr == 0 {
+            None
+        } else {
+            Some((ptr as u64) << 12)
+        }
+    }
 }
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
@@ -168,52 +215,190 @@ fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatu
     Ok(())
 }
 
-/// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers matching
-/// stock 580.196.07 (`_nv032271rm`, `_nv032269rm`, `_nv032267rm`, `_nv032293rm`,
-/// `_nv032405rm`, `_nv032041rm`/`_nv032035rm`/`_nv032038rm`/`_nv032024rm`/`_nv032032rm`,
-/// `_nv032487rm`/`_nv032504rm`/`_nv032497rm`, `_nv032018rm`) so level-triggered
-/// `NV_PGRAPH_INTR` bit 21 (`0x0020_0000`) deasserts cleanly.
-///
-/// When `force_all` is `true` (RC fault recovery), clears all FE/MEMFMT/SKED/GPC/TPC
-/// exception status registers unconditionally even if `NV_PGRAPH_EXCEPTION` reads 0.
+/// Phase-distinguished error returned by [`clear_pgraph_exceptions_capturing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgraphClearPhaseError {
+    /// Snapshot capture was incomplete (`PGRAPH_EXCEPTION` or a required context/ESR
+    /// read failed or returned `0xffff_ffff`); no destructive ESR clear writes ran.
+    CaptureFailed(NvStatus),
+    /// Snapshot capture completed cleanly (and `out` is authoritative), but a subsequent
+    /// ESR clear/reset register operation failed.
+    CleanupFailed(NvStatus),
+}
+
+impl PgraphClearPhaseError {
+    #[inline]
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::CaptureFailed(s) | Self::CleanupFailed(s) => s,
+        }
+    }
+}
+
+/// Variant of [`clear_pgraph_exceptions`] that writes the captured exception summary
+/// into `out` BEFORE issuing any fallible register clear writes, so callers still receive
+/// the fatal context/ESR snapshot even if a later clear write returns an I/O error.
 #[inline(never)]
-pub fn clear_pgraph_exceptions(
+pub fn clear_pgraph_exceptions_into(
     io: &mut impl RegisterIo,
     force_all: bool,
-) -> Result<PgraphExceptionSummary, NvStatus> {
-    let ex = if force_all {
-        // In forced RC recovery, every exception source register is cleared
-        // unconditionally regardless of the summary word; do not let a failed
-        // summary read abort the forced clears.
+    out: &mut PgraphExceptionSummary,
+) -> Result<(), NvStatus> {
+    clear_pgraph_exceptions_impl(io, force_all, !force_all, false, out)
+        .map_err(PgraphClearPhaseError::status)
+}
+
+/// Strict-capture PGRAPH exception sweep that separates snapshot capture errors
+/// ([`PgraphClearPhaseError::CaptureFailed`]) from post-snapshot ESR cleanup errors
+/// ([`PgraphClearPhaseError::CleanupFailed`]).
+///
+/// When `force_all` is true, sticky ESRs are swept unconditionally after the snapshot
+/// reads complete cleanly; if `PGRAPH_EXCEPTION` or any required snapshot register fails
+/// to read or returns `0xffff_ffff`, returns `CaptureFailed` without zeroing any ESRs.
+#[inline(never)]
+pub fn clear_pgraph_exceptions_capturing(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+    out: &mut PgraphExceptionSummary,
+) -> Result<(), PgraphClearPhaseError> {
+    clear_pgraph_exceptions_impl(io, force_all, true, true, out)
+}
+
+fn clear_pgraph_exceptions_impl(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+    strict_capture: bool,
+    reject_all_ones_summary: bool,
+    out: &mut PgraphExceptionSummary,
+) -> Result<(), PgraphClearPhaseError> {
+    *out = PgraphExceptionSummary::default();
+    let ex = if !strict_capture {
+        // In tolerant forced cleanup (no follow-up capture), every exception source
+        // register is cleared unconditionally regardless of the summary word; do not
+        // let a failed summary read abort the forced clears.
         io.read32(PGRAPH_EXCEPTION).unwrap_or(0)
     } else {
-        io.read32(PGRAPH_EXCEPTION)?
+        io.read32(PGRAPH_EXCEPTION)
+            .map_err(PgraphClearPhaseError::CaptureFailed)?
     };
-    if !force_all && ex == u32::MAX {
-        return Ok(PgraphExceptionSummary {
-            exception: u32::MAX,
-            gpc_detail: 0,
-        });
+    if strict_capture && ex == u32::MAX {
+        out.exception = u32::MAX;
+        return if reject_all_ones_summary {
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
+        } else {
+            Ok(())
+        };
+    }
+    out.exception = if ex == u32::MAX { 0 } else { ex };
+    if ex != 0 && ex != u32::MAX {
+        out.current_ctx = if !strict_capture {
+            io.read32(FECS_CURRENT_CTX).unwrap_or(0)
+        } else {
+            let v = io
+                .read32(FECS_CURRENT_CTX)
+                .map_err(PgraphClearPhaseError::CaptureFailed)?;
+            if v == u32::MAX {
+                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
+            }
+            v
+        };
     }
     let eff = if force_all { u32::MAX } else { ex };
-    let mut gpc_detail = 0u32;
 
-    if !force_all && ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
-        let gpc_mask = io.read32(PGRAPH_EXCEPTION1)?;
+    if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
+        let gpc_mask = if !strict_capture {
+            io.read32(PGRAPH_EXCEPTION1).unwrap_or(0)
+        } else {
+            let v = io
+                .read32(PGRAPH_EXCEPTION1)
+                .map_err(PgraphClearPhaseError::CaptureFailed)?;
+            if v == u32::MAX {
+                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
+            }
+            v
+        };
         if gpc_mask != 0 && gpc_mask != u32::MAX {
-            let gpc = gpc_mask.trailing_zeros();
-            if gpc < 6 {
+            let mut rem = gpc_mask & 0x3f;
+            'gpc_scan: while rem != 0 {
+                let gpc = rem.trailing_zeros();
+                rem &= !(1u32 << gpc);
                 for tpc in 0..7u32 {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
-                    let tpc_ex = io.read32(base + 0x508)?;
+                    let tpc_ex = if !strict_capture {
+                        io.read32(base + 0x508).unwrap_or(0)
+                    } else {
+                        let v = io
+                            .read32(base + 0x508)
+                            .map_err(PgraphClearPhaseError::CaptureFailed)?;
+                        if v == u32::MAX {
+                            return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                0x0000_0065,
+                            )));
+                        }
+                        v
+                    };
                     if tpc_ex != 0 && tpc_ex != u32::MAX {
-                        let lrf_st = io.read32(base + 0x358)?;
-                        let g_esr = io.read32(base + 0x614)?;
-                        gpc_detail = ((gpc & 0xf) << 28)
+                        let lrf_st = if !strict_capture {
+                            io.read32(base + 0x358).unwrap_or(0)
+                        } else {
+                            io.read32(base + 0x358)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?
+                        };
+                        let g_esr = if !strict_capture {
+                            io.read32(base + 0x614).unwrap_or(0)
+                        } else {
+                            io.read32(base + 0x614)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?
+                        };
+                        let detail = ((gpc & 0xf) << 28)
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        break;
+                        if out.gpc_detail == 0 {
+                            out.gpc_detail = detail;
+                        }
+                        let sm0 = if !strict_capture {
+                            io.read32(base + 0x730).unwrap_or(0)
+                        } else {
+                            let v = io
+                                .read32(base + 0x730)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?;
+                            if v == u32::MAX {
+                                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                    0x0000_0065,
+                                )));
+                            }
+                            v
+                        };
+                        let sm1 = if !strict_capture {
+                            io.read32(base + 0x7b0).unwrap_or(0)
+                        } else {
+                            let v = io
+                                .read32(base + 0x7b0)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?;
+                            if v == u32::MAX {
+                                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                    0x0000_0065,
+                                )));
+                            }
+                            v
+                        };
+                        let w0 = if sm0 != u32::MAX {
+                            sm0 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w1 = if sm1 != u32::MAX {
+                            sm1 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w = if w0 != 0 { w0 } else { w1 };
+                        if w != 0 {
+                            out.warp_esr = w;
+                            out.gpc_detail = detail;
+                            break 'gpc_scan;
+                        }
                     }
                 }
             }
@@ -233,66 +418,125 @@ pub fn clear_pgraph_exceptions(
     ];
     for (bit, reg) in UNIT_ESRS {
         if (eff & bit) != 0 {
-            rmw_hww_reset_bit30(io, reg)?;
+            rmw_hww_reset_bit30(io, reg).map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     // FECS Falcon ECC status (`_nv032018rm`, bit 31 = RESET).
     if force_all {
-        io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+        io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
     } else {
-        let fecs_ecc = io.read32(FECS_ECC_STATUS)?;
+        let fecs_ecc = io
+            .read32(FECS_ECC_STATUS)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
         if fecs_ecc != 0 && fecs_ecc != u32::MAX {
-            io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+            io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
         for reg in BCAST_SM_ECC_STATUS_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
-        io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+        io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
-        io.write32(0x0041_9f30, 0)?;
-        io.write32(0x0041_9fb0, 0)?;
-        io.write32(0x0041_9f34, u32::MAX)?;
-        io.write32(0x0041_9fb4, u32::MAX)?;
-        io.write32(0x0041_9e14, u32::MAX)?;
-        io.write32(0x0041_9c30, 0x403f_0000)?;
+        io.write32(0x0041_9f30, 0)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9fb0, 0)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9f34, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9fb4, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9e14, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9c30, 0x403f_0000)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`).
         for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
-            rmw_hww_reset_bit30(io, reg)?;
+            rmw_hww_reset_bit30(io, reg).map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     if (eff & PGRAPH_EX_BE) != 0 {
         // Broadcast BE/ROP HWW ESRs (`gr_load_sequence::ltc_enables` / `_nv032247rm`).
-        io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)?;
-        io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)?;
+        io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
     }
 
-    Ok(PgraphExceptionSummary {
-        exception: if ex == u32::MAX { 0 } else { ex },
-        gpc_detail,
-    })
+    Ok(())
 }
+
+/// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers matching
+/// stock 580.196.07 (`_nv032271rm`, `_nv032269rm`, `_nv032267rm`, `_nv032293rm`,
+/// `_nv032405rm`, `_nv032041rm`/`_nv032035rm`/`_nv032038rm`/`_nv032024rm`/`_nv032032rm`,
+/// `_nv032487rm`/`_nv032504rm`/`_nv032497rm`, `_nv032018rm`) so level-triggered
+/// `NV_PGRAPH_INTR` bit 21 (`0x0020_0000`) deasserts cleanly.
+///
+/// When `force_all` is `true` (RC fault recovery), clears all FE/MEMFMT/SKED/GPC/TPC
+/// exception status registers unconditionally even if `NV_PGRAPH_EXCEPTION` reads 0.
+#[inline(never)]
+pub fn clear_pgraph_exceptions(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+) -> Result<PgraphExceptionSummary, NvStatus> {
+    let mut summary = PgraphExceptionSummary::default();
+    clear_pgraph_exceptions_into(io, force_all, &mut summary)?;
+    Ok(summary)
+}
+
+/// Sink receiving fatal PGRAPH exceptions cleared during an IRQ service pass.
+/// `drain_pgraph_intr` checks [`Self::can_accept`] BEFORE clearing a hardware
+/// `PGRAPH_INTR_EXCEPTION` so a full collector leaves the fault pending in hardware
+/// for the immediate next IRQ pass rather than dropping a cleared fault.
+pub trait FatalFaultSink {
+    fn can_accept(&mut self) -> bool;
+    fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32);
+}
+
+impl FatalFaultSink for () {
+    fn can_accept(&mut self) -> bool {
+        true
+    }
+    fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {}
+}
+
+pub const PFIFO_INTR_BIND_ERROR: u32 = 0x0000_252c;
+pub const PFIFO_INTR_SCHED_ERROR: u32 = 0x0000_254c;
+pub const PFIFO_INTR_CHSW_ERROR: u32 = 0x0000_256c;
+pub const PFIFO_INTR_FB_FLUSH_TIMEOUT: u32 = 0x0000_258c;
+/// `_nv028072rm`: `NV_PFIFO_INTR_SCHED_ERROR_CODE_CTXSW_TIMEOUT` (`0x0a`).
+pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
+/// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
+pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
 
 /// Result of one storm-guarded top/bottom IRQ service pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServiceOutcome {
     pub pfifo_serviced: u32,
+    pub pfifo_sched_error: u32,
     pub pgraph_serviced: u32,
     pub sw_methods_serviced: u32,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
+    pub pgraph_warp_esr: u32,
+    pub fatal_xid: u32,
+    pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
 }
@@ -356,6 +600,112 @@ impl StormGuardedServicer {
         Ok(outcome)
     }
 
+    /// Drains pending `PGRAPH_INTR` bits (up to 64 iterations). Returns `Ok((drained, deferred))`
+    /// where `drained` is `true` when `PGRAPH_INTR` read `0` before the cap, and `deferred` is
+    /// `true` when draining stopped BEFORE clearing a pending `PGRAPH_INTR_EXCEPTION` because
+    /// `can_accept_fatal` reported the caller's batch is full (leaving the exception uncleared
+    /// in hardware for the next IRQ pass so no cleared fatal fault is ever dropped).
+    fn drain_pgraph_intr(
+        &self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(bool, bool), NvStatus> {
+        for _ in 0..64 {
+            let gr_intr = io.read32(PGRAPH_INTR)?;
+            if gr_intr == 0 {
+                return Ok((true, false));
+            }
+            if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
+                return Ok((false, true));
+            }
+            outcome.pgraph_serviced |= gr_intr;
+            if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
+                let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
+                let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
+                let method = trap_addr & 0x3ffc;
+                let ctl = io.read32(PGRAPH_FIFO)?;
+                io.write32(PGRAPH_FIFO, ctl | 0x1_0000)?;
+                match method {
+                    0x023c => match trap_data & 3 {
+                        1 => {
+                            let v = io.read32(PGRAPH_SW_023C_REG)?;
+                            io.write32(PGRAPH_SW_023C_REG, v & !0x0200_0000)?;
+                        }
+                        2 => {
+                            let v = io.read32(PGRAPH_SW_023C_REG)?;
+                            io.write32(PGRAPH_SW_023C_REG, v | 0x0200_0000)?;
+                        }
+                        _ => {}
+                    },
+                    0x0238 => {
+                        let mut v = io.read32(PGRAPH_SW_0238_0250_REG)?;
+                        if (trap_data & 2) != 0 {
+                            v |= 0x20;
+                        } else {
+                            v &= !0x20;
+                        }
+                        if (trap_data & 4) != 0 {
+                            v |= 0x400;
+                        } else {
+                            v &= !0x400;
+                        }
+                        io.write32(PGRAPH_SW_0238_0250_REG, v)?;
+                    }
+                    0x0250 => {
+                        let v = io.read32(PGRAPH_SW_0238_0250_REG)?;
+                        let next = if (trap_data & 1) != 0 {
+                            v | 0x1000_0000
+                        } else {
+                            v & !0x1000_0000
+                        };
+                        io.write32(PGRAPH_SW_0238_0250_REG, next)?;
+                    }
+                    _ => {}
+                }
+                io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
+                outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
+            }
+            if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 {
+                let mut summary = PgraphExceptionSummary::default();
+                let clear_res = clear_pgraph_exceptions_into(io, false, &mut summary);
+                // Forward captured telemetry and fatal fault BEFORE propagating any
+                // clear-write error so an earlier ESR clear cannot lose the fault record.
+                outcome.pgraph_exception |= summary.exception;
+                if outcome.pgraph_exception_detail == 0 {
+                    outcome.pgraph_exception_detail = summary.gpc_detail;
+                }
+                if outcome.pgraph_warp_esr == 0 && summary.warp_esr != 0 {
+                    outcome.pgraph_warp_esr = summary.warp_esr;
+                    if summary.gpc_detail != 0 {
+                        outcome.pgraph_exception_detail = summary.gpc_detail;
+                    }
+                }
+                if let Some(xid) = summary.fatal_xid_code() {
+                    if outcome.fatal_xid == 0 {
+                        outcome.fatal_xid = xid;
+                    }
+                    if outcome.fatal_inst_ptr == 0 {
+                        if let Some(inst_ptr) = summary.faulting_inst_ptr() {
+                            outcome.fatal_inst_ptr = inst_ptr;
+                        }
+                    }
+                    sink.record(summary, xid);
+                }
+                clear_res?;
+            }
+            let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
+            if other != 0 {
+                io.write32(PGRAPH_INTR, other)?;
+            }
+            let ctl = io.read32(PGRAPH_FIFO)?;
+            if (ctl & 1) == 0 {
+                io.write32(PGRAPH_FIFO, ctl | 1)?;
+            }
+        }
+        Ok((false, false))
+    }
+
     /// Accumulates serviced interrupt and exception telemetry into `outcome` as each source is
     /// cleared so callers retrying a transient `XVE_EOI` / rearm error keep telemetry for
     /// exceptions already cleared on an earlier attempt.
@@ -364,92 +714,90 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
     ) -> Result<(), NvStatus> {
-        if (self.active_mask & PMC_BIT_PFIFO) != 0 {
-            let fifo = io.read32(PFIFO_INTR_0)?;
-            if (fifo & 0x4000_0000) != 0 {
-                let rl_evt = io.read32(PFIFO_INTR_RUNLIST)?;
-                if rl_evt != 0 {
-                    io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
-                }
-            }
-            // Acknowledge any other write-1-to-clear PFIFO interrupt bits so PMC bit 8 clears.
-            let other_fifo = fifo & !0x4000_0000;
-            if other_fifo != 0 {
-                io.write32(PFIFO_INTR_0, other_fifo)?;
-            }
-            outcome.pfifo_serviced |= fifo;
-        }
+        let mut noop = ();
+        self.thread_service_into_with_sink(io, outcome, &mut noop)
+    }
 
-        if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            for _ in 0..64 {
-                let gr_intr = io.read32(PGRAPH_INTR)?;
-                if gr_intr == 0 {
+    /// Variant of [`Self::thread_service_into`] that forwards every fatal PGRAPH
+    /// exception cleared during the pass into `sink` and stops BEFORE clearing an
+    /// exception if `sink.can_accept()` returns `false` (leaving it pending for the
+    /// next IRQ pass without quarantining `PMC_BIT_PGRAPH`).
+    pub fn thread_service_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        let mut pfifo_deferred_for_batch = false;
+        if (self.active_mask & PMC_BIT_PFIFO) != 0 {
+            // Bounded 2-pass drain so a late PFIFO arrival right after the first
+            // snapshot is serviced before the PMC storm recheck runs.
+            for _ in 0..2u8 {
+                let fifo = io.read32(PFIFO_INTR_0)?;
+                if fifo == 0 {
                     break;
                 }
-                outcome.pgraph_serviced |= gr_intr;
-                if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
-                    let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
-                    let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
-                    let method = trap_addr & 0x3ffc;
-                    let ctl = io.read32(PGRAPH_FIFO)?;
-                    io.write32(PGRAPH_FIFO, ctl | 0x1_0000)?;
-                    match method {
-                        0x023c => match trap_data & 3 {
-                            1 => {
-                                let v = io.read32(PGRAPH_SW_023C_REG)?;
-                                io.write32(PGRAPH_SW_023C_REG, v & !0x0200_0000)?;
-                            }
-                            2 => {
-                                let v = io.read32(PGRAPH_SW_023C_REG)?;
-                                io.write32(PGRAPH_SW_023C_REG, v | 0x0200_0000)?;
-                            }
-                            _ => {}
-                        },
-                        0x0238 => {
-                            let mut v = io.read32(PGRAPH_SW_0238_0250_REG)?;
-                            if (trap_data & 2) != 0 {
-                                v |= 0x20;
-                            } else {
-                                v &= !0x20;
-                            }
-                            if (trap_data & 4) != 0 {
-                                v |= 0x400;
-                            } else {
-                                v &= !0x400;
-                            }
-                            io.write32(PGRAPH_SW_0238_0250_REG, v)?;
-                        }
-                        0x0250 => {
-                            let v = io.read32(PGRAPH_SW_0238_0250_REG)?;
-                            let next = if (trap_data & 1) != 0 {
-                                v | 0x1000_0000
-                            } else {
-                                v & !0x1000_0000
+                if (fifo & 0x4000_0000) != 0 {
+                    let rl_evt = io.read32(PFIFO_INTR_RUNLIST)?;
+                    if rl_evt != 0 {
+                        io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
+                    }
+                }
+                // Match stock `_nv028230rm` (`0x54a8a0`) + `_nv028072rm` (`0x554310`):
+                // read detail status registers before W1C on `PFIFO_INTR_0`.
+                if (fifo & 0x0000_0001) != 0 {
+                    let _ = io.read32(PFIFO_INTR_BIND_ERROR)?;
+                }
+                let mut defer_sched_bit = false;
+                if (fifo & 0x0000_0100) != 0 {
+                    let sched_err = io.read32(PFIFO_INTR_SCHED_ERROR)?;
+                    outcome.pfifo_sched_error = sched_err;
+                    if (sched_err & 0x1f) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+                        if !sink.can_accept() {
+                            // Preserve bit 8 in hardware until the recovery ring has space.
+                            defer_sched_bit = true;
+                            pfifo_deferred_for_batch = true;
+                        } else {
+                            let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
+                            let summary = PgraphExceptionSummary {
+                                current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
+                                ..PgraphExceptionSummary::default()
                             };
-                            io.write32(PGRAPH_SW_0238_0250_REG, next)?;
+                            if outcome.fatal_xid == 0 {
+                                outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
+                                outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+                            }
+                            sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
                         }
-                        _ => {}
-                    }
-                    io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
-                    outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
-                }
-                if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 {
-                    let summary = clear_pgraph_exceptions(io, false)?;
-                    outcome.pgraph_exception |= summary.exception;
-                    if outcome.pgraph_exception_detail == 0 {
-                        outcome.pgraph_exception_detail = summary.gpc_detail;
                     }
                 }
-                let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
-                if other != 0 {
-                    io.write32(PGRAPH_INTR, other)?;
+                if (fifo & 0x0001_0000) != 0 {
+                    let _ = io.read32(PFIFO_INTR_CHSW_ERROR)?;
                 }
-                let ctl = io.read32(PGRAPH_FIFO)?;
-                if (ctl & 1) == 0 {
-                    io.write32(PGRAPH_FIFO, ctl | 1)?;
+                if (fifo & 0x0100_0000) != 0 {
+                    let _ = io.read32(PFIFO_INTR_FB_FLUSH_TIMEOUT)?;
+                }
+                // Acknowledge any other write-1-to-clear PFIFO interrupt bits so PMC bit 8 clears.
+                let mut other_fifo = fifo & !0x4000_0000;
+                if defer_sched_bit {
+                    other_fifo &= !0x0000_0100;
+                }
+                if other_fifo != 0 {
+                    io.write32(PFIFO_INTR_0, other_fifo)?;
+                }
+                outcome.pfifo_serviced |= fifo;
+                if defer_sched_bit {
+                    break;
                 }
             }
         }
+
+        let (pgraph_drained, mut pgraph_deferred_for_batch) =
+            if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
+                self.drain_pgraph_intr(io, outcome, sink)?
+            } else {
+                (false, false)
+            };
 
         if (self.active_mask & PMC_BIT_PMU) != 0 {
             let pmu_intr = io.read32(PPWR_FALCON_IRQSTAT)?;
@@ -473,13 +821,39 @@ impl StormGuardedServicer {
         }
 
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
-        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`)
-        // that landed before the `PMC_INTR_0` recheck.
+        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`),
+        // a PGRAPH exception intentionally deferred because the caller's fatal batch reached
+        // capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH
+        // interrupt arriving after `PGRAPH_INTR` already drained to 0.
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+        if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
+            remaining &= !PMC_BIT_PFIFO;
+        }
         if (remaining & PMC_BIT_PGRAPH) != 0 {
-            let fresh_gr = io.read32(PGRAPH_INTR)?;
-            if fresh_gr == 0x10 {
+            if pgraph_deferred_for_batch {
                 remaining &= !PMC_BIT_PGRAPH;
+            } else {
+                let mut fresh_gr = io.read32(PGRAPH_INTR)?;
+                if fresh_gr == PGRAPH_INTR_SW_METHOD {
+                    remaining &= !PMC_BIT_PGRAPH;
+                } else if pgraph_drained && fresh_gr != 0 {
+                    let (_, deferred2) = self.drain_pgraph_intr(io, outcome, sink)?;
+                    pgraph_deferred_for_batch = deferred2;
+                    remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+                    if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
+                        remaining &= !PMC_BIT_PFIFO;
+                    }
+                    if (remaining & PMC_BIT_PGRAPH) != 0 {
+                        if pgraph_deferred_for_batch {
+                            remaining &= !PMC_BIT_PGRAPH;
+                        } else {
+                            fresh_gr = io.read32(PGRAPH_INTR)?;
+                            if fresh_gr == PGRAPH_INTR_SW_METHOD {
+                                remaining &= !PMC_BIT_PGRAPH;
+                            }
+                        }
+                    }
+                }
             }
         }
         if remaining != 0 {
@@ -753,6 +1127,9 @@ mod tests {
         assert_eq!(out.pgraph_serviced, PGRAPH_INTR_EXCEPTION);
         assert_eq!(out.pgraph_exception, PGRAPH_EX_GPC);
         assert_eq!(out.pgraph_exception_detail, 0x3020_8000);
+        assert_eq!(out.pgraph_warp_esr, 0);
+        assert_eq!(out.fatal_xid, 0);
+        assert_eq!(out.fatal_inst_ptr, 0);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
         assert_eq!(gpu.base.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
@@ -912,5 +1289,440 @@ mod tests {
         assert_eq!(outcome.pgraph_exception, PGRAPH_EX_GPC);
         assert_eq!(outcome.pgraph_exception_detail, 0x2156_1234);
         assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn racing_pgraph_exception_at_recheck_services_without_quarantining() {
+        struct RacingExceptionGpu {
+            base: FakeGpu,
+            injected: bool,
+            lrf_ecc_pending: bool,
+        }
+        impl RegisterIo for RacingExceptionGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => {
+                        // Simulate a PGRAPH_INTR_EXCEPTION arriving right after the first
+                        // drain observed PGRAPH_INTR == 0, before PMC_INTR_0 recheck.
+                        if !self.injected && self.base.get(PGRAPH_INTR) == 0 {
+                            self.injected = true;
+                            self.lrf_ecc_pending = true;
+                        }
+                        let mut pmc = self.base.stuck_pmc;
+                        if self.read32(PGRAPH_INTR)? != 0 {
+                            pmc |= PMC_BIT_PGRAPH;
+                        }
+                        Ok(pmc)
+                    }
+                    PGRAPH_INTR => {
+                        let mut v = self.base.get(PGRAPH_INTR);
+                        if self.lrf_ecc_pending {
+                            v |= PGRAPH_INTR_EXCEPTION;
+                        }
+                        Ok(v)
+                    }
+                    PGRAPH_EXCEPTION => Ok(if self.lrf_ecc_pending {
+                        PGRAPH_EX_GPC
+                    } else {
+                        0
+                    }),
+                    _ => self.base.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x0041_9b58 && (value & PGRAPH_HWW_RESET_BIT30) != 0 {
+                    self.lrf_ecc_pending = false;
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        let mut gpu = RacingExceptionGpu {
+            base: FakeGpu::new(),
+            injected: false,
+            lrf_ecc_pending: false,
+        };
+        gpu.base.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        gpu.base.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        gpu.base.set(PGRAPH_TRAPPED_DATA_LO, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 1);
+        assert_eq!(out.pgraph_exception, PGRAPH_EX_GPC);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(PMC_BIT_HUB, crate::uvm::replayable_faults::PMC_BIT_HUB);
+    }
+
+    #[test]
+    fn unacknowledgeable_pgraph_exception_still_quarantines() {
+        struct StuckExceptionGpu {
+            base: FakeGpu,
+        }
+        impl RegisterIo for StuckExceptionGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => Ok(PGRAPH_INTR_EXCEPTION),
+                    PMC_INTR_0 => Ok(PMC_BIT_PGRAPH),
+                    _ => self.base.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.base.write32(offset, value)
+            }
+        }
+        let mut gpu = StuckExceptionGpu {
+            base: FakeGpu::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.rearmed_mask, 0);
+    }
+
+    #[test]
+    fn sm_warp_exception_reports_xid13_and_faulting_inst_ptr() {
+        let mut gpu = FakeGpu::new();
+        // GPC 1 TPC 2 has a benign ECC SBE while GPC 4 TPC 3 has a fatal SM1 warp exception
+        // (0x0010 = MISALIGNED_ADDR); FECS_CURRENT_CTX points to instance block 0x0007_fdf0_1000.
+        let gpc1_tpc2 = 0x0050_4000 + 0x8000 + 2 * 0x800;
+        let gpc4_tpc3 = 0x0050_4000 + 4 * 0x8000 + 3 * 0x800;
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, (1 << 1) | (1 << 4));
+        gpu.set(FECS_CURRENT_CTX, 0x8000_0000 | 0x007f_df01);
+        gpu.set(gpc1_tpc2 + 0x508, 0x2);
+        gpu.set(gpc1_tpc2 + 0x358, 0x8000);
+        gpu.set(gpc1_tpc2 + 0x614, 0x20);
+        gpu.set(gpc4_tpc3 + 0x508, 0x2);
+        gpu.set(gpc4_tpc3 + 0x614, 0x02);
+        gpu.set(gpc4_tpc3 + 0x7b0, 0x0100_0010);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.fatal_inst_ptr, 0x0000_0007_fdf0_1000);
+        assert_eq!(out.pgraph_warp_esr, 0x0010);
+        assert_eq!(out.pgraph_exception_detail, 0x4302_0000);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn non_gpc_hww_exception_reports_xid13_and_rejects_invalid_ctx() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE | PGRAPH_EX_SKED);
+        gpu.set(0x0040_4000, 0x4);
+        gpu.set(0x0040_7020, 0x1);
+        // VALID bit (bit 31) clear -> faulting_inst_ptr() must return None (0).
+        gpu.set(FECS_CURRENT_CTX, 0x007f_df01);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.fatal_inst_ptr, 0);
+        assert_eq!(out.pgraph_warp_esr, 0);
+
+        // Bus-error FECS_CURRENT_CTX (0xffffffff) and zero pointer (0x8000_0000) must also yield None.
+        let bad_ff = PgraphExceptionSummary {
+            exception: PGRAPH_EX_FE,
+            gpc_detail: 0,
+            warp_esr: 0,
+            current_ctx: u32::MAX,
+        };
+        assert_eq!(bad_ff.faulting_inst_ptr(), None);
+        let zero_ptr = PgraphExceptionSummary {
+            exception: PGRAPH_EX_FE,
+            gpc_detail: 0,
+            warp_esr: 0,
+            current_ctx: 0x8000_0000,
+        };
+        assert_eq!(zero_ptr.faulting_inst_ptr(), None);
+        // Unreadable PGRAPH_EXCEPTION (0xffffffff) must not classify as fatal.
+        let unreadable = PgraphExceptionSummary {
+            exception: u32::MAX,
+            gpc_detail: 0,
+            warp_esr: 0x10,
+            current_ctx: 0x8000_1234,
+        };
+        assert_eq!(unreadable.fatal_xid_code(), None);
+    }
+
+    #[test]
+    fn thread_service_with_sink_reports_distinct_faulting_instances() {
+        struct TwoFaultGpu {
+            step: usize,
+            intr_reads: usize,
+        }
+        impl RegisterIo for TwoFaultGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => {
+                        self.intr_reads += 1;
+                        if self.step < 2 {
+                            Ok(PGRAPH_INTR_EXCEPTION)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    PGRAPH_EXCEPTION => Ok(if self.step == 0 {
+                        PGRAPH_EX_FE
+                    } else {
+                        PGRAPH_EX_SKED
+                    }),
+                    FECS_CURRENT_CTX => Ok(if self.step == 0 {
+                        0x8000_0100
+                    } else {
+                        0x8000_0200
+                    }),
+                    PGRAPH_FIFO => Ok(1),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == PGRAPH_INTR {
+                    self.step += 1;
+                }
+                Ok(())
+            }
+        }
+
+        struct TestSink {
+            accept: bool,
+            seen: std::vec::Vec<(Option<u64>, u32, u32)>,
+        }
+        impl FatalFaultSink for TestSink {
+            fn can_accept(&mut self) -> bool {
+                self.accept
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+                self.seen
+                    .push((summary.faulting_inst_ptr(), summary.exception, xid));
+            }
+        }
+
+        let mut gpu = TwoFaultGpu {
+            step: 0,
+            intr_reads: 0,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = TestSink {
+            accept: true,
+            seen: std::vec::Vec::new(),
+        };
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+
+        assert_eq!(sink.seen.len(), 2);
+        assert_eq!(
+            sink.seen[0],
+            (
+                Some(0x0010_0000),
+                PGRAPH_EX_FE,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            )
+        );
+        assert_eq!(
+            sink.seen[1],
+            (
+                Some(0x0020_0000),
+                PGRAPH_EX_SKED,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            )
+        );
+    }
+
+    #[test]
+    fn thread_service_with_sink_preserves_fatal_summary_on_clear_write_error_and_defers_when_full()
+    {
+        struct FailLateClearGpu {
+            clears: usize,
+        }
+        impl RegisterIo for FailLateClearGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => Ok(PGRAPH_INTR_EXCEPTION),
+                    PGRAPH_EXCEPTION => Ok(PGRAPH_EX_FE | PGRAPH_EX_SKED),
+                    FECS_CURRENT_CTX => Ok(0x8000_0300),
+                    0x0040_4000 | 0x0040_7020 => Ok(0x1),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == 0x0040_7020 {
+                    // Fail AFTER 0x404000 already cleared.
+                    return Err(NvStatus(0x55));
+                }
+                self.clears += 1;
+                Ok(())
+            }
+        }
+
+        struct TestSink {
+            accept: bool,
+            seen: std::vec::Vec<(Option<u64>, u32, u32)>,
+        }
+        impl FatalFaultSink for TestSink {
+            fn can_accept(&mut self) -> bool {
+                self.accept
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+                self.seen
+                    .push((summary.faulting_inst_ptr(), summary.exception, xid));
+            }
+        }
+
+        let mut gpu = FailLateClearGpu { clears: 0 };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = TestSink {
+            accept: true,
+            seen: std::vec::Vec::new(),
+        };
+        let err = svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink);
+        assert!(err.is_err());
+        assert_eq!(sink.seen.len(), 1);
+        assert_eq!(sink.seen[0].0, Some(0x0030_0000));
+        assert_eq!(out.fatal_inst_ptr, 0x0030_0000);
+
+        // When batch is full before clearing, stop without clearing and do not quarantine PGRAPH.
+        let mut full_gpu = FakeGpu::new();
+        full_gpu.set(PMC_INTR_0, PMC_BIT_PGRAPH);
+        full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        full_gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        full_gpu.set(FECS_CURRENT_CTX, 0x8000_0400);
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out2 = ServiceOutcome::default();
+        let mut full_sink = TestSink {
+            accept: false,
+            seen: std::vec::Vec::new(),
+        };
+        svc2.thread_service_into_with_sink(&mut full_gpu, &mut out2, &mut full_sink)
+            .unwrap();
+        assert!(full_sink.seen.is_empty());
+        assert_eq!(svc2.stuck_mask, 0);
+        assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(full_gpu.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_capturing_separates_capture_and_cleanup_errors() {
+        struct PhaseGpu {
+            base: FakeGpu,
+            fail_read_reg: Option<u32>,
+            fail_write_reg: Option<u32>,
+            writes: usize,
+        }
+        impl RegisterIo for PhaseGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_read_reg == Some(offset) {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                if self.fail_write_reg == Some(offset) {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        // 1. PGRAPH_EXCEPTION == 0 with failing BE cleanup write -> CleanupFailed, not CaptureFailed.
+        let mut gpu0 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: Some(0x0040_8944),
+            writes: 0,
+        };
+        let mut s0 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu0, true, &mut s0),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
+        );
+        assert_eq!(s0.exception, 0);
+
+        // 2. PGRAPH_EXCEPTION != 0 with complete snapshot and failing BE write -> CleanupFailed with summary populated.
+        let mut gpu1 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: Some(0x0040_8944),
+            writes: 0,
+        };
+        gpu1.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        gpu1.base.set(FECS_CURRENT_CTX, 0x8000_0770);
+        let mut s1 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu1, true, &mut s1),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
+        );
+        assert_eq!(s1.exception, PGRAPH_EX_FE);
+        assert_eq!(s1.faulting_inst_ptr(), Some(0x0077_0000));
+
+        // 3. Failing snapshot read -> CaptureFailed and zero destructive writes.
+        let mut gpu2 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: Some(FECS_CURRENT_CTX),
+            fail_write_reg: None,
+            writes: 0,
+        };
+        gpu2.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        let mut s2 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu2, true, &mut s2),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x28)))
+        );
+        assert_eq!(gpu2.writes, 0);
+
+        // 4. All-ones FECS_CURRENT_CTX (PRI error word) -> CaptureFailed and zero destructive writes.
+        let mut gpu3 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: None,
+            writes: 0,
+        };
+        gpu3.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        gpu3.base.set(FECS_CURRENT_CTX, u32::MAX);
+        let mut s3 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu3, true, &mut s3),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
+        );
+        assert_eq!(gpu3.writes, 0);
+    }
+
+    #[test]
+    fn pfifo_sched_error_ctxsw_timeout_reads_status_w1c_and_records_fault() {
+        struct RecSink(Option<(u32, u64)>);
+        impl FatalFaultSink for RecSink {
+            fn can_accept(&mut self) -> bool {
+                self.0.is_none()
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.0 = Some((xid_code, summary.faulting_inst_ptr().unwrap_or(0)));
+            }
+        }
+
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_INTR_0, 0x4000_0100);
+        gpu.set(PFIFO_INTR_RUNLIST, 0x0000_1fff);
+        gpu.set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT);
+        gpu.set(FECS_CURRENT_CTX, 0x8000_1234);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = RecSink(None);
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+
+        assert_eq!(out.pfifo_serviced, 0x4000_0100);
+        assert_eq!(out.pfifo_sched_error, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT);
+        assert_eq!(out.fatal_xid, XID_FIFO_CTXSW_TIMEOUT);
+        assert_eq!(out.fatal_inst_ptr, 0x0000_0123_4000);
+        assert_eq!(sink.0, Some((XID_FIFO_CTXSW_TIMEOUT, 0x0000_0123_4000)));
     }
 }

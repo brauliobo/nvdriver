@@ -102,6 +102,17 @@ class BuildReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"unable to read module metadata"):
                 ORIGINAL_METADATA(self.root/"module")
 
+    def test_distinct_artifact_names_cannot_share_a_file(self):
+        config = self.root / "kernel_config"
+        log = self.root / "build_log"
+        config.unlink()
+        config.hardlink_to(log)
+        with self.assertRaisesRegex(ValueError, "build artifact paths reused"):
+            self.capture()
+        config.unlink()
+        config.write_bytes(log.read_bytes())
+        self.capture()
+
     def test_wrong_module_or_kernel_and_paths(self):
         r = self.capture()
         for commit,module,kernel in (("a"*40,self.audit["module_sha256"],"fixture"),
@@ -140,6 +151,9 @@ class BuildReceiptTests(unittest.TestCase):
         verdict = qualify(matrix,self.root)
         self.assertTrue(verdict["passes_declared_checks"],verdict)
         self.assertTrue(verdict["all_build_receipts_checked"])
+        self.assertFalse(verdict["passes_content_checked_gate"])
+        self.assertEqual(verdict["content_checked_gate_blockers"],
+                         ["structured performance contents not checked for every architecture"])
         # Assembly and combination preserve receipt requirements.
         fragments = []
         for row in rows:
@@ -158,8 +172,17 @@ class BuildReceiptTests(unittest.TestCase):
         # No silent downgrade of rows carrying build receipts.
         with self.assertRaisesRegex(ValueError,"schema 2"):
             qualify(dict(matrix,schema=1),self.root)
+        for row in rows:
+            name = row["performance"]["path"]
+            perf = json.loads((self.root / name).read_text())
+            row["performance"] = fixture.report(name, fixtures.structured_captures(perf, self.root))
+        complete = qualify(matrix, self.root)
+        self.assertTrue(complete["passes_content_checked_gate"], complete)
+        self.assertEqual(complete["content_checked_gate_blockers"], [])
         (self.root/"build_log").write_text("modified")
-        self.assertFalse(qualify(matrix,self.root)["passes_declared_checks"])
+        tampered = qualify(matrix,self.root)
+        self.assertFalse(tampered["passes_declared_checks"])
+        self.assertFalse(tampered["passes_content_checked_gate"])
 
 
 if __name__ == "__main__":

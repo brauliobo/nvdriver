@@ -42,6 +42,7 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -341,7 +342,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev), true);
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
@@ -350,6 +352,10 @@ static void nv_rs_remove(struct pci_dev *pdev)
             dev_warn(&pdev->dev,
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
+        /* A teardown that failed may have left the firmware able to keep writing through the
+         * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
+         * the allocator, including by the drain that runs when this module unloads. */
+        nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {
@@ -999,15 +1005,18 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): keep Bus
- * Master enabled while the bounded runtime-worker stop cleanly unloads any
- * active GSP session (which requires DMA for the unload RPC), then clear Bus
- * Master Enable once the stop completes or its deadline expires. */
+/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): detach
+ * modeset first (nvidia_modeset_remove), keep Bus Master enabled while the
+ * bounded runtime-worker stop cleanly unloads any active GSP session, then
+ * clear Bus Master Enable once the stop completes or its deadline expires. */
+extern void nv_rs_modeset_unregister_gpu(u32 gpu_id);
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+    if (owner) {
+        nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
+    }
     pci_clear_master(pdev);
     udelay(1);
 }

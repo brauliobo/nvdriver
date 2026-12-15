@@ -836,9 +836,9 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     b[GID + 12..GID + 28].copy_from_slice(&s.gid[..16]);
     let mut want = parse_static_info(&b).unwrap();
     // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not know
-    want.pma_total =
-        crate::gpu::fb_heap_gmc::pma_total(&s.fb_regions[..s.num_fb_regions as usize]).unwrap();
-    assert_ne!(want.pma_total, 0);
+    want.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(&s.fb_regions[..s.num_fb_regions as usize])
+        .unwrap();
+    assert_ne!(want.pma.total(0, 0), 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
@@ -958,4 +958,37 @@ fn rm_rpc_record_too_short_for_its_header_is_ignored() {
             sequence: 5
         }
     );
+}
+
+#[test]
+fn reserved_console_size_is_the_stock_console_reservation() {
+    // A firmware console's size wins over the VGA default; the RTX 4090's efifb console (1024x768x32) is 0x300000.
+    assert_eq!(reserved_console_size(0x30_0000, true), 0x30_0000);
+    assert_eq!(reserved_console_size(0x30_0000, false), 0x30_0000);
+    // No firmware console: the boot VGA device keeps the 256 KiB of the VGA text modes, any other GPU nothing.
+    assert_eq!(reserved_console_size(0, true), 0x4_0000);
+    assert_eq!(reserved_console_size(0, false), 0);
+    // Rounded up to 64 KiB.
+    assert_eq!(reserved_console_size(1, false), 0x1_0000);
+    assert_eq!(reserved_console_size(0x1_0001, true), 0x2_0000);
+}
+
+#[test]
+fn zero_fb_address_region_is_the_hal_default() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107
+    for f in [F::Tu10x, F::Tu11x, F::Ga10x, F::Ad10x] {
+        assert!(reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
+    for f in [
+        F::Null,
+        F::Ga100,
+        F::Gh100,
+        F::Gb10x,
+        F::Gb20x,
+        F::Gb10y,
+        F::Gb20y,
+    ] {
+        assert!(!reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
 }

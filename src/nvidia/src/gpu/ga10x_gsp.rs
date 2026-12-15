@@ -602,15 +602,19 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
 
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
+#[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
     TuringBar1(u64),
+    AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
-    /// Turing sets the VRAM PDB before triggering a BAR1 downgrade invalidate
-    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm, _nv040664rm).
+    /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
+    /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
+    /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
+    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm/_nv040944rm, _nv040664rm).
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
@@ -620,11 +624,14 @@ impl VfTlbInvalidate {
         const UPPER_PDB: u32 = 0xb8_30a4;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
+        const HUBTLB_ONLY: u32 = 1 << 2;
+        const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, command) = match self {
             Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
             Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -636,6 +643,189 @@ impl VfTlbInvalidate {
         wait()
     }
 }
+
+/// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
+pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
+const FB_FLUSH_BUSY: u32 = 0b11;
+const FB_FLUSH_FAST_READS: u32 = 1000;
+/// Stock polls the `NV_UFLUSH_*` busy bits until `GPU_TIMEOUT_DEFAULT` (seconds), not for a read count
+/// (`kmemsysDoCacheOp_GM107`).
+const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
+
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
+/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+pub fn fb_flush_wait(
+    mut read: impl FnMut() -> u32,
+    mut now_ns: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> bool {
+    for _ in 0..FB_FLUSH_FAST_READS {
+        if read() & FB_FLUSH_BUSY == 0 {
+            return true;
+        }
+    }
+    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    loop {
+        if read() & FB_FLUSH_BUSY == 0 {
+            return true;
+        }
+        if now_ns() > end {
+            return read() & FB_FLUSH_BUSY == 0;
+        }
+        pause();
+    }
+}
+
+/// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
+/// `Ga10xMem` stays on the generic invalidate.
+///
+/// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
+/// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
+/// family stay generic. The root write rebinds only for `Ampere`
+/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1Invalidate {
+    AllPdbs = 0,
+    Turing = 1,
+    Ampere = 2,
+}
+
+type Bar1Result = core::result::Result<(), i32>;
+
+impl Bar1Invalidate {
+    /// One arch dispatch for the root write and any later BAR1 invalidate.
+    pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match chip.arch_family() {
+            Some(ArchFamily::Turing) => Self::Turing,
+            // GA100 (implementation 0) keeps the generic invalidate. GA10x does not.
+            Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
+            _ => Self::AllPdbs,
+        }
+    }
+
+    /// Invalidates BAR1 translations without rebinding the instance block.
+    pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
+        let command = match self {
+            Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
+            Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+        };
+        command.issue(
+            || io.invalidate_wait(),
+            |reg, value| io.write_reg(reg, value),
+        )
+    }
+
+    /// Reject a saved Turing or GA10x root if either DWORD reads as all ones.
+    pub const fn root_entry_readable(self, entry: u64) -> bool {
+        match self {
+            Self::AllPdbs => true,
+            Self::Turing | Self::Ampere => {
+                entry as u32 != u32::MAX && (entry >> 32) as u32 != u32::MAX
+            }
+        }
+    }
+
+    fn update_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        entry: u64,
+        fb_len: u64,
+    ) -> Bar1Result {
+        io.write_root(root, entry);
+        // Drain the PRAMIN writes before rebinding or invalidating.
+        if self == Self::AllPdbs {
+            let _ = io.read_fb32(root);
+        } else if io.read_root(root) != entry {
+            return Err(EIO);
+        }
+        if matches!(self, Self::Ampere) {
+            rebind_bar1(io, root, fb_len)?;
+        }
+        self.issue(io, root)
+    }
+
+    /// Restore the old root if either installation or verification fails.
+    /// Return the original error and the rollback result separately.
+    pub fn replace_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        old: u64,
+        new: u64,
+        fb_len: u64,
+        verify: impl FnOnce() -> Bar1Result,
+    ) -> core::result::Result<(), (i32, Bar1Result)> {
+        if let Err(e) = self
+            .update_bar1_root(io, root, new, fb_len)
+            .and_then(|()| verify())
+        {
+            return Err((e, self.update_bar1_root(io, root, old, fb_len)));
+        }
+        Ok(())
+    }
+}
+
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
+/// Re-fetch the enabled video-memory instance block, which must name this PDB.
+fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
+    const BLOCK: u32 = 0xb8_0f40;
+    let value = io.read_reg(BLOCK);
+    let block = u64::from(value & 0x0fff_ffff) << 12;
+    if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
+        return Err(EIO);
+    }
+    let pdb = (u64::from(io.read_fb32(block + 0x204)) << 32)
+        | u64::from(io.read_fb32(block + 0x200) & 0xffff_f000);
+    if pdb != root {
+        return Err(EIO);
+    }
+    // A prior timed-out bind may still be pending when rollback gets here.
+    wait_bind_idle(io)?;
+    io.write_reg(BLOCK, value);
+    io.flush_writes();
+    wait_bind_idle(io)
+}
+
+fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
+    const STATUS: u32 = 0xb8_0f50;
+    let mut pri = false;
+    let done = io.poll_bind(|| {
+        let status = io.read_reg(STATUS);
+        pri = crate::gpu::gr_golden::is_pri_error(status);
+        pri || status & 3 == 0
+    });
+    if pri {
+        Err(EIO)
+    } else if done {
+        Ok(())
+    } else {
+        Err(ETIMEDOUT)
+    }
+}
+
+/// Mockable BAR1 root write, instance-block bind, and invalidate.
+pub trait Bar1RootIo {
+    fn read_reg(&self, reg: u32) -> u32;
+    fn write_reg(&self, reg: u32, value: u32);
+    /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
+    fn flush_writes(&self);
+    fn read_fb32(&self, addr: u64) -> u32;
+    fn read_root(&self, addr: u64) -> u64;
+    fn write_root(&self, addr: u64, entry: u64);
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
+    fn invalidate_wait(&self) -> Bar1Result;
+}
+
+#[cfg(test)]
+#[path = "ga10x_gsp_bar1_tests.rs"]
+mod bar1_tests;
 
 /// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
 /// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
@@ -2767,9 +2957,9 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
-    /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
-    /// not known (580).
-    pub pma_total: u64,
+    /// GSP-RM 615: what the heap size the stock CPU-RM reports depends on in this region table
+    /// (`fb_heap_gmc::PmaRegions::total`); all zero when not known (580).
+    pub pma: crate::gpu::fb_heap_gmc::PmaRegions,
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,
@@ -3056,6 +3246,56 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
+    /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
+    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+        use core::cell::Cell;
+        let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
+        let done = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > busy_reads {
+                    0
+                } else {
+                    busy
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn fb_flush_wait_idle_completes_on_first_read() {
+        assert_eq!(run_fb_flush_wait(0, 0b01), (true, 1, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_outlasting_the_fast_reads_still_completes() {
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        assert_eq!(run_fb_flush_wait(n, 0b01), (true, n + 1, 0));
+        // About 5 ms busy completes inside the time bound.
+        assert_eq!(
+            run_fb_flush_wait(n + 5000, 0b01),
+            (true, n + 5001, 5_000_000)
+        );
+    }
+
+    #[test]
+    fn fb_flush_wait_stuck_times_out_after_the_time_bound() {
+        let (done, reads, elapsed) = run_fb_flush_wait(u64::MAX, 0b01);
+        assert!(!done);
+        assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
+        assert!(elapsed <= FB_FLUSH_TIMEOUT_US * 1000 + 1000);
+        assert!(reads > u64::from(FB_FLUSH_FAST_READS) + FB_FLUSH_TIMEOUT_US);
+    }
+
+    #[test]
+    fn fb_flush_wait_treats_bit1_as_busy() {
+        assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
 
     #[test]
     fn ga100_uses_the_turing_falcon_path() {
@@ -4257,31 +4497,49 @@ mod tests {
     }
 
     #[test]
-    fn turing_bar1_invalidate_matches_stock_register_order() {
+    fn bar1_invalidate_matches_stock_register_order() {
         use core::cell::RefCell;
 
-        // The VRAM root reported by the RTX 2080 Ti in #771. Expected order
-        // from the closed R580 TU102 invalidate path in the instruction oracle.
-        let trace = RefCell::new(std::vec::Vec::new());
-        VfTlbInvalidate::TuringBar1(0x2_b735_1000)
-            .issue(
-                || {
-                    trace.borrow_mut().push((0xb8_30b0, None));
-                    Ok::<(), ()>(())
-                },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
-            )
-            .unwrap();
-        assert_eq!(
-            trace.into_inner(),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30a0, Some(0x02b7_3510)),
-                (0xb8_30a4, Some(0)),
-                (0xb8_30b0, Some(0x8000_00c5)),
-                (0xb8_30b0, None),
-            ]
-        );
+        // Original R580 instruction oracle, BAR flags=1 and PTE_DOWNGRADE=1:
+        // TU102 (chip HAL 0x25) adds membar/ACK; GA106 (0x2e) uses
+        // NON_LINK_TLBS (scope=2), as the BAR1 caller requests.
+        for (command, encoded_pdb, trigger) in [
+            (
+                VfTlbInvalidate::TuringBar1(0x2_b735_1000),
+                0x02b7_3510,
+                0x8000_00c5,
+            ),
+            (
+                VfTlbInvalidate::AmpereBar1(0x2_f1ca_c000),
+                0x02f1_cac0,
+                0x8001_0005,
+            ),
+        ] {
+            let trace = RefCell::new(std::vec::Vec::new());
+            command
+                .issue(
+                    || {
+                        trace.borrow_mut().push((0xb8_30b0, None));
+                        Ok::<(), ()>(())
+                    },
+                    |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                )
+                .unwrap();
+            assert_eq!(
+                trace.into_inner(),
+                [
+                    (0xb8_30b0, None),
+                    (0xb8_30a0, Some(encoded_pdb)),
+                    (0xb8_30a4, Some(0)),
+                    (0xb8_30b0, Some(trigger)),
+                    (0xb8_30b0, None),
+                ]
+            );
+            assert_eq!(
+                command.issue(|| Err(-110), |_, _| panic!("write before idle")),
+                Err(-110)
+            );
+        }
     }
 
     #[test]

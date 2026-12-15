@@ -158,7 +158,7 @@ GPU families targeted by this driver, ordered newest to oldest and grouped by si
 |---|---|:---:|:---:|:---:|:---:|:---:|
 | **Rubin Datacenter** (`GR100`) | Rubin (`GR100`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - R620 GSP-RM arch profile and framing wired offline" /> | | | `n/a` | |
 | **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM 620/580 + MMU V3 + FMC wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | | `n/a` | |
-| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM 620/580 + MMU V3 wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI scaffolding" /> | `n/a` | |
+| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - GSP-RM boot and stock nvidia-smi on 2x RTX PRO 6000 Blackwell Server Edition in a VFIO guest (#1104)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - CUDA parity suite, PyTorch digests equal to stock, P2P and FP8 on 2x RTX PRO 6000 Blackwell Server Edition in a VFIO guest (#1104/#1118)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI scaffolding" /> | `n/a` | |
 | **RTX PRO Blackwell Workstation** (`6000`–`500`, Desktop & Laptop) | Blackwell 2 (`GB202`–`GB207`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM 620/580 + MMU V3 wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS/Vulkan UAPI + Blackwell 0xcd40 inline-to-memory wired (#417/#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 & Stage 2 Blackwell CA display (0xca70-0xca7e) wired (#608/#621)" /> | |
 | **GeForce RTX 50 Series** (`5090`/`5090 D`, `5080`, `5070 Ti`, `5070`, `5060 Ti`, `5060`, `5050`, Desktop & Laptop; `GB10`; [50-series notes](docs/50-series-notes.md)) | Blackwell 2 (`GB202`–`GB207`/`GB10B`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - GB203 RTX 5070 Ti: GSP-RM 580 boot, open/close and clean unload on physical silicon (#1242); GB206 2x RTX 5060 Ti live GSP boot and PCIe P2P on the contributor fork (#430/#499/#609); GB207 RTX 5050 level-0 (#379); GB202/GB203 offline bring-up" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - CUDA and direct PCIe P2P LLM serving reported on 2x RTX 5060 Ti with 16 GiB BAR1 on the contributor fork (GB206, #430/#499/#609); RTX 5070 Ti CUDA smoke in a VFIO guest with 620.73.04 userspace (#896); 2x RTX 5080 and GB205 CUDA smoke with #991 stacked" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Vulkan transfer and compute on RTX 5070 (GB205, 20/20 processes with #417+#991) and RTX 5070 Ti/5080 (GB203, with #991); PR #417 alone hit DEVICE_LOST, and Vulkan drawing remains pending" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Blackwell CA display code (#608/#621), RTX 5050 connector bring-up (#189), and RTX 5070 Ti fbcon bring-up in PR #857" /> | **+10.4–12.2%** tensor-split prefill vs stock 615.71.09 (2× 5060 Ti, 16 GiB BAR1, [#499](https://github.com/nvdriver/nvdriver/issues/499)) |
 | **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM + MMU V3 + FMC wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | | `n/a` | |
@@ -203,6 +203,7 @@ These results were reported by contributors on the tested PR builds.
 
 | GPU | Reported result | Evidence |
 |---|---|---|
+| RTX PRO 6000 Blackwell Server Edition (`GB202`, `10de:2bb5`) | In a VFIO guest with R580.178.04 userspace: GSP-RM boot, stock `nvidia-smi`, CUDA, the CUDA parity suite, PyTorch digests equal to stock (BF16 426 TFLOPS; stock 424-426), and Qwen3-0.6B greedy text equal to stock. Two cards in one guest: `torch.cuda.can_device_access_peer` is true both ways on nvidia_rs and false both ways on stock; card-to-card copies are equal on both drivers and run at the same speed (43.5 and 43.6 GB/s on nvidia_rs, 42.8 and 43.5 GB/s on stock). FP8 matrix multiply at about 830 TFLOPS per card with the same result as stock. Known gaps in the CUDA device properties: total memory (218 MB less), async engine count and pageable memory access. A 6-round soak in one guest gave the same training digest every round. Qwen3-0.6B: 56.9 vs 54.7 tok/s at batch 1, 1576 vs 1654 tok/s at batch 32. Needs the 64-bit BAR0 fix; two cards need one root port each in the VM runner. | [#1104](https://github.com/nvdriver/nvdriver/pull/1104), [#1118](https://github.com/nvdriver/nvdriver/pull/1118), [#1102](https://github.com/nvdriver/nvdriver/issues/1102) |
 | Tesla V100 (`GV100`, 4× SXM2-16GB & 8× SXM2-32GB) | Auto VBIOS V/F scaling up to `1530 MHz` (`110.83 TFLOPS` FP16, +13.5% vs stock), 5 Hz live 300 W power-cap governor, automatic P8 `300 MHz / 650 mV` idle (`25.83 W` 1-GPU VFIO, -38.5% vs stock), full 4-GPU NVLink 2.0 (`48.22 GB/s` unidir / `96.43 GB/s` bidir), and sustained bare-metal production runs (12-replica `llama-server` TranslateGemma 4B with hidden-BAR2 fault method buffers and 4-GPU `faster_whisper` + PyTorch Applio RVC) with zero faults. | [#1196](https://github.com/nvdriver/nvdriver/pull/1196), [#1216](https://github.com/nvdriver/nvdriver/pull/1216), [docs/v100-notes.md](docs/v100-notes.md) |
 | RTX 5070 Ti (`GB203`, `10de:2c05`) | Visible fbcon on two monitors. Unload emitted a warning. Wayland/X11, cursor, and hotplug tests are pending. A separate VFIO test reported CUDA smoke with R620.73.04 userspace and R580.178.04 firmware. | [#857](https://github.com/nvdriver/nvdriver/pull/857), [#896](https://github.com/nvdriver/nvdriver/pull/896) |
 | RTX 5070 (`GB205`) | Vulkan transfer and compute ran on silicon. Vulkan drawing and display output remain unverified in this report. | [#417](https://github.com/nvdriver/nvdriver/pull/417) |
@@ -249,6 +250,8 @@ Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 options nvidia_rs pci_target=* runtime_engines=1
 ```
 
+> **UVM bridge PMA window (`uvm_pma_window`):** On GV100 and pre-GSP GPUs, the UVM bridge PMA window defaults to disabled (`uvm_pma_window=0`, fail-closed `(0, 0)`) so the RM user heap keeps all available VRAM and `nvidia_rs_uvm_bridge` receives no PMA frames. If you load `nvidia_rs_uvm_bridge` for UVM PMA allocations, pass `uvm_pma_window=1` (for example in `/etc/modprobe.d/nvdriver.conf` or `MODPROBE_ARGS`).
+
 Key module parameters:
 - `v100_hbm_ndiv=0` *(default = stock `877.5 MHz`, runtime-writable `0644`)*: GV100 / CMP 100-210 HBM2 clock divider. Opt in to `82` (`1107 MHz` V100S spec / +26.2%), `80` (`1080 MHz` / +23%), or `78` (`1053 MHz` / +20%). One V100-PCIe-32GB field report saw hangs or NaN results at 1107 and 1053 MHz while stock clocks ran clean; stability varies by card ([Issue #76](https://github.com/nvdriver/nvdriver/issues/76)).
 - `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)*: Per-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv`.
@@ -268,7 +271,9 @@ Key module parameters:
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
 - `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
-- `driver_version=auto` *(default)* & `strict_version_check=0` *(default)*: Automatically negotiates userspace NVML/`libcuda` version strings per open file (`driver_version=<ver>` pins a specific string; `strict_version_check=1` restores strict stock version matching).
+- With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
+  On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
+  Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
@@ -433,6 +438,38 @@ within `>= 98%` on **`54/61`**, cutting aggregate kernel time across four `ioctl
 Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DSC, `10bpc` HDR10, dynamic VRR) with
 zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
 (Linux HMM/SVM gap).
+
+### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6-17 (`620.85.02` Wave 19 R13.2 Zero-Load Paired & Cold-Boot Display) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-r13-2.md)
+
+Follow-up bare-metal Run `097` on the stacked Wave 19 R13.2 integration branch (`feat/wave13-r13-perf` @ `bdc95f85`: `master` plus the open prerequisite and Wave 19 follow-up PRs listed in the report, not bare `master` alone): fresh cold boot straight into R13.2 (`NVRS_BOOT_OK`), followed by a zero-load (`1m load <= 0.35`, `0` compile procs, `fbdev=0`, no `drop_caches=3`) same-session `3×`-per-arm paired benchmark against Stock `620.85.02` (`unlock_ada_tensor=0`). Matches or beats Paired Stock on **`45/61` (`73.8%`)** and lands `>= 98%` on **`52/61`** (**`127.69%`** geomean, **`131.32%`** excl. 2 zero-ioctl userspace loops, **`101.53%`** median ratio; **`52/61 >= 100%`** vs. archived `083` Stock where Paired Stock itself is `49/61 >= 100%`), sweeping Vulkan+NVENC+NVDEC (`8/8`), UVM/Managed (`6/6`), Alloc/Reg/Ctx (`11/11`), and small pinned H2D/D2H (`6/6`), while cutting 4-profile `ioctl_time.so` total to **`2,239.393 ms`** vs. **`3,169.448 ms`** (**`-930.055 ms`**, **`1.415×` faster**). DRM refcount-leak fix verified (`nvidia_rs_drm refcnt=0` on iter 1) alongside `6/6` dual-display verification (`4K@240` `10bpc` DSC `2Heads1OR` + `1440p@144`, DPMS `D3 -> D0`, Order-B simultaneous commit) with `0` Xids and `tainted=12288`. Below-100% metrics (`16/61`, all itemized in the report): 2 zero-ioctl userspace loops (tied Stock on S3), `d2h_pageable_gbs` (`86.51%`, `attr 88 = 0`), `cuda_bw` pinned S3 variance (`94.9%–97.3%`), event-sync (`+0.21–0.80 us`), and 7 metrics within `98.98%–99.98%`.
+
+### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` GSP-RM & `C57D`/`C57E` Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md)
+
+Single card, bare metal (PCIe Gen3 x8), on a stacked Turing integration branch (`fc485e85`: `master` plus open PRs
+`#1204`, `#1205`, `#1227`, `#1230`, `#1232`, `#1233`, `#1241`, `#1309`, Turing display `#1421`, CE scrubber draft
+`#932`/local, and local D3 desktop WSI work — not bare `master` alone), compared against the same physical card on
+installed Stock `550.163.01`. Matches or beats Stock on **`20/25` (`80.0%`)** paired compute, CUDA API, VMM, and
+production metrics (`8,606.7 GFLOP/s` FP32 FMA `+35.6%`, `61.3–62.8 tok/s` warm `Ollama qwen3:8b`, `301–317 fps` 4K
+HDR10 `tonemap_cuda -> h264_nvenc`, active `COPY2` `0xc5b5` CE scrubber with `0` leaked words across 2× `7.65 GiB`
+`SIGKILL` tests). Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`C57D`/`C57E`) drives `DP-4` across Head 0
+and Head 1 (`1080p@120Hz`, `1440p@100Hz`), `64x64`/`256x256` HW cursor, dynamic VRR toggle, `CTM`/`GAMMA`/`DEGAMMA`,
+isolated `Xorg :2`, bit-exact Vulkan 1.4.312 3D + `vkcube` X11 WSI, and OpenGL 4.6.0 / EGL 1.5 GBM 3D + PRIME exports
+with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nvidia_rs`; `cuCtxCreate` reuse
+(`77.35` vs `62.89 ms`) and kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`) trail stock; fresh
+1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
+allocation is `89.5 µs` vs `162 µs` stock).
+
+### GeForce GTX 1650 (TU117, 4 GiB, 256 MiB BAR1), VFIO guest, Ubuntu 24.04 kernel 6.8 (`580.178.04` & `580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-gtx1650-tu117-vfio.md)
+
+Single card in a Proxmox VFIO guest on bare `master` `c27a1d48` (no PRs stacked), compared against the stock open
+kernel module on the same VM and card for both GSP-RM releases. Cold and warm bring-up, 10/10 warm reloads, hard-stop
+recovery via FLR, and clean `rmmod` every time. **`25/25`** CUDA Parity Suite digests match stock on both releases,
+H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth are at parity with launch latency
+`7–10%` higher. Rough edges: CPU maps above the 256 MiB BAR1 window are refused (`RM_MAP_MEMORY` `0x1f`), which
+fails a 3rd `cuCtxCreate` in one process, and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` runs about
+`14 s/GiB` under the global RM lock (`44 s` for 3 GiB, stalling other clients), and the `#932` CE scrubber cuts
+that to `60 ms` (stock `53 ms`) with clean zero checks; injected MMU faults produce no stock-format `NVRM: Xid`
+line; and `total_mem` is `123.75 MiB` above stock.
 
 ---
 
