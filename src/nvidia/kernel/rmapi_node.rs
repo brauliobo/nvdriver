@@ -7589,6 +7589,9 @@ unsafe fn close_file_inner(node: *mut Node, owner: u64) -> (i32, crate::gsp_rout
         // client routing or non-stall action masks, keeping IRQ-thread fallback active until
         // Rust teardown and snapshot rebuild complete under the caller's node mutex.
         let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
+        (&*node).server.for_each_client_of_owner(owner, |client| {
+            crate::gsp_route::unpublish_fast_semsurf_client(client);
+        });
         let timed_out_gpus = crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         (&*node).server.for_each_client_of_owner(owner, |client| {
             crate::gsp_bringup::remove_client_tracking(client);
@@ -8192,14 +8195,15 @@ unsafe fn gpu_release_inner(node: *mut Node, minor: u32, timed_out_gpus: &[u32])
         let fast_sync_guard =
             last_open_gpu.map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(gpu_id) = last_open_gpu
-            && !timed_out_gpus.contains(&gpu_id)
-        {
-            crate::gsp_route::free_channel_groups_of_gpu(
-                &mut *node,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                gpu_id,
-            );
+        if let Some(gpu_id) = last_open_gpu {
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            if !timed_out_gpus.contains(&gpu_id) {
+                crate::gsp_route::free_channel_groups_of_gpu(
+                    &mut *node,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    gpu_id,
+                );
+            }
         }
         #[cfg(not(nv_rs_edu_guest))]
         let freed = (&mut *node).gpu_release_full(
