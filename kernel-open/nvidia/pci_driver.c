@@ -564,6 +564,9 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     int stop_err, clean_err;
 
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+    /* Non-removing cleanup delegates any quarantined IRQ close to the deferred
+     * retirement worker so nv_rs_pm_enter_d3hot() bounds the wait by
+     * NV_RS_PM_LOST_SUSPEND_BUDGET_MS. */
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     if (stop_err)
         dev_warn(&pdev->dev, "runtime worker teardown reported error during PM suspend (%d)\n",
