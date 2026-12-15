@@ -1,5 +1,6 @@
 """Exercise installer configuration and pre-GSP firmware staging in a private namespace."""
 import contextlib
+import hashlib
 from pathlib import Path
 import shlex
 import shutil
@@ -432,7 +433,12 @@ sudo() {
                 return 92
             fi
             if [ -e /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko ]; then
-                sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events
+                core_hash=$(sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko | awk '{print $1}')
+                retention_hash=missing
+                if [ -e /lib/modules/test-kernel/updates/nvdriver/nvidia_rs_dma_retention.ko ]; then
+                    retention_hash=$(sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs_dma_retention.ko | awk '{print $1}')
+                fi
+                printf '%s %s\n' "$core_hash" "$retention_hash" >> /work/depmod-events
             fi
             if [ "${INTERRUPT_PUBLISH:-}" = "after depmod" ]; then kill -KILL "$$"; fi ;;
         systemctl:*) printf '%s\n' "$*" >> /work/systemctl.log; return 0 ;;
@@ -646,6 +652,14 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(built, work / "kernel-open/nvidia_rs_drm.ko")
             previous_module, previous = self.module_with_build_id(work, "previous", uvm_sysfs_compat=True)
             self.assertNotEqual(previous, note)
+            if settings.get("CHECK_DISK_CONFIG") or settings.get("CHECK_DISK_RECOVERY"):
+                previous_retention_module, previous_retention = self.module_with_build_id(
+                    work, "previous-retention"
+                )
+                self.assertNotEqual(previous_retention, previous)
+                self.assertNotEqual(previous_retention, note)
+            else:
+                previous_retention_module, previous_retention = previous_module, previous
             if missing_note == "kernel":
                 stock = work / "sys/module/nvidia"
                 stock.mkdir()
@@ -676,7 +690,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             if retention_refs is not None:
                 (retention / "notes").mkdir(parents=True)
                 if missing_note != RETENTION:
-                    (retention / "notes" / BUILD_ID).write_bytes(note if matching_retention else previous)
+                    (retention / "notes" / BUILD_ID).write_bytes(note if matching_retention else previous_retention)
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
                 if settings.get("CHECK_RETENTION_PARAMETER"):
                     (retention / "parameters").mkdir()
@@ -727,7 +741,7 @@ class InstallPreGspFirmware(unittest.TestCase):
                     disk_core = built
                     core_note.write_bytes(note)
                 shutil.copyfile(disk_core, installed / "nvidia_rs.ko")
-                shutil.copyfile(previous_module, installed / f"{RETENTION}.ko")
+                shutil.copyfile(previous_retention_module, installed / f"{RETENTION}.ko")
                 previous_pair_record = subprocess.check_output(
                     ["sha256sum", "nvidia_rs.ko", f"{RETENTION}.ko"], cwd=installed)
                 (installed / "dma-retention-pair.sha256").write_bytes(previous_pair_record)
@@ -829,7 +843,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
                 "--ro-bind", self.objcopy, "/work/host-tools/objcopy",
                 "--chdir", "/work", "--clearenv",
-                "--setenv", "PATH", "/usr/bin:/bin:/work/host-tools", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "PATH", "/work/host-tools:/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "TMPDIR", "/work/tmp",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
@@ -950,7 +964,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse(pending.exists())
                 self.assertTrue((installed / "previous-install").exists())
                 self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
-                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_retention_module.read_bytes())
                 self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), previous_pair_record)
                 self.assertEqual((modules_load / "nvdriver.conf").read_text(), "# previous autoload configuration\n")
                 self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), "# previous modprobe configuration\n")
@@ -959,7 +973,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings["CHECK_DISK_CONFIG"] == "runtime":
                     self.assertTrue(binding.is_symlink())
                     self.assertEqual(str(binding.readlink()), "../../devices/0000:01:00.0")
-                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous_retention)
                 return proc
             if settings.get("CHECK_INVALID_RETENTION") or settings.get("CHECK_DISK_RECOVERY"):
                 pending = work / "run/nvdriver-activation.pending"
@@ -974,7 +988,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     proc = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
                                           capture_output=True, text=True, timeout=15)
                     self.assertIn("Previous driver installation restored", proc.stderr)
-                    self.assertEqual(len((work / "depmod-events").read_text().splitlines()), 1)
+                    expected_depmod = (
+                        f"{hashlib.sha256(previous_module.read_bytes()).hexdigest()} "
+                        f"{hashlib.sha256(previous_retention_module.read_bytes()).hexdigest()}"
+                    )
+                    self.assertEqual((work / "depmod-events").read_text().splitlines(), [expected_depmod])
+                    self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual(
+                        (installed / f"{RETENTION}.ko").read_bytes(),
+                        previous_retention_module.read_bytes(),
+                    )
+                    self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), previous_pair_record)
                 else:
                     self.assertIn("retained_dma_flr requires a PCI address", proc.stderr)
                     self.assertFalse((work / "depmod-events").exists())
@@ -1089,7 +1113,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertIn("differs from the rollback snapshot", result.stderr)
                     self.assertTrue((installed / "previous-install").exists())
                     self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
-                    self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual(
+                        (installed / f"{RETENTION}.ko").read_bytes(),
+                        previous_retention_module.read_bytes(),
+                    )
                     depmod = (work / "depmod-events").read_text().splitlines()
                     self.assertEqual(len(depmod), 2)
                     self.assertNotEqual(*depmod)
@@ -1404,7 +1431,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     pending = not pair_restored or settings.get("FAIL_RESTORE_ALIAS") or settings.get("FAIL_RESTORE_DESKTOP")
                     self.assertEqual(len(displaced), int(bool(pending)))
                     self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
-                    self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual(
+                        (installed / f"{RETENTION}.ko").read_bytes(),
+                        previous_retention_module.read_bytes(),
+                    )
                     self.assertEqual(len(depmod), 2)
                     self.assertNotEqual(depmod[0], depmod[1])
                 if retry_desktop:
@@ -1664,6 +1694,15 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                          "dma_retention_module.sh"):
                 (installed / name).unlink()
             expected_error = "incomplete paired nvdriver installation"
+        elif case == "incomplete initramfs marker only":
+            no_dep_core, _ = self.module_with_build_id(
+                work, "no-dep-core", uvm_sysfs_compat=supports_compat, depends=""
+            )
+            shutil.copyfile(no_dep_core, installed / "nvidia_rs.ko")
+            for name in ("dma-retention-pair.sha256", "load_nvdriver_module.sh", "dma_retention_module.sh"):
+                (installed / name).unlink()
+            self.assertTrue((installed / "dma-retention-install.paired").is_file())
+            expected_error = "incomplete paired nvdriver installation"
         for tool in ("insmod", "rmmod"):
             stub = work / tool
             stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> /work/boot-loads\n')
@@ -1712,7 +1751,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                    if line.startswith("options nvidia_rs ")]
         options = " ".join([*options, "runtime_engines=1"])
         boot = subprocess.run(
-            [*sandbox, "--setenv", "PATH", "/work:/usr/bin:/bin:/work/host-tools", "--setenv", "TEST_KERNEL", kernel,
+            [*sandbox, "--setenv", "PATH", "/work:/work/host-tools:/usr/bin:/bin", "--setenv", "TEST_KERNEL", kernel,
              "/bin/sh", "-c", command.replace("$CMDLINE_OPTS", options)],
             capture_output=True, text=True, timeout=15,
         )
@@ -1775,7 +1814,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 config.write("options nvidia-rs uvm_sysfs_compat=1 uvm-sysfs-compat=1\n")
         boot = subprocess.run(
             [*sandbox, "--ro-bind", modprobe, "/work/modprobe",
-             "--setenv", "PATH", "/work:/usr/bin:/bin:/usr/sbin:/work/host-tools",
+             "--setenv", "PATH", "/work:/work/host-tools:/usr/bin:/bin:/usr/sbin",
              "/work/modprobe", "-S", kernel, "-C", "/work/modprobe.conf", "nvidia_rs"],
             capture_output=True, text=True, timeout=15,
         )
@@ -2342,7 +2381,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, boot_case="incomplete DKMS", CONFIGURE_MODPROBE="1")
 
     def test_boot_refuses_paired_modules_without_the_initramfs_helper_or_marker(self):
-        self.exercise(PACKS, boot_case="incomplete initramfs", CONFIGURE_MODPROBE="1")
+        for case in ("incomplete initramfs", "incomplete initramfs marker only"):
+            with self.subTest(case=case):
+                self.exercise(PACKS, boot_case=case, CONFIGURE_MODPROBE="1")
 
     def test_boot_loads_verified_bytes_during_a_concurrent_restage(self):
         self.exercise(PACKS, boot_case="concurrent restage", CONFIGURE_MODPROBE="1")

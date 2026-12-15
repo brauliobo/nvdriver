@@ -587,9 +587,9 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         }
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
+    crate::ga10x::with_active_for_events(pm.gpu_id, |g| {
         g.ev.dispatch_kernel_cbs();
-    }
+    });
 }
 
 struct EventsTopBus<'a> {

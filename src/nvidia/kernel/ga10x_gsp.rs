@@ -1115,6 +1115,12 @@ impl Ga10xGsp {
         })
     }
 
+    fn launch_mask(&self, addr: u32, mask: u32, value: u32) -> Result<u32, i32> {
+        let cur = self.rd(addr);
+        self.launch_write(addr, (cur & !mask) | value)?;
+        Ok(cur)
+    }
+
     fn start_falcon_cpu(&self, base: u32, alias: bool) -> Result<(), i32> {
         start_falcon_cpu_with(
             base,
@@ -1198,10 +1204,6 @@ impl Ga10xGsp {
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
         self.mask(b + o, m, v);
-    }
-
-    fn fmask_unless_revoked(&self, b: u32, o: u32, m: u32, v: u32) -> Result<u32, i32> {
-        self.regs.mask_unless_revoked(b + o, m, v)
     }
 
     // ---- falcon (nouveau nvkm/falcon/{ga102,gm200}.c) ----
@@ -3736,7 +3738,7 @@ impl Ga10xGsp {
             return self.tu_reset(GSP);
         }
         self.flcn_reset_eng(GSP)?;
-        self.fmask_unless_revoked(GSP, 0x1668, 0x111, 0x111)?;
+        self.launch_mask(GSP + 0x1668, 0x111, 0x111)?;
         Ok(())
     }
     #[inline(never)]
@@ -3822,8 +3824,8 @@ impl Ga10xGsp {
                 }
                 Command::CoreReset => {
                     self.reset(GSP)?;
-                    self.fmask_unless_revoked(GSP, 0x624, 0x80, 0x80)?;
-                    self.fwr_unless_revoked(GSP, 0x10c, 0)?;
+                    self.launch_mask(GSP + 0x624, 0x80, 0x80)?;
+                    self.launch_write(GSP + 0x10c, 0)?;
                     counts[3] += 1;
                 }
                 Command::CoreStart => {
@@ -4692,8 +4694,8 @@ impl Ga10xGsp {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
                 e
             })?;
-            self.fwr(GSP, 0x040, self.libos.addr() as u32);
-            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            self.launch_write(GSP + 0x040, self.libos.addr() as u32)?;
+            self.launch_write(GSP + 0x044, (self.libos.addr() >> 32) as u32)?;
             if self.is_boot_cancelled() {
                 return Err(EIO);
             }
@@ -5158,6 +5160,27 @@ impl Ga10xGsp {
         self.running = false;
         if !firmware_exposed {
             return true;
+        }
+        let disabled = unsafe {
+            if self.bus_master.may_be_enabled() {
+                self.bus_master
+                    .confirm_disabled_for_gen(self.pci, self.suspend_gen)
+            } else {
+                match nv_rs_pci_bus_master_disable_for_gen(self.pci, self.suspend_gen) {
+                    0 => Ok(()),
+                    rc => Err(rc),
+                }
+            }
+        };
+        if let Err(rc) = disabled {
+            self.error(
+                b"aer: PCI bus-master disable failed (errno): system memory kept\0",
+                rc as u64,
+                0,
+                0,
+                0,
+            );
+            return false;
         }
         if fsp::boots_through_fsp(self.fw_family) {
             let cpuctl = self.read_bar0_checked(GSP + RV + 0x388);
@@ -8441,7 +8464,7 @@ mod tests {
     #[test]
     fn init_done_wait_checks_cancellation_after_retiring_the_reply() {
         use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
-        use crate::gsp_bringup::{test_after_queue_store, test_quarantine_lock};
+        use crate::gsp_bringup::test_quarantine_lock;
 
         const GPU_ID: u32 = 0x3a07;
         let _guard = test_quarantine_lock();
@@ -8469,10 +8492,14 @@ mod tests {
             fw::wr32(&mut record, fw::element_header_bytes(RPC_ABI) + 16, 0).unwrap();
             gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
             if cancel {
-                test_after_queue_store(|| assert_eq!(end(GPU_ID, true), Err(EIO)));
+                BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusAfterCommit, |_| {
+                    assert_eq!(end(GPU_ID, true), Err(EIO));
+                })));
             }
             let mut reply = [0u8];
-            assert_eq!(gsp.wait(opcode, 1, &mut reply, 1000), expected);
+            let res = gsp.wait(opcode, 1, &mut reply, 1000);
+            BOOT_HOOK.set(None);
+            assert_eq!(res, expected);
             assert_eq!(shm[queues.msgq_read_ptr() as usize / 4], 1);
             assert_eq!(reply, if expected.is_ok() { [0x19] } else { [0] });
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);

@@ -119,6 +119,7 @@ struct Slot {
     hbm_recovery: AtomicUsize,
     detached_unconfirmed_stop: AtomicBool,
     boot_teardown_skipped: AtomicBool,
+    kcb_readers: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -134,6 +135,7 @@ const EMPTY: Slot = Slot {
     hbm_recovery: AtomicUsize::new(0),
     detached_unconfirmed_stop: AtomicBool::new(false),
     boot_teardown_skipped: AtomicBool::new(false),
+    kcb_readers: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 static NEXT_BOOT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -203,6 +205,12 @@ impl Slot {
     fn publish(&self, gpu_id: u32, state: u32) {
         self.state
             .store(pack_slot_state(state, gpu_id), Ordering::Release);
+    }
+
+    fn wait_kcb_readers(&self) {
+        while self.kcb_readers.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
     }
 
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
@@ -385,6 +393,7 @@ impl Slot {
         let had_lock = publish_guard.is_some();
         drop(publish_guard);
         let events_closed = stop_events(gpu.as_ref(), can_teardown_before);
+        self.wait_kcb_readers();
         let _publish_guard = had_lock.then(crate::gsp_bringup::NodeLockGuard::acquire);
 
         let can_teardown = !self.boot_teardown_skipped.load(Ordering::Relaxed)
@@ -2872,6 +2881,35 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Runs `f` on the active `Ga10xGpu` for `gpu_id` outside `nv_rs_rmapi_lock`.
+/// Pins the slot's `kcb_readers` count across the lookup and callback so teardown
+/// cannot free the `Ga10xGpu` until `f` returns.
+#[inline(never)]
+pub(crate) fn with_active_for_events(gpu_id: u32, f: impl FnOnce(&Ga10xGpu)) {
+    struct ReaderGuard<'a>(&'a AtomicU32);
+    impl Drop for ReaderGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    let expected = pack_slot_state(ACTIVE, gpu_id);
+    for s in SLOTS.iter() {
+        if s.snapshot().0 != expected {
+            continue;
+        }
+        s.kcb_readers.fetch_add(1, Ordering::SeqCst);
+        let _guard = ReaderGuard(&s.kcb_readers);
+        if s.state.load(Ordering::SeqCst) == expected {
+            let p = s.gpu.load(Ordering::SeqCst);
+            if !p.is_null() {
+                f(unsafe { &*p });
+                return;
+            }
+        }
+    }
+}
+
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
 pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {
@@ -3626,6 +3664,7 @@ fn finish_active_teardown_without_dma(
 ) -> Ga10xEndOutcome {
     drop(node_guard);
     let events_closed = stop_events(gpu.as_ref());
+    slot.wait_kcb_readers();
     let Some(_node_guard) = acquire() else {
         slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
         slot.save_lost_hbm_baseline();
@@ -3711,8 +3750,9 @@ fn claim_active_for_teardown(slot: &Slot, gpu_id: u32) -> Option<Heap<Ga10xGpu>>
         slot.quarantine_lost_gpu(gpu_id);
         return None;
     }
-    slot.publish(gpu_id, ENDING);
-    let p = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+    slot.state
+        .store(pack_slot_state(ENDING, gpu_id), Ordering::SeqCst);
+    let p = slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
     Some(unsafe { Heap::from_raw(p) }.expect("active GA10x slot owns a GPU"))
 }
 
@@ -3728,6 +3768,7 @@ fn finish_active_teardown(
     let pci = slot.pci_token.load(Ordering::Relaxed) as *mut c_void;
     let gmc = gpu.get().gmc();
     let (dma_leaked, mut pending_hbm) = teardown(gpu.get());
+    slot.wait_kcb_readers();
     if dma_leaked {
         slot.retire_gpu(gpu.into_raw());
     } else {
@@ -3955,6 +3996,7 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
 pub(crate) fn reset_slots_for_test() {
     for s in &SLOTS {
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+        s.kcb_readers.store(0, Ordering::Relaxed);
         s.release();
     }
     for record in detached_records() {
