@@ -1319,15 +1319,8 @@ def run_qemu_streaming(
             listener.listen(1)
             cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
         log_f = stack.enter_context(log_out.open("wb", buffering=0))
-        proc = subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + timeout
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
+        proc: subprocess.Popen[bytes] | None = None
+        output = None
 
         def _write_all(buf: bytes) -> None:
             view = memoryview(buf)
@@ -1338,16 +1331,9 @@ def run_qemu_streaming(
                 view = view[written:]
             os.fsync(log_f.fileno())
 
-        def _pump() -> None:
-            try:
-                while data := os.read(fd, 4096):
-                    chunks.append(data)
-                    _write_all(data)
-            except BaseException:
-                _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
-                raise
-
         def _stop() -> None:
+            if proc is None:
+                return
             restore_handlers: list[tuple[signal.Signals, object]] = []
             if threading.current_thread() is threading.main_thread():
                 for handled_sig in (signal.SIGINT, signal.SIGTERM):
@@ -1368,8 +1354,26 @@ def run_qemu_streaming(
                 for handled_sig, previous in restore_handlers:
                     signal.signal(handled_sig, previous)
 
-        output = None
         try:
+            proc = subprocess.Popen(
+                list(cmd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + timeout
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+
+            def _pump() -> None:
+                try:
+                    while data := os.read(fd, 4096):
+                        chunks.append(data)
+                        _write_all(data)
+                except BaseException:
+                    _signal_process_group(proc.pid, signal.SIGKILL, use_sudo)
+                    raise
+
             reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
             output = reader.submit(_pump)
             if profile is not None and listener is not None:
@@ -1386,7 +1390,8 @@ def run_qemu_streaming(
             _stop()
             if output is not None:
                 output.result()
-            proc.stdout.close()
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
         rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
