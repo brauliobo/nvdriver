@@ -5505,6 +5505,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 if cur >= wait_val {
                     if new_val != 0 {
+                        self.classes
+                            .latch_satisfied_semsurf_waiters_for_slot(&rec, index, cur);
                         let st = self.classes.set_semsurf_value(&rec, index, new_val, os);
                         if st != status::OK {
                             return st;
