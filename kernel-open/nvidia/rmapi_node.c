@@ -159,6 +159,7 @@ extern const char *nv_rs_ga10x_gsp_rm(void);
 /* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
 static char nv_rs_profile_version[32];
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
+extern int nv_rs_rmapi_close_and_gpu_release(void *node, u64 owner, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
 /* the Rust DmabufResolved and DmabufRange */
@@ -8576,10 +8577,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     bool had_map;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
-        nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
+        nv_rs_rmapi_close_and_gpu_release(nv_rs_rmapi_state, context->owner,
+                                          (u32)context->gpu);
+    else
+        nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
     mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
