@@ -243,6 +243,11 @@ pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     }
 }
 
+/// Same printer as [`trace`], without the route-trace switch, so a hardware run
+/// that already has `runtime_engines` shows the media lines.
+pub(crate) fn hw_note64(what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+    unsafe { nv_rs_ga10x_note(core::ptr::null_mut(), what.as_ptr(), a, b, c, d) }
+}
 fn err(r: Result<u32, i32>) -> u32 {
     match r {
         Ok(st) => st,
@@ -4340,6 +4345,25 @@ fn post_map_memory_dma(
     let (root, space_id, _) = map.binding;
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
+            if map.binding.2.is_some() {
+                let last = map.va + map.map_len - 0x1000;
+                let (lv, e, _) = g.mem.probe4k(root, map.va);
+                let (lv_last, e_last, _) = g.mem.probe4k(root, last);
+                hw_note64(
+                    b"map-dma walk (root, va|levels, pte, mapped len)\0",
+                    root,
+                    map.va | u64::from(lv),
+                    e,
+                    map.map_len,
+                );
+                hw_note64(
+                    b"map-dma walk last (object size, last va|levels, pte, asked len)\0",
+                    map.mem.size,
+                    last | u64::from(lv_last),
+                    e_last,
+                    req_len,
+                );
+            }
             sync_dev_dir(node, client, map.binding);
             if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
                 Some(st.0)
@@ -4350,6 +4374,13 @@ fn post_map_memory_dma(
             }
         }
         Ok(false) => {
+            hw_note64(
+                b"map-dma backing has no frames, no PTEs (client:dev, hDma:hMem, va, len)\0",
+                u64::from(client) << 32 | u64::from(raw_dev),
+                u64::from(h_dma) << 32 | u64::from(h_mem),
+                map.va,
+                map.map_len,
+            );
             node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
             Some(if has_pending { ST_INVALID_STATE } else { 0 })
         }
@@ -8539,7 +8570,61 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
-    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
+}
+
+/// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
+pub(crate) fn scrub_active(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
+}
+
+pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
+}
+
+/// CPU-zero of a range the CE did not finish. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::sync_zero_vram(g, phys, bytes).is_ok())
+}
+
+/// New scrub channel after a clean stop. False when the old client is still live.
+pub(crate) fn scrub_rearm(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
+}
+
+/// Semaphore value after draining the GSP queue. `None` when the channel is not active,
+/// the read failed, or an RC is pending. `None` is not seq 0.
+pub(crate) fn scrub_sample(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::sample(g))
+}
+
+/// `Some(clean)` when a scrub-channel fault or an earlier retire still needs the RM node.
+pub(crate) fn scrub_take_fault(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::take_fault(g))
+}
+
+pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
+    ga10x::get(gpu)
+        .map(|g| crate::ga10x_scrub::retired_clean(g))
+        .unwrap_or(true)
+}
+
+pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
+}
+
+pub(crate) fn scrub_chunks() -> usize {
+    crate::ga10x_scrub::noted_len()
+}
+
+pub(crate) fn scrub_chunk(index: usize) -> (u64, u64, u32) {
+    crate::ga10x_scrub::noted_chunk(index)
+}
+
+pub(crate) fn scrub_retire(gpu: u32) {
+    if let Some(g) = ga10x::get(gpu) {
+        crate::ga10x_scrub::fail(g);
+    }
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
@@ -9649,6 +9734,7 @@ mod tests {
                     sparse: false,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             };
             if op_type <= 2 {
