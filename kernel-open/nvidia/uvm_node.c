@@ -56,12 +56,11 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
-/* rmapi_node.c's lock, taken BEFORE nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
- * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock.
- * The RM API node pins user pages under its lock (nv_rs_rmapi_os_lock_user_pages: rmapi -> mmap_lock), and the kernel
- * calls our .mmap / vm_ops->close under mmap_lock (mmap_lock -> uvm), so taking the UVM lock first and then the RM API
- * lock (uvm -> rmapi) closes a cycle that lockdep reports and that deadlocks a multi-threaded CUDA process. Order:
- * rmapi, then uvm; the fault worker trylocks both in that order too. */
+/* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
+ * GPU's RM objects and GSP-RM's RPC channel. The fault worker trylocks both in this order.
+ * The kernel calls our .mmap and vm_ops->close under mmap_lock. The RM ioctl pins user
+ * pages before acquiring the RM node lock. The stock UVM bridge waits for the node lock
+ * during page directory unset and channel stop with both rm_api and nv_rs_uvm_lock released. */
 void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
@@ -317,7 +316,7 @@ int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
         return 0;
     }
     /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL | __GFP_ZERO, 2);
+    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 2);
     if (!p)
         return -ENOMEM;
     *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
@@ -454,9 +453,18 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
     }
 }
 
+/* UVM kernel memory is charged to the caller's memory cgroup, as stock nvidia-uvm does
+ * (uvm_mem.c NV_UVM_GFP_FLAGS_ACCOUNT). */
 void *nv_rs_uvm_kvzalloc(size_t size)
 {
-    return kvzalloc(size, GFP_KERNEL);
+    return kvzalloc(size, GFP_KERNEL_ACCOUNT);
+}
+
+/* Budget for eagerly allocated UVM kernel pages (semaphore pools, managed mmap ranges):
+ * half of RAM, like the RM sysmem budget on a runtime engine. */
+u64 nv_rs_uvm_eager_budget_bytes(void)
+{
+    return ((u64)totalram_pages() << PAGE_SHIFT) / 2;
 }
 
 void nv_rs_uvm_kvfree(void *ptr)
@@ -474,7 +482,7 @@ int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
     struct page *p;
     if (!phys_out || !cpu_out)
         return -EINVAL;
-    p = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    p = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
     if (!p)
         return -ENOMEM;
     *phys_out = (u64)PFN_PHYS(page_to_pfn(p));
@@ -716,7 +724,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return route;
     if (route == 1)
         return 0;
-    buf = kvmalloc(size ? size : 1, GFP_KERNEL);
+    buf = kvmalloc(size ? size : 1, GFP_KERNEL_ACCOUNT);
     if (!buf)
         return -ENOMEM;
     if (size && copy_from_user(buf, (void __user *)arg, size)) {
