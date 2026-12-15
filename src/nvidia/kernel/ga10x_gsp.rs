@@ -986,6 +986,7 @@ pub(crate) struct Ga10xGsp {
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
     pub running: bool,
+    init_done_succeeded: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
@@ -2985,6 +2986,12 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             };
+            if function == function::EVENT_GSP_INIT_DONE
+                && m.function == function::EVENT_GSP_INIT_DONE
+                && m.result == 0
+            {
+                self.init_done_succeeded = true;
+            }
             if self.recv_aborted(boot_wait) {
                 self.mark_stale(function, seq);
                 return Err(EIO);
@@ -4960,6 +4967,21 @@ impl Ga10xGsp {
         if self.gmc {
             return self.init_gmc(t0);
         }
+        self.wait_for_init_done(t0)?;
+        // the VBIOS copy is no longer needed (FWSEC-SB is built)
+        if !self.vbios.is_null() {
+            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
+            self.vbios = ptr::null_mut();
+        }
+        // Opt-in GA100 (A100 / CMP 170HX) post-GSP HBM2e clock override (default 0=leave unchanged, #170).
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            self.apply_opt_in_ga100_hbm()?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn wait_for_init_done(&mut self, t0: u64) -> Result<(), i32> {
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
         let mut none = [0u8; 0];
         match self.wait(
@@ -4983,25 +5005,19 @@ impl Ga10xGsp {
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     return Err(EIO);
                 }
+                Ok(())
             }
             Err(e) => {
-                self.running = false;
-                self.dump(b"no GSP_INIT_DONE\0");
-                self.dump_libos_logs();
-                return Err(e);
+                if !self.init_done_succeeded {
+                    self.running = false;
+                    self.dump(b"no GSP_INIT_DONE\0");
+                    self.dump_libos_logs();
+                }
+                Err(e)
             }
         }
-        // the VBIOS copy is no longer needed (FWSEC-SB is built)
-        if !self.vbios.is_null() {
-            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
-            self.vbios = ptr::null_mut();
-        }
-        // Opt-in GA100 (A100 / CMP 170HX) post-GSP HBM2e clock override (default 0=leave unchanged, #170).
-        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
-            self.apply_opt_in_ga100_hbm()?;
-        }
-        Ok(())
     }
+
     #[inline(never)]
     fn reserve_ga100_hbm_override(&self, target: u8) -> bool {
         if target == 0 {
@@ -6643,7 +6659,7 @@ impl Ga10xGsp {
     fn init_gmc(&mut self, t0: u64) -> Result<(), i32> {
         let mut answered = false;
         let r = self.init_gmc_steps(t0, &mut answered);
-        if r.is_err() && !answered {
+        if r.is_err() && !answered && !self.init_done_succeeded {
             self.running = false;
         }
         r
@@ -6899,9 +6915,27 @@ impl Ga10xGsp {
                 Some(Self::hs_poll_aborted),
             ) {
                 Ok(true) => {
+                    let init_succeeded = !self.elem.is_null() && {
+                        let elem = unsafe {
+                            core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES)
+                        };
+                        matches!(
+                            gsp_gmc::finish_gmc_response(
+                                status_payload(elem),
+                                gsp_gmc::gmc::gsp_init_max_response(),
+                            ),
+                            Ok((0, _))
+                        )
+                    };
+                    if init_succeeded {
+                        self.init_done_succeeded = true;
+                    }
                     #[cfg(test)]
                     tests::run_boot_checkpoint(self, tests::BootCheckpoint::InitReply);
                     if let Some(err) = self.gmc_boot_abort_error() {
+                        if init_succeeded {
+                            self.running = true;
+                        }
                         return Err(err);
                     }
                     return Ok(());
@@ -9145,6 +9179,95 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_init_done_after_success_preserves_running_for_unload() {
+        use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_register_writes};
+
+        const GPU_ID: u32 = 0x3a08;
+        let _guard = test_quarantine_lock();
+        let unload_regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (GSP + 0x040, 0x8000_0000),
+            (GSP + 0x3c0, 0),
+            (GSP + 0x10c, 0),
+            (SEC2 + 0x3c0, 0),
+            (SEC2 + 0x10c, 0),
+        ];
+
+        for init_result in [0u32, 0x40] {
+            reset_slots_for_test();
+            let pci = unsafe { fixture_pci_create() };
+            let boot_gen = test_reserve_boot_slot(pci, GPU_ID);
+            let mut state =
+                Ga10xGsp::test_booted_state_for_unload(pci, GPU_ID, boot_gen, false, 0, true);
+            let gsp = state.get();
+            gsp.running = true;
+            let queues = fw::Queues::new(QUEUE_BYTES);
+            let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+            shm[queues.msgq_write_ptr() as usize / 4] = 1;
+            let elem = unsafe { nv_rs_clock_store_alloc(fw::MAX_ELEMENT_BYTES) }.cast::<u8>();
+            assert!(!elem.is_null());
+            gsp.queues = queues;
+            gsp.elem = elem;
+            gsp.shm_cpu = shm.as_mut_ptr().cast();
+            gsp.shm_bytes = shm.len() * 4;
+            let mut record = [0u8; GSP_PAGE as usize];
+            let len = fw::frame_element_abi(
+                &mut record,
+                function::EVENT_GSP_INIT_DONE,
+                &[],
+                u32::MAX,
+                0,
+                RPC_ABI,
+            )
+            .unwrap();
+            fw::wr32(&mut record, fw::element_header_bytes(RPC_ABI) + 16, init_result).unwrap();
+            gsp.shm_write(queues.msgq_entry(0), &record[..len]).unwrap();
+
+            BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusAfterCommit, |_| {
+                assert_eq!(end(GPU_ID, true), Err(EIO));
+            })));
+            let mut res = Ok(());
+            test_with_pci_register_writes(pci, unload_regs, None, || {
+                res = gsp.wait_for_init_done(0);
+            });
+            BOOT_HOOK.set(None);
+            assert_eq!(res, Err(EIO));
+            assert_eq!(gsp.running, init_result == 0);
+
+            if init_result == 0 {
+                // Stage UNLOADING_GUEST_DRIVER reply so unload()'s rpc() completes immediately.
+                let mut unload_reply = [0u8; GSP_PAGE as usize];
+                let ulen = fw::frame_element_abi(
+                    &mut unload_reply,
+                    function::UNLOADING_GUEST_DRIVER,
+                    &[],
+                    gsp.rpc_seq,
+                    0,
+                    RPC_ABI,
+                )
+                .unwrap();
+                fw::wr32(&mut unload_reply, fw::element_header_bytes(RPC_ABI) + 16, 0).unwrap();
+                gsp.shm_write(queues.msgq_entry(1), &unload_reply[..ulen]).unwrap();
+                shm[queues.msgq_write_ptr() as usize / 4] = 2;
+            }
+
+            let mut failed = None;
+            test_with_pci_register_writes(pci, unload_regs, None, || {
+                failed = Some(finish_boot_failure(state, pci, 0, res.unwrap_err()));
+            });
+            let failed = failed.unwrap();
+            assert_eq!(failed.error, EIO);
+            assert!(failed.cancelled_cleanly);
+            let cmd_w = shm[queues.cmdq_write_ptr() as usize / 4];
+            assert_eq!(cmd_w, if init_result == 0 { 1 } else { 0 });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+        reset_slots_for_test();
+    }
+
+    #[test]
     fn init_done_wait_and_empty_receive_observe_orderly_boot_cancellation() {
         use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
         use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_registers};
@@ -11190,13 +11313,35 @@ mod tests {
             let gsp = state.get();
             assert_eq!(gsp.shm.rd32(&gsp.dma, first), if cancel_after_match { MCTP_MAGIC_SEEN } else { MCTP_MAGIC });
             assert!(gsp.orderly_boot_cancelled());
-            state.get().elem = ptr::null_mut();
+            assert_eq!(gsp.running, cancel_after_match);
+            if cancel_after_match {
+                let owned_elem =
+                    unsafe { nv_rs_clock_store_alloc(fw::MAX_ELEMENT_BYTES) }.cast::<u8>();
+                assert!(!owned_elem.is_null());
+                gsp.elem = owned_elem;
+            } else {
+                gsp.elem = ptr::null_mut();
+            }
             drop(elem);
-            test_with_pci_register_writes(pci, unload_regs, None, || {
+            let unload_regs_gmc = [
+                (0, 0x1700_00a1),
+                (0x1f_a828, 0),
+                (GSP + 0x040, 0x8000_0000),
+                (GSP + 0x3c0, 0),
+                (GSP + 0x10c, 0),
+                (SEC2 + 0x3c0, 0),
+                (SEC2 + 0x10c, 0),
+            ];
+            let unload_writes = test_with_pci_register_writes(pci, unload_regs_gmc, None, || {
                 let failed = finish_boot_failure(state, pci, 0, wait_res.unwrap_err());
                 assert_eq!(failed.error, EIO);
                 assert!(failed.cancelled_cleanly);
             });
+            let cmd_head = msgq_gmc::gsp_queue_head(0);
+            assert_eq!(
+                unload_writes.iter().any(|&(off, _)| off == cmd_head),
+                cancel_after_match,
+            );
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             reset_slots_for_test();
         }

@@ -122,6 +122,7 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+_RETENTION_BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -792,10 +793,41 @@ def check_rust_guest_tools(loader: Path, path: str = GUEST_KMOD_PATH) -> None:
 def check_rust_guest_modules(pair: Path, release: str, path: str | None = None) -> None:
     loader = pair / "load_nvdriver_module.sh"
     for script in (loader, pair / "dma_retention_module.sh"):
-        subprocess.run(["sh", "-n", str(script)], check=True)
+        subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=True)
     subprocess.run(["sh", str(loader), "--check-pair", str(pair / "nvidia_rs.ko"), release],
                    env=None if path is None else {**os.environ, "PATH": path},
                    capture_output=True, text=True, check=True)
+
+
+def check_rust_guest_retention_policy(
+    modprobe_dir: Path = Path("/usr/lib/modprobe.d"),
+    path: str = GUEST_KMOD_PATH,
+) -> None:
+    if not modprobe_dir.is_dir():
+        return
+    proc = subprocess.run(
+        ["modprobe", "-C", str(modprobe_dir), "-c"],
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[0] != "options":
+            continue
+        if fields[1].replace("-", "_") != "nvidia_rs_dma_retention":
+            continue
+        for option in fields[2:]:
+            if len(option) >= 2 and option.startswith('"') and option.endswith('"'):
+                option = option[1:-1]
+            name, sep, value = option.partition("=")
+            if not sep or name.replace("-", "_") != "retained_dma_flr":
+                raise RuntimeError(f"ABORT: unsupported DMA retention option {name}.")
+            if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if value and not _RETENTION_BDF_RE.fullmatch(value):
+                raise RuntimeError("ABORT: retained_dma_flr requires a PCI address or an empty value.")
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
@@ -830,8 +862,10 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         try:
             check_rust_guest_tools(pair / "load_nvdriver_module.sh")
             check_rust_guest_modules(pair, kver, GUEST_KMOD_PATH)
+            check_rust_guest_retention_policy()
         except subprocess.CalledProcessError as error:
-            raise RuntimeError(error.stderr.strip()) from error
+            detail = (error.stderr or "").strip() or f"{error.cmd!r} exited with status {error.returncode}"
+            raise RuntimeError(detail) from error
     kbase = Path(f"/lib/modules/{kver}")
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
@@ -1617,7 +1651,23 @@ def run_self_check() -> int:
         else:
             raise AssertionError("guest loader accepted a modprobe without configuration dump support")
 
-    print(json.dumps({"self_check": "PASS", "checks": 10}, indent=2))
+    # 10. Guest retention policy preflight validates /usr/lib/modprobe.d independently of host /etc.
+    with tempfile.TemporaryDirectory() as td:
+        modprobe_dir = Path(td) / "modprobe.d"
+        modprobe_dir.mkdir()
+        conf = modprobe_dir / "nvdriver.conf"
+        conf.write_text("options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.0\n")
+        check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+        conf.write_text("options nvidia_rs_dma_retention retained_dma_flr=not-a-bdf\n")
+        try:
+            check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+        except RuntimeError as error:
+            _check("retained_dma_flr requires a PCI address" in str(error),
+                   "retention preflight rejects malformed retained_dma_flr")
+        else:
+            raise AssertionError("retention preflight accepted malformed retained_dma_flr")
+
+    print(json.dumps({"self_check": "PASS", "checks": 11}, indent=2))
     return 0
 
 
@@ -1660,6 +1710,10 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    for b in bdfs:
+        if not _BDF_RE.fullmatch(b):
+            print(f"ABORT: invalid PCI address {b!r}; expected DDDD:BB:DD.F")
+            return 1
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:

@@ -735,11 +735,9 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         );
         true
     });
-    if crate::ga10x::is_active_generation(pm.gpu_id, pm.generation) {
-        crate::ga10x::with_active_for_events(pm.gpu_id, |kcb| {
-            kcb.dispatch();
-        });
-    }
+    crate::ga10x::with_active_for_events_generation(pm.gpu_id, pm.generation, |kcb| {
+        kcb.dispatch();
+    });
 }
 
 struct EventsTopBus<'a> {

@@ -120,6 +120,7 @@ struct Slot {
     hbm_recovery: AtomicUsize,
     detached_unconfirmed_stop: AtomicBool,
     boot_teardown_skipped: AtomicBool,
+    pending_route_purge: AtomicBool,
     kcb_readers: AtomicU32,
 }
 
@@ -137,6 +138,7 @@ const EMPTY: Slot = Slot {
     hbm_recovery: AtomicUsize::new(0),
     detached_unconfirmed_stop: AtomicBool::new(false),
     boot_teardown_skipped: AtomicBool::new(false),
+    pending_route_purge: AtomicBool::new(false),
     kcb_readers: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
@@ -370,6 +372,28 @@ impl Slot {
         None
     }
 
+    fn pin_active_for_events_generation(
+        &self,
+        gpu_id: u32,
+        generation: u64,
+    ) -> Option<KcbRefGuard> {
+        if generation == 0 || self.snapshot().0 != pack_slot_state(ACTIVE, gpu_id) {
+            return None;
+        }
+        let _gen_guard = SlotGenLockGuard::acquire();
+        if SlotState(self.state.load(Ordering::SeqCst)).0 != pack_slot_state(ACTIVE, gpu_id)
+            || self.boot_generation.load(Ordering::SeqCst) != generation
+        {
+            return None;
+        }
+        let p = self.kcb.load(Ordering::SeqCst);
+        if !p.is_null() {
+            unsafe { KcbQueue::try_pin_raw(p) }
+        } else {
+            None
+        }
+    }
+
     /// Releases an owned `Heap<Ga10xGpu>` once `self.state` is no longer `ACTIVE`.
     /// Clears `self.kcb` and waits only for the lock-free lookup window (`kcb_readers`),
     /// then drops `Ga10xGpu`; `Ga10xGpu::drop` retires its separately allocated `KcbQueue`
@@ -469,6 +493,7 @@ impl Slot {
             }
             self.boot_teardown_skipped.store(false, Ordering::Relaxed);
             self.detached_unconfirmed_stop.store(false, Ordering::Relaxed);
+            self.pending_route_purge.store(false, Ordering::Relaxed);
             self.pci_token.store(0, Ordering::Relaxed);
             self.dsn.store(0, Ordering::Relaxed);
             self.pci_identity.store(0, Ordering::Relaxed);
@@ -655,7 +680,14 @@ impl Slot {
         });
     }
 
+    fn drain_pending_route_purge(&self, gpu_id: u32) {
+        if self.pending_route_purge.swap(false, Ordering::AcqRel) {
+            crate::gsp_route::forget_gpu(gpu_id, None);
+        }
+    }
+
     fn retry_quarantined_dma(&self, state: SlotState) -> bool {
+        self.drain_pending_route_purge(state.gpu_id());
         self.retire_gpu(self.gpu.load(Ordering::Relaxed));
         let drained = self.gpu.load(Ordering::Relaxed).is_null();
         if state.kind() == QUARANTINED_DETACHED
@@ -669,6 +701,7 @@ impl Slot {
 
     fn detach_quarantine(&self, state: SlotState) {
         let gpu_id = state.gpu_id();
+        self.drain_pending_route_purge(gpu_id);
         self.pci_token.store(0, Ordering::Relaxed);
         self.detached_unconfirmed_stop
             .store(state.kind() == QUARANTINED_PERMANENT, Ordering::Relaxed);
@@ -3165,10 +3198,32 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 /// `nv_rs_rmapi_lock`. Pins the `KcbQueue` lifetime across `f` without borrowing
 /// `Ga10xGpu`, so concurrent `&mut Ga10xGpu` borrows (runtime RM calls, teardown,
 /// or quarantine) cannot alias or free the queue until `f` returns.
+#[cfg(test)]
 #[inline(never)]
 pub(crate) fn with_active_for_events(gpu_id: u32, f: impl FnOnce(&KcbQueue)) {
     for s in SLOTS.iter() {
         if let Some(guard) = s.pin_active_for_events(Some(gpu_id)) {
+            f(guard.as_ref());
+            return;
+        }
+    }
+}
+
+/// Runs `f` on the active GPU's separately owned `KcbQueue` for `gpu_id` only if its
+/// active boot generation still matches `generation`. Checks `ACTIVE` and `boot_generation`
+/// together under `ga10x_slot_gen_lock`, pins the queue while holding it, and releases the
+/// lock before invoking `f`.
+#[inline(never)]
+pub(crate) fn with_active_for_events_generation(
+    gpu_id: u32,
+    generation: u64,
+    f: impl FnOnce(&KcbQueue),
+) {
+    if generation == 0 {
+        return;
+    }
+    for s in SLOTS.iter() {
+        if let Some(guard) = s.pin_active_for_events_generation(gpu_id, generation) {
             f(guard.as_ref());
             return;
         }
@@ -4127,6 +4182,7 @@ fn finish_active_teardown_without_dma(
     let Some(_node_guard) = acquire() else {
         slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
         slot.save_lost_hbm_baseline();
+        slot.pending_route_purge.store(true, Ordering::Release);
         slot.publish_teardown(gpu_id, QUARANTINED_PERMANENT);
         return Ga10xEndOutcome::TimedOut;
     };
@@ -4189,6 +4245,7 @@ fn end_with<R: Fn(*mut c_void, u32) -> bool>(
                 return Ga10xEndOutcome::Quarantined;
             }
             QUARANTINED_PERMANENT => {
+                s.drain_pending_route_purge(gpu_id);
                 s.retire_gpu(s.gpu.load(Ordering::Relaxed));
                 return Ga10xEndOutcome::Quarantined;
             }
@@ -7934,6 +7991,143 @@ mod tests {
             );
         }
 
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn with_active_for_events_generation_rejects_stale_generation_after_replacement_active() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+
+        let gpu_id = 0x1016;
+        let pci = unsafe { fixture_pci_create() };
+        let slot = &SLOTS[0];
+
+        let gen1 = slot.reserve(pci, gpu_id, 0x1016_0001, 0x3001);
+        let mut gpu1 = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu1.get().gpu_id = gpu_id;
+        gpu1.get().pci = pci;
+        let kcb1 = KcbQueue::alloc().unwrap();
+        gpu1.get().ev.set_kcb(kcb1);
+        gpu1.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+        assert!(slot.publish_booted(gpu1.into_raw(), pci, gpu_id, 0));
+
+        let mut called_gen1 = false;
+        with_active_for_events_generation(gpu_id, gen1, |_kcb| {
+            assert!(
+                SlotGenLockGuard::test_available(),
+                "ga10x_slot_gen_lock must be released before invoking f"
+            );
+            called_gen1 = true;
+        });
+        assert!(called_gen1);
+
+        // Tear down gen1 and publish replacement gen2 for the same gpu_id.
+        assert_eq!(end(gpu_id, false), Ok(()));
+        let gen2 = slot.reserve(pci, gpu_id, 0x1016_0001, 0x3001);
+        assert_ne!(gen1, gen2);
+        let mut gpu2 = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu2.get().gpu_id = gpu_id;
+        gpu2.get().pci = pci;
+        let kcb2 = KcbQueue::alloc().unwrap();
+        gpu2.get().ev.set_kcb(kcb2);
+        gpu2.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+        assert!(slot.publish_booted(gpu2.into_raw(), pci, gpu_id, 0));
+
+        let mut stale_called = false;
+        with_active_for_events_generation(gpu_id, gen1, |_kcb| {
+            stale_called = true;
+        });
+        assert!(
+            !stale_called,
+            "stale generation must be rejected even after replacement generation is ACTIVE"
+        );
+
+        let mut called_gen2 = false;
+        with_active_for_events_generation(gpu_id, gen2, |_kcb| {
+            assert!(SlotGenLockGuard::test_available());
+            called_gen2 = true;
+        });
+        assert!(called_gen2);
+
+        assert_eq!(end(gpu_id, true), Ok(()));
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn aer_node_lock_timeout_purges_route_state_on_subsequent_retry() {
+        use crate::gsp_bringup::{test_with_pci_register_writes, NodeLockGuard};
+        use crate::gsp_route::{
+            test_clear_fast_nonstall_state, test_has_client_root,
+            test_seed_client_root_and_action,
+        };
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        use std::cell::RefCell;
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        test_clear_fast_nonstall_state();
+
+        let gpu_id = 0x1017;
+        let client = 0xc1d0_1017;
+        let owner = 0x77;
+        let source = 1;
+        let ev_idx = 2;
+        let pci = unsafe { fixture_pci_create() };
+        let slot = &SLOTS[0];
+        let generation = slot.reserve(pci, gpu_id, 0x1017_0001, 0x3002);
+        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu.get().gpu_id = gpu_id;
+        gpu.get().pci = pci;
+        let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true);
+        gsp.get().fw_family = GspFirmwareChipFamily::Gb20x;
+        gsp.get().running = true;
+        gpu.get().gsp = gsp.into_raw();
+        assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
+
+        test_seed_client_root_and_action(gpu_id, client, owner, source, ev_idx, 1);
+        assert!(test_has_client_root(gpu_id, client));
+
+        let held_lock: RefCell<Option<NodeLockGuard>> = RefCell::new(None);
+        let mut outcome = Ga10xEndOutcome::NotOwned;
+        test_with_pci_register_writes(pci, [(0, 0x1b00_00a1)], None, || {
+            outcome = quiesce_without_dma_with(
+                gpu_id,
+                Some(generation),
+                |_, _| true,
+                |_gpu| {
+                    *held_lock.borrow_mut() = Some(NodeLockGuard::acquire());
+                    true
+                },
+                Some(1),
+            );
+        });
+        assert_eq!(outcome, Ga10xEndOutcome::TimedOut);
+        assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+        assert!(slot.pending_route_purge.load(Ordering::Acquire));
+        assert!(test_has_client_root(gpu_id, client));
+
+        // Release the contending node lock; subsequent DMA retry under node lock must purge route state.
+        held_lock.borrow_mut().take();
+        {
+            let _node_guard = NodeLockGuard::acquire();
+            let _ = retry_retained_dma(pci);
+        }
+        assert!(!slot.pending_route_purge.load(Ordering::Acquire));
+        assert!(
+            !test_has_client_root(gpu_id, client),
+            "route state must be purged once node lock is available on retry"
+        );
+
+        let _ = end(gpu_id, true);
+        finish_remove(gpu_id);
+        assert!(retry_retained_dma(pci));
+        assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
+        test_clear_fast_nonstall_state();
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();

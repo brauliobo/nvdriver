@@ -7708,6 +7708,11 @@ pub(crate) fn test_seed_client_root_and_action(
 }
 
 #[cfg(test)]
+pub(crate) fn test_has_client_root(gpu: u32, client: u32) -> bool {
+    find_root(gpu, client).is_some()
+}
+
+#[cfg(test)]
 pub(crate) fn test_has_nonstall_action(client: u32, source: u32, ev_idx: u32) -> bool {
     let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
     table

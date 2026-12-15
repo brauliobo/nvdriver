@@ -2474,6 +2474,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             saved_options="options nvidia_rs uvm-sysfs-compat=0\n",
         )
         self.assertIn("default uvm_sysfs_compat=1", rewritten)
+        self.assertNotIn("uvm_sysfs_compat=0", rewritten)
+        self.assertNotIn("uvm-sysfs-compat=0", rewritten)
         self.assertIn("uvm_sysfs_compat=0", args)
 
     def test_multiline_modprobe_args_reach_immediate_load_and_managed_config(self):

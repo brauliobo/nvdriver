@@ -1015,6 +1015,64 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_check_rust_guest_retention_policy_validates_guest_modprobe_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            modprobe_dir = Path(td) / "usr_lib_modprobe.d"
+            modprobe_dir.mkdir()
+            conf = modprobe_dir / "nvdriver.conf"
+
+            # Valid BDF and empty value are accepted.
+            for line in (
+                "options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.0\n",
+                "options nvidia-rs-dma-retention retained-dma-flr=\n",
+                'options nvidia_rs_dma_retention retained_dma_flr=""\n',
+            ):
+                conf.write_text(line)
+                vfio.check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+
+            # Malformed BDF (including uppercase hex) is rejected.
+            for bad in ("not-a-bdf", "0000:B3:00.0", "0000:b3:00.8"):
+                conf.write_text(f"options nvidia_rs_dma_retention retained_dma_flr={bad}\n")
+                with self.assertRaisesRegex(RuntimeError, "retained_dma_flr requires a PCI address"):
+                    vfio.check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+
+            # Unsupported option is rejected.
+            conf.write_text("options nvidia_rs_dma_retention bogus_opt=1\n")
+            with self.assertRaisesRegex(RuntimeError, "unsupported DMA retention option bogus_opt"):
+                vfio.check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+
+            # Non-existent modprobe dir is a clean no-op.
+            vfio.check_rust_guest_retention_policy(modprobe_dir=Path(td) / "missing")
+
+    def test_check_rust_guest_modules_captures_syntax_error_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pair = Path(td)
+            (pair / "load_nvdriver_module.sh").write_text("#!/bin/sh\nif then\n")
+            (pair / "dma_retention_module.sh").write_text("#!/bin/sh\n")
+            (pair / "nvidia_rs.ko").write_bytes(b"")
+            (pair / "nvidia_rs_dma_retention.ko").write_bytes(b"")
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                vfio.check_rust_guest_modules(pair, "6.12.0-test")
+            self.assertIsInstance(ctx.exception.stderr, str)
+            self.assertTrue(ctx.exception.stderr.strip())
+
+    def test_main_rejects_malformed_bdf_before_staging(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["run_vfio_guest.py", "--bdf", "../bad"]),
+            mock.patch.object(vfio, "build_initramfs") as mock_build,
+            mock.patch.object(vfio, "ensure_all_vfio_bound") as mock_bind,
+            redirect_stdout(buf),
+        ):
+            rc = vfio.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("ABORT: invalid PCI address '../bad'; expected DDDD:BB:DD.F", buf.getvalue())
+        mock_build.assert_not_called()
+        mock_bind.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

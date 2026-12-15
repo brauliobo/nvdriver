@@ -139,7 +139,11 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                 if published_dir.is_dir()
                 else None
             )
-            return result, ops, published
+            installed = sorted(
+                str(path.relative_to(work / "modules"))
+                for path in (work / "modules").rglob("*")
+            )
+            return result, ops, published, installed
 
     @staticmethod
     def expected_pair_checksum():
@@ -150,7 +154,7 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
     def test_unsigned_replacement_for_entries_that_load_unsigned_modules(self):
         # The reload publishes the replacement pair into the installed module directory, loads
         # retention then core via insmod, and stops at the bind step that the sandbox has no driver for.
-        result, ops, published = self.reload("quiet")
+        result, ops, published, _ = self.reload("quiet")
         output = result.stdout + result.stderr
         self.assertIsNotNone(published, output)
         self.assertEqual(published.get("nvidia_rs.ko"), REPLACEMENT_CORE, output)
@@ -178,19 +182,21 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
         for arguments in ("quiet module.sig_enforce=1", "lockdown=integrity", "quiet 'module.sig_enforce=1'",
                           "module.sig_enforce='1'", 'lockdown="integrity"'):
             with self.subTest(arguments=arguments):
-                result, ops, published = self.reload(arguments)
+                result, ops, published, installed = self.reload(arguments)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("enforces signatures", result.stderr)
                 self.assertEqual(ops, [], ops)
                 self.assertIsNone(published)
+                self.assertEqual(installed, [], installed)
 
     def test_unsigned_replacement_refused_for_an_entry_grub_evaluates_at_boot(self):
         # A variable's value is GRUB's state when the entry boots: it may hold an enforcing argument.
-        result, ops, published = self.reload("quiet $extra_cmdline")
+        result, ops, published, installed = self.reload("quiet $extra_cmdline")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("depends on how GRUB evaluates", result.stderr)
         self.assertEqual(ops, [], ops)
         self.assertIsNone(published)
+        self.assertEqual(installed, [], installed)
 
 
 if __name__ == "__main__":
