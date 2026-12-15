@@ -293,6 +293,33 @@ impl Slot {
         );
     }
 
+    fn wait_irq_closing_complete_with(&self, unlock: impl FnOnce(), relock: impl FnOnce()) {
+        if !self.irq_closing.load(Ordering::Acquire) {
+            return;
+        }
+        // A deferred retirement worker (or concurrent teardown) owns an unlocked
+        // `nv_rs_irq_close_lost()` for this slot and may re-enter RMAPI from its IRQ thread or
+        // need `nv_rs_rmapi_node_lock` to publish completion. Release the node lock while waiting
+        // so removal never deadlocks and PCI access is not retired until the IRQ thread exits.
+        unlock();
+        while self.irq_closing.load(Ordering::Acquire) {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(1000);
+            #[cfg(test)]
+            std::thread::yield_now();
+            #[cfg(all(feature = "host", not(test)))]
+            core::hint::spin_loop();
+        }
+        relock();
+    }
+
+    fn wait_irq_closing_complete(&self, holds_node_lock: bool) {
+        self.wait_irq_closing_complete_with(
+            || unlock_node_if(holds_node_lock),
+            || relock_node_if(holds_node_lock),
+        );
+    }
+
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
         let quarantine = dma_leaked || pending_hbm != 0;
         self.pci_token
@@ -3631,6 +3658,9 @@ fn end_with_restore(
                         let close_rc = unsafe { crate::ga10x_events::close_lost_irq_raw(irq) };
                         relock_node_if(holds_node_lock);
                         s.finish_quarantined_irq_close(irq, p, close_rc);
+                    } else if s.irq_closing.load(Ordering::Acquire) {
+                        s.wait_irq_closing_complete(holds_node_lock);
+                        continue;
                     }
                     let p = s.gpu.load(Ordering::Acquire);
                     if s.dispatch_refs.load(Ordering::SeqCst) == 0
@@ -3745,13 +3775,23 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
+#[cfg(test)]
+static TEST_NODE_LOCK_HOOK: std::sync::Mutex<Option<fn(bool)>> = std::sync::Mutex::new(None);
+
 #[inline]
 fn unlock_node_if(holds_node_lock: bool) {
     #[cfg(not(any(test, feature = "host")))]
     if holds_node_lock {
         unsafe { nv_rs_rmapi_node_unlock() };
     }
-    #[cfg(any(test, feature = "host"))]
+    #[cfg(test)]
+    if holds_node_lock {
+        let hook = *TEST_NODE_LOCK_HOOK.lock().unwrap();
+        if let Some(f) = hook {
+            f(false);
+        }
+    }
+    #[cfg(all(feature = "host", not(test)))]
     let _ = holds_node_lock;
 }
 
@@ -3761,7 +3801,14 @@ fn relock_node_if(holds_node_lock: bool) {
     if holds_node_lock {
         unsafe { nv_rs_rmapi_node_lock() };
     }
-    #[cfg(any(test, feature = "host"))]
+    #[cfg(test)]
+    if holds_node_lock {
+        let hook = *TEST_NODE_LOCK_HOOK.lock().unwrap();
+        if let Some(f) = hook {
+            f(true);
+        }
+    }
+    #[cfg(all(feature = "host", not(test)))]
     let _ = holds_node_lock;
 }
 
@@ -5960,6 +6007,153 @@ mod tests {
         assert!(!drain_quarantined_irq_with(gpu_id, 0, || false, || {}));
         let leaked_irq = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
         drop(unsafe { Heap::from_raw(leaked_irq) });
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_removing_end_waits_outside_node_lock_for_deferred_irq_close() {
+        unsafe extern "C" {
+            fn test_irq_close_lost_calls() -> u32;
+            fn test_irq_close_lost_reset();
+            fn test_irq_quiesce_hardirq_lost_reset();
+        }
+        struct HookState {
+            lock_held: AtomicBool,
+            unlocks: AtomicU32,
+            relocks: AtomicU32,
+            unlocked_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        static HOOK_STATE: std::sync::Mutex<Option<std::sync::Arc<HookState>>> =
+            std::sync::Mutex::new(None);
+        fn node_lock_hook(locked: bool) {
+            let st = HOOK_STATE.lock().unwrap().clone().expect("hook state");
+            st.lock_held.store(locked, Ordering::Release);
+            if locked {
+                st.relocks.fetch_add(1, Ordering::SeqCst);
+            } else {
+                st.unlocks.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = st.unlocked_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *TEST_NODE_LOCK_HOOK.lock().unwrap() = None;
+                *HOOK_STATE.lock().unwrap() = None;
+            }
+        }
+
+        let _guard = test_quarantine_lock();
+        let _hook_guard = HookGuard;
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        TEST_DEFERRED_RETIRE_SLOT_MASK.store(0, Ordering::Release);
+        unsafe {
+            test_irq_close_lost_reset();
+            test_irq_quiesce_hardirq_lost_reset();
+        }
+
+        let slot = &SLOTS[0];
+        let gpu_id = 0x0003_009c;
+        let irq_sentinel = 0x999c_usize as *mut c_void;
+
+        // Case 1: Deferred worker has taken the quarantined IRQ (`irq_closing == true`) and
+        // succeeds. `removing == true` must drop `nv_rs_rmapi_node_lock` while waiting for
+        // `irq_closing` to clear, then reacquire the lock, recheck the slot, and retire `s.gpu`.
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate Ga10xGpu");
+        device.get().ev.test_set_irq_state(irq_sentinel, true, true);
+        slot.gpu.store(device.into_raw(), Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+        mark_suspend_teardown_skipped(gpu_id);
+
+        let (taken_irq, taken_p) = slot
+            .take_quarantined_irq_for_close()
+            .expect("worker takes quarantined IRQ");
+        assert!(slot.irq_closing.load(Ordering::Acquire));
+
+        let (unlocked_tx, unlocked_rx) = std::sync::mpsc::channel();
+        let st = std::sync::Arc::new(HookState {
+            lock_held: AtomicBool::new(true),
+            unlocks: AtomicU32::new(0),
+            relocks: AtomicU32::new(0),
+            unlocked_tx: std::sync::Mutex::new(Some(unlocked_tx)),
+        });
+        *HOOK_STATE.lock().unwrap() = Some(std::sync::Arc::clone(&st));
+        *TEST_NODE_LOCK_HOOK.lock().unwrap() = Some(node_lock_hook);
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done_bg = std::sync::Arc::clone(&done);
+        let remover = std::thread::spawn(move || {
+            let res = end_with_restore(gpu_id, true, true, |_, _| false);
+            done_bg.store(true, Ordering::Release);
+            res
+        });
+
+        unlocked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("removing end did not unlock node lock while waiting on irq_closing");
+        assert!(!st.lock_held.load(Ordering::Acquire));
+        assert!(!done.load(Ordering::Acquire));
+
+        // Deferred worker finishes its IRQ close and publishes completion.
+        slot.finish_quarantined_irq_close(taken_irq, taken_p, 0);
+        assert_eq!(remover.join().unwrap(), Err(EIO));
+        assert!(done.load(Ordering::Acquire));
+        assert!(st.lock_held.load(Ordering::Acquire));
+        assert_eq!(st.unlocks.load(Ordering::SeqCst), 1);
+        assert_eq!(st.relocks.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { test_irq_close_lost_calls() }, 0);
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+        assert!(slot.irq_clear.load(Ordering::Acquire));
+
+        // Case 2: Deferred worker finishes with a non-zero status and restores the IRQ.
+        // After waiting outside the node lock, `removing == true` rechecks the slot, sees the
+        // restored IRQ, and takes the direct close path itself.
+        reset_slots_for_test();
+        unsafe { test_irq_close_lost_reset() };
+        let mut device2 = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate Ga10xGpu");
+        device2
+            .get()
+            .ev
+            .test_set_irq_state(irq_sentinel, true, true);
+        slot.gpu.store(device2.into_raw(), Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+        mark_suspend_teardown_skipped(gpu_id);
+
+        let (taken_irq2, taken_p2) = slot
+            .take_quarantined_irq_for_close()
+            .expect("worker takes quarantined IRQ");
+        let (unlocked_tx2, unlocked_rx2) = std::sync::mpsc::channel();
+        let st2 = std::sync::Arc::new(HookState {
+            lock_held: AtomicBool::new(true),
+            unlocks: AtomicU32::new(0),
+            relocks: AtomicU32::new(0),
+            unlocked_tx: std::sync::Mutex::new(Some(unlocked_tx2)),
+        });
+        *HOOK_STATE.lock().unwrap() = Some(std::sync::Arc::clone(&st2));
+
+        let remover2 = std::thread::spawn(move || end_with_restore(gpu_id, true, true, |_, _| false));
+        unlocked_rx2
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("removing end did not unlock node lock while waiting on irq_closing");
+        assert!(!st2.lock_held.load(Ordering::Acquire));
+
+        // Worker fails close and restores the IRQ; remover rechecks and closes it directly.
+        slot.finish_quarantined_irq_close(taken_irq2, taken_p2, -EIO);
+        assert_eq!(remover2.join().unwrap(), Err(EIO));
+        assert!(st2.lock_held.load(Ordering::Acquire));
+        // 1 unlock/relock for waiting on `irq_closing` + 1 unlock/relock for direct IRQ close.
+        assert_eq!(st2.unlocks.load(Ordering::SeqCst), 2);
+        assert_eq!(st2.relocks.load(Ordering::SeqCst), 2);
+        assert_eq!(unsafe { test_irq_close_lost_calls() }, 1);
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+        assert!(slot.irq_clear.load(Ordering::Acquire));
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
