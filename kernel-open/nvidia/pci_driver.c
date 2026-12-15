@@ -567,21 +567,28 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     return nv_rs_pm_enter_d3hot(pdev);
 }
 
+static inline u32 nv_rs_pm_remaining_ms(unsigned long deadline)
+{
+    unsigned long now = jiffies;
+
+    return time_before(now, deadline) ? jiffies_to_msecs(deadline - now) : 0;
+}
+
 static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
                                  struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     unsigned long deadline = jiffies + msecs_to_jiffies(NV_RS_PM_LOST_SUSPEND_BUDGET_MS);
-    u32 remaining_ms = 0;
+    u32 remaining_ms;
 
     dev_warn(&pdev->dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
     nv_rs_pci_revoke_bus_master_for_suspend(lease);
     nv_rs_pci_put(lease);
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
-    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, NV_RS_PM_LOST_SUSPEND_BUDGET_MS))
+    remaining_ms = nv_rs_pm_remaining_ms(deadline);
+    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, remaining_ms))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
-    if (time_before(jiffies, deadline))
-        remaining_ms = jiffies_to_msecs(deadline - jiffies);
+    remaining_ms = nv_rs_pm_remaining_ms(deadline);
     /* Complete lost-GPU IRQ-thread join and PCI vector release within the remaining
      * lost-suspend budget while the device is still in D0 so deferred retirement cannot
      * access the MSI-X table after D3hot entry. On timeout, keep Bus Master revoked and
@@ -615,6 +622,13 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
+    if (nv_rs_gpu_pm_is_suspended(gpu) &&
+        !nv_rs_gpu_pm_drain_quarantined_irq(nv_rs_pdev_gpu_id(pdev), 0)) {
+        dev_warn(&pdev->dev,
+                 "refusing nested PM suspend/freeze while quarantined IRQ cleanup is still in progress (gpu_id=0x%08x)\n",
+                 nv_rs_pdev_gpu_id(pdev));
+        return -EIO;
+    }
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
                                           nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
     if (decision < 0)
@@ -640,7 +654,12 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
 
-    if (error)
+    if (error == -ETIMEDOUT)
+        /* Lost-GPU suspend timed out before entering D3hot; roll back PM_FLAG_SUSPENDED
+         * instead of running nv_rs_pm_do_resume() -> nv_rs_gpu_pm_resume_fail() so a
+         * subsequent suspend/freeze is not treated as nested while IRQ cleanup is pending. */
+        nv_rs_gpu_pm_suspend_rollback(gpu);
+    else if (error)
         nv_rs_pm_do_resume(dev);
     if (diagnostic_locked)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -882,7 +901,17 @@ static int nv_rs_pmops_thaw(struct device *dev)
 
 static int nv_rs_pmops_poweroff(struct device *dev)
 {
-    (void)dev;
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    if (!owner)
+        return 0;
+    if (!nv_rs_gpu_pm_drain_quarantined_irq(nv_rs_pdev_gpu_id(pdev), 0)) {
+        dev_warn(&pdev->dev,
+                 "refusing PM poweroff while quarantined IRQ cleanup is still in progress (gpu_id=0x%08x)\n",
+                 nv_rs_pdev_gpu_id(pdev));
+        return -EIO;
+    }
     return 0;
 }
 

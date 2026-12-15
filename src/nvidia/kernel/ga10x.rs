@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
@@ -53,7 +55,7 @@ unsafe extern "C" {
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_mem_clk_offset_mhz() -> i32;
     #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_ga10x_schedule_deferred_retire();
+    fn nv_rs_ga10x_schedule_deferred_retire(slot_idx: u32);
 }
 
 #[inline]
@@ -123,17 +125,24 @@ static PENDING_KCB_JOIN_SEQ: [AtomicU32; MAX_GPUS] = [const { AtomicU32::new(0) 
 static TEST_WAIT_ENDING_ENTERED: AtomicU32 = AtomicU32::new(0);
 #[cfg(test)]
 static TEST_DEFERRED_RETIRE_SCHEDULED: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_DEFERRED_RETIRE_SLOT_MASK: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
-fn schedule_deferred_retire() {
+fn schedule_deferred_retire(slot_idx: usize) {
     #[cfg(not(any(test, feature = "host")))]
     unsafe {
-        nv_rs_ga10x_schedule_deferred_retire();
+        nv_rs_ga10x_schedule_deferred_retire(slot_idx as u32);
     }
     #[cfg(test)]
     {
         TEST_DEFERRED_RETIRE_SCHEDULED.fetch_add(1, Ordering::Release);
+        if slot_idx < MAX_GPUS {
+            TEST_DEFERRED_RETIRE_SLOT_MASK.fetch_or(1u32 << slot_idx, Ordering::Release);
+        }
     }
+    #[cfg(all(feature = "host", not(test)))]
+    let _ = slot_idx;
 }
 
 struct DispatchRefGuard(&'static Slot);
@@ -142,12 +151,25 @@ impl Drop for DispatchRefGuard {
     fn drop(&mut self) {
         let prev = self.0.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 && self.0.skipped_teardown_pending.load(Ordering::SeqCst) {
-            schedule_deferred_retire();
+            schedule_deferred_retire(self.0.slot_idx());
         }
     }
 }
 
 impl Slot {
+    #[inline]
+    fn slot_idx(&self) -> usize {
+        let base = SLOTS.as_ptr() as usize;
+        let cur = (self as *const Slot) as usize;
+        let stride = core::mem::size_of::<Slot>();
+        if cur >= base && stride != 0 {
+            let idx = (cur - base) / stride;
+            if idx < MAX_GPUS {
+                return idx;
+            }
+        }
+        0
+    }
     fn try_pin_active_dispatch(&'static self, gpu_id: u32) -> Option<DispatchRefGuard> {
         if self.state.load(Ordering::Acquire) != ACTIVE
             || self.gpu_id.load(Ordering::Relaxed) != gpu_id
@@ -179,27 +201,34 @@ impl Slot {
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
     }
 
-    fn wait_dispatch_refs_drain_with(&self, unlock: impl FnOnce(), relock: impl FnOnce()) {
+    fn wait_dispatch_refs_drain_with(&self, mut unlock: impl FnMut(), mut relock: impl FnMut()) {
         let p = self.gpu.load(Ordering::Acquire);
         if !p.is_null() {
             unsafe { (&*p).ev.cancel_pending_kcbs() };
         }
-        if self.dispatch_refs.load(Ordering::SeqCst) == 0 {
-            return;
+        loop {
+            if self.dispatch_refs.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            // Release `nv_rs_rmapi_lock` before waiting for an external KCB dispatcher or
+            // deferred cancellation join waiter to drop its slot reference so PM/removal never
+            // stalls unrelated RMAPI users (or deadlocks if a callback re-enters RMAPI or was
+            // preempted before entering `dispatch_pending_kcb_slots`).
+            // Re-check `dispatch_refs == 0` after re-acquiring the node mutex: while unlocked,
+            // a concurrent `cancel_kernel_cb_*` (running under the node mutex) may still have
+            // observed an in-flight IRQ-thread callback and pinned `dispatch_refs` for a
+            // deferred `NvRsKcbJoinBatch`. Looping until `dispatch_refs == 0` is observed under
+            // the mutex guarantees no live `NvRsKcbJoinBatch` exists before `self.gpu` is
+            // detached or `FREE` is published.
+            unlock();
+            while self.dispatch_refs.load(Ordering::SeqCst) != 0 {
+                #[cfg(not(any(test, feature = "host")))]
+                ga10x_gsp::sleep_us(50);
+                #[cfg(any(test, feature = "host"))]
+                core::hint::spin_loop();
+            }
+            relock();
         }
-        // Release `nv_rs_rmapi_lock` before waiting for an external KCB dispatcher to drop its
-        // slot reference so PM/removal never stalls unrelated RMAPI users (or deadlocks if a
-        // callback re-enters RMAPI or was preempted before entering `dispatch_pending_kcb_slots`).
-        // `self.state` is already `ENDING`, so no new `dispatch_refs` can be acquired while
-        // unlocked.
-        unlock();
-        while self.dispatch_refs.load(Ordering::SeqCst) != 0 {
-            #[cfg(not(any(test, feature = "host")))]
-            ga10x_gsp::sleep_us(50);
-            #[cfg(any(test, feature = "host"))]
-            core::hint::spin_loop();
-        }
-        relock();
     }
 
     fn wait_dispatch_refs_drain(&self, holds_node_lock: bool) {
@@ -361,7 +390,7 @@ impl Slot {
         self.irq_closing.store(false, Ordering::Release);
         let prev = self.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 && close_rc != 0 && self.skipped_teardown_pending.load(Ordering::SeqCst) {
-            schedule_deferred_retire();
+            schedule_deferred_retire(self.slot_idx());
         }
     }
 
@@ -2718,7 +2747,7 @@ pub(crate) fn finish_pending_kcb_joins(batch: &NvRsKcbJoinBatch) {
         }
         let prev = s.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 && s.skipped_teardown_pending.load(Ordering::SeqCst) {
-            schedule_deferred_retire();
+            schedule_deferred_retire(i);
         }
     }
 }
@@ -3586,7 +3615,7 @@ fn end_with_restore(
 /// lock and retires `s.gpu` once `dispatch_refs` drains.
 #[inline(never)]
 pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
-    for s in SLOTS.iter() {
+    for (idx, s) in SLOTS.iter().enumerate() {
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;
         }
@@ -3634,7 +3663,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             }
             crate::gsp_route::forget_gpu(gpu_id, None);
             if schedule_retire {
-                schedule_deferred_retire();
+                schedule_deferred_retire(idx);
             }
             continue;
         }
@@ -3675,29 +3704,37 @@ fn relock_node_if(holds_node_lock: bool) {
     let _ = holds_node_lock;
 }
 
-/// Joins and frees any still-attached lost-GPU IRQ owners on `QUARANTINED` slots while dropping
+#[inline]
+fn trylock_node() -> bool {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        unsafe { nv_rs_rmapi_node_trylock() != 0 }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        true
+    }
+}
+
+/// Joins and frees any still-attached lost-GPU IRQ owner on `SLOTS[slot_idx]` while dropping
 /// the RM API node lock around `nv_rs_irq_close_lost()` so an in-flight IRQ-thread callback that
 /// re-enters RMAPI can finish without deadlocking.
 #[inline(never)]
-fn close_quarantined_irqs_with(
-    gpu_filter: Option<u32>,
+fn close_quarantined_irq_slot_with(
+    slot_idx: usize,
     mut unlock: impl FnMut(),
     mut relock: impl FnMut(),
 ) {
-    for s in SLOTS.iter() {
-        if let Some(id) = gpu_filter
-            && s.gpu_id.load(Ordering::Relaxed) != id
-        {
-            continue;
-        }
-        let Some((irq, p)) = s.take_quarantined_irq_for_close() else {
-            continue;
-        };
-        unlock();
-        let close_rc = unsafe { crate::ga10x_events::close_lost_irq_raw(irq) };
-        relock();
-        s.finish_quarantined_irq_close(irq, p, close_rc);
-    }
+    let Some(s) = SLOTS.get(slot_idx) else {
+        return;
+    };
+    let Some((irq, p)) = s.take_quarantined_irq_for_close() else {
+        return;
+    };
+    unlock();
+    let close_rc = unsafe { crate::ga10x_events::close_lost_irq_raw(irq) };
+    relock();
+    s.finish_quarantined_irq_close(irq, p, close_rc);
 }
 
 /// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory)
@@ -3738,18 +3775,29 @@ fn notify_test_drain_wait_checkpoint() {
 fn drain_quarantined_irq_with(
     gpu_id: u32,
     timeout_ms: u32,
-    mut lock: impl FnMut(),
+    mut trylock: impl FnMut() -> bool,
     mut unlock: impl FnMut(),
 ) -> bool {
     let start_ns = ga10x_gsp::now_ns();
     let budget_ns = u64::from(timeout_ms).saturating_mul(1_000_000);
-    let mut retire_scheduled = false;
+    let mut scheduled_mask = 0u32;
 
     loop {
+        if !trylock() {
+            if timeout_ms == 0 || ga10x_gsp::now_ns().saturating_sub(start_ns) >= budget_ns {
+                return false;
+            }
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(1000);
+            #[cfg(test)]
+            std::thread::yield_now();
+            #[cfg(all(feature = "host", not(test)))]
+            core::hint::spin_loop();
+            continue;
+        }
         let mut pending = false;
-        let mut need_retire_work = false;
-        lock();
-        for s in SLOTS.iter() {
+        let mut retire_mask = 0u32;
+        for (idx, s) in SLOTS.iter().enumerate() {
             if s.gpu_id.load(Ordering::Acquire) != gpu_id {
                 continue;
             }
@@ -3763,7 +3811,7 @@ fn drain_quarantined_irq_with(
                 let has_irq = !p.is_null() && unsafe { (&*p).ev.has_irq() };
                 if has_irq {
                     pending = true;
-                    need_retire_work = true;
+                    retire_mask |= 1u32 << idx;
                 } else if s.irq_closing.load(Ordering::Acquire) {
                     pending = true;
                 } else if !p.is_null() && s.dispatch_refs.load(Ordering::SeqCst) == 0 {
@@ -3781,9 +3829,14 @@ fn drain_quarantined_irq_with(
         if !pending {
             return true;
         }
-        if need_retire_work && !retire_scheduled {
-            schedule_deferred_retire();
-            retire_scheduled = true;
+        let to_schedule = retire_mask & !scheduled_mask;
+        if to_schedule != 0 {
+            for idx in 0..MAX_GPUS {
+                if (to_schedule & (1u32 << idx)) != 0 {
+                    schedule_deferred_retire(idx);
+                }
+            }
+            scheduled_mask |= to_schedule;
         }
         #[cfg(test)]
         notify_test_drain_wait_checkpoint();
@@ -3807,7 +3860,7 @@ pub(crate) fn drain_quarantined_irq(gpu_id: u32, timeout_ms: u32) -> bool {
     drain_quarantined_irq_with(
         gpu_id,
         timeout_ms,
-        || relock_node_if(true),
+        trylock_node,
         || unlock_node_if(true),
     )
 }
@@ -3821,8 +3874,8 @@ pub(crate) fn drain_quarantined_irq(gpu_id: u32, timeout_ms: u32) -> bool {
 /// close, and no outstanding `dispatch_refs`.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
-    let mut need_retire_work = false;
-    for s in &SLOTS {
+    let mut retire_mask = 0u32;
+    for (idx, s) in SLOTS.iter().enumerate() {
         if s.state.load(Ordering::Acquire) == QUARANTINED
             && s.gpu_id.load(Ordering::Relaxed) == gpu_id
             && s.dma_leaked.load(Ordering::Relaxed)
@@ -3832,7 +3885,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             let irq_closing = s.irq_closing.load(Ordering::Acquire);
             if s.dispatch_refs.load(Ordering::SeqCst) != 0 || has_irq || irq_closing {
                 if has_irq {
-                    need_retire_work = true;
+                    retire_mask |= 1u32 << idx;
                 }
                 drained = false;
                 continue;
@@ -3841,44 +3894,60 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             drained &= s.gpu.load(Ordering::Acquire).is_null();
         }
     }
-    if need_retire_work {
-        schedule_deferred_retire();
+    if retire_mask != 0 {
+        for idx in 0..MAX_GPUS {
+            if (retire_mask & (1u32 << idx)) != 0 {
+                schedule_deferred_retire(idx);
+            }
+        }
     }
     drained
 }
 
 /// Caller holds the RM API node lock.
-pub(crate) fn retry_all_retained_dma() {
-    for s in &SLOTS {
-        let p = s.gpu.load(Ordering::Acquire);
-        if s.state.load(Ordering::Acquire) == QUARANTINED
-            && s.dma_leaked.load(Ordering::Relaxed)
-            && s.dispatch_refs.load(Ordering::SeqCst) == 0
-            && !s.irq_closing.load(Ordering::Acquire)
-            && (p.is_null() || !unsafe { (&*p).ev.has_irq() })
-        {
-            s.retire_quarantined_gpu();
-        }
+fn retry_retained_dma_slot(slot_idx: usize) {
+    let Some(s) = SLOTS.get(slot_idx) else {
+        return;
+    };
+    let p = s.gpu.load(Ordering::Acquire);
+    if s.state.load(Ordering::Acquire) == QUARANTINED
+        && s.dma_leaked.load(Ordering::Relaxed)
+        && s.dispatch_refs.load(Ordering::SeqCst) == 0
+        && !s.irq_closing.load(Ordering::Acquire)
+        && (p.is_null() || !unsafe { (&*p).ev.has_irq() })
+    {
+        s.retire_quarantined_gpu();
     }
 }
 
 #[inline(never)]
-fn retry_deferred_retire_with(unlock: impl FnMut(), relock: impl FnMut()) {
-    close_quarantined_irqs_with(None, unlock, relock);
-    retry_all_retained_dma();
+fn retry_deferred_retire_slot_with(
+    slot_idx: usize,
+    unlock: impl FnMut(),
+    relock: impl FnMut(),
+) {
+    if slot_idx >= MAX_GPUS {
+        return;
+    }
+    close_quarantined_irq_slot_with(slot_idx, unlock, relock);
+    retry_retained_dma_slot(slot_idx);
 }
 
-/// Process-context retirement retry scheduled when a quarantined GA10x slot has a deferred lost
-/// IRQ-thread join or when the final `dispatch_refs` pin drops on a slot whose skipped-teardown
-/// retirement was deferred.
+/// Process-context retirement retry scheduled per slot when a quarantined GA10x slot has a
+/// deferred lost IRQ-thread join or when the final `dispatch_refs` pin drops on a slot whose
+/// skipped-teardown retirement was deferred.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_ga10x_retry_deferred_retire() {
+pub extern "C" fn nv_rs_ga10x_retry_deferred_retire(slot_idx: u32) {
     #[cfg(not(any(test, feature = "host")))]
     unsafe {
         nv_rs_rmapi_node_lock();
     }
-    retry_deferred_retire_with(|| unlock_node_if(true), || relock_node_if(true));
+    retry_deferred_retire_slot_with(
+        slot_idx as usize,
+        || unlock_node_if(true),
+        || relock_node_if(true),
+    );
     #[cfg(not(any(test, feature = "host")))]
     unsafe {
         nv_rs_rmapi_node_unlock();
@@ -4654,7 +4723,7 @@ mod tests {
         // Deferred retirement closes/joins the IRQ owner and frees `Ga10xGpu` once unpinned.
         slot.state.store(QUARANTINED, Ordering::Release);
         drop(pin);
-        nv_rs_ga10x_retry_deferred_retire();
+        nv_rs_ga10x_retry_deferred_retire(0);
         assert_eq!(unsafe { test_irq_close_lost_calls() }, 1);
         assert_eq!(unsafe { test_irq_close_lost_last() }, irq_sentinel_2);
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
@@ -4803,10 +4872,11 @@ mod tests {
         assert!(!state.reentered.load(Ordering::Acquire));
 
         // Even if deferred retirement acquires `rmapi_lock` before the IRQ-thread callback can
-        // re-enter RMAPI, `retry_deferred_retire_with` drops `rmapi_lock` around
+        // re-enter RMAPI, `retry_deferred_retire_slot_with` drops `rmapi_lock` around
         // `nv_rs_irq_close_lost()`, allowing the callback to finish and the IRQ thread to join
         // before freeing `Ga10xGpu`.
-        retry_deferred_retire_with(
+        retry_deferred_retire_slot_with(
+            0,
             || {
                 state.rmapi_held_by_caller.store(false, Ordering::Release);
                 let _ = rmapi_guard.borrow_mut().take();
@@ -4872,7 +4942,7 @@ mod tests {
         drop(pin2);
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
         assert_eq!(TEST_DEFERRED_RETIRE_SCHEDULED.load(Ordering::Acquire), 1);
-        nv_rs_ga10x_retry_deferred_retire();
+        nv_rs_ga10x_retry_deferred_retire(0);
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
         assert!(!slot.skipped_teardown_pending.load(Ordering::Acquire));
         assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
@@ -5006,7 +5076,7 @@ mod tests {
         worker.join().unwrap();
 
         // Deferred retirement now frees `Ga10xGpu` cleanly.
-        nv_rs_ga10x_retry_deferred_retire();
+        nv_rs_ga10x_retry_deferred_retire(0);
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
 
         reset_slots_for_test();
@@ -5088,16 +5158,28 @@ mod tests {
         struct DrainHookState {
             lock_held: AtomicBool,
             close_ran_unlocked: AtomicBool,
+            hook_timed_out: AtomicBool,
+            relock_timed_out: AtomicBool,
         }
         impl DrainHookState {
-            fn acquire(&self) {
+            fn try_acquire(&self) -> bool {
+                self.lock_held
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            }
+            fn try_acquire_for(&self, timeout: std::time::Duration) -> bool {
+                let start = std::time::Instant::now();
                 while self
                     .lock_held
                     .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_err()
                 {
+                    if start.elapsed() >= timeout {
+                        return false;
+                    }
                     std::thread::yield_now();
                 }
+                true
             }
             fn release(&self) {
                 self.lock_held.store(false, Ordering::Release);
@@ -5110,10 +5192,14 @@ mod tests {
                 .clone()
                 .expect("drain hook state");
             // Prove neither the retirement worker nor `drain_quarantined_irq_with` holds the
-            // node lock across `nv_rs_irq_close_lost` by re-acquiring and releasing it here.
-            st.acquire();
-            st.release();
-            st.close_ran_unlocked.store(true, Ordering::Release);
+            // node lock across `nv_rs_irq_close_lost` by re-acquiring and releasing it here
+            // with a bounded timeout so a regression fails cleanly instead of hanging.
+            if st.try_acquire_for(std::time::Duration::from_secs(2)) {
+                st.release();
+                st.close_ran_unlocked.store(true, Ordering::Release);
+            } else {
+                st.hook_timed_out.store(true, Ordering::Release);
+            }
         }
 
         let _guard = test_quarantine_lock();
@@ -5140,6 +5226,8 @@ mod tests {
         let hook_state = std::sync::Arc::new(DrainHookState {
             lock_held: AtomicBool::new(false),
             close_ran_unlocked: AtomicBool::new(false),
+            hook_timed_out: AtomicBool::new(false),
+            relock_timed_out: AtomicBool::new(false),
         });
         *DRAIN_STATE.lock().unwrap() = Some(std::sync::Arc::clone(&hook_state));
         unsafe { test_irq_close_lost_set_hook(Some(check_unlocked_hook)) };
@@ -5153,7 +5241,7 @@ mod tests {
             let ok = drain_quarantined_irq_with(
                 gpu_id,
                 5_000,
-                || lock_state.acquire(),
+                || lock_state.try_acquire(),
                 || unlock_state.release(),
             );
             let _ = case1_done_tx.send(ok);
@@ -5166,12 +5254,22 @@ mod tests {
             case1_done_rx.try_recv().is_err(),
             "drain_quarantined_irq returned before worker closed attached IRQ"
         );
-        hook_state.acquire();
-        retry_deferred_retire_with(
-            || hook_state.release(),
-            || hook_state.acquire(),
+        assert!(
+            hook_state.try_acquire_for(std::time::Duration::from_secs(2)),
+            "timed out acquiring simulated node lock before worker call"
         );
-        hook_state.release();
+        retry_deferred_retire_slot_with(
+            0,
+            || hook_state.release(),
+            || {
+                if !hook_state.try_acquire_for(std::time::Duration::from_secs(2)) {
+                    hook_state.relock_timed_out.store(true, Ordering::Release);
+                }
+            },
+        );
+        if !hook_state.relock_timed_out.load(Ordering::Acquire) {
+            hook_state.release();
+        }
         assert!(
             case1_done_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -5181,6 +5279,14 @@ mod tests {
         unsafe { test_irq_close_lost_set_hook(None) };
         *DRAIN_STATE.lock().unwrap() = None;
 
+        assert!(
+            !hook_state.hook_timed_out.load(Ordering::Acquire),
+            "close hook timed out waiting for node lock"
+        );
+        assert!(
+            !hook_state.relock_timed_out.load(Ordering::Acquire),
+            "worker relock timed out waiting for node lock"
+        );
         assert!(hook_state.close_ran_unlocked.load(Ordering::Acquire));
         assert!(!hook_state.lock_held.load(Ordering::Acquire));
         assert_eq!(unsafe { test_irq_close_lost_calls() }, 1);
@@ -5208,7 +5314,7 @@ mod tests {
         test_set_drain_wait_checkpoint(Some(wait2_tx));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let drainer = std::thread::spawn(move || {
-            let ok = drain_quarantined_irq_with(gpu_id, 5_000, || {}, || {});
+            let ok = drain_quarantined_irq_with(gpu_id, 5_000, || true, || {});
             let _ = done_tx.send(ok);
         });
         wait2_rx
@@ -5228,7 +5334,7 @@ mod tests {
         drainer.join().unwrap();
         assert!(!slot.irq_closing.load(Ordering::Acquire));
 
-        nv_rs_ga10x_retry_deferred_retire();
+        nv_rs_ga10x_retry_deferred_retire(0);
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
 
         // Case 3: stalled IRQ close or ENDING teardown exceeds budget -> drain returns `false`
@@ -5246,13 +5352,13 @@ mod tests {
         slot.state.store(ACTIVE, Ordering::Release);
         mark_suspend_teardown_skipped(gpu_id);
 
-        assert!(!drain_quarantined_irq_with(gpu_id, 20, || {}, || {}));
+        assert!(!drain_quarantined_irq_with(gpu_id, 20, || true, || {}));
         assert_eq!(unsafe { test_irq_close_lost_calls() }, 0);
-        assert!(!drain_quarantined_irq_with(gpu_id, 0, || {}, || {}));
+        assert!(!drain_quarantined_irq_with(gpu_id, 0, || true, || {}));
 
         // Clean up slot 3 via deferred retirement.
-        nv_rs_ga10x_retry_deferred_retire();
-        assert!(drain_quarantined_irq_with(gpu_id, 0, || {}, || {}));
+        nv_rs_ga10x_retry_deferred_retire(0);
+        assert!(drain_quarantined_irq_with(gpu_id, 0, || true, || {}));
         assert!(slot.gpu.load(Ordering::Acquire).is_null());
         reset_slots_for_test();
         reset_native_quarantine_for_test();
@@ -5402,5 +5508,133 @@ mod tests {
         *END_HOOK.lock().unwrap() = None;
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_drain_quarantined_irq_bounds_node_lock_contention_and_isolates_slots() {
+        unsafe extern "C" {
+            fn test_irq_close_lost_calls() -> u32;
+            fn test_irq_close_lost_reset();
+            fn test_irq_quiesce_hardirq_lost_reset();
+        }
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        TEST_DEFERRED_RETIRE_SLOT_MASK.store(0, Ordering::Release);
+        unsafe {
+            test_irq_close_lost_reset();
+            test_irq_quiesce_hardirq_lost_reset();
+        }
+
+        // Contended node lock: zero-budget drain returns `false` immediately without blocking,
+        // and timed drain returns `false` once the budget expires.
+        let attempts = AtomicU32::new(0);
+        assert!(!drain_quarantined_irq_with(
+            0x0010_0000,
+            0,
+            || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            || unreachable!("unlock must not be called when trylock fails"),
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        let start = std::time::Instant::now();
+        assert!(!drain_quarantined_irq_with(
+            0x0010_0000,
+            15,
+            || false,
+            || unreachable!("unlock must not be called when trylock fails"),
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        // Per-slot deferred retirement isolation: GPU A (slot 0) has an in-progress stalled
+        // IRQ close (`irq_closing == true`), while GPU B (slot 1) has an attached IRQ.
+        // Slot 1's retirement worker closes and retires GPU B independently of slot 0.
+        let gpu_a = 0x0011_0000u32;
+        let gpu_b = 0x0012_0000u32;
+        let mut dev_a = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu A");
+        let mut dev_b = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu B");
+        let irq_a = 0x1111_usize as *mut c_void;
+        let irq_b = 0x2222_usize as *mut c_void;
+        dev_a.get().ev.test_set_irq_state(irq_a, true, true);
+        dev_b.get().ev.test_set_irq_state(irq_b, true, true);
+        SLOTS[0].gpu.store(dev_a.into_raw(), Ordering::Release);
+        SLOTS[0].gpu_id.store(gpu_a, Ordering::Release);
+        SLOTS[0].state.store(ACTIVE, Ordering::Release);
+        SLOTS[1].gpu.store(dev_b.into_raw(), Ordering::Release);
+        SLOTS[1].gpu_id.store(gpu_b, Ordering::Release);
+        SLOTS[1].state.store(ACTIVE, Ordering::Release);
+
+        mark_suspend_teardown_skipped(gpu_a);
+        mark_suspend_teardown_skipped(gpu_b);
+        assert_eq!(TEST_DEFERRED_RETIRE_SLOT_MASK.load(Ordering::Acquire), 0b11);
+
+        // Simulate slot 0's worker stalling in `close_lost_irq_raw`.
+        let (taken_irq_a, taken_p_a) = SLOTS[0]
+            .take_quarantined_irq_for_close()
+            .expect("slot 0 takes IRQ");
+        assert!(SLOTS[0].irq_closing.load(Ordering::Acquire));
+
+        // Slot 1's independent retirement worker closes GPU B without waiting on slot 0.
+        nv_rs_ga10x_retry_deferred_retire(1);
+        assert_eq!(unsafe { test_irq_close_lost_calls() }, 1);
+        assert!(SLOTS[1].gpu.load(Ordering::Acquire).is_null());
+        assert!(drain_quarantined_irq_with(gpu_b, 0, || true, || {}));
+        assert!(!drain_quarantined_irq_with(gpu_a, 0, || true, || {}));
+
+        // Finish slot 0's stalled IRQ close and retire slot 0 cleanly.
+        SLOTS[0].finish_quarantined_irq_close(taken_irq_a, taken_p_a, 0);
+        nv_rs_ga10x_retry_deferred_retire(0);
+        assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert!(drain_quarantined_irq_with(gpu_a, 0, || true, || {}));
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_wait_dispatch_refs_drain_revalidates_under_node_mutex() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+
+        // Architecture finding 6349475473: if a concurrent `cancel_kernel_cb_*` acquires the
+        // node mutex after the unlocked drain observes `dispatch_refs == 0` but before teardown
+        // reacquires the mutex, teardown must re-observe the new `dispatch_refs` pin under the
+        // mutex and loop unlocked until `dispatch_refs == 0` is observed while holding the mutex.
+        let slot = &SLOTS[0];
+        slot.state.store(ENDING, Ordering::Release);
+        slot.dispatch_refs.store(1, Ordering::Release);
+
+        let unlocks = AtomicU32::new(0);
+        let relocks = AtomicU32::new(0);
+        slot.wait_dispatch_refs_drain_with(
+            || {
+                let n = unlocks.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First unlocked wait: initial dispatch pin drains to 0.
+                    slot.dispatch_refs.store(0, Ordering::SeqCst);
+                } else {
+                    // Second unlocked wait: concurrent `NvRsKcbJoinBatch` pin drains to 0.
+                    assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 1);
+                    slot.dispatch_refs.store(0, Ordering::SeqCst);
+                }
+            },
+            || {
+                let n = relocks.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate a concurrent `cancel_kernel_cb_*` pinning `dispatch_refs`
+                    // under the node mutex right before teardown reacquires it.
+                    slot.dispatch_refs.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+
+        assert_eq!(unlocks.load(Ordering::SeqCst), 2);
+        assert_eq!(relocks.load(Ordering::SeqCst), 2);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+
+        reset_slots_for_test();
     }
 }

@@ -191,7 +191,7 @@ struct nv_rs_kcb_join_batch {
 extern bool nv_rs_gpu_has_pending_kcbs(void);
 extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
 extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
-extern void nv_rs_ga10x_retry_deferred_retire(void);
+extern void nv_rs_ga10x_retry_deferred_retire(u32 slot_idx);
 extern void nv_rs_ga10x_take_pending_kcb_joins(struct nv_rs_kcb_join_batch *out);
 extern void nv_rs_ga10x_finish_pending_kcb_joins(const struct nv_rs_kcb_join_batch *batch);
 #endif
@@ -2124,25 +2124,34 @@ static void nv_rs_mapper_schedule_kcb_dispatch(void)
     spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
 }
 
+#define NV_RS_GA10X_MAX_SLOTS 8u
+struct nv_rs_ga10x_retire_slot {
+    struct work_struct work;
+    u32 slot_idx;
+};
 static DEFINE_SPINLOCK(nv_rs_ga10x_retire_lock);
 static bool nv_rs_ga10x_retire_stopping;
+static struct nv_rs_ga10x_retire_slot nv_rs_ga10x_retire_slots[NV_RS_GA10X_MAX_SLOTS];
 
 static void nv_rs_ga10x_retire_work_fn(struct work_struct *work)
 {
-    (void)work;
-    if (nv_rs_rmapi_state && !READ_ONCE(nv_rs_ga10x_retire_stopping))
-        nv_rs_ga10x_retry_deferred_retire();
-}
-static DECLARE_WORK(nv_rs_ga10x_retire_work, nv_rs_ga10x_retire_work_fn);
+    struct nv_rs_ga10x_retire_slot *slot =
+        container_of(work, struct nv_rs_ga10x_retire_slot, work);
 
-void nv_rs_ga10x_schedule_deferred_retire(void);
-void nv_rs_ga10x_schedule_deferred_retire(void)
+    if (nv_rs_rmapi_state && !READ_ONCE(nv_rs_ga10x_retire_stopping))
+        nv_rs_ga10x_retry_deferred_retire(slot->slot_idx);
+}
+
+void nv_rs_ga10x_schedule_deferred_retire(u32 slot_idx);
+void nv_rs_ga10x_schedule_deferred_retire(u32 slot_idx)
 {
     unsigned long flags;
 
+    if (slot_idx >= NV_RS_GA10X_MAX_SLOTS)
+        return;
     spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
     if (!nv_rs_ga10x_retire_stopping)
-        schedule_work(&nv_rs_ga10x_retire_work);
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_ga10x_retire_slots[slot_idx].work);
     spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
 }
 #endif
@@ -12166,6 +12175,18 @@ int nv_rs_rmapi_node_init(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, false);
     {
         unsigned long flags;
+        u32 i;
+
+        for (i = 0; i < NV_RS_GA10X_MAX_SLOTS; i++) {
+            nv_rs_ga10x_retire_slots[i].slot_idx = i;
+            INIT_WORK(&nv_rs_ga10x_retire_slots[i].work, nv_rs_ga10x_retire_work_fn);
+        }
+        spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+        nv_rs_ga10x_retire_stopping = false;
+        spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+    }
+    {
+        unsigned long flags;
 
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         nv_rs_pgraph_rc_stopping = false;
@@ -12318,12 +12339,14 @@ void nv_rs_rmapi_node_exit(void)
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
     {
         unsigned long flags;
+        u32 i;
 
         spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
         nv_rs_ga10x_retire_stopping = true;
         spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+        for (i = 0; i < NV_RS_GA10X_MAX_SLOTS; i++)
+            cancel_work_sync(&nv_rs_ga10x_retire_slots[i].work);
     }
-    cancel_work_sync(&nv_rs_ga10x_retire_work);
     {
         unsigned long flags;
 
