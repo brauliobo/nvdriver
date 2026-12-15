@@ -1747,3 +1747,50 @@ fn vf_video_region_free_rejects_pending_bar1_unmap_and_scrub_spans() {
     assert!(table.hold_video(7));
     assert!(!table.video_region_free_for_vf(&mut engine, 7, upper));
 }
+
+#[test]
+fn vf_video_region_free_collects_completed_scrub_without_manual_collect() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+
+    // Queued CE scrub span at [0, PAGE_64K - 1] with seq 1 blocks while fence is unreached.
+    free_frame(&mut table, &mut engine);
+    assert_eq!(engine.sem, 0);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Completing the scrub fence alone (without manually calling `collect_scrubbed`)
+    // lets VF admission collect the reached span and succeed.
+    engine.sem = 1;
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 0);
+
+    // Unclean scrub fault settles before sampling, holds the GPU, and does not drop
+    // the pending span even if the semaphore appears advanced.
+    free_frame(&mut table, &mut engine);
+    engine.fault = Some(false);
+    engine.sem = 2;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Parked span that cannot be sync-zeroed keeps blocking even with an advanced fence.
+    let (mut table, mut engine) = armed();
+    assert!(table.mark_parked(7, 0, PAGE_64K));
+    engine.fail_zeros = 1;
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_parked(7));
+
+    // Pinned span keeps blocking even after the BAR1 pin clears and the fence advances.
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_pinned(7));
+}

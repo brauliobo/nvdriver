@@ -5362,6 +5362,8 @@ impl<A: RmAlloc> Table<A> {
     /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
     /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned
     /// scrub spans, or queued/parked CE scrub spans overlap `region`.
+    /// Settles any scrub fault and collects scrub spans reached by the current
+    /// scrub fence before checking for overlap.
     #[inline(never)]
     pub fn video_region_free_for_vf(
         &mut self,
@@ -5377,6 +5379,17 @@ impl<A: RmAlloc> Table<A> {
             .is_ok_and(|(used, _, _)| used == 0)
         {
             return false;
+        }
+        // Settle before collect, matching `scrub_freed_video`: a faulted or held
+        // scrubber must not drop spans via a stale semaphore sample.
+        if matches!(
+            super::channel::settle_scrub_fault(self, engine, gpu),
+            super::channel::ScrubSettle::Held
+        ) {
+            return false;
+        }
+        if let Some(done) = engine.video_scrub_sample(gpu) {
+            self.collect_scrubbed(gpu, done);
         }
         !self
             .scrub_spans
