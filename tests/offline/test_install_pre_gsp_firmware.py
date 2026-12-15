@@ -1375,6 +1375,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
                 self.assertFalse(core_note.exists())
                 self.assertTrue((installed / "previous-install").exists())
+                self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                self.assertEqual(
+                    (installed / f"{RETENTION}.ko").read_bytes(),
+                    previous_retention_module.read_bytes(),
+                )
+                self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), previous_pair_record)
                 pending = work / "run/nvdriver-activation.pending"
                 self.assertEqual(pending.exists(), pinned)
                 self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)

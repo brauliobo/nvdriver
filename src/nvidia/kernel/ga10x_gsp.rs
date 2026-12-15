@@ -1301,17 +1301,25 @@ impl Ga10xGsp {
         self.flcn_reset_eng_with(b, true)
     }
 
+    fn flcn_reset_wr(&self, b: u32, o: u32, v: u32, gate_boot: bool) -> Result<(), i32> {
+        if gate_boot {
+            self.launch_write(b + o, v)
+        } else {
+            self.fwr(b, o, v);
+            Ok(())
+        }
+    }
+
     #[inline(never)]
     fn flcn_reset_with(&self, b: u32, gate_boot: bool) -> Result<(), i32> {
         self.flcn_select(b, gate_boot)?;
-        self.fmask(b, 0x048, 3, 0);
-        self.fwr(b, 0x014, 0xffff_ffff);
+        self.flcn_reset_wr(b, 0x048, self.frd(b, 0x048) & !3, gate_boot)?;
+        self.flcn_reset_wr(b, 0x014, 0xffff_ffff, gate_boot)?;
         self.flcn_reset_eng_with(b, gate_boot)?;
         self.flcn_reset_eng_with(b, gate_boot)?;
         self.flcn_select(b, gate_boot)?;
         self.flcn_wait_scrub(b)?;
-        self.fwr(b, 0x084, self.rd(0));
-        Ok(())
+        self.flcn_reset_wr(b, 0x084, self.rd(0), gate_boot)
     }
 
     fn flcn_reset(&self, b: u32) -> Result<(), i32> {
@@ -1404,8 +1412,7 @@ impl Ga10xGsp {
         if !self.poll_bar0_checked(b + 0x10c, 20_000, |v| v & 6 == 0)? {
             return Err(ETIMEDOUT);
         }
-        self.fwr(b, 0x084, self.rd(0));
-        Ok(())
+        self.flcn_reset_wr(b, 0x084, self.rd(0), gate_boot)
     }
 
     fn tu_reset(&self, b: u32) -> Result<(), i32> {
@@ -7451,6 +7458,8 @@ fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xG
     let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
     let size = gsp_gmc::queue::status_queue_bytes() as u32;
     gsp.shm.alloc_into(&mut gsp.dma, stat + u64::from(size)).unwrap();
+    (gsp.shm_cpu, gsp.shm_bytes) =
+        unsafe { gsp.dma.shared_cpu_ptr(&gsp.shm.backing, &gsp.shm.mapping) }.unwrap();
     let msg = gsp_gmc::queue::element_size_min();
     let mut result = None;
     let _ = crate::gsp_bringup::test_with_pci_register_writes(
@@ -7525,11 +7534,16 @@ fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
 #[cfg(test)]
 #[test]
 fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
-    use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MAGIC_SEEN, NVDM_TYPE_RM_RPC as RM_RPC};
     let reply = test_gmc_rpc_header(function::GSP_RM_CONTROL, 5);
     let post = test_gmc_rpc_header(function::EVENT_POST_EVENT, 0);
     // GSP-RM answers the request sent with sequence 5, then posts an event
     with_test_gmc_status(&[(RM_RPC, &reply), (RM_RPC, &post)], |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let entry_off = 1u32 << gsp_gmc::queue::element_align();
+        let msg = gsp_gmc::queue::element_size_min();
+        let first = stat + u64::from(entry_off);
+        let second = stat + u64::from(entry_off + msg);
         let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
         // no room for a post: the awaited reply is read all the same
         let mut out = DrainOut::default();
@@ -7549,6 +7563,8 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         assert!(gsp.has_pending_msgq());
         assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
         assert_eq!(gsp.posted_spill.0.len(), 0);
+        assert_eq!(gsp.shm.rd32(&gsp.dma, first), MCTP_MAGIC_SEEN);
+        assert_eq!(gsp.shm.rd32(&gsp.dma, second), MCTP_MAGIC);
     });
 }
 
@@ -11832,5 +11848,116 @@ mod tests {
             assert_eq!(rx, payload);
             assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), 1);
         });
+    }
+
+    #[test]
+    fn flcn_and_tu_reset_gate_ordinary_writes_on_aer() {
+        use crate::ga10x::{reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{
+            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_read_hook,
+            test_with_pci_register_writes,
+        };
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x11d;
+
+        // 1. flcn_reset_with(true): AER active blocks IRQ-routing write (0x048) even when flcn_select
+        //    has no write to issue (bcr & 0x10 == 0).
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = boot_gen;
+        unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        let mut res = Ok(());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [(GSP + RV + 0x668, 0), (GSP + 0x048, 3), (0, 0x1720_00a1)],
+            None,
+            || {
+                res = gsp.flcn_reset_with(GSP, true);
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.is_empty());
+        assert!(gsp.boot_aer_aborted.get());
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // 2. tu_reset_with(true): AER activating before FALCON_RM (0x084) blocks that write.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = boot_gen;
+        let mut res = Ok(());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [(GSP + 0x3c0, 0), (GSP + 0x10c, 0), (0, 0x1620_00a1)],
+            None,
+            || {
+                test_with_pci_read_hook(
+                    pci,
+                    GSP + 0x10c,
+                    0,
+                    move || unsafe {
+                        fixture_pci_set_aer_recovering(pci, true);
+                    },
+                    || {
+                        res = gsp.tu_reset_with(GSP, true);
+                    },
+                );
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.iter().all(|&(addr, _)| addr != GSP + 0x084));
+        assert!(gsp.boot_aer_aborted.get());
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // 3. gate_boot = false preserves the no-DMA reset path for both flcn_reset_with and tu_reset_with.
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        let mut res = Ok(());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [
+                (GSP + RV + 0x668, 0),
+                (GSP + 0x048, 3),
+                (GSP + 0x0f4, 0x8000_0000),
+                (GSP + 0x3c0, 0),
+                (0, 0x1720_00a1),
+            ],
+            None,
+            || {
+                res = gsp.flcn_reset_with(GSP, false);
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(writes.contains(&(GSP + 0x048, 0)));
+        assert!(writes.contains(&(GSP + 0x014, 0xffff_ffff)));
+        assert!(writes.contains(&(GSP + 0x084, 0x1720_00a1)));
+        assert!(!gsp.boot_aer_aborted.get());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [(GSP + 0x3c0, 0), (GSP + 0x10c, 0), (0, 0x1620_00a1)],
+            None,
+            || {
+                res = gsp.tu_reset_with(GSP, false);
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(writes.contains(&(GSP + 0x084, 0x1620_00a1)));
+        assert!(!gsp.boot_aer_aborted.get());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
     }
 }
