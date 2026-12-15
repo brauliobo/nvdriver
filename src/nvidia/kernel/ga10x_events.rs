@@ -463,6 +463,8 @@ impl Events {
     #[inline(never)]
     pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
         while self.kcb_exec_seq.load(Ordering::Acquire) == seq {
+            #[cfg(test)]
+            notify_test_kcb_wait_checkpoint();
             #[cfg(not(any(test, feature = "host")))]
             ga10x_gsp::sleep_us(50);
             #[cfg(any(test, feature = "host"))]
@@ -593,8 +595,10 @@ impl Events {
                         );
                     }
                 }
+                self.lock_kcb();
                 self.kcb_exec_active.store(false, Ordering::Release);
                 self.kcb_exec_seq.fetch_add(1, Ordering::AcqRel);
+                self.unlock_kcb();
             }
             self.kcb_draining.store(false, Ordering::Release);
             // Re-check after releasing `kcb_draining` to eliminate the 2-CPU lost-wakeup race
@@ -2128,5 +2132,86 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
             0,
         );
         rc
+    }
+}
+
+#[cfg(test)]
+static TEST_KCB_WAIT_CHECKPOINT: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn test_set_kcb_wait_checkpoint(tx: Option<std::sync::mpsc::Sender<()>>) {
+    *TEST_KCB_WAIT_CHECKPOINT.lock().unwrap() = tx;
+}
+
+#[cfg(test)]
+fn notify_test_kcb_wait_checkpoint() {
+    if let Some(tx) = TEST_KCB_WAIT_CHECKPOINT.lock().unwrap().take() {
+        let _ = tx.send(());
+    }
+}
+
+#[cfg(test)]
+mod kcb_cancel_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn cancel_queued_kernel_cb_serializes_completion_seq_with_active_state() {
+        struct SyncEvents(Events);
+        unsafe impl Send for SyncEvents {}
+        unsafe impl Sync for SyncEvents {}
+
+        extern "C" fn noop_kcb(_arg: *mut c_void) {}
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let client = 0xc1d0_0001u32;
+        let h_event = 0xe000_0001u32;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let completed = std::sync::Arc::new(AtomicU32::new(0));
+
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let stop_disp = std::sync::Arc::clone(&stop);
+        let completed_disp = std::sync::Arc::clone(&completed);
+        let dispatcher = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                let cb = PendingKernelCb {
+                    client,
+                    h_event,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    callback_fn: noop_kcb as *const () as usize as u64,
+                    callback_arg: 0,
+                    data: 0,
+                    status: 0,
+                    ev_data_words: 0,
+                    ev_data: [0; 2],
+                };
+                assert!(ev_disp.0.queue_kernel_cb(cb));
+                ev_disp.0.dispatch_kernel_cbs();
+                completed_disp.fetch_add(1, Ordering::Release);
+            }
+            stop_disp.store(true, Ordering::Release);
+        });
+
+        let ev_cancel = std::sync::Arc::clone(&ev);
+        let stop_cancel = std::sync::Arc::clone(&stop);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            while !stop_cancel.load(Ordering::Acquire) {
+                if let Some(seq) = ev_cancel.0.cancel_queued_kernel_cb(client, h_event) {
+                    ev_cancel.0.wait_kernel_cb_exec(seq);
+                }
+            }
+            // Final check after all callbacks finished must never return a stale sequence.
+            assert_eq!(ev_cancel.0.cancel_queued_kernel_cb(client, h_event), None);
+            let _ = done_tx.send(());
+        });
+
+        dispatcher.join().unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 2_000);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("canceller hung waiting on a post-completion kcb_exec_seq");
+        canceller.join().unwrap();
     }
 }

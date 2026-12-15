@@ -3122,16 +3122,23 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
-/// Drains any attached or in-progress lost-GPU IRQ close for `gpu_id` before the PCI device
-/// transitions to D3hot so `pci_free_irq_vectors()` / `pci_msix_shutdown()` never accesses the
-/// MSI-X BAR in D3hot. Caller must NOT hold `nv_rs_rmapi_node_lock`.
+/// Waits up to `timeout_ms` for any attached or in-progress lost-GPU IRQ close on `gpu_id`
+/// to complete via the deferred retirement worker before the PCI device transitions to D3hot,
+/// so `pci_free_irq_vectors()` / `pci_msix_shutdown()` never accesses the MSI-X BAR in D3hot.
+/// Returns `true` once no IRQ cleanup remains pending for `gpu_id`, or `false` if the budget
+/// expires while cleanup is still in progress. Caller must NOT hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_drain_quarantined_irq(gpu_id: u32) {
+pub extern "C" fn nv_rs_gpu_pm_drain_quarantined_irq(gpu_id: u32, timeout_ms: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::drain_quarantined_irq(gpu_id);
+    {
+        crate::ga10x::drain_quarantined_irq(gpu_id, timeout_ms)
+    }
     #[cfg(nv_rs_edu_guest)]
-    let _ = gpu_id;
+    {
+        let _ = (gpu_id, timeout_ms);
+        true
+    }
 }
 
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
