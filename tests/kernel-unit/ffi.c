@@ -415,7 +415,7 @@ void nv_rs_pci_pramin_unlock(void *pci)
 int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64 *value)
 {
     struct pramin_fixture *fixture = pci;
-    if (!fixture || selector != 0x1700)
+    if (!fixture || !(selector == 0x1700 || (fixture->memory && selector == 0x10fd40)))
         abort();
     if (fixture->reads++ == fixture->read_error_at)
         return -EIO;
@@ -445,7 +445,7 @@ int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64
 int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u64 value)
 {
     struct pramin_fixture *fixture = pci;
-    if (fixture && selector == 0x1700 && fixture->memory) {
+    if (fixture && (selector == 0x1700 || selector == 0x10fd40) && fixture->memory) {
         if (fixture->write_error)
             return fixture->write_error;
         if (!fixture->drop_writes)
@@ -464,7 +464,7 @@ int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u6
 int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
 {
     struct pramin_fixture *fixture = pci;
-    if (fixture && selector == 0x1700 && fixture->memory) {
+    if (fixture && (selector == 0x1700 || selector == 0x10fd40) && fixture->memory) {
         if (fixture->write_error)
             return fixture->write_error;
         memset(pramin_word(fixture, window, offset, count), 0, (size_t)count * 4);
@@ -568,8 +568,15 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         *value = *gsp_reg(offset);
         return 0;
     }
-    if (fixture->memory && offset == 0x1700) {
+    if (fixture->memory && (offset == 0x1700 || offset == 0x10fd40)) {
         *value = fixture->window;
+        return 0;
+    }
+    if (fixture->memory && offset >= 0x700000 && offset < 0x800000 && !(offset & 3)) {
+        u64 addr = ((u64)fixture->window << 16) + offset - 0x700000;
+        if (addr + 4 > fixture->memory_bytes)
+            abort();
+        *value = ((const u32 *)fixture->memory)[addr / 4];
         return 0;
     }
     if (fixture->chram_reg && offset == fixture->chram_reg) {
@@ -606,7 +613,7 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
             abort();
         return 0;
     }
-    if (fixture->memory && offset == 0x1700) {
+    if (fixture->memory && (offset == 0x1700 || offset == 0x10fd40)) {
         fixture->window = value;
         return 0;
     }
