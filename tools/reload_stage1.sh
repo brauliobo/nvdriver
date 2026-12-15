@@ -23,30 +23,12 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
-nv_rs_desktop_release "${KVER}"
-if [ "${NV_RS_FORM}" = 580 ]; then
-    STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
-    STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
-    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
-    # the dependencies are read from the canonical files this reload loads
-    DEPS_MODESET="${STOCK_MODESET}"
-    DEPS_DRM="${STOCK_DRM}"
-else
-    # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
-    # Refuse before any teardown unless both are this release.
-    DRIVER_VER="${NV_RS_RELEASE}"
-    STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
-    STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
-fi
-# Everything this reload checks, signs, installs and loads is a private copy made here, before any check: the desktop
-# lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
-# this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
-# bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
-STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 clean_stage1() {
     rm -rf -- "${ROLLBACK_DIR:-}" "${PUBLISH_DIR:-}" "${STAGE:-}"
 }
-trap clean_stage1 EXIT
+clean_stage1_stage() {
+    rm -rf -- "${STAGE:-}"
+}
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -57,20 +39,57 @@ stage_module() { # stage_module SRC: prints the private copy's path; fails when 
 repo_or_installed() { # repo_or_installed REPO_PATH NAME
     if [ -f "$1" ]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
 }
+save_stage1_stock_module() { # save_stage1_stock_module NAME SRC_PATH
+    local name="$1" src="$2" base sha dst
+    base="$(basename -- "${src}")"
+    mkdir -p -m 0700 -- "${RUNNING}/stock" || return 1
+    dst="${RUNNING}/stock/${base}"
+    cp -- "${src}" "${dst}" || return 1
+    cmp -- "${src}" "${dst}" || return 1
+    sha="$(sha256sum -- "${dst}" | awk '{print $1}')" || return 1
+    [ -n "${sha}" ] || return 1
+    printf '%s %s\n' "${sha}" "${base}" > "${RUNNING}/stock/${name}.meta"
+}
+stage1_saved_stock_module() { # stage1_saved_stock_module NAME
+    local name="$1" meta expected_sha base dst actual_sha
+    meta="${RUNNING}/stock/${name}.meta"
+    if [ ! -f "${meta}" ] || [ -L "${meta}" ]; then
+        echo "error: missing saved stock module metadata for ${name} in ${RUNNING}/stock" >&2
+        return 1
+    fi
+    read -r expected_sha base < "${meta}" || return 1
+    if [ -z "${expected_sha}" ] || [ -z "${base}" ] || [[ "${base}" == */* ]] ||
+       [ "${base}" = "." ] || [ "${base}" = ".." ]; then
+        echo "error: invalid saved stock module metadata for ${name}" >&2
+        return 1
+    fi
+    dst="${RUNNING}/stock/${base}"
+    if [ ! -f "${dst}" ] || [ -L "${dst}" ]; then
+        echo "error: missing saved stock module image ${dst}" >&2
+        return 1
+    fi
+    actual_sha="$(sha256sum -- "${dst}" | awk '{print $1}')" || return 1
+    if [ "${actual_sha}" != "${expected_sha}" ]; then
+        echo "error: saved stock module ${name} checksum mismatch (${dst})" >&2
+        return 1
+    fi
+    printf '%s\n' "${dst}"
+}
 activation_tools_dir=${REPO_ROOT}/tools
 activation_label="Stage 1 reload"
 INSTALL_DIR=$MOD_DIR
 MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 
 restore_module() {
-    local mod="$1" snap_dir
+    local mod="$1" snap_dir stock_path
     case "${mod}" in
         nvidia_rs_modeset_bridge|nvidia_rs_drm)
             snap_dir=$(activation_snapshot_root "${RUNNING}") || return
             restore_saved_module "${snap_dir}/${mod}" "${mod}" "" || return
             ;;
         nvidia_modeset)
-            insmod "${STOCK_MODESET}" || return
+            stock_path=$(stage1_saved_stock_module nvidia_modeset) || return
+            insmod "${stock_path}" || return
             if [ ! -e /dev/nvidia-modeset ]; then
                 mknod -m 0666 /dev/nvidia-modeset c 195 254 || true
             else
@@ -78,7 +97,8 @@ restore_module() {
             fi
             ;;
         nvidia_drm)
-            insmod "${STOCK_DRM}" modeset=1 || return
+            stock_path=$(stage1_saved_stock_module nvidia_drm) || return
+            insmod "${stock_path}" modeset=1 || return
             ;;
         nvidia_rs_modeset)
             snap_dir=$(activation_snapshot_root "${RUNNING}") || return
@@ -193,13 +213,15 @@ recover_stage1_activation() {
 
 rollback_stage1_activation() {
     local rc=$?
-    trap - EXIT
+    trap clean_stage1_stage EXIT
     recover_stage1_activation || exit 1
     exit "$rc"
 }
 
-# Handle any interrupted Stage 1 reload before staging or validating a replacement build so a
-# mismatched repository rebuild cannot block recovery of the previously saved stack.
+# Handle any interrupted Stage 1 reload before resolving live stock paths or staging a replacement
+# build so a mismatched repository rebuild or removed/replaced live stock module cannot block
+# recovery of the previously saved stack. Do not arm clean_stage1 here: any failed recovery attempt
+# must leave ROLLBACK_DIR and PUBLISH_DIR intact for a retry.
 acquire_dma_retention_lock --recovery
 if [ -e "$nvdriver_activation_pending" ]; then
     INIT_SYSTEM="$(nv_rs_init_system)"
@@ -219,14 +241,35 @@ if [ -e "$nvdriver_activation_pending" ]; then
     mapfile -t REMOVED_MODS < "$RUNNING/stage1-modules"
     for mod in "${REMOVED_MODS[@]}"; do
         case "${mod}" in
-            nvidia_modeset) STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1 ;;
-            nvidia_drm) STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1 ;;
+            nvidia_modeset|nvidia_drm) stage1_saved_stock_module "${mod}" >/dev/null || exit 1 ;;
         esac
     done
     recover_stage1_activation
     echo "Previous Stage 1 activation restored. Rerun the loader to install the replacement." >&2
     exit 1
 fi
+
+nv_rs_desktop_release "${KVER}"
+if [ "${NV_RS_FORM}" = 580 ]; then
+    STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
+    STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
+    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
+    # the dependencies are read from the canonical files this reload loads
+    DEPS_MODESET="${STOCK_MODESET}"
+    DEPS_DRM="${STOCK_DRM}"
+else
+    # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
+    # Refuse before any teardown unless both are this release.
+    DRIVER_VER="${NV_RS_RELEASE}"
+    STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
+    STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
+fi
+# Everything this reload checks, signs, installs and loads is a private copy made here, before any check: the desktop
+# lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
+# this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
+# bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
+STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
+trap clean_stage1 EXIT
 
 # Select the core+retention image source once under the activation lock before copying either
 # image: use either a complete repository pair or a verified installed pair, never a mix.
@@ -415,6 +458,8 @@ prepare_stage1() {
     activation_configure_journal "${RUNNING}" stage1
     activation_snapshot_pair "${RUNNING}" "${MOD_DIR}" "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko" \
         "${MOD_DIR}/nvidia_rs.ko" "${REPO_ROOT}/kernel-open/nvidia_rs.ko"
+    save_stage1_stock_module nvidia_modeset "${STOCK_MODESET}"
+    save_stage1_stock_module nvidia_drm "${STOCK_DRM}"
     MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 
     SIGNED="${ROLLBACK_DIR}/replacement"

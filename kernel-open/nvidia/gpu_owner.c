@@ -1240,7 +1240,7 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                                               unsigned int timeout_ms, bool wait_forever,
-                                              int *out_err)
+                                              int *out_err, bool *out_stopped)
 {
     bool retired = true;
     int stop_err = 0;
@@ -1248,6 +1248,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
 
     if (out_err)
         *out_err = 0;
+    if (out_stopped)
+        *out_stopped = false;
     if (!owner)
         return true;
     if (wait_forever) {
@@ -1312,6 +1314,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             }
             owner->runtime_parked = false;
             smp_store_release(&owner->runtime_stopping, false);
+            if (out_stopped)
+                *out_stopped = true;
         }
     }
     mutex_unlock(&owner->runtime_lifecycle_lock);
@@ -1320,16 +1324,21 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     return retired;
 }
 
-int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped)
 {
     int stop_err = 0;
-    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err);
+    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err, out_stopped);
     return stop_err;
+}
+
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_owner_runtime_stop_detail(owner, NULL);
 }
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL, NULL);
 }
 
 #ifndef NV_RS_PCI_TEST_EDU

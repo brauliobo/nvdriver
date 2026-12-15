@@ -1,6 +1,7 @@
 """Exercise installer configuration and pre-GSP firmware staging in a private namespace."""
 import contextlib
 import hashlib
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -564,7 +565,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         missing = [tool for tool, path in tools.items() if not path]
         if missing:
             raise unittest.SkipTest(f"requires installed binutils ({', '.join(missing)} missing)")
-        return {tool: str(Path(path).resolve()) for tool, path in tools.items()}
+        return {tool: os.path.abspath(path) for tool, path in tools.items()}
 
     @staticmethod
     def module_with_build_id(work, name, uvm_sysfs_compat=False, depends="", extra_assembly=""):
@@ -2617,6 +2618,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
         self.assertIn("mkdir /work/policy.lock", self.last_order)
         self.assertFalse(self.last_policy_lock_left)
+
+    def test_require_binutils_preserves_symlink_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "lld"
+            target.write_text("#!/bin/sh\n")
+            ld_link = root / "ld"
+            ld_link.symlink_to(target)
+            as_bin = root / "as"
+            as_bin.write_text("#!/bin/sh\n")
+            objcopy_bin = root / "objcopy"
+            objcopy_bin.write_text("#!/bin/sh\n")
+            mapping = {"as": str(as_bin), "ld": str(ld_link), "objcopy": str(objcopy_bin)}
+            with mock.patch("shutil.which", side_effect=lambda name: mapping.get(name)):
+                tools = self.require_binutils()
+            self.assertEqual(Path(tools["ld"]).name, "ld")
+            self.assertEqual(tools["ld"], os.path.abspath(str(ld_link)))
 
 
 if __name__ == "__main__":

@@ -11056,7 +11056,8 @@ static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush);
 #endif
 
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
-static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
+static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev,
+                                           bool *out_runtime_stopped)
 {
     u32 remove_gpu_id = (((u32)domain & 0xffffU) << 16) |
                         ((u32)bus << 8) | (u32)slot;
@@ -11071,8 +11072,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #endif
     int minor;
     int stop_err = 0;
+    if (out_runtime_stopped)
+        *out_runtime_stopped = false;
     if (!nv_rs_rmapi_state)
-        return;
+        return 0;
     /* Revoke the dma-bufs over this GPU before the device and BAR1 go, and refuse new ones until
      * it is gone. The importers are waited for without nv_rs_rmapi_lock; the pins, and those of
      * dma-bufs released meanwhile, are dropped under it. */
@@ -11134,7 +11137,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
 #endif
     if (owner) {
-        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, out_runtime_stopped);
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
@@ -11174,11 +11177,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         release(cookie);
     if (pdev)
         nv_rs_dmabuf_removal_done(&dmabuf_removal);
+    return stop_err;
 }
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
-    nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
+    (void)nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
 }
 
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
@@ -11199,10 +11203,10 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci)
 }
 #endif
 
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_runtime_stopped)
 {
-    nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
-                                    PCI_SLOT(pdev->devfn), pdev);
+    return nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
+                                           PCI_SLOT(pdev->devfn), pdev, out_runtime_stopped);
 }
 
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);

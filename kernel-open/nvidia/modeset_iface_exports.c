@@ -306,7 +306,7 @@ extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
 void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
-void nv_rs_modeset_dma_note_gpu_probe(u32 gpu_id, u64 session_id);
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 session_id);
 void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id);
 void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quiesced);
 bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
@@ -364,24 +364,30 @@ struct nv_rs_dma_gpu_verdict {
 struct nv_rs_dma_gpu_active_session {
 	u32 gpu_id;
 	u64 session_id;
+	struct pci_dev *pdev;
 };
 
 static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_VERDICTS];
 static struct nv_rs_dma_gpu_active_session nv_rs_dma_active[NV_RS_MODESET_QUIESCED_GPUS];
 static DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
-static void nv_rs_dma_clear_active_locked(u32 gpu_id, u64 session_id)
+static struct pci_dev *nv_rs_dma_clear_active_locked(u32 gpu_id, u64 session_id)
 {
+	struct pci_dev *old_pdev = NULL;
 	unsigned int i;
 
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
 		if (nv_rs_dma_active[i].session_id != 0 &&
 		    nv_rs_dma_active[i].gpu_id == gpu_id &&
 		    (session_id == 0 || nv_rs_dma_active[i].session_id == session_id)) {
+			old_pdev = nv_rs_dma_active[i].pdev;
 			nv_rs_dma_active[i].gpu_id = 0;
 			nv_rs_dma_active[i].session_id = 0;
+			nv_rs_dma_active[i].pdev = NULL;
+			break;
 		}
 	}
+	return old_pdev;
 }
 
 static u64 nv_rs_dma_gpu_current_session(u32 gpu_id)
@@ -401,19 +407,46 @@ static u64 nv_rs_dma_gpu_current_session(u32 gpu_id)
 	return session_id;
 }
 
-void nv_rs_modeset_dma_note_gpu_probe(u32 gpu_id, u64 session_id)
+static struct pci_dev *nv_rs_dma_gpu_get_active_pdev(u32 gpu_id, u64 *out_session_id)
+{
+	unsigned int i;
+	struct pci_dev *pdev = NULL;
+	u64 session_id = 0;
+
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		if (nv_rs_dma_active[i].session_id != 0 &&
+		    nv_rs_dma_active[i].gpu_id == gpu_id &&
+		    nv_rs_dma_active[i].pdev != NULL) {
+			pdev = pci_dev_get(nv_rs_dma_active[i].pdev);
+			session_id = nv_rs_dma_active[i].session_id;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (out_session_id)
+		*out_session_id = session_id;
+	return pdev;
+}
+
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 session_id)
 {
 	struct nv_rs_dma_gpu_active_session *free_slot = NULL;
+	struct pci_dev *old_pdev = NULL;
 	unsigned int i;
 
-	if (session_id == 0)
+	if (!pdev || session_id == 0)
 		return;
 	mutex_lock(&nv_rs_dma_gpu_lock);
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
 		if (nv_rs_dma_active[i].session_id != 0 &&
 		    nv_rs_dma_active[i].gpu_id == gpu_id) {
+			old_pdev = nv_rs_dma_active[i].pdev;
 			nv_rs_dma_active[i].session_id = session_id;
+			nv_rs_dma_active[i].pdev = pci_dev_get(pdev);
 			mutex_unlock(&nv_rs_dma_gpu_lock);
+			if (old_pdev)
+				pci_dev_put(old_pdev);
 			return;
 		}
 		if (nv_rs_dma_active[i].session_id == 0 && !free_slot)
@@ -422,15 +455,20 @@ void nv_rs_modeset_dma_note_gpu_probe(u32 gpu_id, u64 session_id)
 	if (free_slot) {
 		free_slot->gpu_id = gpu_id;
 		free_slot->session_id = session_id;
+		free_slot->pdev = pci_dev_get(pdev);
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
 }
 
 void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id)
 {
+	struct pci_dev *old_pdev;
+
 	mutex_lock(&nv_rs_dma_gpu_lock);
-	nv_rs_dma_clear_active_locked(gpu_id, session_id);
+	old_pdev = nv_rs_dma_clear_active_locked(gpu_id, session_id);
 	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (old_pdev)
+		pci_dev_put(old_pdev);
 }
 
 void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quiesced)
@@ -439,10 +477,11 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quie
 						    NV_RS_DMA_GPU_MAY_WRITE;
 	struct nv_rs_dma_gpu_verdict *free_slot = NULL;
 	struct nv_rs_dma_gpu_verdict *evict_quiesced = NULL;
+	struct pci_dev *old_pdev;
 	unsigned int i;
 
 	mutex_lock(&nv_rs_dma_gpu_lock);
-	nv_rs_dma_clear_active_locked(gpu_id, session_id);
+	old_pdev = nv_rs_dma_clear_active_locked(gpu_id, session_id);
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
 		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
 
@@ -452,6 +491,8 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quie
 			if (v->state != NV_RS_DMA_GPU_MAY_WRITE || state == NV_RS_DMA_GPU_MAY_WRITE)
 				v->state = state;
 			mutex_unlock(&nv_rs_dma_gpu_lock);
+			if (old_pdev)
+				pci_dev_put(old_pdev);
 			return;
 		}
 		if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot)
@@ -467,6 +508,8 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quie
 		free_slot->state = state;
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (old_pdev)
+		pci_dev_put(old_pdev);
 }
 
 static bool nv_rs_dma_gpu_session_quiesced(u32 gpu_id, u64 session_id)
@@ -630,6 +673,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	dma_addr_t dma_addr = 0;
 	void *cpu_va;
 	size_t aligned_size;
+	u64 session_id = 0;
 
 	if (!out || size == 0 || size > (64ULL << 20))
 		return -EINVAL;
@@ -645,9 +689,10 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 		return -EINVAL;
 	}
 
-	pdev = pci_get_domain_bus_and_slot((int)((gpu_id >> 16) & 0xffffU),
-					   (gpu_id >> 8) & 0xffU,
-					   PCI_DEVFN(gpu_id & 0xffU, 0));
+	/* Acquire the backing PCI device and its probe session atomically under nv_rs_dma_gpu_lock
+	 * so a remove+reprobe at the same BDF cannot pair the old pdev with the replacement's
+	 * session_id. */
+	pdev = nv_rs_dma_gpu_get_active_pdev(gpu_id, &session_id);
 	if (!pdev) {
 		nv_rs_retained_slot_drop(gpu_id);
 		return -ENODEV;
@@ -684,7 +729,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	h->dma_addr = dma_addr;
 	h->size = aligned_size;
 	h->gpu_id = gpu_id;
-	h->session_id = nv_rs_dma_gpu_current_session(gpu_id);
+	h->session_id = session_id;
 
 	out->cpu_va = cpu_va;
 	out->dma_addr = (u64)dma_addr;
@@ -930,6 +975,25 @@ void nv_rs_modeset_dma_drain(void)
 		       kept);
 	if (drained)
 		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
+
+	{
+		unsigned int i;
+
+		for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+			struct pci_dev *old_pdev = NULL;
+
+			mutex_lock(&nv_rs_dma_gpu_lock);
+			if (nv_rs_dma_active[i].pdev) {
+				old_pdev = nv_rs_dma_active[i].pdev;
+				nv_rs_dma_active[i].pdev = NULL;
+				nv_rs_dma_active[i].gpu_id = 0;
+				nv_rs_dma_active[i].session_id = 0;
+			}
+			mutex_unlock(&nv_rs_dma_gpu_lock);
+			if (old_pdev)
+				pci_dev_put(old_pdev);
+		}
+	}
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
