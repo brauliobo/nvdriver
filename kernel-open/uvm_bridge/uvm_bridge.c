@@ -846,13 +846,22 @@ void nvUvmInterfacePmaUnregisterEvictionCallbacks(void *pPma)
 }
 EXPORT_SYMBOL(nvUvmInterfacePmaUnregisterEvictionCallbacks);
 
+/* UVM_PMA_ALLOCATE_CONTIGUOUS (nv_uvm_types.h:50). */
+#define NV_RS_PMA_CONTIGUOUS (1u << 6)
+
 NV_STATUS nvUvmInterfacePmaAllocPages(void *pPma,
 				      NvLength pageCount,
 				      NvU64 pageSize,
 				      UvmPmaAllocationOptions *pPmaAllocOptions,
 				      NvU64 *pPages)
 {
-	NV_STATUS st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
+	NV_STATUS st;
+
+	/* A contiguous request gives one base address in pPages[0]; refuse it, as the
+	 * Rust side writes pageCount entries (uvm_pmm_gpu.c:3396 passes one slot). */
+	if (pPmaAllocOptions && (pPmaAllocOptions->flags & NV_RS_PMA_CONTIGUOUS) && pageCount > 1)
+		return NV_ERR_NOT_SUPPORTED;
+	st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
 
 	if (st == NV_OK && pPmaAllocOptions)
 		pPmaAllocOptions->numPagesAllocated = pageCount;
@@ -884,7 +893,9 @@ void nvUvmInterfacePmaFreePages(void *pPma,
 				NvU64 pageSize,
 				NvU32 flags)
 {
-	(void)flags;
+	/* Contiguous allocs of more than one page are refused above; never read past pPages[0]. */
+	if ((flags & NV_RS_PMA_CONTIGUOUS) && pageCount > 1)
+		return;
 	(void)nv_rs_uvm_iface_pma_free_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
 }
 EXPORT_SYMBOL(nvUvmInterfacePmaFreePages);
