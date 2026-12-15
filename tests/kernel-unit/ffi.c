@@ -381,11 +381,47 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
-// The GSP queue fixture only rings the command doorbell.
+// GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
+// ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
+#define NV_RS_TEST_GSP_REGS 8u
+static bool gsp_regs_on;
+static unsigned gsp_reg_count;
+static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
+static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+void fixture_gsp_regs(bool on)
+{
+    gsp_regs_on = on;
+    gsp_reg_count = 0;
+}
+static u32 *gsp_reg(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return &gsp_reg_values[i];
+    if (gsp_reg_count == NV_RS_TEST_GSP_REGS)
+        abort();
+    gsp_reg_offsets[gsp_reg_count] = offset;
+    gsp_reg_values[gsp_reg_count] = 0;
+    return &gsp_reg_values[gsp_reg_count++];
+}
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
+        abort();
+    }
+    *value = *gsp_reg(offset);
+    return 0;
+}
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci || offset != 0x110c00 || value)
+    if (pci)
+        abort();
+    if (gsp_regs_on) {
+        *gsp_reg(offset) = value;
+        return 0;
+    }
+    if (offset != 0x110c00 || value)
         abort();
     return 0;
 }

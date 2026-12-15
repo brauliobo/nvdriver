@@ -708,6 +708,13 @@ impl Ga10xGpu {
         }
     }
 
+    /// Drops the queued GSP `EVENT_POST_EVENT` records of `client` (only those of its event `event` when given).
+    pub(crate) fn purge_gsp_posted_events(&mut self, client: u32, event: Option<u32>) {
+        if !self.gsp.is_null() {
+            unsafe { (&mut *self.gsp).purge_posted_events(client, event) };
+        }
+    }
+
     /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
     pub(crate) fn has_posted_events(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
