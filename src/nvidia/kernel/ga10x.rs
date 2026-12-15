@@ -129,7 +129,10 @@ impl Slot {
         {
             return false;
         }
-        self.finish_teardown(0, 0, false, 0);
+        let pending_hbm = self.pending_hbm_baseline.load(Ordering::Relaxed);
+        let pci = self.pci_token.load(Ordering::Relaxed);
+        let dsn = self.dsn.load(Ordering::Relaxed);
+        self.finish_teardown(pci, dsn, false, pending_hbm);
         true
     }
 
@@ -145,7 +148,7 @@ impl Slot {
         self.dsn
             .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
-        if !quarantine {
+        if !dma_leaked {
             self.reset.store(RESET_NONE, Ordering::Relaxed);
         }
         self.pending_hbm_baseline
@@ -3438,7 +3441,12 @@ fn retry_retained_dma_with(gpu_id: u32, pf: &mut impl PfRecovery) -> bool {
                 && pf.online(gpu.pci)
             {
                 let gmc = gpu.gmc();
-                let (dma_leaked, pending_hbm) = s.teardown(gpu);
+                let (dma_leaked, pending_hbm) = pf.teardown(s, gpu);
+                let hbm = if pending_hbm != 0 {
+                    pending_hbm
+                } else {
+                    s.pending_hbm_baseline.load(Ordering::Relaxed)
+                };
                 if !dma_leaked {
                     let pci = gpu.pci as usize;
                     let dsn = s.dsn.load(Ordering::Relaxed);
@@ -3448,8 +3456,12 @@ fn retry_retained_dma_with(gpu_id: u32, pf: &mut impl PfRecovery) -> bool {
                     s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
                     drop(unsafe { Heap::from_raw(ptr) });
                     unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
-                    s.finish_teardown(pci, dsn, false, pending_hbm);
+                    s.finish_teardown(pci, dsn, false, hbm);
                     continue;
+                }
+                if pending_hbm != 0 {
+                    s.pci_token.store(gpu.pci as usize, Ordering::Relaxed);
+                    s.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
                 }
             }
             if s.reset.load(Ordering::Relaxed) == RESET_PF {
@@ -3493,6 +3505,10 @@ trait PfRecovery {
     fn reclaim(&mut self, gpu: &mut Ga10xGpu) -> bool;
     /// The released GSP-RM DMA is quiesced: memory-mapper pins and a deferred removed engine go.
     fn quiesced(&mut self, gpu_id: u32) -> bool;
+    /// Retries tearing down a retained online GPU; defaults to `slot.teardown(gpu)`.
+    fn teardown(&mut self, slot: &Slot, gpu: &mut Ga10xGpu) -> (bool, u32) {
+        slot.teardown(gpu)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4180,12 +4196,23 @@ mod tests {
         reclaimed: bool,
         drained: bool,
         disconnected: bool,
+        online: bool,
+        teardown_result: Option<(bool, u32)>,
         quiesces: u32,
     }
 
     impl TestPf {
         fn new(reset: Result<(), PfResetFailure>) -> Self {
-            Self { reset, resets: 0, reclaimed: true, drained: true, disconnected: false, quiesces: 0 }
+            Self {
+                reset,
+                resets: 0,
+                reclaimed: true,
+                drained: true,
+                disconnected: false,
+                online: false,
+                teardown_result: None,
+                quiesces: 0,
+            }
         }
     }
 
@@ -4199,7 +4226,7 @@ mod tests {
         }
 
         fn online(&self, _pci: *mut c_void) -> bool {
-            false
+            self.online
         }
 
         fn reset(&mut self, _pci: *mut c_void) -> Result<(), PfResetFailure> {
@@ -4214,6 +4241,10 @@ mod tests {
         fn quiesced(&mut self, _gpu_id: u32) -> bool {
             self.quiesces += 1;
             self.drained
+        }
+
+        fn teardown(&mut self, slot: &Slot, gpu: &mut Ga10xGpu) -> (bool, u32) {
+            self.teardown_result.unwrap_or_else(|| slot.teardown(gpu))
         }
     }
 
@@ -4494,6 +4525,55 @@ mod tests {
             Err(EIO)
         );
         assert!(slot.try_pending_hbm(token, 0, |_| unreachable!()));
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn leaked_dma_retry_and_reset_completion_preserve_pending_hbm_baseline() {
+        let _guard = test_quarantine_lock();
+        let baseline = 0x0001_003cu32;
+
+        // Case 1: Leaked retry records pending_hbm, and a subsequent clean retry preserves it.
+        quarantine_reserved_pf();
+        let slot = &SLOTS[0];
+        let mut pf = TestPf::new(Err(PfResetFailure::Flr(-25)));
+        pf.online = true;
+        pf.teardown_result = Some((true, baseline));
+        assert!(!retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(slot.dma_leaked.load(Ordering::Relaxed));
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert_eq!(slot.pci_token.load(Ordering::Relaxed), 0x1000);
+
+        // Next retry stops DMA cleanly without returning pending_hbm again: baseline stays retained.
+        pf.teardown_result = Some((false, 0));
+        assert!(retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(!slot.dma_leaked.load(Ordering::Relaxed));
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert_eq!(slot.pci_token.load(Ordering::Relaxed), 0x1000);
+        // Only a verified restore clears quarantine.
+        assert!(slot.try_pending_hbm(0x1000, 0x5a5a, |pending| pending == baseline));
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), 0);
+
+        // Case 2: Reset completion (recover_pf_with / end_after_reset) preserves an unrestored baseline.
+        quarantine_reserved_pf();
+        let mut pf = TestPf::new(Ok(()));
+        pf.online = true;
+        pf.teardown_result = Some((true, baseline));
+        assert!(!retry_retained_dma_with(RESERVED_GPU_ID, &mut pf));
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+
+        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Ok(()));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(!slot.dma_leaked.load(Ordering::Relaxed));
+        assert_eq!(slot.reset.load(Ordering::Relaxed), RESET_NONE);
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert_eq!(slot.pci_token.load(Ordering::Relaxed), 0x1000);
+        assert_eq!(slot.dsn.load(Ordering::Relaxed), 0x5a5a);
+        assert!(slot.try_pending_hbm(0x1000, 0x5a5a, |pending| pending == baseline));
         assert_eq!(slot.state.load(Ordering::Acquire), FREE);
         reset_slots_for_test();
     }
