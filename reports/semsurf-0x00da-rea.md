@@ -150,7 +150,10 @@ Host `SET_VALUE` writes the requested value for both widths, including repeated 
 lower values. The split path atomically raises `maxSubmitted` as needed before
 writing the low word. A failed low-word write triggers rollback of a provisional
 `maxSubmitted` raise, with deferred recovery or poisoning if rollback fails.
-Waiter auto-update retains its separate monotonic advancement.
+Waiter auto-update evaluates each shared backing + index against a per-pass counter snapshot
+and applies satisfied waiters in ascending `wait_val` order (tie-breaking by registration
+order) using the same unconditional `_semsurfSetValue` store as stock `_semsurfEventCallback`
++ `_semsurfNotifyCompleted`.
 
 After a successful userspace `SET_VALUE`, the driver scans the waiter slab under
 the RMAPI lock for waiters on the addressed slot and its backing aliases. Waiter

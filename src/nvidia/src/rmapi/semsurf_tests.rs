@@ -5406,9 +5406,12 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         4
     );
     assert_eq!(reservations, 2);
+    // Per-(backing, index) grouping retires index 0's user+callback waiters together, then index 8's.
+    assert_eq!(fired[0].callback_fn, 0);
     assert_eq!(fired[0].status, status::INVALID_STATE);
-    assert_eq!(fired[1].status, status::INSUFFICIENT_RESOURCES);
-    for (completion, expected) in fired[2..]
+    assert_eq!(fired[2].callback_fn, 0);
+    assert_eq!(fired[2].status, status::INSUFFICIENT_RESOURCES);
+    for (completion, expected) in [fired[1], fired[3]]
         .iter()
         .zip([status::INVALID_STATE, status::INSUFFICIENT_RESOURCES])
     {
@@ -11954,4 +11957,224 @@ fn resources_stop_at_stock_max_depth_and_gpu_teardown_frees_the_deepest_from_bot
     assert_eq!(st, status::OBJECT_NOT_FOUND.0);
     let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
     assert_eq!(ctxdma(&mut node, &mut os, &mut eng, subdevice, deepest), 0);
+}
+
+#[test]
+fn semsurf_reversed_slot_waiters_snapshot_and_apply_in_ascending_wait_val_order() {
+    let gpu = 0x111fu32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(410, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5100;
+    let surface = 0x5101;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let semsurf_id = node.classes.find(client, surface).unwrap().instance;
+    let rec = node.classes.find_semsurf(semsurf_id).unwrap();
+
+    // 1. poll_ready_semsurf_waiters_with_callback_reservations:
+    // Register B(20->40) first (lower slab slot), then A(10->30) (higher slab slot).
+    let mut slots = [0usize; 2];
+    for (i, (wait_val, new_val)) in [(20u64, 40u64), (10u64, 30u64)].into_iter().enumerate() {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec, 0, &mut os)
+            .unwrap();
+        slots[i] = node
+            .classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id,
+                gpu,
+                client,
+                handle: surface,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 1,
+                callback_fn: 1,
+                callback_arg: wait_val,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
+            .unwrap();
+    }
+    assert!(slots[0] < slots[1], "A must land in the higher slab slot");
+    os.write_u64(pages, 0, 25);
+    let mut fired = [FiredSemWaiter::default(); 2];
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            fired.len(),
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 2);
+    assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(fired[1].callback_arg, 20);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, 0), 40);
+
+    // 2. Snapshot satisfaction when an earlier waiter's new_val is below a later waiter's wait_val:
+    // Counter starts at 50; B(20->40) in lower slot and A(10->15) in higher slot must both retire
+    // in ascending wait_val order (A writes 15, then B writes 40).
+    for (wait_val, new_val) in [(20u64, 40u64), (10u64, 15u64)] {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec, 0, &mut os)
+            .unwrap();
+        node.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id,
+                gpu,
+                client,
+                handle: surface,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 1,
+                callback_fn: 1,
+                callback_arg: wait_val,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
+            .unwrap();
+    }
+    os.write_u64(pages, 0, 50);
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            fired.len(),
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 2);
+    assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(fired[1].callback_arg, 20);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, 0), 40);
+}
+
+#[test]
+fn semsurf_user_waiters_reversed_slot_apply_in_ascending_wait_val_order() {
+    let gpu = 0x111fu32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(411, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5110;
+    let surface = 0x5111;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let semsurf_id = node.classes.find(client, surface).unwrap().instance;
+    let rec = node.classes.find_semsurf(semsurf_id).unwrap();
+
+    // Register B(20->40) first (lower slab slot), then A(10->30) (higher slab slot).
+    let mut user_slots = [0usize; 2];
+    for (i, (wait_val, new_val)) in [(20u64, 40u64), (10u64, 30u64)].into_iter().enumerate() {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec, 0, &mut os)
+            .unwrap();
+        user_slots[i] = node
+            .classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id,
+                gpu,
+                client,
+                handle: surface,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn: 0,
+                callback_arg: 0,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
+            .unwrap();
+    }
+    assert!(
+        user_slots[0] < user_slots[1],
+        "A must land in the higher slab slot"
+    );
+    os.write_u64(pages, 0, 25);
+    node.classes
+        .service_ready_user_semsurf_waiters(Some(semsurf_id), Some(0), Some(gpu), &mut os);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, 0), 40);
 }
