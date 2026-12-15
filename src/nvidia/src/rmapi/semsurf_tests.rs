@@ -5351,6 +5351,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
                 os_record: 0,
                 atomic_pinned: true,
                 order: 0,
+                satisfied: false,
             })
             .unwrap();
     }
@@ -10908,6 +10909,7 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations()
                 os_record: 0,
                 atomic_pinned: true,
                 order: 0,
+                satisfied: false,
             })
             .is_ok());
     }
@@ -11425,6 +11427,7 @@ fn sparse_recorded_semsurf_threshold_retries_on_the_next_flush() {
         os_record: 0,
         atomic_pinned: false,
         order: 0,
+        satisfied: false,
     };
     for _ in 0..super::gpu::SEMSURF_WAITERS_PER_CLIENT {
         assert!(node.classes.add_semsurf_waiter(waiter).is_ok());
@@ -12031,6 +12034,7 @@ fn semsurf_reversed_slot_waiters_snapshot_and_apply_in_ascending_wait_val_order(
                 os_record: 0,
                 atomic_pinned: true,
                 order: 0,
+                satisfied: false,
             })
             .unwrap();
     }
@@ -12074,6 +12078,7 @@ fn semsurf_reversed_slot_waiters_snapshot_and_apply_in_ascending_wait_val_order(
                 os_record: 0,
                 atomic_pinned: true,
                 order: 0,
+                satisfied: false,
             })
             .unwrap();
     }
@@ -12165,6 +12170,7 @@ fn semsurf_user_waiters_reversed_slot_apply_in_ascending_wait_val_order() {
                 os_record: 0,
                 atomic_pinned: true,
                 order: 0,
+                satisfied: false,
             })
             .unwrap();
     }
@@ -12177,4 +12183,237 @@ fn semsurf_user_waiters_reversed_slot_apply_in_ascending_wait_val_order() {
         .service_ready_user_semsurf_waiters(Some(semsurf_id), Some(0), Some(gpu), &mut os);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(pages, 0), 40);
+}
+
+#[test]
+fn semsurf_retained_satisfied_waiter_survives_lower_new_val_in_poll_and_service() {
+    struct BusyOnDesiredWriteOs<'a> {
+        inner: &'a mut TestOs,
+        fail_desired: u64,
+    }
+    impl OsMemory for BusyOnDesiredWriteOs<'_> {
+        forward_page_memory!();
+        forward_memory!(kernel_read, kernel_write, check_atomic_backing);
+        typed_reads_from_u64!(u64, u32);
+        pin_via_backing_check!();
+        fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
+            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
+            let off = o as usize;
+            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            g: u32,
+            p: OsToken,
+            o: u64,
+            e: u64,
+            d: u64,
+        ) -> Result<u64, NvStatus> {
+            if d == self.fail_desired {
+                return Err(status::BUSY_RETRY);
+            }
+            self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+        }
+    }
+
+    let gpu = 0x1120u32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(412, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5120;
+    let surface = 0x5121;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let semsurf_id = node.classes.find(client, surface).unwrap().instance;
+    let rec = node.classes.find_semsurf(semsurf_id).unwrap();
+
+    let register_pair = |node: &mut Node, os: &mut TestOs, callback_fn: u64| {
+        for (wait_val, new_val) in [(20u64, 40u64), (10u64, 15u64)] {
+            node.classes
+                .pin_semsurf_atomic_backing(&rec, 0, os)
+                .unwrap();
+            node.classes
+                .add_semsurf_waiter(SemSurfWaiter {
+                    semsurf_id,
+                    gpu,
+                    client,
+                    handle: surface,
+                    index: 0,
+                    wait_val,
+                    new_val,
+                    notify_handle: u64::from(callback_fn != 0),
+                    callback_fn,
+                    callback_arg: wait_val,
+                    os_record: 0,
+                    atomic_pinned: true,
+                    order: 0,
+                    satisfied: false,
+                })
+                .unwrap();
+        }
+        os.write_u64(pages, 0, 25);
+    };
+
+    // 1. Poll path: emit capacity = 1 stops after A (10->15); next poll still retires B (20->40).
+    register_pair(&mut node, &mut os, 1);
+    let mut fired = [FiredSemWaiter::default(); 2];
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            1,
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(os.read_u64(pages, 0), 15);
+    assert!(node.classes.has_semsurf_waiters());
+
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            1,
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_arg, 20);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 2. Poll path: reserve_callback returns None on B after A writes 15; next poll retires B.
+    register_pair(&mut node, &mut os, 1);
+    let mut grants = 1usize;
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            fired.len(),
+            |_| {
+                if grants > 0 {
+                    grants -= 1;
+                    Some(())
+                } else {
+                    None
+                }
+            },
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(os.read_u64(pages, 0), 15);
+    assert!(node.classes.has_semsurf_waiters());
+
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            fired.len(),
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_arg, 20);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 3. Poll path: transient BUSY_RETRY on B's write after A writes 15; next poll retires B.
+    register_pair(&mut node, &mut os, 1);
+    {
+        let mut busy_os = BusyOnDesiredWriteOs {
+            inner: &mut os,
+            fail_desired: 40,
+        };
+        let emitted = node
+            .classes
+            .poll_ready_semsurf_waiters_with_callback_reservations(
+                Some(gpu),
+                &mut busy_os,
+                fired.len(),
+                |_| Some(()),
+                |i, completion, _| fired[i] = completion,
+            );
+        assert_eq!(emitted, 1);
+        assert_eq!(fired[0].callback_arg, 10);
+    }
+    assert_eq!(os.read_u64(pages, 0), 15);
+    assert!(node.classes.has_semsurf_waiters());
+
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            fired.len(),
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_arg, 20);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 4. Service path: transient BUSY_RETRY on B's write after A writes 15; next service retires B.
+    register_pair(&mut node, &mut os, 0);
+    {
+        let mut busy_os = BusyOnDesiredWriteOs {
+            inner: &mut os,
+            fail_desired: 40,
+        };
+        node.classes.service_ready_user_semsurf_waiters(
+            Some(semsurf_id),
+            Some(0),
+            Some(gpu),
+            &mut busy_os,
+        );
+    }
+    assert_eq!(os.read_u64(pages, 0), 15);
+    assert!(node.classes.has_semsurf_waiters());
+
+    node.classes
+        .service_ready_user_semsurf_waiters(Some(semsurf_id), Some(0), Some(gpu), &mut os);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
 }

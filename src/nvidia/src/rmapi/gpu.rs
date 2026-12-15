@@ -6595,6 +6595,10 @@ pub struct SemSurfWaiter {
     pub atomic_pinned: bool,
     /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
     pub order: u64,
+    /// `true` once a pass's counter snapshot satisfied `cur >= wait_val`, so a waiter retained
+    /// across emit-capacity, callback-reservation, or transient-error retries remains eligible
+    /// even if an earlier satisfied waiter's exact `new_val` lowered the slot counter.
+    pub satisfied: bool,
 }
 
 impl SemSurfWaiter {
@@ -7224,6 +7228,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         waiter.order = self.next_waiter_order;
+        waiter.satisfied = false;
         self.next_waiter_order += 1;
         self.semsurf_waiters.insert(waiter).ok_or(status::NO_MEMORY)
     }
@@ -8674,6 +8679,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    fn latch_satisfied_semsurf_waiters_for_slot(
+        &mut self,
+        anchor_rec: &SemSurfEntry,
+        index: u64,
+        cur: u64,
+    ) {
+        for slot in self.semsurf_waiters.iter_mut() {
+            let Some(w) = slot.as_mut() else {
+                continue;
+            };
+            if w.satisfied || w.index != index || cur < w.wait_val {
+                continue;
+            }
+            if let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) {
+                if Self::semsurf_shares_backing_in(&self.memory, &rec, anchor_rec) {
+                    w.satisfied = true;
+                }
+            }
+        }
+    }
+
     /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
@@ -8749,8 +8775,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     current,
                     Err(st) if !is_permanent_semsurf_waiter_error(st)
                 );
+                if let Ok(cur) = current {
+                    self.latch_satisfied_semsurf_waiters_for_slot(&anchor_rec, anchor_w.index, cur);
+                }
                 let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
-                if !transient_read_err && !matches!(current, Ok(cur) if cur < anchor_w.wait_val) {
+                let anchor_satisfied =
+                    self.semsurf_waiters[anchor_idx].is_some_and(|w| w.satisfied);
+                if !transient_read_err && (anchor_satisfied || current.is_err()) {
                     waiter_mask_insert(&mut ready_mask, anchor_idx);
                 }
                 for slot_idx in (anchor_idx + 1)..total {
@@ -8778,7 +8809,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         continue;
                     }
                     waiter_mask_insert(&mut visited_mask, slot_idx);
-                    if !transient_read_err && !matches!(current, Ok(cur) if cur < w.wait_val) {
+                    if !transient_read_err && (w.satisfied || current.is_err()) {
                         waiter_mask_insert(&mut ready_mask, slot_idx);
                     }
                 }
@@ -8948,10 +8979,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     current,
                     Err(st) if !is_permanent_semsurf_waiter_error(st)
                 );
+                if let Ok(cur) = current {
+                    self.latch_satisfied_semsurf_waiters_for_slot(&anchor_rec, anchor_w.index, cur);
+                }
                 let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+                let anchor_satisfied =
+                    self.semsurf_waiters[anchor_idx].is_some_and(|w| w.satisfied);
                 if transient_read_err {
                     waiter_mask_insert(&mut failed_mask, anchor_idx);
-                } else if !matches!(current, Ok(cur) if cur < anchor_w.wait_val) {
+                } else if anchor_satisfied || current.is_err() {
                     waiter_mask_insert(&mut ready_mask, anchor_idx);
                 }
                 for slot_idx in (anchor_idx + 1)..total {
@@ -8986,7 +9022,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     waiter_mask_insert(&mut visited_mask, slot_idx);
                     if transient_read_err {
                         waiter_mask_insert(&mut failed_mask, slot_idx);
-                    } else if !matches!(current, Ok(cur) if cur < w.wait_val) {
+                    } else if w.satisfied || current.is_err() {
                         waiter_mask_insert(&mut ready_mask, slot_idx);
                     }
                 }
@@ -16311,6 +16347,7 @@ mod waiter_tests {
             os_record: 0,
             atomic_pinned: false,
             order: 0,
+            satisfied: false,
         };
         let mut os = super::memory::NoOs;
         let mut classes: GpuClasses<0> = GpuClasses::new();
@@ -16349,6 +16386,7 @@ mod waiter_tests {
             os_record: 0,
             atomic_pinned: false,
             order: 0,
+            satisfied: false,
         };
         for client in 1..=3 {
             waiter.client = client;

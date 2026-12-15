@@ -5557,6 +5557,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os_record,
                     atomic_pinned,
                     order: 0,
+                    satisfied: false,
                 };
                 let waiter_idx = match self.classes.add_semsurf_waiter(waiter) {
                     Ok(idx) => idx,
