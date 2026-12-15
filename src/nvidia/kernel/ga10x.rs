@@ -257,16 +257,37 @@ impl Slot {
         );
     }
 
-    fn wait_ending_complete_with(&self, unlock: impl FnOnce(), relock: impl FnOnce()) {
+    fn wait_ending_complete_with(
+        &self,
+        holds_node_lock: bool,
+        unlock: impl FnOnce(),
+        relock: impl FnOnce(),
+    ) {
         if self.state.load(Ordering::Acquire) != ENDING {
             return;
         }
+        // Take any deferred KCB joins recorded by this caller while holding
+        // `nv_rs_rmapi_node_lock` before releasing the node lock. Otherwise a pending join
+        // pin (`dispatch_refs += 1`) on this slot would deadlock with `ENDING` teardown
+        // waiting for `dispatch_refs` to drain, and another node-lock holder could observe
+        // our unfinished `PENDING_KCB_JOIN_MASK`.
+        let pending_joins = if holds_node_lock {
+            take_pending_kcb_joins()
+        } else {
+            NvRsKcbJoinBatch {
+                mask: 0,
+                seq: [0; MAX_GPUS],
+            }
+        };
         // Another teardown owns `ENDING` for this slot and may need `nv_rs_rmapi_node_lock`
         // after its KCB dispatch references drain. Release the node lock while waiting so
         // the owner can finish teardown and publish the terminal DMA/quarantine disposition.
         unlock();
         #[cfg(test)]
         TEST_WAIT_ENDING_ENTERED.fetch_add(1, Ordering::Release);
+        if pending_joins.mask != 0 {
+            finish_pending_kcb_joins(&pending_joins);
+        }
         while self.state.load(Ordering::Acquire) == ENDING {
             #[cfg(not(any(test, feature = "host")))]
             ga10x_gsp::sleep_us(50);
@@ -278,6 +299,7 @@ impl Slot {
 
     fn wait_ending_complete(&self, holds_node_lock: bool) {
         self.wait_ending_complete_with(
+            holds_node_lock,
             || {
                 #[cfg(not(any(test, feature = "host")))]
                 if holds_node_lock {
@@ -4668,6 +4690,7 @@ mod tests {
             let lock_for_unlock = std::sync::Arc::clone(&lock_held_bg);
             let lock_for_relock = std::sync::Arc::clone(&lock_held_bg);
             SLOTS[0].wait_ending_complete_with(
+                true,
                 move || {
                     lock_for_unlock.store(false, Ordering::Release);
                     let _ = unlock_tx.send(());
@@ -5679,8 +5702,11 @@ mod tests {
         assert!(st.cancel_recorded_join.load(Ordering::Acquire));
 
         let _ = cb_release_tx.send(());
-        let _ = release_irq_close_tx.send(());
+        // Mirror real `free_irq()` synchronization: join the IRQ thread before releasing the
+        // mock IRQ close so `end_with_restore` cannot free `Ga10xGpu` while `test_invoke_thread`
+        // is still unwinding.
         irq_thread.join().unwrap();
+        let _ = release_irq_close_tx.send(());
         let res = ender.join().unwrap();
         assert_eq!(res, Err(EIO));
         assert!(st.cb_finished.load(Ordering::Acquire));
@@ -6466,6 +6492,139 @@ mod tests {
             .expect("other-thread canceller did not finish after callback returned");
         assert!(sync.finished.load(Ordering::Acquire));
         assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+
+        let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        drop(unsafe { Heap::from_raw(leaked) });
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_wait_ending_complete_finishes_pending_kcb_joins_unlocked_without_deadlock() {
+        struct SyncState {
+            entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            lock_held: AtomicBool,
+            callback_saw_unlocked: AtomicBool,
+            finished: AtomicBool,
+        }
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SyncState) };
+            if let Some(tx) = st.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = st.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            st.callback_saw_unlocked
+                .store(!st.lock_held.load(Ordering::Acquire), Ordering::Release);
+            st.finished.store(true, Ordering::Release);
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0010_0000u32;
+        let client = 0xc1d0_0099_u32;
+        let h_event = 0xe000_0099_u32;
+        let slot = &SLOTS[0];
+        let device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let gpu_ptr = device.into_raw();
+        let gpu_addr = gpu_ptr as usize;
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sync = std::sync::Arc::new(SyncState {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            lock_held: AtomicBool::new(true),
+            callback_saw_unlocked: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        assert!(unsafe { &*gpu_ptr }.ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: blocking_kcb as *const () as usize as u64,
+                callback_arg: std::sync::Arc::as_ptr(&sync) as usize as u64,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+
+        // 1. Start the callback on an IRQ/worker thread and wait for it to enter `blocking_kcb`.
+        let cb_thread = std::thread::spawn(move || {
+            let gpu = gpu_addr as *const Ga10xGpu;
+            unsafe { (*gpu).ev.dispatch_kernel_cbs() };
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking callback did not enter execution");
+
+        // 2. Simulate `close` root 1 cancelling the callback under the node lock, recording a
+        //    pending KCB join pin (`dispatch_refs += 1`) on slot 0.
+        assert!(cancel_kernel_cb_for_gpu(gpu_id, client, h_event));
+        assert_eq!(PENDING_KCB_JOIN_MASK.load(Ordering::Acquire), 1u32 << 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 1);
+
+        // 3. Simulate concurrent teardown moving slot 0 to `ENDING` and waiting for
+        //    `dispatch_refs` to drain before transitioning out of `ENDING`.
+        slot.state.store(ENDING, Ordering::Release);
+        let ender = std::thread::spawn(|| {
+            SLOTS[0].wait_dispatch_refs_drain_with(|| {}, || {});
+            SLOTS[0].state.store(FREE, Ordering::Release);
+        });
+
+        // 4. Simulate `close` root 2 calling `wait_ending_complete` on slot 0 while still holding
+        //    the node lock and the pending join pin from step 2. `wait_ending_complete_with` must
+        //    take the pending join batch, release the node lock, run `finish_pending_kcb_joins`
+        //    unlocked (dropping the join pin so `ender` can leave `ENDING`), wait for `ENDING` to
+        //    finish, and re-acquire the node lock.
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let (waiter_done_tx, waiter_done_rx) = std::sync::mpsc::channel();
+        let sync_waiter = std::sync::Arc::clone(&sync);
+        let waiter = std::thread::spawn(move || {
+            let sync_unlock = std::sync::Arc::clone(&sync_waiter);
+            let sync_relock = std::sync::Arc::clone(&sync_waiter);
+            SLOTS[0].wait_ending_complete_with(
+                true,
+                move || {
+                    sync_unlock.lock_held.store(false, Ordering::Release);
+                    let _ = unlock_tx.send(());
+                },
+                move || sync_relock.lock_held.store(true, Ordering::Release),
+            );
+            let _ = waiter_done_tx.send(());
+        });
+
+        unlock_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_ending_complete_with did not release node lock");
+        assert_eq!(PENDING_KCB_JOIN_MASK.load(Ordering::Acquire), 0);
+        assert!(!sync.lock_held.load(Ordering::Acquire));
+
+        // Release the callback: `finish_pending_kcb_joins` unblocks, drops the join pin,
+        // `ender` drains `dispatch_refs` to 0 and leaves `ENDING`, and `waiter` completes.
+        let _ = release_tx.send(());
+        waiter_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_ending_complete_with deadlocked with pending KCB join pin");
+        cb_thread.join().unwrap();
+        ender.join().unwrap();
+        waiter.join().unwrap();
+
+        assert!(sync.finished.load(Ordering::Acquire));
+        assert!(sync.callback_saw_unlocked.load(Ordering::Acquire));
+        assert!(sync.lock_held.load(Ordering::Acquire));
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
 
         let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
         drop(unsafe { Heap::from_raw(leaked) });
