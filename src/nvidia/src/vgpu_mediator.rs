@@ -4303,10 +4303,10 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     }
 
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
-        if self
-            .fail_read_gpa
-            .is_some_and(|bad| (gpa..gpa + dst.len() as u64).contains(&bad))
-        {
+        if self.fail_read_gpa.is_some_and(|bad| {
+            bad.checked_sub(gpa)
+                .is_some_and(|off| off < dst.len() as u64)
+        }) {
             return Err(-14);
         }
         let src = self.guest_slice(gpa, dst.len())?;
@@ -4535,9 +4535,7 @@ impl VgpuHostBackend for MockVgpuHostBackend {
             self.retired_control_publication_invalid_address = false;
         }
         if self.page_directory_hold.is_some() {
-            return Err(if self.control_publication_error != 0 {
-                self.control_publication_error
-            } else if self.page_directory_reply_outstanding {
+            return Err(if self.page_directory_reply_outstanding {
                 -16
             } else {
                 -5
@@ -4650,6 +4648,15 @@ impl VgpuHostBackend for MockVgpuHostBackend {
                 }
                 if !held.covered_by(client, object, vaspace, all_channels, ch_id) {
                     return crate::rmapi::status::INVALID_STATE.0;
+                }
+            }
+            if cmd == CTRL_CMD_DMA_SET_PAGE_DIRECTORY && (rd_u32(params, 0x0c) & 0x3) == 0 {
+                let pdb_gpa = rd_u64(params, 0x00);
+                if pdb_gpa
+                    .checked_add(0x1000)
+                    .is_none_or(|end| end > self.fb_limit_bytes)
+                {
+                    return crate::rmapi::status::INVALID_ADDRESS.0;
                 }
             }
             match self.page_directory_outcome {
@@ -6429,7 +6436,7 @@ mod tests {
         let mut set_pd = [0u8; 0x30];
         wr_u32(&mut set_pd, 0x00, 0xc1e0_0001);
         wr_u32(&mut set_pd, 0x04, 0x0080_0001);
-        wr_u64(&mut set_pd, 0x10, 0x0001_2000);
+        wr_u64(&mut set_pd, 0x10, 0x2000);
         wr_u32(&mut set_pd, 0x18, 4);
         wr_u32(&mut set_pd, 0x1c, 0);
         wr_u32(&mut set_pd, 0x20, 0x90f1_0001);
@@ -10454,7 +10461,7 @@ mod tests {
             .unwrap();
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES, 0x11);
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x04, 0x22);
-        wr_u64(&mut set_rpc, RPC_HEADER_BYTES + 0x10, 0x0010_0000);
+        wr_u64(&mut set_rpc, RPC_HEADER_BYTES + 0x10, 0x2000);
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x10 + 0x08, 1);
         wr_u32(&mut set_rpc, RPC_HEADER_BYTES + 0x10 + 0x10, 0x33);
         assert_eq!(
@@ -10490,9 +10497,10 @@ mod tests {
         );
         assert!(!session.has_pending_rpc_reply());
 
-        // 5. While the staged reply is still outstanding, generic completion returns -16 (EBUSY),
-        //    and both a non-covering and a covering SET_PAGE_DIRECTORY return BUSY_RETRY without
-        //    clearing the hold.
+        // 5. While the staged reply is still outstanding, generic completion returns -16 (EBUSY)
+        //    even if a stale channel `control_publication_error` is armed, and both a non-covering
+        //    and a covering SET_PAGE_DIRECTORY return BUSY_RETRY without clearing the hold.
+        backend.control_publication_error = -5;
         let mut non_covering_set_rpc = set_rpc;
         wr_u32(
             &mut non_covering_set_rpc,
@@ -10543,13 +10551,16 @@ mod tests {
         assert!(backend.page_directory_hold.is_some());
 
         // 6. Once the late reply arrives, generic completion returns -5 (-EIO) while the hold
-        //    remains, the same non-covering SET_PAGE_DIRECTORY returns INVALID_STATE, and a
-        //    covering SET_PAGE_DIRECTORY succeeds and clears the hold.
+        //    remains (unaffected by channel `control_publication_error`), the same non-covering
+        //    SET_PAGE_DIRECTORY returns INVALID_STATE, and a covering SET_PAGE_DIRECTORY succeeds
+        //    and clears the hold.
         backend.page_directory_reply_outstanding = false;
+        backend.control_publication_error = -16;
         assert_eq!(
             ring(&mut session, &mut backend, Some(&arch_info_control(4)), 944),
             Err(-5)
         );
+        backend.control_publication_error = 0;
         assert_eq!(backend.control_count, 5);
         assert_eq!(
             ring(
@@ -12086,6 +12097,70 @@ mod tests {
         backend.page_directory_outcome = MockPageDirectoryOutcome::FirmwareReply;
         assert_eq!(
             backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut set_params),
+            rpc_result::SUCCESS
+        );
+        assert!(backend.page_directory_hold.is_none());
+    }
+
+    #[test]
+    fn mock_read_fault_bounds_and_pd_hold_fb_pdb_validation() {
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        let mut one = [0u8; 1];
+
+        // Read-fault injection must not overflow on a 1-byte read at u64::MAX.
+        backend.fail_read_gpa = Some(u64::MAX);
+        assert_eq!(backend.read_guest_mem(u64::MAX, &mut one), Err(-14));
+        backend.fail_read_gpa = Some(BASE_GPA);
+        assert_eq!(backend.read_guest_mem(u64::MAX, &mut one), Err(-14));
+        assert_eq!(backend.read_guest_mem(BASE_GPA, &mut one), Err(-14));
+        assert_eq!(backend.read_guest_mem(BASE_GPA + 1, &mut one), Ok(()));
+        backend.fail_read_gpa = None;
+
+        // Framebuffer PDB range validation must reject out-of-range PDBs before clearing a hold.
+        backend.fb_limit_bytes = 0x4000;
+        let mut hold_params = [0u8; 32];
+        wr_u64(&mut hold_params, 0x00, 0x1000);
+        wr_u32(&mut hold_params, 0x08, 1);
+        wr_u32(&mut hold_params, 0x0c, 0); // VIDMEM
+        wr_u32(&mut hold_params, 0x10, 0x33);
+        backend.page_directory_outcome = MockPageDirectoryOutcome::AmbiguousReceivedReply;
+        assert_eq!(
+            backend.rm_control(
+                0x11,
+                0x22,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                &mut hold_params
+            ),
+            crate::rmapi::status::INVALID_STATE.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+
+        backend.page_directory_outcome = MockPageDirectoryOutcome::FirmwareReply;
+        backend.control_status = rpc_result::SUCCESS;
+
+        // PDB starting at fb_limit_bytes must return INVALID_ADDRESS and keep the hold active.
+        let mut at_limit = hold_params;
+        wr_u64(&mut at_limit, 0x00, 0x4000);
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut at_limit),
+            crate::rmapi::status::INVALID_ADDRESS.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+
+        // PDB straddling fb_limit_bytes must also return INVALID_ADDRESS and keep the hold active.
+        let mut straddling = hold_params;
+        wr_u64(&mut straddling, 0x00, 0x3800);
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut straddling),
+            crate::rmapi::status::INVALID_ADDRESS.0
+        );
+        assert!(backend.page_directory_hold.is_some());
+
+        // PDB ending exactly at fb_limit_bytes (0x3000 + 0x1000 == 0x4000) clears the hold.
+        let mut exact_end = hold_params;
+        wr_u64(&mut exact_end, 0x00, 0x3000);
+        assert_eq!(
+            backend.rm_control(0x11, 0x22, CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &mut exact_end),
             rpc_result::SUCCESS
         );
         assert!(backend.page_directory_hold.is_none());
