@@ -531,14 +531,43 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 bool fixture_mmio_active(void);
 
-// Interrupt-safe BAR0 accesses reach the programmed MMIO model like process-context ones.
+// GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
+// ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
+#define NV_RS_TEST_GSP_REGS 8u
+static bool gsp_regs_on;
+static unsigned gsp_reg_count;
+static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
+static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+void fixture_gsp_regs(bool on)
+{
+    gsp_regs_on = on;
+    gsp_reg_count = 0;
+}
+static u32 *gsp_reg(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return &gsp_reg_values[i];
+    if (gsp_reg_count == NV_RS_TEST_GSP_REGS)
+        abort();
+    gsp_reg_offsets[gsp_reg_count] = offset;
+    gsp_reg_values[gsp_reg_count] = 0;
+    return &gsp_reg_values[gsp_reg_count++];
+}
+// Interrupt-safe BAR0 accesses reach the programmed MMIO model when active; otherwise they serve the GSP fixtures.
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
     struct pramin_fixture *fixture = pci;
-    if (!fixture)
-        abort();
-    if (fixture_mmio_active())
+    if (fixture && fixture_mmio_active())
         return nv_rs_pci_read32(pci, offset, value);
+    if (!fixture) {
+        if (!gsp_regs_on) {
+            fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
+            abort();
+        }
+        *value = *gsp_reg(offset);
+        return 0;
+    }
     if (fixture->memory && offset == 0x1700) {
         *value = fixture->window;
         return 0;
@@ -563,13 +592,16 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     return 0;
 }
-// Outside the MMIO model, the GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     struct pramin_fixture *fixture = pci;
     if (fixture && fixture_mmio_active())
         return nv_rs_pci_write32(pci, offset, value);
     if (!fixture) {
+        if (gsp_regs_on) {
+            *gsp_reg(offset) = value;
+            return 0;
+        }
         if (offset != 0x110c00 || value)
             abort();
         return 0;

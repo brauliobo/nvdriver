@@ -101,6 +101,9 @@ pub const LAUNCH_DMA_SEMAPHORE_RELEASE_SYS: u32 = LAUNCH_DMA_TRANSFER_NONE
 /// CE submission short and responsive.
 pub const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
 
+/// Maximum bytes transferred per single 16-byte remap `LAUNCH_DMA` chunk (512 MiB).
+const MAX_CHUNK_16B_BYTES: u64 = 0x2000_0000;
+
 /// Maximum bytes encoded in a single pushbuffer submission (1 GiB = 4 chunks, ~14 ms on GV100).
 pub const MAX_PUSH_BYTES: u64 = 4 * MAX_CHUNK_BYTES;
 
@@ -285,7 +288,6 @@ pub fn encode_virtual_memset_zero_push(
     let mut cur = dst_va;
     // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
     // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
-    const MAX_CHUNK_16B: u64 = 0x2000_0000;
     let launch = (launch_mid, launch_last);
     if !push_memset_aligned(
         out,
@@ -294,7 +296,7 @@ pub fn encode_virtual_memset_zero_push(
         aligned_bytes,
         REMAP_COMPONENTS_16B,
         16,
-        MAX_CHUNK_16B,
+        MAX_CHUNK_16B_BYTES,
         launch,
         tail_bytes == 0,
     ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
@@ -308,23 +310,52 @@ pub fn encode_virtual_memset_zero_push(
     Some((len, total))
 }
 
-/// Encodes a physical `LOCAL_FB` zero-fill (`uvm_hal_volta_ce_memset_8`, with 1-byte tail if needed)
-/// followed by a SYS-flushed 1-word semaphore release.
+/// Encodes a physical `LOCAL_FB` zero-fill with optional Turing+ `DISABLE_PLC` (bit 26)
+/// and 16-byte remap (`REMAP_COMPONENTS_16B`), falling back to 8-byte and 1-byte remap for
+/// unaligned addresses or tails, followed by a SYS-flushed 1-word semaphore release.
+///
+/// Matches stock 580.178.04 `channel_utils.c:1069-1166` (`SET_DST_PHYS_MODE = LOCAL_FB`,
+/// `LAUNCH_DMA_DST_TYPE_PHYSICAL | REMAP_ENABLE | DISABLE_PLC`).
 ///
 /// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
-pub fn encode_memset_zero_push(
+pub fn encode_phys_memset_zero_push(
     dst_phys: u64,
     bytes: u64,
     sem_va: u64,
     seq: u32,
+    disable_plc: bool,
+    use_16b: bool,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
     if bytes == 0 {
         return Some((0, 0));
     }
     let total = bytes.min(MAX_PUSH_BYTES);
-    let aligned_bytes = if (dst_phys & 7) == 0 { total & !7 } else { 0 };
+    let end = dst_phys.checked_add(total)?;
+    if end > (1u64 << 49) {
+        return None;
+    }
+    let (elem_bytes, remap_components, max_chunk) =
+        if use_16b && (dst_phys & 15) == 0 && total >= 16 {
+            (16u64, REMAP_COMPONENTS_16B, MAX_CHUNK_16B_BYTES)
+        } else if (dst_phys & 7) == 0 && total >= 8 {
+            (8u64, REMAP_COMPONENTS_8B, MAX_CHUNK_BYTES)
+        } else {
+            (0u64, 0u32, MAX_CHUNK_BYTES)
+        };
+    let aligned_bytes = if elem_bytes != 0 {
+        total & !(elem_bytes - 1)
+    } else {
+        0
+    };
     let tail_bytes = total - aligned_bytes;
+    let plc_bit = if disable_plc {
+        LAUNCH_DMA_DISABLE_PLC
+    } else {
+        0
+    };
+    let launch_mid = LAUNCH_DMA_PHYS_MEMSET | plc_bit;
+    let launch_last = LAUNCH_DMA_PHYS_MEMSET_FLUSH | plc_bit;
 
     let mut len = 0usize;
     if !push_word(
@@ -337,15 +368,15 @@ pub fn encode_memset_zero_push(
     }
 
     let mut cur = dst_phys;
-    let launch = (LAUNCH_DMA_PHYS_MEMSET, LAUNCH_DMA_PHYS_MEMSET_FLUSH);
+    let launch = (launch_mid, launch_last);
     if !push_memset_aligned(
         out,
         &mut len,
         &mut cur,
         aligned_bytes,
-        REMAP_COMPONENTS_8B,
-        8,
-        MAX_CHUNK_BYTES,
+        remap_components,
+        elem_bytes,
+        max_chunk,
         launch,
         tail_bytes == 0,
     ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
@@ -357,6 +388,47 @@ pub fn encode_memset_zero_push(
         return None;
     }
     Some((len, total))
+}
+
+/// Physical `LOCAL_FB` zero-fill used by the GV100 scrubber: 8-byte remap, no `DISABLE_PLC`.
+///
+/// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
+pub fn encode_memset_zero_push(
+    dst_phys: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    encode_phys_memset_zero_push(dst_phys, bytes, sem_va, seq, false, false, out)
+}
+
+/// Selects the first exposed, non-stubbed asynchronous Copy Engine (`NV2080_ENGINE_TYPE_COPY0..9`,
+/// `9..=18`) with a valid dedicated runlist (distinct from `GR0`'s runlist at index `1`, skipping
+/// GRCEs just like stock `ceutilsGetFirstAsyncCe_IMPL`). Returns `(nv2080_engine, runlist_id)`.
+pub fn select_async_ce_engine(
+    runlist: &[u8],
+    runlist_valid: &[bool],
+    mut exposed: impl FnMut(u32) -> bool,
+) -> Option<(u32, u8)> {
+    let gr_rl = if runlist_valid.get(1).copied().unwrap_or(false) {
+        runlist.get(1).copied()
+    } else {
+        None
+    };
+    let mut eng = 9u32;
+    while eng <= 18 {
+        let idx = eng as usize;
+        if exposed(eng) && runlist_valid.get(idx).copied().unwrap_or(false) {
+            if let Some(&rl) = runlist.get(idx) {
+                if gr_rl != Some(rl) {
+                    return Some((eng, rl));
+                }
+            }
+        }
+        eng += 1;
+    }
+    None
 }
 
 /// Encodes a physical `LOCAL_FB -> LOCAL_FB` copy (`uvm_hal_volta_ce_memcopy`)
@@ -1254,8 +1326,16 @@ mod tests {
     fn memset_zero_2mib_and_multi_gib_exact() {
         let mut buf = [0u32; MAX_PUSH_DWORDS];
         // 2 MiB at 0x1_2000_0000 -> 262,144 (0x4_0000) 8-byte elements
-        let (n, covered) =
-            encode_memset_zero_push(0x1_2000_0000, 0x20_0000, 0x1_0000_2000, 7, &mut buf).unwrap();
+        let (n, covered) = encode_phys_memset_zero_push(
+            0x1_2000_0000,
+            0x20_0000,
+            0x1_0000_2000,
+            7,
+            false,
+            false,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(covered, 0x20_0000);
         assert_eq!(n, 19);
         // SET_DST_PHYS_MODE = LOCAL_FB (0)
@@ -1281,8 +1361,16 @@ mod tests {
         assert_eq!(buf[18], 0x0000_000c);
 
         // 640 MiB splits into 3 chunks (256 MiB + 256 MiB + 128 MiB), only last flushes.
-        let (n2, cov2) =
-            encode_memset_zero_push(0x2000_0000, 0x2800_0000, 0x1_0000_2000, 8, &mut buf).unwrap();
+        let (n2, cov2) = encode_phys_memset_zero_push(
+            0x2000_0000,
+            0x2800_0000,
+            0x1_0000_2000,
+            8,
+            false,
+            false,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(cov2, 0x2800_0000);
         assert!(n2 < MAX_PUSH_DWORDS);
         // First chunk LAUNCH_DMA has no flush, third has SYS flush:
@@ -1452,6 +1540,109 @@ mod tests {
         assert!(scrub_seq_reached(0, u32::MAX));
         assert!(scrub_seq_reached(5, u32::MAX - 2));
         assert!(!scrub_seq_reached(u32::MAX - 2, 5));
+    }
+
+    #[test]
+    fn phys_memset_turing_plus_16b_and_disable_plc() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        // 1 GiB at 0x2_0000_0000 -> 2 chunks of 512 MiB with 16-byte remap + DISABLE_PLC.
+        let (n, covered) = encode_phys_memset_zero_push(
+            0x2_0000_0000,
+            0x4000_0000,
+            0x2_0000_2000,
+            13,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(covered, 0x4000_0000);
+        assert_eq!(n, 26);
+        assert_eq!(buf[0], method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1));
+        assert_eq!(buf[1], PHYS_MODE_LOCAL_FB);
+        assert_eq!(buf[2], method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3));
+        assert_eq!(buf[5], REMAP_COMPONENTS_16B);
+        // Chunk 0 (512 MiB = 0x0200_0000 * 16B): DST_PHYSICAL + REMAP + DISABLE_PLC, no flush
+        assert_eq!(buf[10], 0x0200_0000);
+        assert_eq!(buf[12], LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_DISABLE_PLC);
+        // Chunk 1 (512 MiB): DST_PHYSICAL + REMAP + DISABLE_PLC + SYS flush
+        assert_eq!(
+            buf[19],
+            LAUNCH_DMA_PHYS_MEMSET_FLUSH | LAUNCH_DMA_DISABLE_PLC
+        );
+        // Semaphore release seq=13
+        assert_eq!(buf[23], 13);
+        assert_eq!(buf[25], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+
+        // 16B-aligned base with 4-byte unaligned tail: 16B bulk + 1B tail, flush only on tail.
+        let (n_tail, cov_tail) = encode_phys_memset_zero_push(
+            0x10_0000,
+            0x1004,
+            0x2_0000_2000,
+            14,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cov_tail, 0x1004);
+        assert_eq!(buf[10], 0x100); // 0x1000 / 16
+        assert_eq!(buf[12], LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_DISABLE_PLC);
+        assert_eq!(buf[15], REMAP_COMPONENTS_1B);
+        assert_eq!(buf[20], 4);
+        assert_eq!(
+            buf[22],
+            LAUNCH_DMA_PHYS_MEMSET_FLUSH | LAUNCH_DMA_DISABLE_PLC
+        );
+        assert_eq!(buf[n_tail - 3], 14);
+
+        // Overflow / crossing 49-bit boundary fails before writing.
+        let mut untouched = [0xfeed_faceu32; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_phys_memset_zero_push(
+                (1u64 << 49) - 0x1000,
+                0x2000,
+                0x2_0000_2000,
+                15,
+                true,
+                true,
+                &mut untouched,
+            ),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xfeed_face));
+    }
+
+    #[test]
+    fn async_ce_selection_skips_grce_and_stubbed() {
+        let mut rl = [0u8; 0x40];
+        let mut valid = [false; 0x40];
+        // GR0 on runlist 0; COPY0/COPY1 share GR0 runlist 0 (GRCE); COPY2 on rl 1; COPY3 on rl 2.
+        rl[1] = 0;
+        valid[1] = true;
+        rl[9] = 0;
+        valid[9] = true;
+        rl[10] = 0;
+        valid[10] = true;
+        rl[11] = 1;
+        valid[11] = true;
+        rl[12] = 2;
+        valid[12] = true;
+
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9..=12)),
+            Some((11, 1))
+        );
+        // If COPY2 is stubbed, skips to COPY3.
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9 | 10 | 12)),
+            Some((12, 2))
+        );
+        // Only GRCEs exposed -> returns None.
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9 | 10)),
+            None
+        );
     }
 
     struct MockCeHw {

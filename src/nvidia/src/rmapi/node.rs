@@ -1498,6 +1498,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         scatter_id: 0,
                     },
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                 }
             }
@@ -2281,6 +2282,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 scatter_id: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: true,
         })
     }
@@ -5858,6 +5860,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 size: bytes,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped,
             })
             .is_err()
@@ -6094,6 +6097,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 size: mem_ref.size,
                 backing: mem_ref.backing,
                 p2p: mem_ref.p2p,
+                device_read_only: mem_ref.device_read_only,
                 duped: true,
             };
             if self.classes.memory.insert(mem).is_err() {
