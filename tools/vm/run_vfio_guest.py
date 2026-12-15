@@ -801,13 +801,21 @@ def check_rust_guest_modules(pair: Path, release: str, path: str | None = None) 
 
 def check_rust_guest_retention_policy(
     modprobe_dir: Path = Path("/usr/lib/modprobe.d"),
-    path: str = GUEST_KMOD_PATH,
+    path: str | None = None,
 ) -> None:
     if not modprobe_dir.is_dir():
         return
+    if path is None:
+        search_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        for fallback in GUEST_KMOD_PATH.split(os.pathsep):
+            if fallback not in search_entries:
+                search_entries.append(fallback)
+        search_path = os.pathsep.join(search_entries)
+    else:
+        search_path = path
     proc = subprocess.run(
         ["modprobe", "-C", str(modprobe_dir), "-c"],
-        env={**os.environ, "PATH": path},
+        env={**os.environ, "PATH": search_path},
         capture_output=True,
         text=True,
         check=True,

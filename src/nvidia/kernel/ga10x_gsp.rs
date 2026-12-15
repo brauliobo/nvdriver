@@ -6265,14 +6265,36 @@ impl Ga10xGsp {
                 .recv_gmc(Some(end), abort)
                 .inspect_err(|&error| out.rx_failed = error != EAGAIN)?
             {
-                GmcRx::Record(t, within_deadline) if !abort.is_some_and(|check| check(self)) => {
+                GmcRx::Record(t, within_deadline) => {
+                    if expected == nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT
+                        && !self.elem.is_null()
+                    {
+                        let elem = unsafe {
+                            core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES)
+                        };
+                        if matches!(
+                            gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq),
+                            StatusRecord::Awaited
+                        ) && matches!(
+                            gsp_gmc::finish_gmc_response(
+                                status_payload(elem),
+                                gsp_gmc::gmc::gsp_init_max_response(),
+                            ),
+                            Ok((0, _))
+                        ) {
+                            self.init_done_succeeded = true;
+                        }
+                    }
+                    if abort.is_some_and(|check| check(self)) {
+                        return Ok(false);
+                    }
                     (t, within_deadline)
                 }
                 GmcRx::Empty => {
                     out.empty = true;
                     return Ok(false);
                 }
-                GmcRx::Record(_, _) | GmcRx::Incomplete | GmcRx::Aborted => return Ok(false),
+                GmcRx::Incomplete | GmcRx::Aborted => return Ok(false),
             };
             out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -6915,25 +6937,10 @@ impl Ga10xGsp {
                 Some(Self::hs_poll_aborted),
             ) {
                 Ok(true) => {
-                    let init_succeeded = !self.elem.is_null() && {
-                        let elem = unsafe {
-                            core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES)
-                        };
-                        matches!(
-                            gsp_gmc::finish_gmc_response(
-                                status_payload(elem),
-                                gsp_gmc::gmc::gsp_init_max_response(),
-                            ),
-                            Ok((0, _))
-                        )
-                    };
-                    if init_succeeded {
-                        self.init_done_succeeded = true;
-                    }
                     #[cfg(test)]
                     tests::run_boot_checkpoint(self, tests::BootCheckpoint::InitReply);
                     if let Some(err) = self.gmc_boot_abort_error() {
-                        if init_succeeded {
+                        if self.init_done_succeeded {
                             self.running = true;
                         }
                         return Err(err);
@@ -6950,13 +6957,16 @@ impl Ga10xGsp {
                 }
             }
             if let Some(err) = self.gmc_boot_abort_error() {
+                if self.init_done_succeeded {
+                    self.running = true;
+                }
                 return Err(err);
             }
             if now_ns() > end {
                 self.error(b"gmc: no GSP_INIT answer (ms)\0", timeout_ms, 0, 0, 0);
                 self.dump(b"gmc: GSP_INIT timeout\0");
                 self.dump_gmc();
-                self.running = false;
+                self.running = self.init_done_succeeded;
                 return Err(ETIMEDOUT);
             }
             sleep_us(100);
@@ -11342,6 +11352,63 @@ mod tests {
                 unload_writes.iter().any(|&(off, _)| off == cmd_head),
                 cancel_after_match,
             );
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
+
+        // Cancellation immediately after status-tail retirement (before drain_gmc checks abort)
+        // must still record `init_done_succeeded` and keep `running = true` so teardown sends
+        // `GSP_SUSPEND`.
+        {
+            let pci = unsafe { fixture_pci_create() };
+            let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+            let (mut state, elem, _shm) = setup_gmc_init_reply(pci, gpu_id, boot_gen);
+            let gsp = state.get();
+            let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+            let first = stat + u64::from(gsp.mq.rx.entry_off);
+            (gsp.shm_cpu, gsp.shm_bytes) =
+                unsafe { gsp.dma.shared_cpu_ptr(&gsp.shm.backing, &gsp.shm.mapping) }.unwrap();
+            let mut wait_res = Ok(());
+            let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
+                test_with_pci_after_write_hook(
+                    pci,
+                    stat_tail,
+                    0,
+                    move || assert_eq!(end(gpu_id, true), Err(EIO)),
+                    || wait_res = state.get().wait_gsp_init_gmc_with(1, 15_000),
+                );
+            });
+            assert_eq!(wait_res, Err(EIO));
+            assert_eq!(writes, [(stat_tail, 1)]);
+            let gsp = state.get();
+            assert_eq!(
+                gsp.shm.rd32(&gsp.dma, first),
+                nv_rs_core::gpu::gsp_rpc::MCTP_MAGIC_SEEN
+            );
+            assert!(gsp.orderly_boot_cancelled());
+            assert!(gsp.init_done_succeeded);
+            assert!(gsp.running);
+            let owned_elem =
+                unsafe { nv_rs_clock_store_alloc(fw::MAX_ELEMENT_BYTES) }.cast::<u8>();
+            assert!(!owned_elem.is_null());
+            gsp.elem = owned_elem;
+            drop(elem);
+            let unload_regs_gmc = [
+                (0, 0x1700_00a1),
+                (0x1f_a828, 0),
+                (GSP + 0x040, 0x8000_0000),
+                (GSP + 0x3c0, 0),
+                (GSP + 0x10c, 0),
+                (SEC2 + 0x3c0, 0),
+                (SEC2 + 0x10c, 0),
+            ];
+            let unload_writes = test_with_pci_register_writes(pci, unload_regs_gmc, None, || {
+                let failed = finish_boot_failure(state, pci, 0, wait_res.unwrap_err());
+                assert_eq!(failed.error, EIO);
+                assert!(failed.cancelled_cleanly);
+            });
+            let cmd_head = msgq_gmc::gsp_queue_head(0);
+            assert!(unload_writes.iter().any(|&(off, _)| off == cmd_head));
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             reset_slots_for_test();
         }

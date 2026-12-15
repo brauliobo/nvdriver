@@ -1044,6 +1044,16 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             # Non-existent modprobe dir is a clean no-op.
             vfio.check_rust_guest_retention_policy(modprobe_dir=Path(td) / "missing")
 
+            # Finds modprobe on the caller's PATH outside /usr/bin and /usr/sbin.
+            custom_bin = Path(td) / "custom_bin"
+            custom_bin.mkdir()
+            stub = custom_bin / "modprobe"
+            stub.write_text("#!/bin/sh\necho 'options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.8'\n")
+            stub.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(custom_bin)}):
+                with self.assertRaisesRegex(RuntimeError, "retained_dma_flr requires a PCI address"):
+                    vfio.check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+
     def test_check_rust_guest_modules_captures_syntax_error_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pair = Path(td)
