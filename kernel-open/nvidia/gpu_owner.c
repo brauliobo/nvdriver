@@ -22,6 +22,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 #ifndef NV_RS_PCI_TEST_EDU
@@ -1365,7 +1366,7 @@ int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id,
     owner->aer_teardown_gpu_id = gpu_id;
     owner->aer_skip_teardown    = skip_teardown;
     reinit_completion(&owner->aer_teardown_done);
-    queue_work(system_unbound_wq, &owner->aer_teardown);
+    queue_work(NV_RS_SYSTEM_DFL_WQ, &owner->aer_teardown);
     if (!nv_rs_aer_wait_teardown(&owner->aer_teardown_done, deadline))
         return -ETIMEDOUT;
     return owner->aer_teardown_error;

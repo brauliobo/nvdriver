@@ -1,5 +1,6 @@
 """reload_stage1.sh replaces the installed modules that the published boot entries load: NV_RS_ALLOW_UNSIGNED=1 is
 refused before anything is replaced when one of those entries enforces signatures on its command line."""
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,29 +11,46 @@ from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
+REPLACEMENT_CORE = b"replacement-core"
+REPLACEMENT_RETENTION = b"replacement-retention"
 
 # Every step that would change the running stack or the installed files is recorded. The running kernel loads
 # unsigned modules (lockdown none below, no Secure Boot, no sig_enforce parameter) and no signing key is there.
 HOOKS = r'''
-for cmd in rmmod insmod sv systemctl depmod udevadm; do
+for cmd in rmmod sv systemctl depmod udevadm; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
 done
-modprobe() {
-    local core="/lib/modules/$(uname -r)/updates/nvidia-rs/nvidia_rs.ko"
-    echo "modprobe $* core=$(cat "$core" 2>/dev/null || echo missing)" >> /work/ops
-}
 install() { echo "install $*" >> /work/ops; command install "$@"; }
 mokutil() { echo "SecureBoot disabled"; }
-modinfo() {
-    case "$*" in
-        *"-F version"*) echo 615.71.09 ;;
-        *"-F depends"*) echo ;;
-        *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
-        *nvidia-drm*) echo /work/stock/nvidia-drm.ko ;;
-        *) return 1 ;;
-    esac
-}
 '''
+
+# Executable kmod stubs placed on PATH so both bash (reload_stage1.sh) and sh (load_nvdriver_module.sh)
+# use the same stubs instead of host kmod commands.
+KMOD_STUBS = {
+    "modprobe": r'''#!/bin/sh
+case "${1:-}" in
+    -c) exit 0 ;;
+esac
+echo "modprobe $*" >> /work/ops
+''',
+    "modinfo": r'''#!/bin/sh
+case "$*" in
+    *"-F version"*) echo 615.71.09 ;;
+    *"-F depends"*) echo ;;
+    *"-p "*) echo "uvm_sysfs_compat:Enable UVM sysfs compat (bool)" ;;
+    *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
+    *nvidia-drm*) echo /work/stock/nvidia-drm.ko ;;
+    *) exit 1 ;;
+esac
+''',
+    "insmod": r'''#!/bin/sh
+mod_dir="/lib/modules/$(uname -r)/updates/nvidia-rs"
+if [ ! -e /work/published ] && [ -d "$mod_dir" ]; then
+    cp -a "$mod_dir" /work/published
+fi
+echo "insmod $*" >> /work/ops
+''',
+}
 
 
 def stage1(arguments):
@@ -74,8 +92,8 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
             bridge = work / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
             bridge.parent.mkdir(parents=True)
             bridge.touch()
-            (work / "kernel-open/nvidia_rs.ko").write_bytes(b"replacement-core")
-            (work / "kernel-open/nvidia_rs_dma_retention.ko").touch()
+            (work / "kernel-open/nvidia_rs.ko").write_bytes(REPLACEMENT_CORE)
+            (work / "kernel-open/nvidia_rs_dma_retention.ko").write_bytes(REPLACEMENT_RETENTION)
             (work / "modules").mkdir()
             (work / "stock").mkdir()
             (work / "stock/nvidia-modeset.ko").write_text("modeset")
@@ -84,6 +102,12 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
             (work / "boot/grub/grub.cfg").write_text("menuentry Ubuntu {}\n" + stage1(published_arguments))
             (work / "lockdown").write_text("[none] integrity confidentiality\n")
             (work / "hooks.sh").write_text(HOOKS)
+            stub_bin = work / "bin"
+            stub_bin.mkdir()
+            for name, body in KMOD_STUBS.items():
+                stub = stub_bin / name
+                stub.write_text(body)
+                stub.chmod(0o755)
             result = subprocess.run(
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL",
@@ -96,7 +120,7 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
                  "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
-                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1",
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
@@ -105,34 +129,68 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=30,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
-            return result, ops
+            published_dir = work / "published"
+            published = (
+                {
+                    name: (published_dir / name).read_bytes()
+                    for name in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko", "dma-retention-pair.sha256")
+                    if (published_dir / name).is_file()
+                }
+                if published_dir.is_dir()
+                else None
+            )
+            return result, ops, published
 
     @staticmethod
-    def published(ops):
-        return any(op.startswith("modprobe ") and op.endswith(" core=replacement-core") for op in ops)
+    def expected_pair_checksum():
+        core_sha = hashlib.sha256(REPLACEMENT_CORE).hexdigest()
+        retention_sha = hashlib.sha256(REPLACEMENT_RETENTION).hexdigest()
+        return f"{core_sha}  nvidia_rs.ko\n{retention_sha}  nvidia_rs_dma_retention.ko\n".encode()
 
     def test_unsigned_replacement_for_entries_that_load_unsigned_modules(self):
-        # The reload publishes the replacement core into the installed module directory before
-        # stopping later at the load/bind step that the sandbox has no driver for.
-        result, ops = self.reload("quiet")
-        self.assertTrue(self.published(ops), result.stdout + result.stderr)
+        # The reload publishes the replacement pair into the installed module directory, loads
+        # retention then core via insmod, and stops at the bind step that the sandbox has no driver for.
+        result, ops, published = self.reload("quiet")
+        output = result.stdout + result.stderr
+        self.assertIsNotNone(published, output)
+        self.assertEqual(published.get("nvidia_rs.ko"), REPLACEMENT_CORE, output)
+        self.assertEqual(published.get("nvidia_rs_dma_retention.ko"), REPLACEMENT_RETENTION, output)
+        self.assertEqual(published.get("dma-retention-pair.sha256"), self.expected_pair_checksum(), output)
+
+        insmods = [op for op in ops if op.startswith("insmod ")]
+        retention_idx = next(
+            (i for i, op in enumerate(insmods) if "nvidia_rs_dma_retention.ko" in op),
+            None,
+        )
+        core_idx = next(
+            (i for i, op in enumerate(insmods) if "nvidia_rs.ko" in op),
+            None,
+        )
+        self.assertIsNotNone(retention_idx, f"expected retention insmod in {insmods!r}\n{output}")
+        self.assertIsNotNone(core_idx, f"expected core insmod in {insmods!r}\n{output}")
+        self.assertLess(retention_idx, core_idx, f"expected retention before core in {insmods!r}\n{output}")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error: failed to bind 0000:01:00.0 to nvidia_rs", result.stderr, output)
 
     def test_unsigned_replacement_refused_for_an_enforcing_entry(self):
         # GRUB removes the quotes before the kernel reads the arguments.
         for arguments in ("quiet module.sig_enforce=1", "lockdown=integrity", "quiet 'module.sig_enforce=1'",
                           "module.sig_enforce='1'", 'lockdown="integrity"'):
             with self.subTest(arguments=arguments):
-                result, ops = self.reload(arguments)
+                result, ops, published = self.reload(arguments)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("enforces signatures", result.stderr)
                 self.assertEqual(ops, [], ops)
+                self.assertIsNone(published)
 
     def test_unsigned_replacement_refused_for_an_entry_grub_evaluates_at_boot(self):
         # A variable's value is GRUB's state when the entry boots: it may hold an enforcing argument.
-        result, ops = self.reload("quiet $extra_cmdline")
+        result, ops, published = self.reload("quiet $extra_cmdline")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("depends on how GRUB evaluates", result.stderr)
         self.assertEqual(ops, [], ops)
+        self.assertIsNone(published)
 
 
 if __name__ == "__main__":

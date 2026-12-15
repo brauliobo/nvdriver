@@ -142,6 +142,52 @@ const EMPTY: Slot = Slot {
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 static NEXT_BOOT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+// Tracks GPUs whose owned GA10x session was confirmed cleanly stopped by `end(gpu_id, true)`
+// (e.g. `nv_rs_rmapi_gpu_remove`) so the subsequent `nv_rs_gpu_pm_remove_cleanup` call to
+// `end_outcome(gpu_id, true)` still reports `Ga10xEndOutcome::Clean` for display DMA verdicts.
+const REMOVED_CLEAN_TAG: u64 = 1 << 32;
+static REMOVED_CLEAN_GPUS: [AtomicU64; MAX_GPUS] = [const { AtomicU64::new(0) }; MAX_GPUS];
+
+fn removed_clean_entry(gpu_id: u32) -> u64 {
+    REMOVED_CLEAN_TAG | u64::from(gpu_id)
+}
+
+fn record_removed_clean(gpu_id: u32) {
+    let entry = removed_clean_entry(gpu_id);
+    if REMOVED_CLEAN_GPUS
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) == entry)
+    {
+        return;
+    }
+    for slot in &REMOVED_CLEAN_GPUS {
+        if slot
+            .compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn take_removed_clean(gpu_id: u32) -> bool {
+    let entry = removed_clean_entry(gpu_id);
+    let mut found = false;
+    for slot in &REMOVED_CLEAN_GPUS {
+        if slot
+            .compare_exchange(entry, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            found = true;
+        }
+    }
+    found
+}
+
+fn clear_removed_clean(gpu_id: u32) {
+    let _ = take_removed_clean(gpu_id);
+}
+
 struct DetachedQuarantine {
     key: AtomicU64,
     dsn: AtomicU64,
@@ -354,6 +400,7 @@ impl Slot {
     }
 
     fn reserve(&self, pci: *mut c_void, gpu_id: u32, dsn: u64, identity: u64) -> u64 {
+        clear_removed_clean(gpu_id);
         let dsn = valid_dsn(dsn);
         let generation = loop {
             let generation = NEXT_BOOT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -3990,18 +4037,36 @@ impl Ga10xEndOutcome {
 /// and returns the raw outcome so remove paths can distinguish a confirmed stop from `NotOwned`.
 #[inline(never)]
 pub(crate) fn end_outcome(gpu_id: u32, removing: bool) -> Ga10xEndOutcome {
-    end_with_restore(
+    let outcome = end_with_restore(
         gpu_id,
         None,
         removing,
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
-    )
+    );
+    if removing {
+        match outcome {
+            Ga10xEndOutcome::NotOwned if take_removed_clean(gpu_id) => Ga10xEndOutcome::Clean,
+            Ga10xEndOutcome::Clean
+            | Ga10xEndOutcome::Quarantined
+            | Ga10xEndOutcome::TimedOut => {
+                clear_removed_clean(gpu_id);
+                outcome
+            }
+            Ga10xEndOutcome::NotOwned => Ga10xEndOutcome::NotOwned,
+        }
+    } else {
+        outcome
+    }
 }
 
 /// Ends GSP-RM under the RM API node lock, preserving a bound PCI identity across suspend.
 #[inline(never)]
 pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
-    end_outcome(gpu_id, removing).result()
+    let outcome = end_outcome(gpu_id, removing);
+    if removing && outcome == Ga10xEndOutcome::Clean {
+        record_removed_clean(gpu_id);
+    }
+    outcome.result()
 }
 
 /// Quiesces or confirms stopped any active GA10x GSP-RM session for `gpu_id` during
@@ -4222,6 +4287,7 @@ fn mark_slots_suspend_teardown_skipped(gpu_id: u32) {
 
 /// The RM API node has detached the old device and handled its DMA-visible RUSD.
 pub(crate) fn finish_remove(gpu_id: u32) {
+    clear_removed_clean(gpu_id);
     for s in &SLOTS {
         let state = s.snapshot();
         if state.gpu_id() == gpu_id && matches!(state.kind(), QUARANTINED | QUARANTINED_PERMANENT) {
@@ -4403,6 +4469,9 @@ pub(crate) fn reset_slots_for_test() {
     }
     for record in detached_records() {
         record.key.store(0, Ordering::Relaxed);
+    }
+    for slot in &REMOVED_CLEAN_GPUS {
+        slot.store(0, Ordering::Relaxed);
     }
     unsafe { release_gmc_tried_storage() };
 }
@@ -7788,6 +7857,84 @@ mod tests {
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         }
 
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn pci_remove_after_rmapi_end_reports_owned_clean_once() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x2015;
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        // 1. Owned active GA10x session ended by `nv_rs_rmapi_gpu_remove` (`ga10x::end(gpu_id, true)`).
+        // The subsequent `nv_rs_gpu_pm_remove_cleanup` must still report `owned_clean = true`.
+        {
+            let slot = &SLOTS[0];
+            slot.reserve(pci, gpu_id, 0x0044_5566_7788_99aa, 0x2015);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            gpu.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            assert_eq!(end(gpu_id, true), Ok(()));
+            assert_eq!(slot.snapshot().kind(), FREE);
+
+            let mut owned_clean = false;
+            assert_eq!(
+                crate::gsp_bringup::nv_rs_gpu_pm_remove_cleanup(gpu_id, &mut owned_clean),
+                0
+            );
+            assert!(
+                owned_clean,
+                "confirmed GA10x stop during rmapi remove must reach nv_rs_gpu_pm_remove_cleanup"
+            );
+        }
+
+        // 2. A later remove with no owned session must NOT inherit the earlier clean stop.
+        {
+            assert_eq!(end(gpu_id, true), Ok(()));
+            let mut owned_clean = true;
+            assert_eq!(
+                crate::gsp_bringup::nv_rs_gpu_pm_remove_cleanup(gpu_id, &mut owned_clean),
+                0
+            );
+            assert!(
+                !owned_clean,
+                "remove with no owned session must keep note_gpu_remove behavior"
+            );
+        }
+
+        // 3. A clean suspend stop (`removing = false`) must not certify a later remove with no owned session.
+        {
+            let slot = &SLOTS[0];
+            slot.reserve(pci, gpu_id, 0x0044_5566_7788_99aa, 0x2015);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            gpu.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            assert_eq!(end(gpu_id, false), Ok(()));
+            let mut owned_clean = true;
+            assert_eq!(
+                crate::gsp_bringup::nv_rs_gpu_pm_remove_cleanup(gpu_id, &mut owned_clean),
+                0
+            );
+            assert!(
+                !owned_clean,
+                "suspend stop must not be consumed as a remove-time owned stop"
+            );
+        }
+
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
