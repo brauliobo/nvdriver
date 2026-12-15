@@ -5358,6 +5358,32 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
+    /// True when `region` on `gpu` is completely free for VF admission:
+    /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
+    /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned
+    /// scrub spans, or queued/parked CE scrub spans overlap `region`.
+    #[inline(never)]
+    pub fn video_region_free_for_vf(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        region: Extent,
+    ) -> bool {
+        if region.base > region.last || self.video_held(gpu) {
+            return false;
+        }
+        if !self
+            .video_heap_stats_with_base_and_engine(engine, gpu, region)
+            .is_ok_and(|(used, _, _)| used == 0)
+        {
+            return false;
+        }
+        !self
+            .scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.base <= region.last && region.base <= span.last)
+    }
     /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the

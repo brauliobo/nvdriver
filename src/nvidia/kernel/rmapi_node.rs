@@ -267,8 +267,11 @@ pub(crate) unsafe fn vf_video_region_free(gpu_id: u32, base: u64, last: u64) -> 
     let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
         return false;
     };
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     let region = nv_rs_core::rmapi::memory::Extent { base, last };
-    node.classes.memory.video_heap_stats(gpu_id, region).is_ok_and(|(used, _)| used == 0)
+    node.classes
+        .memory
+        .video_region_free_for_vf(engines, gpu_id, region)
 }
 
 /// True when the RM API node exists. The caller holds the RM API node's lock.
@@ -7572,6 +7575,34 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn close_file_inner(node: *mut Node, owner: u64) -> (i32, crate::gsp_route::TimedOutGpus) {
+    unsafe {
+        // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins mutating
+        // client routing or non-stall action masks, keeping IRQ-thread fallback active until
+        // Rust teardown and snapshot rebuild complete under the caller's node mutex.
+        let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
+        let timed_out_gpus = crate::gsp_route::close(&mut (*node).gpu_nice, owner);
+        (&*node).server.for_each_client_of_owner(owner, |client| {
+            crate::gsp_bringup::remove_client_tracking(client);
+        });
+        let freed = (&mut *node).close_full(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            owner,
+        ) as i32;
+        // the RUSD objects of the closed clients drop out of what GSP-RM polls; skip any
+        // GPU whose FREE already timed out in `gsp_route::close` so we do not incur another
+        // synchronous RPC under `nv_rs_rmapi_lock`.
+        crate::gsp_route::rusd_reconcile_except(&mut *node, timed_out_gpus.as_slice());
+        drop(fast_sync_guard);
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::notify_backing_retirement();
+        (freed, timed_out_gpus)
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -7602,27 +7633,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins mutating
-            // client routing or non-stall action masks, keeping IRQ-thread fallback active until
-            // Rust teardown and snapshot rebuild complete under the caller's node mutex.
-            let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
-            let timed_out_gpus = crate::gsp_route::close(&mut (*node).gpu_nice, owner);
-            (&*node).server.for_each_client_of_owner(owner, |client| {
-                crate::gsp_bringup::remove_client_tracking(client);
-            });
-            let freed = (&mut *node).close_full(
-                &mut KernelOs,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                owner,
-            ) as i32;
-            // the RUSD objects of the closed clients drop out of what GSP-RM polls; skip any
-            // GPU whose FREE already timed out in `gsp_route::close` so we do not incur another
-            // synchronous RPC under `nv_rs_rmapi_lock`.
-            crate::gsp_route::rusd_reconcile_except(&mut *node, timed_out_gpus.as_slice());
-            drop(fast_sync_guard);
-            #[cfg(not(feature = "host"))]
-            crate::uvm_interface_ffi::notify_backing_retirement();
-            freed
+            close_file_inner(node, owner).0
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -8162,13 +8173,8 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     }
 }
 
-/// A file of the device node `minor` was released; with the last one the GPU is detached
-/// and the devices bound to it are freed. Returns the number of devices freed.
-///
-/// # Safety
-/// As for `nv_rs_rmapi_gpu_open`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+#[inline(never)]
+unsafe fn gpu_release_inner(node: *mut Node, minor: u32, timed_out_gpus: &[u32]) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -8180,7 +8186,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         let fast_sync_guard =
             last_open_gpu.map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(gpu_id) = last_open_gpu {
+        if let Some(gpu_id) = last_open_gpu
+            && !timed_out_gpus.contains(&gpu_id)
+        {
             crate::gsp_route::free_channel_groups_of_gpu(
                 &mut *node,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -8194,6 +8202,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             minor,
         ) as i32;
         #[cfg(nv_rs_edu_guest)]
+        let _ = timed_out_gpus;
+        #[cfg(nv_rs_edu_guest)]
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]
         let retired_gpu = if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
@@ -8202,10 +8212,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             }
             // The last close owns the GPU's GSP-RM reconciliation: mirrors of device trees nvdriver freed go, and
             // retired trees get their FREE retried even when no native device was left to free. A confirmed retry
-            // releases backing as a native free does.
+            // releases backing as a native free does. Preserve any close timeout exclusion so a timed-out GPU
+            // defers retry rather than blocking under `nv_rs_rmapi_lock`.
             let mut released = false;
             if freed > 0 || last_open_gpu == Some(gpu_id) {
-                let sync = crate::gsp_route::sync_gpu(&mut *node, gpu_id);
+                let already_timed_out = timed_out_gpus.contains(&gpu_id);
+                let sync = crate::gsp_route::sync_gpu_with_timeout_exclusion(
+                    &mut *node,
+                    gpu_id,
+                    already_timed_out,
+                );
                 released = sync.released;
                 crate::gsp_route::rusd_reconcile_released_gpu(&mut *node, gpu_id, sync.timed_out);
             }
@@ -8224,6 +8240,46 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             let _ = retired_gpu;
         }
         freed
+    }
+}
+
+/// A file of the device node `minor` was released; with the last one the GPU is detached
+/// and the devices bound to it are freed. Returns the number of devices freed.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+    unsafe { gpu_release_inner(node, minor, &[]) }
+}
+
+/// Closes the file identified by `owner` and releases the device node `minor` under the same
+/// node mutex, carrying any per-GPU timeout exclusion from `gsp_route::close` into last-open
+/// `sync_gpu` reconciliation so a timed-out GPU defers retry instead of blocking under
+/// `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_close` and `nv_rs_rmapi_gpu_release`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_close_and_gpu_release(
+    node: *mut Node,
+    owner: u64,
+    minor: u32,
+) -> i32 {
+    unsafe {
+        if !valid(node) || owner == CLOSE_SHUTDOWN_OWNER {
+            return EINVAL;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let (_freed_close, timed_out_gpus) = close_file_inner(node, owner);
+            gpu_release_inner(node, minor, timed_out_gpus.as_slice())
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (&mut *node).close_with(&mut KernelOs, owner);
+            gpu_release_inner(node, minor, &[])
+        }
     }
 }
 
