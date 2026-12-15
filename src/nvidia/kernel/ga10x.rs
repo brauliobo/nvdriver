@@ -3526,6 +3526,10 @@ fn end_with_restore(
             {
                 s.irq_clear.store(false, Ordering::Release);
                 unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+                // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
+                // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
+                // tears down or frees `Ga10xGpu`.
+                crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
                 s.wait_dispatch_refs_drain(holds_node_lock);
                 let skipped_teardown = s.skipped_teardown_pending.swap(false, Ordering::AcqRel);
                 let mut dma_leaked = skipped_teardown;
@@ -3725,6 +3729,9 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                     has_irq = crate::ga10x_events::quiesce_hardirq_lost(&*p);
                 }
             }
+            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
+            // quarantining/retiring `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             s.pci_token.store(0, Ordering::Relaxed);
             s.dma_leaked.store(true, Ordering::Release);
             let mut retire_now = !has_irq && s.dispatch_refs.load(Ordering::SeqCst) == 0;
