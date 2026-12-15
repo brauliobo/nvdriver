@@ -51,6 +51,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
+    /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
+    fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
@@ -661,6 +663,7 @@ impl Slot {
     fn quarantine_lost_gpu(&self, gpu_id: u32) {
         self.save_lost_hbm_baseline();
         self.publish_teardown(gpu_id, QUARANTINED_PERMANENT);
+        unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
         unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
         self.retire_gpu(self.gpu.load(Ordering::Relaxed));
         crate::gsp_route::forget_gpu(gpu_id, None);
@@ -4272,6 +4275,7 @@ fn claim_active_for_teardown(slot: &Slot, gpu_id: u32) -> Option<Heap<Ga10xGpu>>
             .store(pack_slot_state(ENDING, gpu_id), Ordering::SeqCst);
         slot.kcb.store(ptr::null_mut(), Ordering::SeqCst);
     }
+    unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
     let p = slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
     Some(unsafe { Heap::from_raw(p) }.expect("active GA10x slot owns a GPU"))
 }
@@ -4513,6 +4517,20 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     slot.gpu.store(gpu, Ordering::Relaxed);
     slot.publish(gpu_id, ACTIVE);
     run()
+}
+
+/// One slot for a flush test. `clean_stop`: teardown finished and DMA was not left running
+/// (`FREE`). Otherwise the slot has left `ACTIVE` and the stop is not finished (`ENDING`).
+#[cfg(test)]
+pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
+    let slot = &SLOTS[0];
+    slot.kcb.store(ptr::null_mut(), Ordering::Relaxed);
+    slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+    slot.kcb_readers.store(0, Ordering::Relaxed);
+    slot.release();
+    if !clean_stop {
+        slot.publish(gpu_id, ENDING);
+    }
 }
 
 #[cfg(test)]
