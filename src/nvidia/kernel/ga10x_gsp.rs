@@ -322,8 +322,19 @@ impl Regs {
         v
     }
 
+    pub fn try_rd(&self, a: u32) -> Result<u32, i32> {
+        let mut v = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
+        if rc == 0 { Ok(v) } else { Err(rc) }
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+    }
+
+    pub fn try_wr(&self, a: u32, v: u32) -> Result<(), i32> {
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 }
 
@@ -522,7 +533,12 @@ impl DmaBuf {
     }
 
     pub fn rd32(&self, dma: &LinuxDma, off: u64) -> u32 {
-        unsafe { dma.read_shared_word(&self.backing, &self.mapping, off) }.unwrap_or(0)
+        self.try_rd32(dma, off).unwrap_or(0)
+    }
+
+    /// DMA read of one word. `Err` is a failed read, not the value 0.
+    pub fn try_rd32(&self, dma: &LinuxDma, off: u64) -> Result<u32, i32> {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, off) }.map_err(|e| e.0)
     }
 
     pub fn wr32(&self, dma: &LinuxDma, off: u64, v: u32) -> Result<(), i32> {
@@ -715,6 +731,10 @@ pub(crate) struct Ga10xGsp {
     gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
+    /// Channel id the CE scrubber is watching. `0` means none. An `EVENT_RC_TRIGGERED`
+    /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
+    pub scrub_watch_chid: u32,
+    pub scrub_rc: bool,
 }
 
 impl Ga10xGsp {
@@ -2408,6 +2428,7 @@ impl Ga10xGsp {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
                 if n >= 0x2c {
                     let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
+                    let chid = fw::rd32(p, 4).unwrap_or(0);
                     self.error(
                         b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
                         r(0),
@@ -2415,6 +2436,9 @@ impl Ga10xGsp {
                         r(16),
                         r(32) << 32 | r(28),
                     );
+                    if chid != 0 && chid == self.scrub_watch_chid {
+                        self.scrub_rc = true;
+                    }
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {
