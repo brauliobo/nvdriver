@@ -165,6 +165,9 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
         if p == 0 {
             return;
         }
+        // Pump lock-decoupled `0x00da` SemaphoreSurface waiters immediately BEFORE trying
+        // `nv_rs_rmapi_lock` so GPU-signaled fences fire in <20 us even during RM lock storms.
+        crate::gsp_route::pump_fast_semsurf_waiters(gpu);
         let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
         if n >= 0 {
             posts.fetch_add(1, Ordering::Relaxed);
@@ -466,6 +469,18 @@ impl Events {
 
     pub(crate) fn accepts_kernel_cbs(&self) -> bool {
         !self.kcb_stopped.load(Ordering::Acquire)
+    }
+
+    /// True once kernel-callback delivery has been stopped for GPU teardown.
+    pub(crate) fn kcb_is_stopped(&self) -> bool {
+        self.kcb_stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_stopped_for_test() -> Self {
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        ev.kcb_stopped.store(true, Ordering::Release);
+        ev
     }
 
     fn kcb_has_capacity_locked(&self) -> bool {
