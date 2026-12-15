@@ -491,17 +491,20 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     unsafe {
         dispatch_irq_locked(
             LockGuard::acquire(),
+            #[cfg(not(nv_rs_edu_guest))]
+            None,
             ev,
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
-            None,
         )
     }
 }
 
 /// Dispatches a deferred display IRQ only if `gpu_id` is still active at `generation` when
-/// checked under `nv_rs_rm_api_lock`. Callbacks still run strictly outside the lock.
+/// checked under `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`, holding both locks across the
+/// generation check and modeset IRQ state update so AER / teardown slot retirement cannot
+/// interleave. Callbacks still run strictly outside all locks.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn dispatch_irq_for_generation(
@@ -512,15 +515,46 @@ pub(crate) fn dispatch_irq_for_generation(
     generation: u64,
 ) -> u32 {
     unsafe {
+        // Strict lock order: `nv_rs_rm_api_lock` (`guard`) -> `nv_rs_rmapi_lock` (`node_guard`).
+        // Hold `nv_rs_rmapi_lock` across both the generation check and modeset IRQ state update
+        // so AER / teardown slot retirement cannot interleave between checking the generation
+        // and mutating vblank/hotplug state or collecting callbacks. Both locks are released
+        // inside `dispatch_irq_locked` before invoking any callback.
+        let guard = LockGuard::acquire();
+        let node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        if !crate::ga10x::is_active_generation(gpu_id, generation) {
+            drop(node_guard);
+            drop(guard);
+            return 0;
+        }
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_GEN_CHECK.take() {
+            hook();
+        }
         dispatch_irq_locked(
-            LockGuard::acquire(),
+            guard,
+            Some(node_guard),
             ev,
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
-            Some(generation),
         )
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_AFTER_GEN_CHECK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_after_gen_check_hook(hook: Option<fn()>) {
+    TEST_AFTER_GEN_CHECK.set(hook);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_vblank_counter(head: u32) -> u32 {
+    unsafe { irqs_mut().vblank_counter(head).unwrap_or(0) }
 }
 
 /// Returns false on contention, before any IRQ state or callback slot changes.
@@ -534,7 +568,15 @@ pub(crate) fn try_dispatch_irq(
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask, None);
+        dispatch_irq_locked(
+            guard,
+            #[cfg(not(nv_rs_edu_guest))]
+            None,
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+        );
         true
     }
 }
@@ -542,22 +584,13 @@ pub(crate) fn try_dispatch_irq(
 #[inline(never)]
 unsafe fn dispatch_irq_locked(
     guard: LockGuard,
+    #[cfg(not(nv_rs_edu_guest))] node_guard: Option<crate::gsp_bringup::NodeLockGuard>,
     ev: DispIrqEventKind,
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
-    expected_generation: Option<u64>,
 ) -> u32 {
     unsafe {
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(generation) = expected_generation {
-            if !crate::ga10x::is_active_generation(gpu_id, generation) {
-                drop(guard);
-                return 0;
-            }
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = expected_generation;
         let mut batch = [IrqDispatchItem::default(); 4];
         let mut vb_batch =
             [core::mem::MaybeUninit::<VblankDispatchItem>::uninit(); MAX_NVOS61_VBLANK_CBS];
@@ -616,6 +649,8 @@ unsafe fn dispatch_irq_locked(
                 }
                 slot += 1;
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            drop(node_guard);
             drop(guard);
         }
         let mut i = 0;

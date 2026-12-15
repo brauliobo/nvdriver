@@ -7294,4 +7294,243 @@ mod tests {
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
+
+    #[test]
+    fn dispatch_irq_for_generation_serializes_with_aer_slot_retirement_and_runs_callbacks_unlocked()
+    {
+        use crate::gsp_bringup::NodeLockGuard;
+        use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        // Part 1: AER teardown races `dispatch_irq_locked()` right between the generation check
+        // and the vblank counter update. Because `dispatch_irq_locked()` holds `nv_rs_rmapi_lock`
+        // across both the check and the vblank update, AER teardown cannot retire the slot until
+        // after the state update completes, while the vblank callback itself still runs strictly
+        // outside `nv_rs_rmapi_lock` (proven by waiting for AER teardown inside the callback).
+        {
+            type HookState = (
+                u32,
+                u64,
+                u32,
+                u32,
+                mpsc::SyncSender<()>,
+                mpsc::Receiver<()>,
+            );
+            static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+            static CB_WAIT: Mutex<Option<(u32, u64, mpsc::Receiver<()>)>> = Mutex::new(None);
+            static CB_HITS: AtomicUsize = AtomicUsize::new(0);
+
+            fn after_gen_check() {
+                assert!(
+                    !NodeLockGuard::test_available(),
+                    "dispatch_irq_locked must hold nv_rs_rmapi_lock between generation check and vblank update"
+                );
+                let (gpu_id, generation, head, before, aer_go_tx, aer_done_rx) = HOOK_STATE
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("hook state must be armed");
+                assert_eq!(
+                    crate::modeset_ffi::test_vblank_counter(head),
+                    before,
+                    "hook must run before increment_vblank"
+                );
+                // Launch AER slot retirement now, strictly between the generation check and
+                // `increment_vblank()`.
+                aer_go_tx.send(()).expect("AER thread must wait for signal");
+                assert_eq!(
+                    aer_done_rx.recv_timeout(Duration::from_millis(25)),
+                    Err(RecvTimeoutError::Timeout),
+                    "AER slot retirement must block on nv_rs_rmapi_lock until after the vblank update"
+                );
+                assert!(
+                    is_active_generation(gpu_id, generation),
+                    "slot must remain active at the checked generation until vblank state is updated"
+                );
+                // Hand `aer_done_rx` to the vblank callback so it can wait for AER teardown
+                // to complete once locks are dropped.
+                *CB_WAIT.lock().unwrap() = Some((gpu_id, generation, aer_done_rx));
+            }
+
+            extern "C" fn vblank_cb(_user_data: usize, _head: u32) {
+                let (gpu_id, generation, aer_done_rx) = CB_WAIT
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("callback wait receiver must be armed");
+                // Waiting for AER teardown (which acquires `nv_rs_rmapi_lock`) inside the
+                // callback proves callbacks run strictly outside `nv_rs_rmapi_lock`.
+                aer_done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("AER teardown must complete while vblank callback runs unlocked");
+                assert!(
+                    !is_active_generation(gpu_id, generation),
+                    "AER teardown must have retired the slot"
+                );
+                assert!(NodeLockGuard::test_available());
+                CB_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let gpu_id = 0x2010;
+            let head = 2;
+            let pci = unsafe { fixture_pci_create() };
+            assert!(!pci.is_null());
+
+            let cb_slot = unsafe {
+                crate::modeset_ffi::nv_rs_modeset_register_irq_callback(
+                    DispIrqEventKind::Vblank as u32,
+                    gpu_id,
+                    head,
+                    0,
+                    vblank_cb as *const () as usize,
+                    0,
+                )
+            };
+            assert!(cb_slot >= 0);
+
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, 0x0011_2233_4455_6677, 0x2010);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            let kcb = KcbQueue::alloc().unwrap();
+            gpu.get().ev.set_kcb(kcb);
+            gpu.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+            slot.kcb.store(kcb, Ordering::Relaxed);
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            let before = crate::modeset_ffi::test_vblank_counter(head);
+            let (aer_go_tx, aer_go_rx) = mpsc::sync_channel::<()>(1);
+            let (aer_done_tx, aer_done_rx) = mpsc::sync_channel::<()>(1);
+            *HOOK_STATE.lock().unwrap() =
+                Some((gpu_id, generation, head, before, aer_go_tx, aer_done_rx));
+            CB_HITS.store(0, Ordering::Relaxed);
+
+            let aer_thread = std::thread::spawn(move || {
+                aer_go_rx.recv().expect("dispatcher must trigger AER thread");
+                let outcome =
+                    quiesce_without_dma_with(gpu_id, Some(generation), |_, _| true, |_| true, None);
+                aer_done_tx
+                    .send(())
+                    .expect("callback must observe AER completion");
+                outcome
+            });
+
+            crate::modeset_ffi::test_set_after_gen_check_hook(Some(after_gen_check));
+            let dispatched = crate::modeset_ffi::dispatch_irq_for_generation(
+                DispIrqEventKind::Vblank,
+                gpu_id,
+                head,
+                0,
+                generation,
+            );
+            crate::modeset_ffi::test_set_after_gen_check_hook(None);
+
+            let aer_outcome = aer_thread.join().unwrap();
+            assert_eq!(dispatched, 1);
+            assert_eq!(CB_HITS.load(Ordering::Relaxed), 1);
+            assert_eq!(crate::modeset_ffi::test_vblank_counter(head), before + 1);
+            assert_ne!(aer_outcome, Ga10xEndOutcome::NotOwned);
+            assert!(!is_active_generation(gpu_id, generation));
+
+            assert!(unsafe {
+                crate::modeset_ffi::nv_rs_modeset_unregister_irq_callback(cb_slot as u32)
+            });
+            {
+                let _node_guard = NodeLockGuard::acquire();
+                finish_remove(gpu_id);
+            }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+
+        // Part 2: AER slot retirement wins `nv_rs_rmapi_lock` first; a racing
+        // `dispatch_irq_for_generation()` waits on the lock, observes the retired generation,
+        // and skips both the vblank counter update and callback invocation.
+        {
+            static CB_HITS_RETIRED: AtomicUsize = AtomicUsize::new(0);
+
+            extern "C" fn vblank_cb_retired(_user_data: usize, _head: u32) {
+                CB_HITS_RETIRED.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let gpu_id = 0x2011;
+            let head = 3;
+            let pci = unsafe { fixture_pci_create() };
+            assert!(!pci.is_null());
+
+            let cb_slot = unsafe {
+                crate::modeset_ffi::nv_rs_modeset_register_irq_callback(
+                    DispIrqEventKind::Vblank as u32,
+                    gpu_id,
+                    head,
+                    0,
+                    vblank_cb_retired as *const () as usize,
+                    0,
+                )
+            };
+            assert!(cb_slot >= 0);
+
+            let slot = &SLOTS[1];
+            let generation = slot.reserve(pci, gpu_id, 0x0022_3344_5566_7788, 0x2011);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            let kcb = KcbQueue::alloc().unwrap();
+            gpu.get().ev.set_kcb(kcb);
+            gpu.get().gsp = Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, 0).into_raw();
+            slot.kcb.store(kcb, Ordering::Relaxed);
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            let before = crate::modeset_ffi::test_vblank_counter(head);
+            CB_HITS_RETIRED.store(0, Ordering::Relaxed);
+
+            let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+            let node_guard = NodeLockGuard::acquire();
+            let dispatch_thread = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                crate::modeset_ffi::dispatch_irq_for_generation(
+                    DispIrqEventKind::Vblank,
+                    gpu_id,
+                    head,
+                    0,
+                    generation,
+                )
+            });
+            started_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            // Retire the slot under `nv_rs_rmapi_lock` before releasing it.
+            mark_suspend_teardown_skipped(gpu_id);
+            assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+            drop(node_guard);
+
+            let dispatched = dispatch_thread.join().unwrap();
+            assert_eq!(dispatched, 0);
+            assert_eq!(CB_HITS_RETIRED.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                crate::modeset_ffi::test_vblank_counter(head),
+                before,
+                "retired slot must not receive a stale vblank counter increment"
+            );
+
+            assert!(unsafe {
+                crate::modeset_ffi::nv_rs_modeset_unregister_irq_callback(cb_slot as u32)
+            });
+            {
+                let _node_guard = NodeLockGuard::acquire();
+                finish_remove(gpu_id);
+            }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
 }
