@@ -241,7 +241,8 @@ insmod() {
     mkdir -p "/sys/module/$module/notes"
     if [ "$module" = nvidia_rs_dma_retention ]; then printf '0\n' > "/sys/module/$module/refcnt"; fi
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
-    objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"
+    /work/host-tools/objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"
+    printf 'insmod %s\n' "$module" >> /work/udev-order.log
 }
 rmmod() {
     printf 'rmmod %s\n' "$1" >> /work/module-commands
@@ -358,6 +359,7 @@ sudo() {
             "$@" ;;
         udevadm:*)
             printf '%s\n' "$*" >> /work/udev-events
+            printf '%s\n' "$*" >> /work/udev-order.log
             if [ "${FAIL_GPU_ALIAS_CONFIG:-}" = replace ]; then touch /work/replace-before-resolving; fi
             [ -z "${CHECK_STOCK_ROLLBACK:-}${FAIL_GPU_ALIAS_CONFIG:-}" ] || return 89 ;;
         readlink:/etc/*|cp:/run/*|cp:/etc/*) "$@" ;;
@@ -523,8 +525,8 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
         objcopy_probe = subprocess.run(
-            [*cls.sandbox, "--tmpfs", "/tmp", "--ro-bind", cls.objcopy, "/tmp/objcopy",
-             "/tmp/objcopy", "--version"],
+            [*cls.sandbox, "--tmpfs", "/work", "--ro-bind", cls.objcopy, "/work/host-tools/objcopy",
+             "--clearenv", "/work/host-tools/objcopy", "--version"],
             capture_output=True, timeout=15,
         )
         if objcopy_probe.returncode:
@@ -726,8 +728,9 @@ class InstallPreGspFirmware(unittest.TestCase):
                     core_note.write_bytes(note)
                 shutil.copyfile(disk_core, installed / "nvidia_rs.ko")
                 shutil.copyfile(previous_module, installed / f"{RETENTION}.ko")
-                (installed / "dma-retention-pair.sha256").write_bytes(subprocess.check_output(
-                    ["sha256sum", "nvidia_rs.ko", f"{RETENTION}.ko"], cwd=installed))
+                previous_pair_record = subprocess.check_output(
+                    ["sha256sum", "nvidia_rs.ko", f"{RETENTION}.ko"], cwd=installed)
+                (installed / "dma-retention-pair.sha256").write_bytes(previous_pair_record)
                 if working_core:
                     params = core_note.parent.parent / "parameters"
                     params.mkdir()
@@ -918,15 +921,26 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             if settings.get("CONFIGURE_UDEV") == "1" and not settings.get("FAIL_GPU_ALIAS_CONFIG"):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertTrue((udev_rules / "70-nvdriver.rules").is_file())
+                misc_trigger = (
+                    "udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*"
+                )
                 events = [
                     "udevadm control --reload-rules",
-                    "udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
+                    misc_trigger,
                 ]
+                order = (work / "udev-order.log").read_text().splitlines()
+                self.assertIn("insmod nvidia_rs", order)
+                self.assertLess(order.index("insmod nvidia_rs"), order.index(misc_trigger))
                 if settings.get("CHECK_DRM_UDEV"):
                     self.assertIn("insmod nvidia_rs_drm", (work / "module-commands").read_text())
-                    events.append("udevadm trigger --settle --action=add --subsystem-match=drm "
-                                  "--parent-match=/sys/bus/pci/devices/0000:01:00.0 "
-                                  "--sysname-match=card[0-9]* --sysname-match=renderD[0-9]*")
+                    drm_trigger = (
+                        "udevadm trigger --settle --action=add --subsystem-match=drm "
+                        "--parent-match=/sys/bus/pci/devices/0000:01:00.0 "
+                        "--sysname-match=card[0-9]* --sysname-match=renderD[0-9]*"
+                    )
+                    events.append(drm_trigger)
+                    self.assertIn("insmod nvidia_rs_drm", order)
+                    self.assertLess(order.index("insmod nvidia_rs_drm"), order.index(drm_trigger))
                 self.assertEqual((work / "udev-events").read_text().splitlines(), events)
                 if settings.get("CHECK_DRM_UDEV"):
                     return proc
@@ -935,10 +949,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertFalse(pending.exists())
                 self.assertTrue((installed / "previous-install").exists())
+                self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), previous_pair_record)
                 self.assertEqual((modules_load / "nvdriver.conf").read_text(), "# previous autoload configuration\n")
                 self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), "# previous modprobe configuration\n")
                 self.assertEqual(core_note.read_bytes(), previous)
                 self.assertEqual((work / "module-commands").exists(), settings["CHECK_DISK_CONFIG"] == "runtime")
+                if settings["CHECK_DISK_CONFIG"] == "runtime":
+                    self.assertTrue(binding.is_symlink())
+                    self.assertEqual(str(binding.readlink()), "../../devices/0000:01:00.0")
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
                 return proc
             if settings.get("CHECK_INVALID_RETENTION") or settings.get("CHECK_DISK_RECOVERY"):
                 pending = work / "run/nvdriver-activation.pending"
@@ -1743,7 +1764,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             'filename=$1; module=${1##*/}; module=${module%.ko}; shift\n'
             'if [ "$module" = nvidia_rs ]; then test -d /sys/module/nvidia_rs_dma_retention; fi\n'
             'mkdir -p "/sys/module/$module/notes"\n'
-            'objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"\n'
+            '/work/host-tools/objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"\n'
             'printf "%s\n" "$module" "$@" >> /work/boot-loads\n'
         )
         for name in ("uname", "insmod"):
@@ -2439,7 +2460,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             modules = tmp_path / "lib/modules" / release
             modules.mkdir(parents=True)
             (tmp_path / "usr/lib").mkdir(parents=True)
-            (tmp_path / "usr/lib/modules").symlink_to(tmp_path / "lib/modules", target_is_directory=True)
+            (tmp_path / "usr/lib/modules").symlink_to("../../lib/modules", target_is_directory=True)
+            (tmp_path / "sys/module").mkdir(parents=True)
             for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
                 (modules / name).touch()
             core, _ = self.module_with_build_id(tmp_path, "nvidia_rs")
@@ -2450,16 +2472,22 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             conf = probe_dir / "nvdriver.conf"
             probe = probe_dir / "probe.sh"
             out = probe_dir / "args.txt"
-            probe.write_text(f'#!/bin/sh\nfor a do printf "%s\\n" "$a"; done > {shlex.quote(str(out))}\n')
+            probe.write_text('#!/bin/sh\nfor a do printf "%s\\n" "$a"; done > "/work/probe dir/args.txt"\n')
             probe.chmod(0o755)
             install_line = next(line for line in config.splitlines() if line.startswith("install nvidia_rs "))
             rewritten = install_line.replace(
                 'helper=$dir/load_nvdriver_module.sh;',
-                f'helper={shlex.quote(str(probe))};',
+                "helper='/work/probe dir/probe.sh';",
             )
             conf.write_text(rewritten + "\n")
             res = subprocess.run(
-                [self.modprobe, "-d", str(tmp_path), "-S", release, "-C", str(conf), "nvidia_rs",
+                [*self.sandbox, "--dev", "/dev", "--proc", "/proc",
+                 "--bind", str(tmp_path / "sys"), "/sys",
+                 "--bind", str(tmp_path), "/work",
+                 "--ro-bind", self.modprobe, "/work/host-tools/modprobe",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin:/usr/sbin:/sbin",
+                 "/work/host-tools/modprobe", "-d", "/work", "-S", release,
+                 "-C", "/work/probe dir/nvdriver.conf", "nvidia_rs",
                  f'dyndbg="{tab_value}"', "runtime_engines=1", "activation_id=test-tab"],
                 capture_output=True, text=True, timeout=15,
             )

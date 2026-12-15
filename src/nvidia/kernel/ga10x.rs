@@ -3518,6 +3518,12 @@ fn open_with(
             return Err(park_err);
         }
         end_res.result()?;
+        if !runtime_kthread {
+            let rc = unsafe { nv_rs_pci_call_while_operational(pci, None, ptr::null_mut()) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
     } else {
         let err = match published {
             Err(e) => Some(e),
@@ -3675,6 +3681,11 @@ fn end_with<R: Fn(*mut c_void, u32) -> bool>(
                     return Ga10xEndOutcome::Clean;
                 }
                 if removing {
+                    s.refresh_dsn_for_pending_hbm(
+                        token as *mut c_void,
+                        false,
+                        s.pending_hbm_baseline.load(Ordering::Relaxed),
+                    );
                     s.pci_token.store(0, Ordering::Relaxed);
                 }
                 return Ga10xEndOutcome::Quarantined;
@@ -4201,7 +4212,9 @@ mod tests {
         reset_slots_for_test();
         let slot = &SLOTS[0];
         let gpu_id = 0x0003_001e;
-        let token = 1;
+        let pci = unsafe { fixture_pci_create() };
+        unsafe { fixture_pci_set_dsn(pci, 0) };
+        let token = pci as usize;
         let baseline = 0x0001_003c;
         slot.pci_token.store(token, Ordering::Relaxed);
         assert!(slot.reserve_hbm_recovery());
@@ -4244,7 +4257,8 @@ mod tests {
             .find(|record| record.matches(gpu_id, 0, 0))
             .unwrap();
         assert_eq!(record.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
-        assert_eq!(reserve_boot_slot(ptr::without_provenance_mut(token), gpu_id, 0, 0).err(), Some(EBUSY));
+        assert_eq!(reserve_boot_slot(pci, gpu_id, 0, 0).err(), Some(EBUSY));
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
     }
 

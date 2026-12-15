@@ -2756,8 +2756,11 @@ impl Ga10xGsp {
 
     fn recv_aborted(&self, boot_wait: bool) -> bool {
         crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
-            || (boot_wait && !self.tearing_down && self.is_boot_cancelled())
-            || self.aer_recovering()
+            || if boot_wait && !self.tearing_down {
+                self.is_boot_cancelled()
+            } else {
+                self.aer_recovering()
+            }
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
@@ -5097,7 +5100,13 @@ impl Ga10xGsp {
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.reset(GSP);
+        if gsp.is_err() && self.aer_recovering() {
+            return booter_unload_ok && self.confirm_stopped_without_dma();
+        }
         let sec2 = self.reset(SEC2);
+        if sec2.is_err() && self.aer_recovering() {
+            return booter_unload_ok && self.confirm_stopped_without_dma();
+        }
         if gsp.is_err() || sec2.is_err() {
             self.error(
                 b"unload: falcon reset failed (GSP, SEC2): system memory kept\0",
