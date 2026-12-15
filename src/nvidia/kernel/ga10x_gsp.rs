@@ -503,7 +503,7 @@ impl Regs {
 
     pub fn wr(&self, a: u32, v: u32) {
         #[cfg(test)]
-        if crate::gsp_bringup::test_pci_write(self.0, a, v, || {}) {
+        if crate::gsp_bringup::test_pci_write(self.0, a, v, || {}).is_some() {
             return;
         }
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
@@ -5331,8 +5331,16 @@ impl Ga10xGsp {
             if self.aer_recovering() {
                 return self.confirm_stopped_without_dma();
             }
-            let mut io = RevocationCheckedPciRegIo::tracking(self.pci, self.teardown_writes());
-            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
+            let aer_aborted = Cell::new(false);
+            let mut io = RevocationCheckedPciRegIo {
+                boot_aer_aborted: Some(&aer_aborted),
+                ..RevocationCheckedPciRegIo::tracking(self.pci, self.teardown_writes())
+            };
+            let reset_ok = nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
+            if !reset_ok && (aer_aborted.get() || self.aer_recovering()) {
+                return self.confirm_stopped_without_dma();
+            }
+            return reset_ok;
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.reset(GSP);
@@ -11451,6 +11459,106 @@ mod tests {
         assert!(writes.is_empty());
         assert!(gsp.boot_cancelled.get());
         assert!(!gsp.launch_reached);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn fmc_unload_switches_to_no_dma_confirmation_when_aer_starts_before_reset_write() {
+        use crate::ga10x::reset_slots_for_test;
+        use crate::gsp_bringup::{
+            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_read_hook,
+            test_with_pci_register_writes_effect,
+        };
+        use nv_rs_core::gpu::gsp_boot::riscv_reg;
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x11d;
+        let regs = [
+            (0, 0x1900_00a1),
+            (GSP + RV + 0x388, 0x10),
+            (riscv_reg::NV_PGSP_FALCON_HWCFG2, riscv_reg::FALCON_HWCFG2_RESET_READY),
+            (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            (riscv_reg::NV_PGSP_FALCON_DMACTL, 0),
+        ];
+        let deassert_effect = Some((
+            riscv_reg::NV_PGSP_FALCON_ENGINE,
+            0,
+            riscv_reg::NV_PGSP_FALCON_ENGINE,
+            2 << 8,
+        ));
+
+        // 1. AER starts after unload()'s idle poll, right before the ordinary reset write:
+        //    the ordinary write is refused, and unload() switches to confirm_stopped_without_dma().
+        //    With bus-master disablement failing, no reset write may be issued at all.
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.fw_family = GspFirmwareChipFamily::Gh100;
+        gsp.launch_reached = true;
+        gsp.tearing_down = true;
+        gsp.suspend_gen = 1;
+        let mut stopped = true;
+        let writes = test_with_pci_register_writes_effect(pci, regs, None, deassert_effect, || {
+            test_with_pci_read_hook(
+                pci,
+                riscv_reg::NV_PGSP_FALCON_ENGINE,
+                0,
+                move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                || {
+                    stopped = gsp.unload();
+                },
+            );
+        });
+        assert!(!stopped);
+        assert!(writes.is_empty());
+        assert!(!gsp.teardown_write_failed.get());
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+
+        // 2. When bus-master disablement succeeds under the same AER race, recovery reset
+        //    proceeds after confirmation and unload() returns true.
+        gsp.suspend_gen = 0;
+        gsp.teardown_write_failed.set(false);
+        let mut stopped = false;
+        let writes = test_with_pci_register_writes_effect(pci, regs, None, deassert_effect, || {
+            test_with_pci_read_hook(
+                pci,
+                riscv_reg::NV_PGSP_FALCON_ENGINE,
+                0,
+                move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                || {
+                    stopped = gsp.unload();
+                },
+            );
+        });
+        assert!(stopped);
+        assert_eq!(
+            writes,
+            vec![
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 1),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            ]
+        );
+        assert!(!gsp.teardown_write_failed.get());
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+
+        // 3. Control: with AER inactive, the ordinary FMC reset sequence executes unchanged.
+        let mut stopped = false;
+        let writes = test_with_pci_register_writes_effect(pci, regs, None, deassert_effect, || {
+            stopped = gsp.unload();
+        });
+        assert!(stopped);
+        assert_eq!(
+            writes,
+            vec![
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 1),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            ]
+        );
+        assert!(!gsp.teardown_write_failed.get());
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();

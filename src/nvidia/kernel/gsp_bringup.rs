@@ -914,8 +914,8 @@ impl RegisterIo for GspPciHost<'_> {
             return Err(NvStatus(0x40));
         }
         #[cfg(all(test, not(nv_rs_edu_guest)))]
-        if test_pci_write(self.pci, offset, value, || {}) {
-            return Ok(());
+        if let Some(result) = test_pci_write(self.pci, offset, value, || {}) {
+            return result.map_err(|_| NvStatus(0x40));
         }
         let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
         if rc == 0 {
@@ -3615,12 +3615,18 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
         if *token != pci {
             return None;
         }
+        if pci.is_null() || offset & 3 != 0 {
+            return Some(Err(-22));
+        }
+        if crate::ga10x::pci_is_removed(pci) {
+            return Some(Err(-19));
+        }
         if *revoke_at == Some(offset) {
             test_revoke_pci_for_suspend(pci);
         }
         Some(reads.get(&offset).copied().ok_or(-5))
     });
-    if res.is_some() {
+    if res.is_some() && !matches!(res, Some(Err(-22 | -19))) {
         let hook = TEST_READ_HOOK.with(|slot| {
             let mut guard = slot.borrow_mut();
             let (hook_pci, hook_offset, skip, _) = guard.as_mut()?;
@@ -3661,23 +3667,31 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
-pub(crate) fn test_pci_write(pci: *mut c_void, offset: u32, value: u32, before_write: impl FnOnce()) -> bool {
+pub(crate) fn test_pci_write(
+    pci: *mut c_void,
+    offset: u32,
+    value: u32,
+    before_write: impl FnOnce(),
+) -> Option<Result<(), i32>> {
     TEST_REGISTERS.with(|registers| {
         let mut registers = registers.borrow_mut();
-        if let Some((_, reads, _, writes, effect)) =
-            registers.as_mut().filter(|state| state.0 == pci)
-        {
-            before_write();
-            writes.push((offset, value));
-            if let Some((trigger_off, trigger_val, target_off, new_val)) = *effect
-                && offset == trigger_off
-                && value == trigger_val
-            {
-                reads.insert(target_off, new_val);
-            }
-            return true;
+        let (_, reads, _, writes, effect) =
+            registers.as_mut().filter(|state| state.0 == pci)?;
+        if pci.is_null() || offset & 3 != 0 {
+            return Some(Err(-22));
         }
-        false
+        if crate::ga10x::pci_is_removed(pci) {
+            return Some(Err(-19));
+        }
+        before_write();
+        writes.push((offset, value));
+        if let Some((trigger_off, trigger_val, target_off, new_val)) = *effect
+            && offset == trigger_off
+            && value == trigger_val
+        {
+            reads.insert(target_off, new_val);
+        }
+        Some(Ok(()))
     })
 }
 
@@ -3796,8 +3810,9 @@ pub(crate) fn pci_write32_pair_boot(
         if unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(crate::ga10x_gsp::EAGAIN);
         }
-        if test_pci_write(pci, first, first_value, || {}) {
-            assert!(test_pci_write(pci, second, second_value, || {}));
+        if let Some(result) = test_pci_write(pci, first, first_value, || {}) {
+            result?;
+            test_pci_write(pci, second, second_value, || {}).unwrap()?;
             run_test_write_hook(pci, first, true);
             run_test_write_hook(pci, second, true);
             return Ok(());
@@ -3900,11 +3915,12 @@ pub(crate) fn pci_write32_checked(
         if deadline_ns != u64::MAX && crate::ga10x_gsp::now_ns() > deadline_ns {
             return Err(-110);
         }
-        if test_pci_write(pci, offset, value, || {
+        if let Some(result) = test_pci_write(pci, offset, value, || {
             if let Some(run) = before_write {
                 unsafe { run(ctx) };
             }
         }) {
+            result?;
             run_test_write_hook(pci, offset, true);
             return Ok(());
         }
@@ -7249,6 +7265,55 @@ mod tests {
             assert!(!has_session_for(gpu_id));
             assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 2);
         }
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn native_register_fixture_rejects_unaligned_and_removed_leases() {
+        unsafe extern "C" {
+            fn fixture_pci_remove(pci: *mut c_void);
+        }
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let cpuctl = 0x11_1388;
+
+        // Live lease: aligned read/write succeed, unaligned offsets return -EINVAL.
+        let writes = test_with_pci_register_writes(pci, [(cpuctl, 0x10)], None, || {
+            let mut host = GspPciHost {
+                pci,
+                reg_save_area: [0; 8],
+                queue: None,
+            };
+            assert_eq!(host.read32(cpuctl), Ok(0x10));
+            assert_eq!(host.write32(cpuctl, 0x20), Ok(()));
+            assert_eq!(test_pci_read(pci, cpuctl + 1), Some(Err(-22)));
+            assert_eq!(test_pci_write(pci, cpuctl + 1, 0x30, || panic!("unaligned write")), Some(Err(-22)));
+            assert!(host.read32(cpuctl + 1).is_err());
+            assert!(host.write32(cpuctl + 1, 0x30).is_err());
+        });
+        assert_eq!(writes, vec![(cpuctl, 0x20)]);
+
+        // Removed lease: halt read and direct write are rejected with -ENODEV, write log stays empty,
+        // and unaligned offsets still fail argument validation (-EINVAL) first.
+        unsafe { fixture_pci_remove(pci) };
+        let writes = test_with_pci_register_writes(pci, [(cpuctl, 0x10)], None, || {
+            let mut host = GspPciHost {
+                pci,
+                reg_save_area: [0; 8],
+                queue: None,
+            };
+            assert_eq!(test_pci_read(pci, cpuctl + 1), Some(Err(-22)));
+            assert_eq!(test_pci_write(pci, cpuctl + 1, 0x30, || panic!("unaligned write")), Some(Err(-22)));
+            assert_eq!(test_pci_read(pci, cpuctl), Some(Err(-19)));
+            assert_eq!(test_pci_write(pci, cpuctl, 0x20, || panic!("removed write")), Some(Err(-19)));
+            assert!(host.read32(cpuctl).is_err());
+            assert!(host.write32(cpuctl, 0x20).is_err());
+        });
+        assert!(writes.is_empty());
+
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_native_quarantine_for_test();
     }

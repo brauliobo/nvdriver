@@ -1918,11 +1918,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIsNotNone(config)
 
     def test_explicit_site_install_rule_bypass_leaves_configuration_untouched(self):
+        rule = "install nvidia_rs /bin/false\n"
         _, _, args, config, _ = self.exercise(
-            PACKS, saved_options="install nvidia_rs /bin/false\n", ALLOW_MODPROBE_INSTALL_BYPASS="1",
+            PACKS, saved_options=rule, ALLOW_MODPROBE_INSTALL_BYPASS="1",
         )
         self.assertEqual(args, ["runtime_engines=1"])
         self.assertIsNone(config)
+        self.assertEqual(self.last_etc.get("modprobe.d/10-site.conf"), rule)
 
     def test_opt_out_activates_through_the_saved_managed_rule(self):
         _, _, _, config, _ = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
