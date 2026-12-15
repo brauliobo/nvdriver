@@ -5324,6 +5324,63 @@ pub const VA_SPACES: usize = 256;
 pub const P2P_OBJECTS: usize = 8;
 pub const P2P_LINKS: usize = 32;
 
+/// What a clean scrub grant does with a compressible PTE kind.
+/// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
+/// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
+enum ComprPolicy {
+    Reject,
+    Downgrade,
+    Keep,
+}
+
+fn clean_grant_compr(pte_kind: u8, compr_req: u32) -> ComprPolicy {
+    if !matches!(pte_kind, 0x08..=0x0e) {
+        return ComprPolicy::Keep;
+    }
+    if compr_req == 1 {
+        ComprPolicy::Reject
+    } else {
+        ComprPolicy::Downgrade
+    }
+}
+
+/// Rewrites `reply` to the uncompressed kind. Does not touch VRAM.
+fn downgrade_compressible(reply: &mut [u8]) -> u8 {
+    let alloc_kind = get(reply, 4);
+    let out_attr = get(reply, 24) & !(3 << 12);
+    let pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+    put(reply, 24, out_attr);
+    put(reply, 32, u32::from(pte_kind));
+    let out_attr2 = get(reply, 28);
+    if out_attr2 & 0x2_0000 == 0 {
+        put(reply, 28, (out_attr2 & !3) | 1);
+    }
+    pte_kind
+}
+
+#[cfg(test)]
+mod compr_policy {
+    use super::{clean_grant_compr, ComprPolicy};
+
+    #[test]
+    fn required_compressible_kind_fails_closed() {
+        assert!(matches!(clean_grant_compr(0x08, 1), ComprPolicy::Reject));
+        assert!(matches!(clean_grant_compr(0x0e, 1), ComprPolicy::Reject));
+    }
+
+    #[test]
+    fn optional_compressible_kind_downgrades() {
+        assert!(matches!(clean_grant_compr(0x09, 0), ComprPolicy::Downgrade));
+        assert!(matches!(clean_grant_compr(0x09, 2), ComprPolicy::Downgrade));
+    }
+
+    #[test]
+    fn uncompressed_kind_is_left_alone() {
+        assert!(matches!(clean_grant_compr(0x06, 1), ComprPolicy::Keep));
+        assert!(matches!(clean_grant_compr(0x00, 0), ComprPolicy::Keep));
+    }
+}
+
 /// Selects the uncompressed Turing+ MMU v2 PTE kind matching 580.196.07
 /// `memmgrChooseKind_TU102` (`0x23d030`) / `memmgrChooseKindZ_TU102` (`0x23cf50`):
 /// depth/stencil (`alloc_kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses
@@ -5821,7 +5878,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
-    /// Submits async scrub (for video backings), frees any scatter chain, and releases OS
+    /// Scrubs a video backing (`channel::release_video_final`), frees any scatter chain, and releases OS
     /// resources once no live memory handle or export pin still references `(gpu, backing)`.
     ///
     /// A GPU's RUSD system buffer (`rusd::Table::is_buffer`) is skipped because only
@@ -5846,27 +5903,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 return;
             }
         }
-        if self.memory.has_backing_ref(gpu, backing) {
+        if !channel::release_video_if_unreferenced(&mut self.memory, engine, gpu, backing) {
             return;
         }
-        if let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = backing
-        {
-            let _ = self
-                .memory
-                .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                    if !engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
-                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                        engine.async_scrub_video_memory(gpu, ext.base, len);
-                    }
-                    Ok(())
-                });
-        }
-        self.memory.release_video_scatter(backing);
         let tmp = memory::Object {
             client: 0,
             handle: 0,
@@ -5874,6 +5913,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             size,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         memory::release(&tmp, os);
@@ -7961,11 +8001,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 }
 
+/// The space a device of VA mode 0 or 1 is constructed with, on its chip's format: what
+/// stock's `pDevice->pVASpace` is, for the client's view and for the instance block alike.
+fn device_default_space(gpus: &GpuTable, device: &Entry) -> VaSpace {
+    gpus.facts(device.gpu_id)
+        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+}
+
 /// The other objects of a client as the channel classes look them up.
 struct View<'a, A: RmAlloc> {
     entries: &'a [Option<Entry>],
     spaces: &'a [Option<SpaceEntry>],
     memory: &'a memory::Table<A>,
+    /// The GPUs, for the default space of the device.
+    gpus: &'a GpuTable,
     /// The device above the object of the request.
     device: Option<Entry>,
 }
@@ -7977,10 +8026,10 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
-                    // The channel classes read only the limit of this, for the instance
-                    // block; it stays the version 2 one until the instance block has a
-                    // version 1 form (see `Bound::default_space` for the client's view).
-                    space: VaSpace::DEVICE_DEFAULT,
+                    // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
+                    // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
+                    // limit is 40 bits for both selectors.
+                    space: device_default_space(self.gpus, &device),
                     directory: None,
                 }),
                 _ => Err(status::INVALID_STATE),
@@ -8062,6 +8111,57 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
     /// The nested user buffer of a command that has one (0x80170d: the channel handles
     /// in, the channel ids out); empty when the adapter copied none.
     pub nested: &'a mut [u8],
+}
+
+/// Fault latch, then a scrubbed alloc. `Clean` is already zeroed. `Fallback` is the
+/// synchronous path (scrubber down). A wait that times out returns
+/// `INSUFFICIENT_RESOURCES` and leaves the spans to the running CE (stock
+/// `_waitForPayload`). A clean stop CPU-zeros at most
+/// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
+/// the last one, then re-arms; this call still returns the alloc error (stock step 17).
+/// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+#[inline(never)]
+pub fn grant_client_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
+    // pin is gone, then keep every placement below off the VRAM still pinned.
+    channel::release_unpinned(memory, engine, gpu_id);
+    memory.load_bar1_pins(engine, gpu_id)?;
+    if matches!(
+        channel::settle_scrub_fault(memory, engine, gpu_id),
+        channel::ScrubSettle::Held
+    ) {
+        return Err(status::INSUFFICIENT_RESOURCES);
+    }
+    if memory.video_held(gpu_id) {
+        return Err(status::INSUFFICIENT_RESOURCES);
+    }
+    if !engine.video_scrub_active(gpu_id) {
+        let video = memory.video_alloc_for_arch(gpu_id, block, region, turing_plus)?;
+        return Ok(memory::ScrubGrant::Fallback(video));
+    }
+    match memory.alloc_video_scrubbed(gpu_id, block, region, turing_plus, &mut |wait| match wait {
+        None => match engine.video_scrub_sample(gpu_id) {
+            Some(seq) => Some(seq),
+            None => {
+                engine.video_scrub_retire(gpu_id);
+                None
+            }
+        },
+        Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
+    }) {
+        Ok(grant) => Ok(grant),
+        Err(st) => {
+            let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
+            Err(st)
+        }
+    }
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
@@ -8401,9 +8501,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format.
     fn default_space(&self, device: &Entry) -> VaSpace {
-        self.gpus
-            .facts(device.gpu_id)
-            .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+        device_default_space(self.gpus, device)
     }
 
     /// The device above the parent of a new object, with the GPU id.
@@ -8468,6 +8566,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     compat_window,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         )
@@ -8493,16 +8592,61 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self.classes.alloc_scrubbed_video(
+        let compr_req = (get(params, 24) >> 12) & 3;
+        let gpu_id = device.gpu_id;
+        let (granted, skip_vram_scrub) = match grant_client_video(
+            &mut self.classes.memory,
             self.engine,
-            device.gpu_id,
+            gpu_id,
             &mut reply,
-            (&region, turing_plus),
+            &region,
+            turing_plus,
         ) {
-            Ok(granted) => granted,
-            Err(status) => return status,
+            Ok(memory::ScrubGrant::Clean(video)) => (video, true),
+            Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
+            Err(st) => return st,
         };
         let mut pte_kind = granted.pte_kind;
+        let scrub_res = if skip_vram_scrub {
+            // Clean grant: the frames finished scrubbing before they were handed out.
+            // Spec 5.2 lines 697-698. Do not write VRAM. A compressible kind still cannot
+            // be handed out: physical CE memset does not clear the compression bit cache.
+            match clean_grant_compr(pte_kind, compr_req) {
+                ComprPolicy::Reject => Err(status::NOT_SUPPORTED),
+                ComprPolicy::Downgrade => {
+                    pte_kind = downgrade_compressible(&mut reply);
+                    Ok(())
+                }
+                ComprPolicy::Keep => Ok(()),
+            }
+        } else {
+            let engine = &mut *self.engine;
+            let channels = &self.classes.channels;
+            let memory = &self.classes.memory;
+            let mut scrub_res =
+                channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
+            // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
+            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+            // fall back to the matching uncompressed Turing+ kind, clear the granted compression
+            // and ZBC flags in `reply`, and scrub with the uncompressed kind.
+            // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
+            if scrub_res == Err(status::NOT_SUPPORTED)
+                && matches!(
+                    clean_grant_compr(pte_kind, compr_req),
+                    ComprPolicy::Downgrade
+                )
+            {
+                pte_kind = downgrade_compressible(&mut reply);
+                scrub_res = channel::zero_granted_video(
+                    memory, engine, channels, gpu_id, &granted, pte_kind,
+                );
+            }
+            scrub_res
+        };
+        if let Err(scrub_status) = scrub_res {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
+            return scrub_status;
+        }
         // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
         // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
         // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
@@ -8533,6 +8677,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
+                device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -8629,6 +8774,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind: get(&reply, 32) as u8,
                 },
                 p2p: 0,
+                device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -8685,6 +8831,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         );
@@ -8899,6 +9046,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         sparse: false,
                     },
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                 });
                 return status::INSUFFICIENT_RESOURCES;
@@ -8935,6 +9083,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     sparse,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         )
@@ -8988,6 +9137,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     writable: attr2 & 0x40_0000 == 0,
                 },
                 p2p: 0,
+                device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -9115,6 +9265,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.group_alloc(
@@ -9152,6 +9303,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.share_alloc(
@@ -9195,6 +9347,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let owner = (scope.isolation_of)(object.client).unwrap_or(scope.caller.owner);
@@ -9321,6 +9474,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.object_alloc(
@@ -9345,6 +9499,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 entries: &classes.entries,
                 spaces: &classes.spaces,
                 memory: &classes.memory,
+                gpus: &*self.gpus,
                 device: Some(device),
             };
             classes
@@ -9428,6 +9583,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device,
         };
         let (client, handle) = (object.client, object.handle);
@@ -10243,6 +10399,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 sparse: false,
                             },
                             p2p: 0,
+                            device_read_only: false,
                             duped: false,
                         },
                     )
@@ -10443,6 +10600,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     size: 0x4000,
                                     backing: shared_backing,
                                     p2p: 0,
+                                    device_read_only: false,
                                     duped: false,
                                 },
                             );
@@ -10573,6 +10731,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     entries: &classes.entries,
                     spaces: &classes.spaces,
                     memory: &classes.memory,
+                    gpus: &*self.gpus,
                     device: None,
                 };
                 classes.channels.object_free(
@@ -10921,6 +11080,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             range: ext,
                         },
                         p2p: 0,
+                        device_read_only: false,
                         duped: false,
                     });
                 }

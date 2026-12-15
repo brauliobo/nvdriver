@@ -28,6 +28,7 @@
 //! non-contiguous fallback, CPU mappings of video memory (BAR1), requests with compression
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
+use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -513,6 +514,18 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
         end -= 1;
         items.swap(0, end);
         sift_down(items, 0, end);
+    }
+}
+
+/// A parked span always occupies. A live one occupies until `hide` reaches its seq.
+fn span_occupies(span: &ScrubSpan, hide: Option<u32>) -> bool {
+    span.parked || span.pinned || !span_hidden(hide, span.seq)
+}
+
+fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
+    match hide {
+        Some(done) => scrub_seq_reached(done, seq),
+        None => false,
     }
 }
 
@@ -1184,6 +1197,53 @@ pub struct Video {
     /// `0` when physically contiguous at `offset..offset + size`; otherwise 1-based head
     /// slot index into [`Table::scatter_segments`].
     pub scatter_id: u32,
+}
+
+/// One PMA run whose attribute bit 3 (SCRUBBING, `0x08`) is set. Spec 5.2 line 651.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrubSpan {
+    gpu: u32,
+    base: u64,
+    last: u64,
+    seq: u32,
+    /// Not a copy-engine push. [`Table::collect_scrubbed`] must not retire it:
+    /// the semaphore that would match `seq` belongs to a channel that is already dead.
+    parked: bool,
+    /// Freed while a dynamic BAR1 translation still reached it (#1272). Dirty, and not
+    /// zeroed by anything while the pin lasts. It occupies until
+    /// [`Table::next_pinned_span`] hands it back to the free path once the pin is gone.
+    pinned: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SpanSelect {
+    All,
+    Parked,
+    /// `None`: the channel was not sampled, so no span has been reached.
+    Unreached(Option<u32>),
+}
+
+fn span_needs_zero(span: &ScrubSpan, gpu: u32, which: SpanSelect) -> bool {
+    // A pinned span is never zeroed here: a BAR1 translation may still reach it.
+    if span.gpu != gpu || span.pinned {
+        return false;
+    }
+    match which {
+        SpanSelect::All => true,
+        SpanSelect::Parked => span.parked,
+        SpanSelect::Unreached(done) => {
+            span.parked || done.is_none_or(|d| !scrub_seq_reached(d, span.seq))
+        }
+    }
+}
+
+/// A video grant. `Clean` is a run whose frames are already scrubbed: the caller must not
+/// write VRAM. `Fallback` is the synchronous alloc-time zero (scrubber not valid, spec 5.3
+/// step 3 line 760).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubGrant {
+    Clean(Video),
+    Fallback(Video),
 }
 
 /// `vidmemConstruct` for a client on a GV100 with the allocator initialized. `used` lists
@@ -2605,6 +2665,8 @@ pub fn hw_space_matches(
     }
 }
 
+pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
+
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
@@ -2616,6 +2678,8 @@ pub struct Object {
     pub backing: Backing,
     /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
     pub p2p: u32,
+    /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
+    pub device_read_only: bool,
     /// True when created via `NV_ESC_RM_DUP_OBJECT`; freeing does not release backing storage.
     pub duped: bool,
 }
@@ -2769,6 +2833,41 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
+    /// does not fall back to an alloc-time zero.
+    scrub_gpus: DynVec<u32, A>,
+    /// A disarm closed this gpu. A later boot must not arm it: frames freed while the
+    /// CE was down are not in the span list.
+    scrub_closed: DynVec<u32, A>,
+    /// A waited teardown dropped this gpu's channel without closing it. Frees until
+    /// the next boot are parked here, not granted Clean. Not set for a gpu that was
+    /// never armed (pre-GSP keeps the async scrub path).
+    scrub_dropped: DynVec<u32, A>,
+    /// This load queued a zero of every free frame of the gpu's client heap. Until then
+    /// an armed gpu grants Fallback: a new table has no record of what an earlier load,
+    /// another driver, or a never-armed gpu left in VRAM. Removing or suspending the gpu
+    /// clears its entry ([`Self::forget_heap_zeroed`]).
+    scrub_heap_zeroed: DynVec<u32, A>,
+    /// `scrub_closed` could not record another gpu. Every later arm fails closed.
+    scrub_close_overflow: bool,
+    /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
+    /// the id is cleared. Cap 32, same as `scrub_gpus`.
+    scrub_hold: DynVec<u32, A>,
+    /// The hold list could not record another gpu. Every video alloc fails closed.
+    scrub_hold_overflow: bool,
+    /// Frames with SCRUBBING set. A frame is allocatable only when this and the occupied
+    /// set are both clear (spec 5.2 lines 697-698).
+    scrub_spans: Slab<ScrubSpan, 0, A>,
+    /// Occupied extents plus still-scrubbing frames, for one placement decision.
+    scrub_block: DynVec<Extent, A>,
+    scrub_block_len: usize,
+    /// Probe: spans whose fence this value has reached are left out of `scrub_block`.
+    scrub_hide: Option<u32>,
+    /// VRAM ranges a live or quarantined dynamic BAR1 translation still reaches on
+    /// `bar1_pins_gpu` (#1272), loaded by [`Self::load_bar1_pins`]. They are occupied for
+    /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
+    bar1_pins: DynVec<Extent, A>,
+    bar1_pins_gpu: u32,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -2852,6 +2951,19 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            scrub_gpus: DynVec::new(),
+            scrub_closed: DynVec::new(),
+            scrub_dropped: DynVec::new(),
+            scrub_heap_zeroed: DynVec::new(),
+            scrub_close_overflow: false,
+            scrub_hold: DynVec::new(),
+            scrub_hold_overflow: false,
+            scrub_spans: Slab::new(),
+            scrub_block: DynVec::new(),
+            scrub_block_len: 0,
+            scrub_hide: None,
+            bar1_pins: DynVec::new(),
+            bar1_pins_gpu: 0,
             next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
@@ -3386,6 +3498,18 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        // A pinned span (a free under a pin, held until a grant releases it) occupies
+        // after the pin itself has retired (R2 LOW-3).
+        for span in self.scrub_spans.iter().flatten() {
+            if span.gpu == gpu && span.pinned {
+                if !self.scratch.try_push(Extent {
+                    base: span.base,
+                    last: span.last,
+                }) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+            }
+        }
         let scratch = &mut self.scratch;
         if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
             if bytes == 0 {
@@ -3400,28 +3524,6 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
-    }
-
-    fn video_alloc_from_extents(
-        block: &mut [u8],
-        region: &VideoRegion,
-        occupied: &[Extent],
-        scatter_segments: &mut Slab<ScatterSegment, 0, A>,
-        turing_plus: bool,
-    ) -> Result<Video, NvStatus> {
-        let mut params = Params::read(block);
-        let result = video_request(
-            &mut params,
-            region,
-            Some(occupied),
-            None,
-            Some(scatter_segments),
-            turing_plus,
-        );
-        if result.is_ok() {
-            params.write(block);
-        }
-        result
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -3443,18 +3545,41 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        if self.video_held(gpu) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
         self.ensure_video_cache(gpu)?;
-        Self::video_alloc_from_extents(
-            block,
-            region,
-            &self.video_cache.as_slice()[..self.video_cache_len],
-            &mut self.scatter_segments,
-            turing_plus,
-        )
+        let merged = self.rebuild_scrub_occupied(gpu)?;
+        let mut params = Params::read(block);
+        let result = if merged {
+            video_request(
+                &mut params,
+                region,
+                Some(&self.scrub_block.as_slice()[..self.scrub_block_len]),
+                None,
+                Some(&mut self.scatter_segments),
+                turing_plus,
+            )
+        } else {
+            video_request(
+                &mut params,
+                region,
+                Some(&self.video_cache.as_slice()[..self.video_cache_len]),
+                None,
+                Some(&mut self.scatter_segments),
+                turing_plus,
+            )
+        };
+        if result.is_ok() {
+            params.write(block);
+        }
+        result
     }
     /// Architecture-aware [`Self::video_alloc`] that first retries any deferred dynamic BAR1
     /// hardware unmaps on `engine` and prevents reallocating any VRAM range still referenced
-    /// by a live or unretired-quarantined dynamic BAR1 hardware translation.
+    /// by a live or unretired-quarantined dynamic BAR1 hardware translation (#1272). The
+    /// pins stay loaded, so every placement [`Self::video_alloc_for_arch`] makes for `gpu`
+    /// until the next load, Clean or Fallback, keeps clear of them.
     #[inline(never)]
     pub fn video_alloc_for_arch_with_engine(
         &mut self,
@@ -3465,17 +3590,714 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
+        self.load_bar1_pins(engine, gpu)?;
+        self.video_alloc_for_arch(gpu, block, region, turing_plus)
+    }
+
+    /// Replaces the loaded BAR1 pins with `gpu`'s current ones. Fails closed when the
+    /// visit stops early or the list cannot grow: a missing pin would let a placement
+    /// reuse VRAM a stale translation still reaches.
+    #[inline(never)]
+    pub fn load_bar1_pins(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        self.bar1_pins.clear();
+        self.bar1_pins_gpu = gpu;
         if !engine.has_bar1_pinned_vram(gpu) {
-            return self.video_alloc_for_arch(gpu, block, region, turing_plus);
+            return Ok(());
         }
-        let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
-        Self::video_alloc_from_extents(
-            block,
-            region,
-            &self.scratch.as_slice()[..merged_len],
-            &mut self.scatter_segments,
-            turing_plus,
-        )
+        let pins = &mut self.bar1_pins;
+        if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
+            if bytes == 0 {
+                return true;
+            }
+            pins.try_push(Extent {
+                base,
+                last: base.saturating_add(bytes - 1),
+            })
+        }) {
+            self.bar1_pins.clear();
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
+    fn bar1_pin_count(&self, gpu: u32) -> usize {
+        if self.bar1_pins_gpu == gpu {
+            self.bar1_pins.len()
+        } else {
+            0
+        }
+    }
+
+    /// Arms scrub-on-free for `gpu`. A later free of its video memory is SCRUBBING until the
+    /// fence completes. False when the id list cannot grow, or when `gpu` was already
+    /// disarmed once: a second arm would grant dirty free frames as Clean.
+    pub fn arm_scrub(&mut self, gpu: u32) -> bool {
+        if self.scrub_close_overflow || self.scrub_closed(gpu) {
+            return false;
+        }
+        if self.scrub_armed(gpu) {
+            return true;
+        }
+        // Parked frames from a drop are not zeroed yet. Arming would grant them Clean.
+        if self.has_parked(gpu) {
+            return false;
+        }
+        if self.scrub_gpus.len() >= 32 {
+            return false;
+        }
+        self.scrub_gpus.try_push(gpu)
+    }
+
+    pub fn scrub_closed(&self, gpu: u32) -> bool {
+        self.scrub_close_overflow || self.scrub_closed.iter().any(|id| *id == gpu)
+    }
+
+    pub fn scrub_armed(&self, gpu: u32) -> bool {
+        self.scrub_gpus.iter().any(|id| *id == gpu)
+    }
+
+    /// This load dropped `gpu`'s scrub channel. The next boot must zero parked frees
+    /// before it arms. A gpu that was never armed is not dropped.
+    pub fn scrub_dropped(&self, gpu: u32) -> bool {
+        self.scrub_dropped.iter().any(|id| *id == gpu)
+    }
+
+    pub fn clear_scrub_dropped(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_dropped, gpu);
+    }
+
+    /// This load queued the zero of `gpu`'s free client heap ([`super::channel::zero_client_heap`])
+    /// and `gpu` has not been removed or suspended since.
+    pub fn heap_zeroed(&self, gpu: u32) -> bool {
+        self.scrub_heap_zeroed.iter().any(|id| *id == gpu)
+    }
+
+    /// False when the list cannot grow. The caller must not grant Clean then.
+    pub(crate) fn note_heap_zeroed(&mut self, gpu: u32) -> bool {
+        if self.heap_zeroed(gpu) {
+            return true;
+        }
+        self.scrub_heap_zeroed.len() < 32 && self.scrub_heap_zeroed.try_push(gpu)
+    }
+
+    /// `gpu` left the node or was suspended. A card bound again at its BDF has the same id,
+    /// and another driver, a passthrough guest, or another OS booted during hibernate may
+    /// have written its VRAM meanwhile, so its next arm must queue the heap zero again.
+    pub fn forget_heap_zeroed(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_heap_zeroed, gpu);
+    }
+
+    /// The first run of `heap` at or above `from` that no `gpu` video object occupies.
+    /// SCRUBBING spans count as free. `None`: no free frame is left.
+    pub fn free_video_gap(
+        &mut self,
+        gpu: u32,
+        heap: VideoRegion,
+        from: u64,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.ensure_video_cache(gpu)?;
+        let mut cur = from.max(heap.base);
+        for ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+            if cur > heap.last {
+                return Ok(None);
+            }
+            if ext.last < cur {
+                continue;
+            }
+            if ext.base > cur {
+                let last = (ext.base - 1).min(heap.last);
+                return Ok(Some(Extent { base: cur, last }));
+            }
+            let Some(next) = ext.last.checked_add(1) else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        if cur > heap.last {
+            return Ok(None);
+        }
+        Ok(Some(Extent {
+            base: cur,
+            last: heap.last,
+        }))
+    }
+
+    fn note_scrub_dropped(&mut self, gpu: u32) {
+        if self.scrub_dropped(gpu) || self.scrub_closed(gpu) {
+            return;
+        }
+        if self.scrub_dropped.len() >= 32 || !self.scrub_dropped.try_push(gpu) {
+            // The mark did not fit. Close, so the free is not a silent no-op.
+            self.note_scrub_closed(gpu);
+        }
+    }
+
+    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. Does not close
+    /// it: the next boot may arm again. Stock does this after `scrubberDestruct`
+    /// waits out pending work, then constructs the scrubber on the next load.
+    pub fn drop_scrub_channel(&mut self, gpu: u32) {
+        let mut i = 0;
+        while i < self.scrub_spans.len() {
+            // A pinned span is not a push on this channel. It stays dirty and occupied.
+            let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu && !span.pinned);
+            if drop {
+                self.scrub_spans.clear_slot(i);
+            }
+            i += 1;
+        }
+        Self::without_gpu(&mut self.scrub_gpus, gpu);
+        self.note_scrub_dropped(gpu);
+    }
+
+    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
+    /// takes the synchronous zero path. The gpu stays closed even when it was not
+    /// armed: a later boot must not grant frames freed in that window as Clean.
+    pub fn disarm_scrub(&mut self, gpu: u32) {
+        self.drop_scrub_channel(gpu);
+        self.note_scrub_closed(gpu);
+    }
+
+    /// Permanently closes CE scrubbing for `gpu` (adding it to `scrub_closed` and
+    /// forgetting `heap_zeroed`) without discarding live `scrub_spans` that an
+    /// unretired channel may still be writing. Recovery will zero recorded spans
+    /// and leave `gpu` on the synchronous `Fallback` path rather than re-arming.
+    pub fn close_scrub_permanently(&mut self, gpu: u32) {
+        self.note_scrub_closed(gpu);
+        self.forget_heap_zeroed(gpu);
+    }
+
+    fn note_scrub_closed(&mut self, gpu: u32) {
+        if self.scrub_close_overflow || self.scrub_closed(gpu) {
+            return;
+        }
+        if self.scrub_closed.len() >= 32 || !self.scrub_closed.try_push(gpu) {
+            self.scrub_close_overflow = true;
+        }
+    }
+
+    /// Drops `gpu` from `ids`, keeping the other ids. The keep array stays in this frame so
+    /// `disarm_scrub` does not carry 128 bytes on its own stack.
+    #[inline(never)]
+    fn without_gpu(ids: &mut DynVec<u32, A>, gpu: u32) {
+        let mut keep = [0u32; 32];
+        let mut n = 0usize;
+        for id in ids.iter() {
+            if *id != gpu && n < keep.len() {
+                keep[n] = *id;
+                n += 1;
+            }
+        }
+        ids.clear();
+        let mut k = 0;
+        while k < n {
+            let _ = ids.try_push(keep[k]);
+            k += 1;
+        }
+    }
+
+    /// Fail-closed: no video alloc on `gpu` until [`Self::clear_video_hold`]. False when the
+    /// list cannot grow. That failure sticks for every gpu (`video_held`), because the
+    /// caller has no slot left to remember this one.
+    pub fn hold_video(&mut self, gpu: u32) -> bool {
+        if self.scrub_hold_overflow {
+            return false;
+        }
+        if self.scrub_hold.iter().any(|id| *id == gpu) {
+            return true;
+        }
+        if self.scrub_hold.len() >= 32 || !self.scrub_hold.try_push(gpu) {
+            self.scrub_hold_overflow = true;
+            return false;
+        }
+        true
+    }
+
+    pub fn video_held(&self, gpu: u32) -> bool {
+        self.scrub_hold_overflow || self.scrub_hold.iter().any(|id| *id == gpu)
+    }
+
+    pub fn clear_video_hold(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_hold, gpu);
+    }
+
+    /// Sync-zero pending spans of `gpu`, at most `budget` bytes, then drop what `zero`
+    /// accepted. A span cut by the budget keeps its tail. False: a span is still there.
+    /// The caller must not treat those frames as clean.
+    pub fn sync_zero_pending(
+        &mut self,
+        gpu: u32,
+        budget: u64,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        self.zero_spans(gpu, SpanSelect::All, budget, zero)
+    }
+
+    /// Sync-zero spans parked while the copy channel was not the one sampling.
+    /// A live scrub push is left alone. False: a parked span is still there.
+    pub fn sync_zero_parked(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        self.zero_spans(gpu, SpanSelect::Parked, u64::MAX, zero)
+    }
+
+    /// Sync-zero every span `done` has not reached, and every parked span.
+    /// `done == None`: the channel was not sampled, so nothing has been reached.
+    pub fn sync_zero_unreached(
+        &mut self,
+        gpu: u32,
+        done: Option<u32>,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        self.zero_spans(gpu, SpanSelect::Unreached(done), u64::MAX, zero)
+    }
+
+    fn zero_spans(
+        &mut self,
+        gpu: u32,
+        which: SpanSelect,
+        mut budget: u64,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        let mut i = 0;
+        while i < self.scrub_spans.len() {
+            let copied = self.scrub_spans[i].filter(|span| span_needs_zero(span, gpu, which));
+            if let Some(span) = copied {
+                let len = span.last.saturating_sub(span.base).saturating_add(1);
+                let n = len.min(budget);
+                if n == 0 || !zero(span.base, n) {
+                    return false;
+                }
+                if n < len {
+                    if let Some(left) = self.scrub_spans[i].as_mut() {
+                        left.base = span.base + n;
+                    }
+                    return false;
+                }
+                self.scrub_spans.clear_slot(i);
+                budget -= n;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Marks `[base, base+len)` SCRUBBING at fence `seq` (spec 5.3 lines 756-766).
+    /// False when `gpu` is not armed, `len` is 0, or the span cannot be recorded.
+    /// Adjacent spans with the same gpu and seq are coalesced.
+    /// Nothing is dropped to make room: a full table returns false.
+    pub fn mark_scrubbing(&mut self, gpu: u32, base: u64, len: u64, seq: u32) -> bool {
+        self.mark_span(gpu, base, len, seq, false, false)
+    }
+
+    /// Records a free the live semaphore must not retire. Recovery zeros it.
+    /// Seq 0 is already reached by any completed `done`, so the span stays only
+    /// because [`Self::collect_scrubbed`] skips `parked`.
+    pub fn mark_parked(&mut self, gpu: u32, base: u64, len: u64) -> bool {
+        self.mark_span(gpu, base, len, 0, true, false)
+    }
+
+    /// Records a free a dynamic BAR1 translation still reaches (#1272). Recorded in every
+    /// scrub state: the frames are dirty whatever the channel does, and nothing may zero
+    /// or grant them until [`Self::next_pinned_span`] releases them.
+    pub fn mark_pinned(&mut self, gpu: u32, base: u64, len: u64) -> bool {
+        self.mark_span(gpu, base, len, 0, false, true)
+    }
+
+    fn mark_span(
+        &mut self,
+        gpu: u32,
+        base: u64,
+        len: u64,
+        seq: u32,
+        parked: bool,
+        pinned: bool,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        // A dropped gpu is not armed. Parked frees still have to be recorded so the
+        // next boot can zero them. A live seq still requires the armed bit.
+        let dropped_park = parked && self.scrub_dropped(gpu) && !self.scrub_closed(gpu);
+        if !pinned && !self.scrub_armed(gpu) && !dropped_park {
+            return false;
+        }
+        let Some(last) = base.checked_add(len - 1) else {
+            return false;
+        };
+        let mut i = 0;
+        while i < self.scrub_spans.len() {
+            if let Some(span) = self.scrub_spans[i].as_mut() {
+                let same = span.gpu == gpu
+                    && span.parked == parked
+                    && span.pinned == pinned
+                    && (parked || pinned || span.seq == seq);
+                if same {
+                    let touches =
+                        base <= span.last.saturating_add(1) && span.base <= last.saturating_add(1);
+                    if touches {
+                        if base < span.base {
+                            span.base = base;
+                        }
+                        if last > span.last {
+                            span.last = last;
+                        }
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.scrub_spans
+            .insert(ScrubSpan {
+                gpu,
+                base,
+                last,
+                seq,
+                parked,
+                pinned,
+            })
+            .is_some()
+    }
+
+    /// The first pinned span of `gpu` at slot `from` or later, as `(slot, extent)`.
+    pub fn next_pinned_span(&self, gpu: u32, from: usize) -> Option<(usize, Extent)> {
+        let mut i = from;
+        while i < self.scrub_spans.len() {
+            if let Some(span) = self.scrub_spans[i].filter(|s| s.gpu == gpu && s.pinned) {
+                return Some((
+                    i,
+                    Extent {
+                        base: span.base,
+                        last: span.last,
+                    },
+                ));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Forgets the span at `slot`. The caller zeros or frees its frames.
+    pub fn clear_scrub_span(&mut self, slot: usize) {
+        self.scrub_spans.clear_slot(slot);
+    }
+
+    pub fn has_pinned(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.pinned)
+    }
+
+    /// The first run of `gap` that no pinned span of `gpu` covers. `None`: a pin covers
+    /// all of it. A heap zero must not write a pinned frame.
+    pub fn clip_pinned(&self, gpu: u32, gap: Extent) -> Option<Extent> {
+        // Phase 1: move `base` past every pinned span that covers it, against the ORIGINAL
+        // `gap.last`, until no span covers it. The spans are in slot order, not address
+        // order, so one pass is not enough: a span later in the table can cover the new
+        // `base`. Phase 2: cut `last` at the first pinned span that starts inside the run.
+        // Cutting in phase 1 made the result depend on slot order (R2 HIGH-1).
+        let mut base = gap.base;
+        loop {
+            let mut moved = false;
+            for span in self.scrub_spans.iter().flatten() {
+                if span.gpu == gpu && span.pinned && span.base <= base && span.last >= base {
+                    base = span.last.checked_add(1)?;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if base > gap.last {
+            return None;
+        }
+        let mut last = gap.last;
+        for span in self.scrub_spans.iter().flatten() {
+            if span.gpu == gpu && span.pinned && span.base > base && span.base <= last {
+                last = span.base - 1;
+            }
+        }
+        Some(Extent { base, last })
+    }
+
+    /// Allocates video memory under scrub-on-free.
+    ///
+    /// `fence(None)` reads the completed seq (`_pmaCheckScrubbedPages`, spec 5.1 step 11
+    /// line 674). `fence(Some(seq))` waits for that seq. `None` back from the fence means
+    /// the scrubber is no longer valid (spec 5.1 step 17 line 691): `INSUFFICIENT_RESOURCES`.
+    ///
+    /// A clean run is returned without the caller touching VRAM. `NO_MEMORY`, or
+    /// `INVALID_ARGUMENT` from an align the discontiguous path rejects while a scrub
+    /// span still fragments the heap, waits for the earliest seq that would free a
+    /// fit, once (step 16 lines 689-690). The second miss is `NO_MEMORY`.
+    #[inline(never)]
+    pub fn alloc_video_scrubbed(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
+    ) -> Result<ScrubGrant, NvStatus> {
+        self.scrub_hide = None;
+        if self.video_held(gpu) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        // Before the heap zero is queued, a free frame may hold another load's data.
+        if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
+            let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
+            return Ok(ScrubGrant::Fallback(video));
+        }
+        let Some(done) = fence(None) else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        self.collect_scrubbed(gpu, done);
+        let first_err = match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+            Ok(video) => return Ok(ScrubGrant::Clean(video)),
+            Err(st) if self.no_fit_yet(gpu, st) => st,
+            Err(st) => return Err(st),
+        };
+        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
+            return Err(first_err);
+        };
+        let Some(done) = fence(Some(seq)) else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        self.collect_scrubbed(gpu, done);
+        match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+            Ok(video) => Ok(ScrubGrant::Clean(video)),
+            Err(st) => Err(st),
+        }
+    }
+
+    /// Copies the physical pieces of a video backing into `scratch` so a caller can submit
+    /// a scrub per piece without borrowing the slab and the scratch at once.
+    pub fn stage_video_extents(
+        &mut self,
+        offset: u64,
+        bytes: u64,
+        scatter_id: u32,
+    ) -> Result<usize, NvStatus> {
+        self.scratch.clear();
+        if bytes == 0 {
+            return Ok(0);
+        }
+        if scatter_id == 0 {
+            let last = offset.saturating_add(bytes - 1);
+            if self.scratch.try_push(Extent { base: offset, last }) {
+                return Ok(1);
+            }
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let mut id = scatter_id;
+        let mut guard = self.scatter_segments.len();
+        while id != 0 && guard > 0 {
+            guard -= 1;
+            let idx = (id - 1) as usize;
+            let Some(seg) = self
+                .scatter_segments
+                .as_slice()
+                .get(idx)
+                .and_then(|slot| slot.as_ref())
+            else {
+                return Err(status::INVALID_STATE);
+            };
+            let ext = seg.extent;
+            let next = seg.next;
+            if !self.scratch.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            id = next;
+        }
+        Ok(self.scratch.len())
+    }
+
+    pub fn staged_video_extent(&self, index: usize) -> Extent {
+        self.scratch
+            .as_slice()
+            .get(index)
+            .copied()
+            .unwrap_or(Extent { base: 0, last: 0 })
+    }
+
+    /// The place failed for lack of room, not for the request. `INVALID_ARGUMENT` is a
+    /// span fragmenting the heap only while one is visible; with none it is a real
+    /// align error.
+    fn no_fit_yet(&self, gpu: u32, st: NvStatus) -> bool {
+        st == status::NO_MEMORY || (st == status::INVALID_ARGUMENT && self.visible_span(gpu))
+    }
+
+    /// Drops spans whose seq `done` has reached. A free calls this before it adds
+    /// another span, so a finished scrub does not sit in the table until the next alloc.
+    pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
+        let mut i = 0;
+        while i < self.scrub_spans.len() {
+            let drop = self.scrub_spans[i].is_some_and(|span| {
+                span.gpu == gpu && !span.parked && !span.pinned && scrub_seq_reached(done, span.seq)
+            });
+            if drop {
+                self.scrub_spans.clear_slot(i);
+            }
+            i += 1;
+        }
+    }
+
+    pub fn scrub_pending(&self, gpu: u32) -> usize {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .filter(|span| span.gpu == gpu)
+            .count()
+    }
+
+    pub fn has_parked(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.parked)
+    }
+
+    /// A SCRUBBING span the current hide has not reached. That span can be why a
+    /// contiguous place failed.
+    fn visible_span(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span_occupies(span, self.scrub_hide))
+    }
+
+    /// Earliest pending seq such that treating every span that seq has reached as free
+    /// lets this request fit. `None`: no pending scrub would free a fit.
+    fn earliest_unblock(
+        &mut self,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+    ) -> Result<Option<u32>, NvStatus> {
+        let mut after: Option<u32> = None;
+        let mut spins = self.scrub_spans.len().saturating_add(1);
+        while spins > 0 {
+            spins -= 1;
+            let Some(seq) = self.next_pending_seq(gpu, after) else {
+                return Ok(None);
+            };
+            self.scrub_hide = Some(seq);
+            let fits = self.probe_fits(gpu, block, region, turing_plus);
+            self.scrub_hide = None;
+            if fits? {
+                return Ok(Some(seq));
+            }
+            after = Some(seq);
+        }
+        Ok(None)
+    }
+
+    fn next_pending_seq(&self, gpu: u32, after: Option<u32>) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        for span in self.scrub_spans.iter().flatten() {
+            if span.gpu != gpu || span.parked || span.pinned {
+                continue;
+            }
+            if after.is_some_and(|done| scrub_seq_reached(done, span.seq)) {
+                continue;
+            }
+            best = Some(match best {
+                Some(prev) if span.seq != prev && scrub_seq_reached(prev, span.seq) => span.seq,
+                Some(prev) => prev,
+                None => span.seq,
+            });
+        }
+        best
+    }
+
+    /// True when a copy of `block` places. A successful probe's scatter chain is freed;
+    /// the caller's block is not written.
+    fn probe_fits(
+        &mut self,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+    ) -> Result<bool, NvStatus> {
+        let mut scratch = [0u8; PARAMS];
+        let n = block.len().min(PARAMS);
+        // le::idx::copy stores through black_box. A plain loop of 128 bytes became memcpy.
+        crate::le::idx::copy(&mut scratch[..n], &block[..n]);
+        match self.video_alloc_for_arch(gpu, &mut scratch, region, turing_plus) {
+            Ok(video) => {
+                self.free_scatter_id(video.scatter_id);
+                Ok(true)
+            }
+            // Still blocked by a span this seq has not reached. Try the next seq.
+            Err(st) if self.no_fit_yet(gpu, st) => Ok(false),
+            Err(st) => Err(st),
+        }
+    }
+
+    /// Builds `scrub_block` as the occupied cache plus visible SCRUBBING spans.
+    /// False: nothing scrubbing is visible, so the caller uses `video_cache` unchanged.
+    #[inline(never)]
+    fn rebuild_scrub_occupied(&mut self, gpu: u32) -> Result<bool, NvStatus> {
+        let hide = self.scrub_hide;
+        let mut visible = self.bar1_pin_count(gpu) != 0;
+        for span in self.scrub_spans.iter().flatten() {
+            if visible {
+                break;
+            }
+            if span.gpu == gpu && span_occupies(span, hide) {
+                visible = true;
+            }
+        }
+        if !visible {
+            return Ok(false);
+        }
+        self.scrub_block.clear();
+        let occupied = self.video_cache_len;
+        let mut i = 0;
+        while i < occupied {
+            // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
+            let ext = core::hint::black_box(self.video_cache.as_slice()[i]);
+            if !self.scrub_block.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            i += 1;
+        }
+        let slots = self.scrub_spans.len();
+        i = 0;
+        while i < slots {
+            let copied = self.scrub_spans[i];
+            if let Some(span) = copied {
+                if span.gpu == gpu && span_occupies(&span, hide) {
+                    let ext = Extent {
+                        base: span.base,
+                        last: span.last,
+                    };
+                    if !self.scrub_block.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+            i += 1;
+        }
+        // VRAM a dynamic BAR1 translation still reaches (#1272) is occupied as well.
+        // Per-element copy, as above, so LLVM does not emit memcpy.
+        let pins = self.bar1_pin_count(gpu);
+        i = 0;
+        while i < pins {
+            let ext = core::hint::black_box(self.bar1_pins.as_slice()[i]);
+            if !self.scrub_block.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            i += 1;
+        }
+        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
+        Ok(true)
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -4481,7 +5303,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
     ) -> Result<u64, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
-        if !engine.has_bar1_pinned_vram(gpu) {
+        if !engine.has_bar1_pinned_vram(gpu) && !self.has_pinned(gpu) {
             return self.video_allocated_bytes(gpu);
         }
         let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
@@ -4527,7 +5349,7 @@ impl<A: RmAlloc> Table<A> {
             return Ok((0, 0, region.base));
         }
         engine.retry_bar1_pending_unmaps(gpu);
-        if !engine.has_bar1_pinned_vram(gpu) {
+        if !engine.has_bar1_pinned_vram(gpu) && !self.has_pinned(gpu) {
             return self.video_heap_stats_with_base(gpu, region);
         }
         let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
@@ -5173,6 +5995,7 @@ mod tests {
             size: PAGE_4K,
             backing: shared,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let mut table: Table = Table::new();
@@ -5228,6 +6051,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5240,6 +6064,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5252,6 +6077,7 @@ mod tests {
                 size: 0x0100_0000,
                 backing: backing_b,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5263,6 +6089,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5285,6 +6112,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5302,6 +6130,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5349,6 +6178,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5360,6 +6190,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5383,6 +6214,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5406,6 +6238,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5560,6 +6393,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5571,6 +6405,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5593,6 +6428,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5636,6 +6472,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5683,6 +6520,7 @@ mod tests {
                 scatter_id: granted.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(scatter_obj).unwrap();
@@ -5800,6 +6638,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5831,6 +6670,7 @@ mod tests {
                 scatter_id: g2.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         assert_eq!(
@@ -5905,6 +6745,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5927,6 +6768,7 @@ mod tests {
             size: granted.size,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(obj).unwrap();
@@ -5935,6 +6777,7 @@ mod tests {
             .insert(Object {
                 client: 2,
                 handle: 3,
+                device_read_only: false,
                 duped: true,
                 ..obj
             })
@@ -6004,6 +6847,7 @@ mod tests {
                 size: 0x0040_0000,
                 backing: blocker,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6025,6 +6869,7 @@ mod tests {
                 size: granted.size,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6075,6 +6920,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6096,6 +6942,7 @@ mod tests {
                 size: granted.size,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6171,6 +7018,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6188,6 +7036,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -6226,6 +7075,7 @@ mod tests {
             },
             backing,
             p2p: 0,
+            device_read_only: false,
             duped,
         };
         let mut table: Table = Table::new();
@@ -6427,6 +7277,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6448,6 +7299,7 @@ mod tests {
             handle,
             gpu,
             size: bytes,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Video {
@@ -6566,6 +7418,7 @@ mod tests {
             handle,
             gpu: 0,
             size,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Virtual {
@@ -6660,6 +7513,303 @@ mod tests {
         check(&mut table, 1, 0x10);
     }
 
+    fn scrub_block(size: u64) -> [u8; PARAMS] {
+        make_video_block(size, 2, 0, PAGE_64K)
+    }
+
+    /// PMA SCRUBBING (spec 5.2, lines 697-698): a freed frame is not allocatable until the
+    /// scrub that `pmaFreePages` submitted has finished.
+    #[test]
+    fn free_marks_scrubbing_so_first_fit_skips_it() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
+        let mut block = scrub_block(PAGE_64K);
+        let mut waited = false;
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                if wait.is_some() {
+                    waited = true;
+                }
+                Some(0)
+            })
+            .unwrap();
+        match grant {
+            ScrubGrant::Clean(video) => assert_eq!(video.offset, PAGE_64K),
+            other => panic!("expected the clean frame above the scrub, got {other:?}"),
+        }
+        assert!(!waited);
+    }
+
+    /// `_pmaCheckScrubbedPages` (spec 5.1 step 11, line 674) clears SCRUBBING once the
+    /// fence has completed, and the frame is allocatable again.
+    #[test]
+    fn finished_scrub_is_allocatable() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 3));
+        let mut block = scrub_block(PAGE_64K);
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                assert!(wait.is_none());
+                Some(3)
+            })
+            .unwrap();
+        match grant {
+            ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected the finished frame, got {other:?}"),
+        }
+    }
+
+    /// Spec 5.1 step 16 (lines 689-690): NO_MEMORY while a scrub is pending waits once,
+    /// then the retry succeeds.
+    #[test]
+    fn no_memory_with_pending_scrub_waits_then_succeeds() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0xffff,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 4));
+        let mut block = scrub_block(PAGE_64K);
+        let mut done = 0u32;
+        let mut waits = 0u32;
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| match wait {
+                None => Some(done),
+                Some(seq) => {
+                    waits += 1;
+                    assert_eq!(seq, 4);
+                    done = seq;
+                    Some(seq)
+                }
+            })
+            .unwrap();
+        assert_eq!(waits, 1);
+        match grant {
+            ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected the scrubbed frame after the wait, got {other:?}"),
+        }
+    }
+
+    /// CE scrubber absent: frees do not become SCRUBBING, and alloc stays on the synchronous
+    /// zero path (spec 5.3 step 3, line 760, `bScrubValid == false` -> STATE_FREE).
+    #[test]
+    fn fallback_path_unchanged_when_scrubber_off() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        assert!(!table.mark_scrubbing(7, 0, PAGE_64K, 1));
+        let mut block = scrub_block(PAGE_64K);
+        let mut calls = 0u32;
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| {
+                calls += 1;
+                Some(0)
+            })
+            .unwrap();
+        assert_eq!(calls, 0);
+        match grant {
+            ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected the synchronous fallback, got {other:?}"),
+        }
+    }
+
+    /// A fence that cannot be read is not completion. The span stays, so the frame is not granted.
+    #[test]
+    fn unread_fence_does_not_grant_clean() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: PAGE_64K * 2 - 1,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| None)
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, PAGE_64K);
+    }
+
+    /// After the scrubber is retired, an 8 GiB run that was SCRUBBING is allocatable again
+    /// on the synchronous path. The scrubbed allocator must not call it Clean.
+    #[test]
+    fn disarm_releases_eight_gib_to_the_sync_path() {
+        let size = 8 << 30;
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: size - 1,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, size, 1));
+        table.disarm_scrub(7);
+        let mut block = scrub_block(size);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, 0);
+        assert_eq!(video.size, size);
+        assert!(!table.arm_scrub(7));
+        assert!(table.scrub_closed(7));
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(99))
+            .unwrap();
+        match grant {
+            ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected the synchronous fallback, got {other:?}"),
+        }
+    }
+
+    /// A disarm of a gpu that never armed still stays closed. A later arm would
+    /// grant frames freed while the scrubber was down as Clean.
+    #[test]
+    fn disarm_of_an_unarmed_gpu_stays_closed() {
+        let mut table: Table = Table::new();
+        table.disarm_scrub(7);
+        assert!(table.scrub_closed(7));
+        assert!(!table.arm_scrub(7));
+    }
+
+    /// The hold list's 32nd failure sticks for every gpu. Clearing one id does not
+    /// open the rest: there is no slot left to remember who is held.
+    #[test]
+    fn hold_overflow_blocks_every_gpu() {
+        let mut table: Table = Table::new();
+        let mut gpu = 0u32;
+        while gpu < 32 {
+            assert!(table.hold_video(gpu));
+            gpu += 1;
+        }
+        assert!(!table.hold_video(32));
+        assert!(table.video_held(99));
+        table.clear_video_hold(0);
+        assert!(table.video_held(99));
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(0))
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+    }
+
+    /// Two scrub spans fragment a 16 MiB heap so a 10 MiB ALLOW_NONCONTIGUOUS alloc
+    /// with a 4 MiB align cannot place. That is a wait, not `INVALID_ARGUMENT`.
+    /// Hiding only seq 1 still leaves seq 2 in the way. Hiding seq 2 frees both.
+    #[test]
+    fn allow_noncontiguous_align_waits_out_scrub_spans() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        assert!(table.mark_scrubbing(7, 0, 0x0040_0000, 1));
+        assert!(table.mark_scrubbing(7, 0x0040_0000, 0x0040_0000, 2));
+        let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
+        let mut waited = None;
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| match wait {
+                None => Some(0),
+                Some(seq) => {
+                    waited = Some(seq);
+                    Some(seq)
+                }
+            })
+            .unwrap();
+        assert_eq!(waited, Some(2));
+        match grant {
+            ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected a clean run after seq 2, got {other:?}"),
+        }
+    }
+
+    /// The same align over a live object, with no scrub span, stays `INVALID_ARGUMENT`.
+    #[test]
+    fn allow_noncontiguous_over_align_stays_invalid_without_a_span() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0040_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(0))
+            .unwrap_err();
+        assert_eq!(st, status::INVALID_ARGUMENT);
+    }
+
+    /// A channel that did not stop blocks every video alloc, including one with no span.
+    #[test]
+    fn held_video_fails_closed() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        assert!(table.hold_video(7));
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        assert!(table.arm_scrub(7));
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(9))
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        table.clear_video_hold(7);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, 0);
+    }
+
     /// A GPU sink refuses memory of another GPU, for each backing; the own GPU passes.
     #[test]
     fn gpu_sink_refuses_memory_of_another_gpu() {
@@ -6670,6 +7820,7 @@ mod tests {
             size: PAGE_4K,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let video = Backing::Video {
@@ -6809,6 +7960,7 @@ mod tests {
                 pte_kind: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(system).unwrap();
@@ -6859,6 +8011,7 @@ mod tests {
                 writable: true,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         }
     }
@@ -6897,6 +8050,7 @@ mod tests {
                 writable: true,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let mut table: Table = Table::new();
@@ -6944,6 +8098,7 @@ mod tests {
                     scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();

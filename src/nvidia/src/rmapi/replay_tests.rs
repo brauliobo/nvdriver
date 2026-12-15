@@ -341,6 +341,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();

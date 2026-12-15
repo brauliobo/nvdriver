@@ -274,27 +274,29 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
     }
 }
 
-/// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
-/// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// Resolve external mapping `(Protection, cached)` from user attributes and backing
+/// permissions/cacheability (`F1`/`F28`): read-only backings refuse writable requests
+/// with `INVALID_ACCESS_TYPE` and default to `ReadOnly`; default caching follows the
+/// backing's `gpu_cacheable` property rather than assuming all video/sysmem defaults.
 #[inline]
-pub const fn decode_external_attrs(
+pub const fn external_mapping_attributes(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
-) -> (Protection, bool) {
-    let prot = match mapping_type {
-        3 => Protection::ReadOnly,
-        2 => Protection::ReadWrite,
-        // 0 = Default, 1 = ReadWriteAtomic
-        _ => Protection::ReadWriteAtomic,
+    device_read_only: bool,
+    gpu_cacheable: bool,
+) -> Result<(Protection, bool), nv_rs_abi::NvStatus> {
+    let prot = match (device_read_only, mapping_type) {
+        (_, 3) | (true, 0) => Protection::ReadOnly,
+        (true, _) => return Err(super::status::INVALID_ACCESS_TYPE),
+        (false, 0 | 1) => Protection::ReadWriteAtomic,
+        (false, _) => Protection::ReadWrite,
     };
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        _ => gpu_cacheable,
     };
-    (prot, cached)
+    Ok((prot, cached))
 }
 
 #[cfg(test)]
@@ -302,6 +304,61 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn live_external_readers_use_backing_mapping_permissions() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        for body in [
+            map,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+        ] {
+            assert!(body.contains("external_mapping_attributes("));
+            assert!(body.contains("backing.device_read_only"));
+        }
+    }
+
+    #[test]
+    fn live_external_pte_paths_pass_backing_cacheability() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        let ptes = bridge
+            .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+            .unwrap()
+            .1
+            .split_once("#[unsafe(no_mangle)]")
+            .unwrap()
+            .0;
+        assert!(map.contains("backing.gpu_cacheable"));
+        assert!(ptes.contains("backing.gpu_cacheable"));
+    }
 
     #[test]
     fn channel_resource_ptes_are_privileged_and_priv_maps_read_only() {

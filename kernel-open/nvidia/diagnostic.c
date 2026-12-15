@@ -299,4 +299,4 @@ module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
-MODULE_VERSION("0.3.1");
+MODULE_VERSION("0.3.2");

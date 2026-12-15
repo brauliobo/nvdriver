@@ -1196,7 +1196,7 @@ fn channel_validation_order() {
                 ..good()
             }
         ),
-        status::INVALID_ADDRESS.0
+        status::INVALID_ARGUMENT.0
     );
     // Nothing reached the hardware side so far (the RM-group probe and second group's buffers aside).
     let log = world.engine.take();
@@ -1583,6 +1583,36 @@ fn compute_channel_image_carries_its_subcontext() {
         .engine
         .log
         .contains(&format!("userd-clear {:x} 200", base + 0x2000)));
+}
+
+#[test]
+fn video_userd_clears_the_aligned_slot() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let Backing::Video { offset, .. } = memory.backing else {
+        unreachable!();
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = 0x2004;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world
+        .engine
+        .log
+        .contains(&format!("userd-clear {:x} 200", offset + 0x2000)));
+}
+
+#[test]
+fn video_userd_bounds_check_the_unaligned_offset() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = memory.size - 4;
+    assert_eq!(
+        world.channel(TSG, CH0, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 #[test]
@@ -3518,9 +3548,8 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
 fn modeset_video_uses_pre_turing_allocation_settings() {
     let node = include_str!("../../kernel/rmapi_node.rs");
     let alloc = fn_body(node, "modeset_vram_alloc");
-    let (_, call) = alloc.split_once("alloc_scrubbed_video(").unwrap();
-    let (args, _) = call.split_once(") {").unwrap();
-    assert!(args.contains("(&region, false)"));
+    assert!(alloc.contains("gpu::grant_client_video("));
+    assert!(alloc.contains("zero_granted_video("));
 }
 
 /// Text check of the kernel call sites (kernel/* has no host test runner): the GA10x DMA map
