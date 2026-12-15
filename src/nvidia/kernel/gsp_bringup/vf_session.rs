@@ -1870,13 +1870,18 @@ fn free_vf_object_settling_copy(
     parent: u32,
     object: u32,
 ) -> NvStatus {
-    let client = gpu.vf.clients[i].handle;
+    let owner = gpu.vf.clients[i];
+    let client = owner.handle;
+    let is_device = object != 0 && owner.device == object;
     let pending = &gpu.vf.pending_pde_copies[gfid];
     if pending.permits_guest_free(client) {
         return free_vf_object(gpu, i, parent, object);
     }
     if pending.confirmed {
-        let (published, retires) = (pending.published, object == client || object == pending.handle);
+        let (published, retires) = (
+            pending.published,
+            object == client || is_device || object == pending.handle,
+        );
         if !published && let Err(st) = publish_pending_pde_copy(gpu, gfid, slot) {
             return st;
         }
@@ -9838,6 +9843,55 @@ mod tests {
                 assert_eq!(gpu.vf.va_spaces[1].reserved_va_lo, 0x2000_0000);
                 assert_eq!(gpu.vf.va_spaces[1].reserved_levels[0], (pde3, 8, 38));
                 assert!(!gpu.vf.pending_vas_pde_writes[1].active);
+            });
+        });
+    }
+
+    #[test]
+    fn confirmed_copy_to_explicit_vas_is_settled_by_device_free() {
+        let (gpu_id, gfid, client) = (7, G1, 0xc1d1_a301u32);
+        let device = 0xd001u32;
+        let child_vas = 0x5001u32;
+        let slot = ready_slot();
+        let replies = [(func::FREE, 0u32, &[0; 24][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+                gpu.vf.clients[0].device = device;
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    client,
+                    handle: child_vas,
+                    pde3: slot.base,
+                    gfid,
+                    backing_rev: gpu.vf.next_vas_backing_rev(),
+                    reserved_va_lo: 0x1000_0000,
+                    reserved_levels: [(0, 0, 0); COPY_PDE_LEVELS],
+                };
+                gpu.vf.pending_pde_copies[gfid] = PendingPdeCopy {
+                    client,
+                    object: child_vas,
+                    handle: child_vas,
+                    request: [0; COPY_PDES_BYTES],
+                    pre_entries: [0; 3],
+                    confirmed_status: 0,
+                    confirmed: true,
+                    published: true,
+                    free_pending: false,
+                    response: [0; 0x28],
+                };
+
+                assert!(gpu.vf.pending_pde_copies[gfid].active());
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, gfid, slot, 0, client, device),
+                    NvStatus::OK
+                );
+                assert!(
+                    !gpu.vf.pending_pde_copies[gfid].active(),
+                    "device FREE must settle a confirmed pending COPY targeting its explicit child VAS"
+                );
+                assert_eq!(gpu.vf.va_spaces[0].client, 0);
             });
         });
     }
