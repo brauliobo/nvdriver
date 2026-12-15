@@ -13319,6 +13319,127 @@ fn semsurf_higher_then_lower_auto_update_latches_intermediate_dependent_waiter()
     assert_eq!(payload_writes, [50, 30, 60]);
     assert_eq!(os.read_u64(pages, 0), 60);
     assert!(!node.classes.has_semsurf_waiters());
+
+    // 3. Split 32-bit surface (GV100): intermediate write leaves a reconstructed value higher than
+    //    `new_val` because `maxSubmitted` holds a higher epoch (`0x1_0000_0030`). Writing `0x20`
+    //    produces reconstructed `0x1_0000_0020`, latching B (`wait = 0x1_0000_0010`) before C
+    //    writes `0x60` (reconstructed `0x60`).
+    let split_gpu = 0x1128u32;
+    let mut split_node = Box::new(Node::new());
+    split_node.gpus.add(gv100_split(0, split_gpu)).unwrap();
+    split_node.gpu_open(0).unwrap();
+    let split_client = root(&mut split_node, &who);
+    let (split_dev, split_sub) = subdevice_on(&mut split_node, &who, split_client, 0);
+    let split_backing = 0x5182;
+    let split_surf = 0x5183;
+    assert_eq!(
+        alloc_with(
+            &mut split_node,
+            &mut os,
+            &mut eng,
+            who,
+            split_client,
+            split_dev,
+            split_backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    let mut split_params = [0u8; 16];
+    split_params[0..4].copy_from_slice(&split_backing.to_le_bytes());
+    split_params[4..8].copy_from_slice(&split_backing.to_le_bytes());
+    assert_eq!(
+        alloc_with(
+            &mut split_node,
+            &mut os,
+            &mut eng,
+            who,
+            split_client,
+            split_sub,
+            split_surf,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut split_params,
+        ),
+        0
+    );
+    let memory::Backing::System {
+        pages: split_pages, ..
+    } = split_node
+        .classes
+        .memory
+        .find(split_client, split_backing)
+        .unwrap()
+        .backing
+    else {
+        panic!("expected system memory");
+    };
+    let split_sid = split_node
+        .classes
+        .find(split_client, split_surf)
+        .unwrap()
+        .instance;
+    let split_rec = split_node.classes.find_semsurf(split_sid).unwrap();
+    assert!(!split_rec.is_64bit);
+
+    let add_split_waiter = |node: &mut Node,
+                            os: &mut TestOs,
+                            wait_val: u64,
+                            new_val: u64,
+                            callback_fn: u64,
+                            callback_arg: u64| {
+        node.classes
+            .pin_semsurf_atomic_backing(&split_rec, 0, os)
+            .unwrap();
+        node.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: split_rec.id,
+                gpu: split_gpu,
+                client: split_client,
+                handle: split_surf,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn,
+                callback_arg,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+                satisfied: false,
+            })
+            .unwrap();
+    };
+
+    // 3a. Callback poll on split surface.
+    os.write_u64(split_pages, 0, 0x40);
+    os.write_u64(split_pages, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030);
+    add_split_waiter(&mut split_node, &mut os, 0x10, 0x20, 0x3101, 1);
+    add_split_waiter(&mut split_node, &mut os, 0x18, 0x60, 0x3102, 2);
+    add_split_waiter(&mut split_node, &mut os, 0x1_0000_0010, 0, 0x3103, 3);
+    let mut split_fired = [FiredSemWaiter::default(); 4];
+    let split_emitted = split_node
+        .classes
+        .poll_semsurf_waiters(None, &mut os, &mut split_fired);
+    assert_eq!(split_emitted, 3);
+    assert_eq!(split_fired[0].callback_fn, 0x3101);
+    assert_eq!(split_fired[1].callback_fn, 0x3102);
+    assert_eq!(split_fired[2].callback_fn, 0x3103);
+    assert_eq!(split_fired[2].status, status::OK);
+    assert_eq!(os.read_u64(split_pages, 0) & 0xffff_ffff, 0x60);
+    assert!(!split_node.classes.has_semsurf_waiters());
+
+    // 3b. User waiter service on split surface.
+    os.write_u64(split_pages, 0, 0x40);
+    os.write_u64(split_pages, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030);
+    add_split_waiter(&mut split_node, &mut os, 0x10, 0x20, 0, 0);
+    add_split_waiter(&mut split_node, &mut os, 0x18, 0x60, 0, 0);
+    add_split_waiter(&mut split_node, &mut os, 0x1_0000_0010, 0, 0, 0);
+    split_node
+        .classes
+        .service_ready_user_semsurf_waiters(None, None, None, &mut os);
+    assert_eq!(os.read_u64(split_pages, 0) & 0xffff_ffff, 0x60);
+    assert!(!split_node.classes.has_semsurf_waiters());
 }
 
 #[test]

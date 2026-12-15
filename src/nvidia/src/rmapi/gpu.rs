@@ -6455,12 +6455,10 @@ fn atomic_set_split_32<A: RmAlloc>(
     max_pages: memory::OsToken,
     slot_off: u64,
     desired: u64,
-) -> NvStatus {
+) -> Result<u64, NvStatus> {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    if let Err(st) = recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off) {
-        return st;
-    }
+    recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off)?;
     let mut bounced_backing = None;
     for _ in 0..64 {
         let (cur_max, mut expected_lo) = match read_split_consistent(
@@ -6475,10 +6473,10 @@ fn atomic_set_split_32<A: RmAlloc>(
         ) {
             SplitReadResult::Consistent(m, lo) => (m, lo),
             SplitReadResult::Retry | SplitReadResult::InFlightPrior(_) => {
-                return status::BUSY_RETRY;
+                return Err(status::BUSY_RETRY);
             }
-            SplitReadResult::Poisoned => return status::INVALID_STATE,
-            SplitReadResult::Error(st) => return semsurf_set_error(st),
+            SplitReadResult::Poisoned => return Err(status::INVALID_STATE),
+            SplitReadResult::Error(st) => return Err(semsurf_set_error(st)),
         };
         let bounced = match bounced_backing {
             Some(bounced) => bounced,
@@ -6489,7 +6487,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                 {
                     Ok(()) => false,
                     Err(st) if st == status::NOT_SUPPORTED => true,
-                    Err(st) => return semsurf_set_error(st),
+                    Err(st) => return Err(semsurf_set_error(st)),
                 };
                 bounced_backing = Some(bounced);
                 bounced
@@ -6497,14 +6495,14 @@ fn atomic_set_split_32<A: RmAlloc>(
         };
         let needs_max_bump = desired > cur_max;
         let failure_slot = if needs_max_bump {
-            match try_reserve_split_failure(failures, in_flight, os, max_gpu, max_pages, slot_off) {
-                Ok(idx) => Some(idx),
-                Err(st) => return st,
-            }
+            Some(try_reserve_split_failure(
+                failures, in_flight, os, max_gpu, max_pages, slot_off,
+            )?)
         } else {
             None
         };
         let prior_value = reconstruct_split_64(cur_max, expected_lo);
+        let stored_value = reconstruct_split_64(cur_max.max(desired), desired_lo);
         let mut guard = in_flight.begin(
             sem_pages,
             max_pages,
@@ -6517,7 +6515,7 @@ fn atomic_set_split_32<A: RmAlloc>(
             if bounced {
                 let st = os.kernel_write(max_gpu, max_pages, max_off, &desired.to_le_bytes());
                 if st != status::OK {
-                    return semsurf_kernel_write_set_status(st);
+                    return Err(semsurf_kernel_write_set_status(st));
                 }
             } else {
                 match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired) {
@@ -6527,7 +6525,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                         bounced_backing = Some(true);
                         continue;
                     }
-                    Err(st) => return semsurf_set_error(st),
+                    Err(st) => return Err(semsurf_set_error(st)),
                 }
             }
         }
@@ -6537,7 +6535,7 @@ fn atomic_set_split_32<A: RmAlloc>(
         if !write_payload {
             for _ in 0..64 {
                 match os.kernel_cmpxchg_u32(sem_gpu, sem_pages, slot_off, expected_lo, desired_lo) {
-                    Ok(observed) if observed == expected_lo => return status::OK,
+                    Ok(observed) if observed == expected_lo => return Ok(stored_value),
                     Ok(observed) => expected_lo = observed,
                     Err(st) if st == status::NOT_SUPPORTED => {
                         write_payload = true;
@@ -6558,7 +6556,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                 &desired_lo.to_le_bytes(),
             ));
             if failure == status::OK {
-                return status::OK;
+                return Ok(stored_value);
             }
         }
         let rollback = SplitMaxRollback {
@@ -6571,11 +6569,11 @@ fn atomic_set_split_32<A: RmAlloc>(
                 == Err(status::INVALID_STATE)
             && is_transient_semsurf_status(failure)
         {
-            return status::INVALID_STATE;
+            return Err(status::INVALID_STATE);
         }
-        return failure;
+        return Err(failure);
     }
-    status::BUSY_RETRY
+    Err(status::BUSY_RETRY)
 }
 
 /// Iterative heapsort over `(slot_index, wait_val)` pairs (O(n log n) worst-case, O(1) stack,
@@ -8466,42 +8464,62 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         new_val: u64,
         os: &mut dyn OsMemory,
     ) -> NvStatus {
+        match Self::set_semsurf_value_stored_in(
+            memory, in_flight, failures, rec, index, new_val, os,
+        ) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
+    }
+
+    fn set_semsurf_value_stored_in(
+        memory: &memory::Table<A>,
+        in_flight: &InFlightSplitGuard,
+        failures: &mut Slab<SplitSlotFailure, 0, A>,
+        rec: &SemSurfEntry,
+        index: u64,
+        new_val: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<u64, NvStatus> {
         let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
-            return status::INVALID_INDEX;
+            return Err(status::INVALID_INDEX);
         };
         let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
-            return status::OBJECT_NOT_FOUND;
+            return Err(status::OBJECT_NOT_FOUND);
         };
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return status::INVALID_STATE;
+            return Err(status::INVALID_STATE);
         };
         if off
             .checked_add(SEMSURF_STRIDE)
             .is_none_or(|end| end > sem_mem.size)
         {
-            return status::INVALID_INDEX;
+            return Err(status::INVALID_INDEX);
         }
         let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
         if use_64bit {
-            return atomic_set_u64(os, sem_mem.gpu, sem_pages, off, new_val);
+            return match atomic_set_u64(os, sem_mem.gpu, sem_pages, off, new_val) {
+                status::OK => Ok(new_val),
+                st => Err(st),
+            };
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
             let Some(max_mem) = memory.find(0, rec.max_pin) else {
-                return status::OBJECT_NOT_FOUND;
+                return Err(status::OBJECT_NOT_FOUND);
             };
             let memory::Backing::System { pages, .. } = max_mem.backing else {
-                return status::INVALID_STATE;
+                return Err(status::INVALID_STATE);
             };
             if off
                 .checked_add(SEMSURF_STRIDE)
                 .is_none_or(|end| end > max_mem.size)
             {
-                return status::INVALID_INDEX;
+                return Err(status::INVALID_INDEX);
             }
             (max_mem.gpu, pages)
         };
@@ -8700,12 +8718,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         waiter: &SemSurfWaiter,
         current: Result<u64, NvStatus>,
         os: &mut dyn OsMemory,
-    ) -> Result<bool, NvStatus> {
+    ) -> Result<Option<u64>, NvStatus> {
         current?;
         if waiter.new_val == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        match Self::set_semsurf_value_in(
+        Self::set_semsurf_value_stored_in(
             memory,
             in_flight,
             failures,
@@ -8713,10 +8731,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             waiter.index,
             waiter.new_val,
             os,
-        ) {
-            status::OK => Ok(true),
-            st => Err(st),
-        }
+        )
+        .map(Some)
     }
 
     pub(crate) fn latch_satisfied_semsurf_waiters_for_slot(
@@ -8905,10 +8921,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         os,
                     ) {
                         Ok(updated) => {
-                            if updated {
+                            if let Some(stored) = updated {
                                 wrote_new = true;
                                 self.latch_satisfied_semsurf_waiters_for_slot(
-                                    &rec, w.index, w.new_val,
+                                    &rec, w.index, stored,
                                 );
                             }
                             status::OK
@@ -9151,10 +9167,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         os,
                     ) {
                         Ok(updated) => {
-                            if updated {
+                            if let Some(stored) = updated {
                                 progressed = true;
                                 self.latch_satisfied_semsurf_waiters_for_slot(
-                                    &rec, w.index, w.new_val,
+                                    &rec, w.index, stored,
                                 );
                             }
                         }
