@@ -5484,6 +5484,7 @@ mod tests {
     #[test]
     fn unconfirmed_none_flush_keeps_tlb_pending_and_managed_backing() {
         const GPU: u32 = 0x00e1;
+        let _quarantine = crate::gsp_bringup::test_quarantine_lock();
         let _guard = RealFlushGuard;
         crate::ga10x::reset_slots_for_test();
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
@@ -5532,6 +5533,7 @@ mod tests {
     #[test]
     fn unconfirmed_flush_keeps_backing_and_file_close_releases_it() {
         const GPU: u32 = 0x00e1;
+        let _quarantine = crate::gsp_bringup::test_quarantine_lock();
         let _guard = RealFlushGuard;
         crate::ga10x::reset_slots_for_test();
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));

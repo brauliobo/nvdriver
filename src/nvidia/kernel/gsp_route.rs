@@ -1061,6 +1061,7 @@ fn end_mirror_slot(g: Option<&mut Ga10xGpu>, release_fw: bool, slot: usize, clie
     clear_mirror_slot(slot);
     if let Some(g) = g {
         if release_fw {
+            g.purge_gsp_posted_events(client, Some(e.object));
             objs::obj_free(g, client, e.object);
         } else {
             objs::mark_vas_retained(g, client, e.object);
@@ -1435,6 +1436,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
                 }
                 return false;
             }
+            g.purge_gsp_posted_events(client, None);
             objs::client_free(g, client);
             if pr.from_free {
                 drop_client(g.gpu_id, client);
@@ -1460,6 +1462,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
             }
             return false;
         }
+        g.purge_gsp_posted_events(client, None);
         objs::client_free(g, client);
         drop_client(g.gpu_id, client);
         notify_retired_backing_release();
@@ -8512,6 +8515,7 @@ fn free_client_inner(
             attempted_rpc = true;
             let r = g.rm_free(client, 0, client);
             if pending_root_free_confirmed(r) {
+                g.purge_gsp_posted_events(client, None);
                 objs::client_free(g, client);
                 if pr.from_free {
                     drop_client(pr.gpu, client);
@@ -8565,6 +8569,7 @@ fn free_client_inner(
             attempted_rpc = true;
             let r = g.rm_free(client, 0, client);
             if pending_root_free_confirmed(r) {
+                g.purge_gsp_posted_events(client, None);
                 objs::client_free(g, client);
                 drop_client(rr.gpu, client);
                 notify_retired_backing_release();
@@ -9750,6 +9755,7 @@ fn sweep_orphaned_roots(
                 attempted_pos = Some(pos);
                 let r = g.rm_free(pr.client, 0, pr.client);
                 if pending_root_free_confirmed(r) {
+                    g.purge_gsp_posted_events(pr.client, None);
                     objs::client_free(g, pr.client);
                     if pr.from_free {
                         drop_client(gpu, pr.client);
@@ -9785,6 +9791,7 @@ fn sweep_orphaned_roots(
                 attempted_pos = Some(pos);
                 let r = g.rm_free(rr.client, 0, rr.client);
                 if pending_root_free_confirmed(r) {
+                    g.purge_gsp_posted_events(rr.client, None);
                     objs::client_free(g, rr.client);
                     drop_client(gpu, rr.client);
                     if let Some(gn) = gpu_nice.as_deref_mut() {
@@ -10371,6 +10378,7 @@ pub(crate) fn close(
         }
         let r = g.rm_free(pr.client, 0, pr.client);
         if pending_root_free_confirmed(r) {
+            g.purge_gsp_posted_events(pr.client, None);
             objs::client_free(g, pr.client);
             if pr.from_free {
                 drop_client(pr.gpu, pr.client);
@@ -10416,6 +10424,7 @@ pub(crate) fn close(
         }
         let r = g.rm_free(rr.client, 0, rr.client);
         if pending_root_free_confirmed(r) {
+            g.purge_gsp_posted_events(rr.client, None);
             objs::client_free(g, rr.client);
             drop_client(rr.gpu, rr.client);
             notify_retired_backing_release();
@@ -28778,5 +28787,119 @@ mod tests {
         clear_sync_gpu_device_cursor(gpu);
         clear_client_mirrors(client_timeout);
         clear_client_mirrors(client_healthy);
+    }
+
+    #[test]
+    fn confirmed_retired_device_free_purges_late_event_posts_only_for_freed_events() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        let _lock = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 0x0007_00a1u32;
+        let client = 0xc1e0_00a1u32;
+        let other_client = 0xc1e0_00a2u32;
+        let device = 0x0080_00a1u32;
+        let ev_freed = 0x0079_00a1u32;
+        let ev_unrelated = 0x0079_00a2u32;
+        let owner = 0x55a1u64;
+        clear_client_mirrors(client);
+
+        assert!(add(Mirror {
+            used: true,
+            gpu,
+            client,
+            parent: client,
+            object: device,
+            class: 0x0080,
+            owner,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            used: true,
+            gpu,
+            client,
+            parent: device,
+            object: ev_freed,
+            class: 0x0079,
+            owner,
+            ..EMPTY
+        }));
+        let m_dev = table()[slot_of(client, device, None).unwrap()];
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let freed_reply = [0u8; 16];
+        let replies = [(func::FREE, 0u32, &freed_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            // 1. Retire the device (simulating an initial FREE timeout).
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                mark_retiring(&mut gpu_nice, Some(g), m_dev);
+            });
+            let retired_dev = mirrors()[..mirror_hi()]
+                .iter()
+                .find(|m| {
+                    m.used
+                        && m.gpu == gpu
+                        && m.client == client
+                        && m.object == device
+                        && m.retired.is_some()
+                })
+                .copied()
+                .unwrap();
+
+            // 2. Late event posts arrive while the device is retired.
+            gsp.test_post_event(client, ev_freed);
+            gsp.test_post_event(client, ev_unrelated);
+            gsp.test_post_event(other_client, ev_freed);
+
+            // 3. Confirmed device FREE retry must purge late posts for `ev_freed` while
+            //    preserving unrelated events and other clients' posts.
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert_eq!(free_device(&mut gpu_nice, g, retired_dev), Ok(0));
+                let mut kept = [(0u32, 0u32); 4];
+                let mut n = 0usize;
+                while let Some(pe) = g.take_gsp_posted_event() {
+                    kept[n] = (pe.client, pe.event);
+                    n += 1;
+                }
+                assert_eq!(
+                    &kept[..n],
+                    &[(client, ev_unrelated), (other_client, ev_freed)]
+                );
+            });
+        });
+        clear_client_mirrors(client);
+    }
+
+    #[test]
+    fn confirmed_saved_root_free_purges_queued_events_for_that_client_only() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+        let _lock = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 0x0007_00a3u32;
+        let client = 0xc1e0_00a3u32;
+        let other_client = 0xc1e0_00a4u32;
+        let ev = 0x0079_00a3u32;
+        let owner = 0x55a3u64;
+        clear_pending_roots_gpu(gpu);
+        clear_client_mirrors(client);
+
+        assert!(record_pending_root(gpu, client, owner, true));
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let freed_reply = [0u8; 16];
+        let replies = [(func::FREE, 0u32, &freed_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            gsp.test_post_event(client, ev);
+            gsp.test_post_event(other_client, ev);
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let (st, attempted) = free_client_inner(&mut gpu_nice, client, owner, None);
+                assert_eq!((st, attempted), (0, true));
+                let g = ga10x::get(gpu).unwrap();
+                let first = g.take_gsp_posted_event().unwrap();
+                assert_eq!((first.client, first.event), (other_client, ev));
+                assert!(g.take_gsp_posted_event().is_none());
+            });
+        });
+
+        clear_pending_roots_gpu(gpu);
+        clear_client_mirrors(client);
     }
 }
