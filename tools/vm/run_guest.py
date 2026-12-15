@@ -81,6 +81,7 @@ def run_guest(R, O, options, build_busy=False):
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
     suffix = "-iommu" if options.iommu else ""
     timeout = False
+    stderr = ""
     validation_errors = []
     required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
     publishing = O / ".edu-publishing"
@@ -99,7 +100,8 @@ def run_guest(R, O, options, build_busy=False):
     else:
         try:
             p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
-            out = p.stdout + p.stderr
+            stderr = p.stderr
+            out = p.stdout + stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
             timeout = True
@@ -124,6 +126,10 @@ def run_guest(R, O, options, build_busy=False):
             validation_errors.append("EDU guest result is not a JSON object")
             continue
         results.append(result)
+    if code not in (None, 0) and not results:
+        detail = stderr.strip()[:1024]
+        message = f"EDU guest command exited with status {code} without a valid guest result"
+        validation_errors.append(f"{message}: {detail}" if detail else message)
     validation_errors.extend(validate_guest_results(results, out, options.iommu))
 
     input_hashes = {}
