@@ -1196,7 +1196,7 @@ fn channel_validation_order() {
                 ..good()
             }
         ),
-        status::INVALID_ADDRESS.0
+        status::INVALID_ARGUMENT.0
     );
     // Nothing reached the hardware side so far (the RM-group probe and second group's buffers aside).
     let log = world.engine.take();
@@ -1583,6 +1583,36 @@ fn compute_channel_image_carries_its_subcontext() {
         .engine
         .log
         .contains(&format!("userd-clear {:x} 200", base + 0x2000)));
+}
+
+#[test]
+fn video_userd_clears_the_aligned_slot() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let Backing::Video { offset, .. } = memory.backing else {
+        unreachable!();
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = 0x2004;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world
+        .engine
+        .log
+        .contains(&format!("userd-clear {:x} 200", offset + 0x2000)));
+}
+
+#[test]
+fn video_userd_bounds_check_the_unaligned_offset() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = memory.size - 4;
+    assert_eq!(
+        world.channel(TSG, CH0, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 #[test]

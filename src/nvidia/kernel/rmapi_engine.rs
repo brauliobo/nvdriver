@@ -20298,7 +20298,7 @@ mod tests {
             eng.vram_cursor  = cursor;
             let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
             node.classes.memory.insert(memory::Object {
-                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, duped: false,
+                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, device_read_only: false, duped: false,
                 backing: memory::Backing::Video {
                     offset: userd_address, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0,
                 },
@@ -21641,6 +21641,7 @@ mod tests {
                     gpu: gpu_id,
                     size: 0x1000,
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                     backing: memory::Backing::Video {
                         offset: userd_address,

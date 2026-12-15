@@ -129,7 +129,7 @@ impl Backend for Mock {
         &mut self,
         gpu: u8,
         rm: &RmUserObject,
-    ) -> Result<Result<u64, NvStatus>, Unavailable> {
+    ) -> Result<Result<CreatedGpuVaSpace, NvStatus>, Unavailable> {
         self.next_token += 1;
         let token = 0x100 + self.next_token;
         let result = self.step(
@@ -140,12 +140,16 @@ impl Backend for Mock {
             ),
         );
         Ok(if result == status::OK {
-            self.trees.push(MockTree {
-                token,
-                hold: TreeHold::Normal,
-                mapped: Vec::new(),
-            });
-            Ok(token)
+            if self.trees.iter().any(|tree| tree.token == token) {
+                Ok(CreatedGpuVaSpace::Borrowed)
+            } else {
+                self.trees.push(MockTree {
+                    token,
+                    hold: TreeHold::Normal,
+                    mapped: Vec::new(),
+                });
+                Ok(CreatedGpuVaSpace::New(token))
+            }
         } else {
             Err(result)
         })
@@ -2452,6 +2456,33 @@ fn an_unconfirmed_stop_holds_the_semaphore_pools_right_away() {
         .unwrap()
         .ranges()
         .all(|range| !matches!(range.kind, RangeKind::SemaphorePool { .. })));
+}
+
+#[test]
+fn duplicate_gpu_va_space_keeps_the_borrowed_tree() {
+    let (mut file, mut mock) = ready();
+    mock.next_token = 0;
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), DEVICE);
+    assert_eq!(
+        mock.taken(),
+        ["create_gpu_va_space 0 c1d00001 5c000038 -> 101"]
+    );
+    assert!(mock.trees.iter().any(|tree| tree.token == 0x101));
+
+    let mut other = TestFile::open();
+    assert_eq!(call(&mut other, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut other, &mut mock, &UUID_A).0, 0);
+    mock.taken();
+    mock.next_token = 0;
+    assert_eq!(
+        register_va_space(&mut other, &mut mock, &UUID_A),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["create_gpu_va_space 0 c1d00001 5c000038 -> 101"]
+    );
+    assert!(mock.trees.iter().any(|tree| tree.token == 0x101));
 }
 
 #[test]

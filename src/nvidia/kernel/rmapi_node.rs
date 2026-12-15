@@ -895,6 +895,7 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
         }
+        let _node_guard = RmapiNodeLockGuard::acquire();
         if !p2p_transport_allowed(gpu_a, gpu_b) {
             return None;
         }
@@ -925,6 +926,7 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return;
         }
+        let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
     }
 }
@@ -1209,26 +1211,47 @@ pub(crate) unsafe fn uvm_bridge_same_object(
     nv_rs_core::rmapi::status::OK
 }
 
-/// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
-/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
+/// Resolved backing metadata for an external RM memory object (`0x3e`, `0x40`, `0x71`).
+pub(crate) struct ExternalMemory {
+    pub is_video: bool,
+    pub gpu: u32,
+    pub address: u64,
+    pub size: u64,
+    pub pte_kind: u8,
+    pub device_read_only: bool,
+    pub gpu_cacheable: bool,
+}
+
+/// Cross-node lookup of a `0x3e` sysmem, `0x40` video, or `0x71` OS-descriptor memory object
+/// for `/dev/nvidia-rs-uvm` and the UVM bridge.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u32, u64, u64, u8)> {
+pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalMemory> {
+    use nv_rs_core::rmapi::memory::Backing;
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return None;
-        }
-        let obj = (&*ptr).classes.memory.find(client, handle)?;
-        match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System { pages, .. }
-            | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-                Some((false, obj.gpu, pages, obj.size, 0))
-            }
-            nv_rs_core::rmapi::memory::Backing::Video {
+        let obj = RMAPI_NODE_PTR.as_ref()?.classes.memory.find(client, handle)?;
+        let (is_video, address, pte_kind, read_only, gpu_cacheable) = match obj.backing {
+            Backing::System {
+                pages,
+                gpu_cacheable,
+                ..
+            } => (false, pages, 0, false, gpu_cacheable),
+            Backing::UserPages {
+                pages, writable, ..
+            } => (false, pages, 0, !writable, false),
+            Backing::Video {
                 offset, pte_kind, ..
-            } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
-            _ => None,
-        }
+            } => (true, offset, pte_kind, false, true),
+            _ => return None,
+        };
+        Some(ExternalMemory {
+            is_video,
+            gpu: obj.gpu,
+            address,
+            size: obj.size,
+            pte_kind,
+            device_read_only: obj.device_read_only || read_only,
+            gpu_cacheable,
+        })
     }
 }
 
@@ -6165,6 +6188,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .is_err()

@@ -2373,97 +2373,100 @@ impl<A: RmAlloc> Table<A> {
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
         let mut pascal_bar1_userd = false;
-        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
-            == 0
-        {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                    match engine.pascal_userd_slot(request.gpu, id) {
-                        Ok(Some(slot)) => {
-                            pascal_bar1_userd = true;
-                            slot
+        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
+            if userd_memory == 0 {
+                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                    let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
+                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
+                        match engine.pascal_userd_slot(request.gpu, id) {
+                            Ok(Some(slot)) => {
+                                pascal_bar1_userd = true;
+                                slot
+                            }
+                            Ok(None) => (slot_off, slot_off),
+                            Err(error) => {
+                                cleanup_rm_group(self, engine);
+                                return error;
+                            }
                         }
-                        Ok(None) => (slot_off, slot_off),
-                        Err(error) => {
-                            cleanup_rm_group(self, engine);
-                            return error;
-                        }
-                    }
+                    } else {
+                        (slot_off, slot_off)
+                    };
+                    (base, userd, Aperture::Video, 0, 0, None)
                 } else {
-                    (slot_off, slot_off)
-                };
-                (base, userd, Aperture::Video, 0, 0, None)
-            } else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
-            }
-        } else {
-            let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                cleanup_rm_group(self, engine);
-                return status::OBJECT_NOT_FOUND;
-            };
-            let slot_offset = userd_offset & !0x1ff;
-            let in_bounds = slot_offset
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size);
-            match memory.backing {
-                Backing::Video {
-                    offset: base,
-                    scatter_id: 0,
-                    ..
-                } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (base, addr, Aperture::Video, memory.handle, 0, None)
-                }
-                Backing::System {
-                    pages,
-                    kernel_mapped,
-                    ..
-                } if request.allow_sysmem_userd => {
-                    if !in_bounds {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
-                        Ok(dma) => dma,
-                        Err(status) => {
-                            cleanup_rm_group(self, engine);
-                            return status;
-                        }
-                    };
-                    if page_dma & 0xfff != 0 {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (
-                        0,
-                        addr,
-                        Aperture::SystemCoherent,
-                        memory.handle,
-                        pages,
-                        Some(SysmemUserd {
-                            pages,
-                            offset: slot_offset,
-                            size: memory.size,
-                            kernel_mapped,
-                        }),
-                    )
-                }
-                _ => {
                     cleanup_rm_group(self, engine);
-                    // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
                     return status::NOT_SUPPORTED;
                 }
-            }
-        };
+            } else {
+                let Some(memory) = resolver.memory(request.client, userd_memory) else {
+                    cleanup_rm_group(self, engine);
+                    return status::OBJECT_NOT_FOUND;
+                };
+                let slot_offset = userd_offset & !0x1ff;
+                let in_bounds = userd_offset
+                    .checked_add(fifo::USERD_BYTES as u64)
+                    .is_some_and(|end| end <= memory.size);
+                match memory.backing {
+                    Backing::Video {
+                        offset: base,
+                        scatter_id: 0,
+                        ..
+                    } => {
+                        let Some(addr) = base.checked_add(userd_offset) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
+                    }
+                    Backing::System {
+                        pages,
+                        kernel_mapped,
+                        ..
+                    } if request.allow_sysmem_userd => {
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
+                            Ok(dma) => dma,
+                            Err(status) => {
+                                cleanup_rm_group(self, engine);
+                                return status;
+                            }
+                        };
+                        if page_dma & 0xfff != 0 {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        }
+                        let Some(addr) = page_dma.checked_add(slot_offset & 0xfff) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        (
+                            0,
+                            addr,
+                            Aperture::SystemCoherent,
+                            memory.handle,
+                            pages,
+                            Some(SysmemUserd {
+                                pages,
+                                offset: slot_offset,
+                                size: memory.size,
+                                kernel_mapped,
+                            }),
+                        )
+                    }
+                    _ => {
+                        cleanup_rm_group(self, engine);
+                        // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                        return status::NOT_SUPPORTED;
+                    }
+                }
+            };
         if pascal_bar1_userd
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
@@ -6949,6 +6952,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::System {
                     pages: 0x77,
@@ -6968,6 +6972,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::Video {
                     offset: 0x88_0000,
