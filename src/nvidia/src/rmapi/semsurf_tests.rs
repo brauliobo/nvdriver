@@ -13411,12 +13411,14 @@ fn semsurf_higher_then_lower_auto_update_latches_intermediate_dependent_waiter()
             .unwrap();
     };
 
-    // 3a. Callback poll on split surface.
+    // 3a. Callback poll on split surface: D (`wait = 0x1_0000_0028`) is above reconstructed
+    //     `0x1_0000_0020` but below raw `maxSubmitted = 0x1_0000_0030`, so it must stay pending.
     os.write_u64(split_pages, 0, 0x40);
     os.write_u64(split_pages, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030);
     add_split_waiter(&mut split_node, &mut os, 0x10, 0x20, 0x3101, 1);
     add_split_waiter(&mut split_node, &mut os, 0x18, 0x60, 0x3102, 2);
     add_split_waiter(&mut split_node, &mut os, 0x1_0000_0010, 0, 0x3103, 3);
+    add_split_waiter(&mut split_node, &mut os, 0x1_0000_0028, 0, 0x3104, 4);
     let mut split_fired = [FiredSemWaiter::default(); 4];
     let split_emitted = split_node
         .classes
@@ -13427,18 +13429,37 @@ fn semsurf_higher_then_lower_auto_update_latches_intermediate_dependent_waiter()
     assert_eq!(split_fired[2].callback_fn, 0x3103);
     assert_eq!(split_fired[2].status, status::OK);
     assert_eq!(os.read_u64(split_pages, 0) & 0xffff_ffff, 0x60);
+    assert!(split_node.classes.has_semsurf_waiters());
+    assert!(split_node.classes.remove_semsurf_waiter(
+        split_client,
+        split_surf,
+        0,
+        0x1_0000_0028,
+        (0, Some(0)),
+        &mut os,
+    ));
     assert!(!split_node.classes.has_semsurf_waiters());
 
-    // 3b. User waiter service on split surface.
+    // 3b. User waiter service on split surface: same check with D staying pending.
     os.write_u64(split_pages, 0, 0x40);
     os.write_u64(split_pages, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030);
     add_split_waiter(&mut split_node, &mut os, 0x10, 0x20, 0, 0);
     add_split_waiter(&mut split_node, &mut os, 0x18, 0x60, 0, 0);
     add_split_waiter(&mut split_node, &mut os, 0x1_0000_0010, 0, 0, 0);
+    add_split_waiter(&mut split_node, &mut os, 0x1_0000_0028, 0, 0, 0);
     split_node
         .classes
         .service_ready_user_semsurf_waiters(None, None, None, &mut os);
     assert_eq!(os.read_u64(split_pages, 0) & 0xffff_ffff, 0x60);
+    assert!(split_node.classes.has_semsurf_waiters());
+    assert!(split_node.classes.remove_semsurf_waiter(
+        split_client,
+        split_surf,
+        0,
+        0x1_0000_0028,
+        (0, Some(0)),
+        &mut os,
+    ));
     assert!(!split_node.classes.has_semsurf_waiters());
 }
 
