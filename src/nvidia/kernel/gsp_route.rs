@@ -12145,6 +12145,7 @@ mod tests {
         // Regression test: mapper A blocked on MAP (Ok(false)) + mapper B rapidly draining
         // across >16 burst passes must NOT exhaust mapper A's retry budget.
         let mut next_slot = 0usize;
+        mm_clear_queue(idx);
         mem_mappers()[idx].queue = MemMapperQueue::with_max_size(4);
         assert!(mm_push(
             idx,
