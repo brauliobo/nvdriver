@@ -8775,6 +8775,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) -> usize {
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
+        let mut selected_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
         loop {
             let mut wrote_new = false;
             let mut dirty_overflow = false;
@@ -8800,9 +8801,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 };
                 let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
                 waiter_mask_insert(&mut group_mask, anchor_idx);
-                let mut group_matches_gpu = gpu_filter.is_none_or(|gpu| {
-                    Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &anchor_rec, gpu)
-                });
+                let mut group_matches_gpu = waiter_mask_contains(&selected_mask, anchor_idx)
+                    || gpu_filter.is_none_or(|gpu| {
+                        Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &anchor_rec, gpu)
+                    });
                 for slot_idx in (anchor_idx + 1)..total {
                     if waiter_mask_contains(&visited_mask, slot_idx) {
                         continue;
@@ -8824,13 +8826,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     waiter_mask_insert(&mut visited_mask, slot_idx);
                     waiter_mask_insert(&mut group_mask, slot_idx);
                     if !group_matches_gpu {
-                        group_matches_gpu = gpu_filter.is_none_or(|gpu| {
-                            Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
-                        });
+                        group_matches_gpu = waiter_mask_contains(&selected_mask, slot_idx)
+                            || gpu_filter.is_none_or(|gpu| {
+                                Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
+                            });
                     }
                 }
                 if !group_matches_gpu {
                     continue;
+                }
+                for (dst, src) in selected_mask.iter_mut().zip(group_mask.iter()) {
+                    *dst |= *src;
                 }
                 let current = Self::read_semsurf_value_in_mut(
                     &self.memory,
@@ -8899,7 +8905,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         os,
                     ) {
                         Ok(updated) => {
-                            wrote_new |= updated;
+                            if updated {
+                                wrote_new = true;
+                                self.latch_satisfied_semsurf_waiters_for_slot(
+                                    &rec, w.index, w.new_val,
+                                );
+                            }
                             status::OK
                         }
                         Err(st) if !is_permanent_semsurf_waiter_error(st) => break,
@@ -8976,6 +8987,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) {
         let filter_surface = semsurf_filter.and_then(|sid| self.find_semsurf(sid));
         let mut failed_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+        let mut selected_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
         loop {
             let mut progressed = false;
             let mut dirty_overflow = false;
@@ -9013,10 +9025,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
                 waiter_mask_insert(&mut group_mask, anchor_idx);
-                let mut group_matches_gpu = gpu_filter.is_none_or(|gpu| {
-                    gpu == 0
-                        || Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &anchor_rec, gpu)
-                });
+                let mut group_matches_gpu = waiter_mask_contains(&selected_mask, anchor_idx)
+                    || gpu_filter.is_none_or(|gpu| {
+                        gpu == 0
+                            || Self::semsurf_waiter_matches_gpu(
+                                &self.sem_chan_binds,
+                                &anchor_rec,
+                                gpu,
+                            )
+                    });
                 for slot_idx in (anchor_idx + 1)..total {
                     if waiter_mask_contains(&failed_mask, slot_idx)
                         || waiter_mask_contains(&visited_mask, slot_idx)
@@ -9040,14 +9057,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     waiter_mask_insert(&mut visited_mask, slot_idx);
                     waiter_mask_insert(&mut group_mask, slot_idx);
                     if !group_matches_gpu {
-                        group_matches_gpu = gpu_filter.is_none_or(|gpu| {
-                            gpu == 0
-                                || Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
-                        });
+                        group_matches_gpu = waiter_mask_contains(&selected_mask, slot_idx)
+                            || gpu_filter.is_none_or(|gpu| {
+                                gpu == 0
+                                    || Self::semsurf_waiter_matches_gpu(
+                                        &self.sem_chan_binds,
+                                        &rec,
+                                        gpu,
+                                    )
+                            });
                     }
                 }
                 if !group_matches_gpu {
                     continue;
+                }
+                for (dst, src) in selected_mask.iter_mut().zip(group_mask.iter()) {
+                    *dst |= *src;
                 }
                 let current = Self::read_semsurf_value_in_mut(
                     &self.memory,
@@ -9125,7 +9150,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         current,
                         os,
                     ) {
-                        Ok(updated) => progressed |= updated,
+                        Ok(updated) => {
+                            if updated {
+                                progressed = true;
+                                self.latch_satisfied_semsurf_waiters_for_slot(
+                                    &rec, w.index, w.new_val,
+                                );
+                            }
+                        }
                         Err(st) if !is_permanent_semsurf_waiter_error(st) => {
                             for (dst, src) in failed_mask.iter_mut().zip(group_mask.iter()) {
                                 *dst |= *src;
@@ -12590,6 +12622,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     i += 1;
                 }
                 let gpu_id = channel.gpu_id;
+                for &notify_index in &indices[..unique_len] {
+                    let existing = self
+                        .classes
+                        .sem_notify_subs
+                        .iter()
+                        .flatten()
+                        .any(|s| s.gpu_id == gpu_id && s.notify_index == notify_index);
+                    if !existing && !self.engine.supports_semsurf_notify(gpu_id, notify_index) {
+                        return status::NOT_SUPPORTED;
+                    }
+                }
                 if self.classes.sem_chan_binds.ensure_slot().is_none() {
                     return status::INSUFFICIENT_RESOURCES;
                 }

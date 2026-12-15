@@ -13107,16 +13107,27 @@ fn semsurf_gpu_filtered_poll_preserves_cross_gpu_shared_counter_order() {
     assert_eq!(os.read_u64(pages, 0), 25);
     assert!(reserved_gpus.contains(&gpu_b));
 
-    // Once GPU B can reserve again, the deferred shared group completes in order (30 -> 40).
+    // Once GPU B can reserve again, the deferred shared group completes in order (30 -> 40)
+    // with each callback reservation charged to its destination GPU.
     let cas_before = os.cmpxchg_log.len();
+    let mut emitted_with_tokens = Vec::new();
+    node.classes.flush_pending_semsurf_thresholds(&mut os);
     let emitted = node
         .classes
-        .poll_semsurf_waiters(Some(gpu_a), &mut os, &mut fired);
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu_a),
+            &mut os,
+            4,
+            Some,
+            |_, f, tok| emitted_with_tokens.push((f, tok)),
+        );
     assert_eq!(emitted, 2);
-    assert_eq!(fired[0].gpu, gpu_b);
-    assert_eq!(fired[0].callback_fn, 0x2005);
-    assert_eq!(fired[1].gpu, gpu_a);
-    assert_eq!(fired[1].callback_fn, 0x2006);
+    assert_eq!(emitted_with_tokens[0].0.gpu, gpu_b);
+    assert_eq!(emitted_with_tokens[0].0.callback_fn, 0x2005);
+    assert_eq!(emitted_with_tokens[0].1, Some(gpu_b));
+    assert_eq!(emitted_with_tokens[1].0.gpu, gpu_a);
+    assert_eq!(emitted_with_tokens[1].0.callback_fn, 0x2006);
+    assert_eq!(emitted_with_tokens[1].1, Some(gpu_a));
     let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
         .iter()
         .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
@@ -13140,6 +13151,173 @@ fn semsurf_gpu_filtered_poll_preserves_cross_gpu_shared_counter_order() {
         .collect();
     assert_eq!(payload_writes, [30, 40]);
     assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 5. Chained cross-GPU completion: when the last GPU-A waiter completes in pass 1 and
+    //    advances the counter to satisfy a GPU-B waiter on the same (backing, index), pass 2
+    //    keeps that group eligible and completes GPU B in the same call.
+    os.write_u64(pages, 0, 15);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 10, 30, 0x2008, 8);
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 20, 40, 0x2009, 9);
+    let cas_before = os.cmpxchg_log.len();
+    let mut chained = Vec::new();
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu_a),
+            &mut os,
+            4,
+            Some,
+            |_, f, tok| chained.push((f, tok)),
+        );
+    assert_eq!(emitted, 2);
+    assert_eq!(chained[0].0.gpu, gpu_a);
+    assert_eq!(chained[0].0.callback_fn, 0x2008);
+    assert_eq!(chained[0].1, Some(gpu_a));
+    assert_eq!(chained[1].0.gpu, gpu_b);
+    assert_eq!(chained[1].0.callback_fn, 0x2009);
+    assert_eq!(chained[1].1, Some(gpu_b));
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // Same chained cross-GPU progression for user waiters.
+    os.write_u64(pages, 0, 15);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 10, 30, 0, 0);
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 20, 40, 0, 0);
+    let cas_before = os.cmpxchg_log.len();
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, Some(gpu_a), &mut os);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+}
+
+#[test]
+fn semsurf_higher_then_lower_auto_update_latches_intermediate_dependent_waiter() {
+    let gpu = 0x1127u32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(418, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5180;
+    let surf = 0x5181;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surf,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let sid = node.classes.find(client, surf).unwrap().instance;
+    let rec = node.classes.find_semsurf(sid).unwrap();
+
+    let add_waiter = |node: &mut Node,
+                      os: &mut TestOs,
+                      wait_val: u64,
+                      new_val: u64,
+                      callback_fn: u64,
+                      callback_arg: u64| {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec, 0, os)
+            .unwrap();
+        node.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: rec.id,
+                gpu,
+                client,
+                handle: surf,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn,
+                callback_arg,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+                satisfied: false,
+            })
+            .unwrap();
+    };
+
+    // 1. Callback poll: two initially ready waiters write 50 then 30; dependent waiter on 40
+    //    is latched by the intermediate write of 50 and completes on pass 2 (writing 60).
+    os.write_u64(pages, 0, 20);
+    add_waiter(&mut node, &mut os, 10, 50, 0x3001, 1);
+    add_waiter(&mut node, &mut os, 15, 30, 0x3002, 2);
+    add_waiter(&mut node, &mut os, 40, 60, 0x3003, 3);
+    let cas_before = os.cmpxchg_log.len();
+    let mut fired = [FiredSemWaiter::default(); 4];
+    let emitted = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
+    assert_eq!(emitted, 3);
+    assert_eq!(fired[0].callback_fn, 0x3001);
+    assert_eq!(fired[1].callback_fn, 0x3002);
+    assert_eq!(fired[2].callback_fn, 0x3003);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [50, 30, 60]);
+    assert_eq!(os.read_u64(pages, 0), 60);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 2. User waiter service: same intermediate-advance latching behavior.
+    os.write_u64(pages, 0, 20);
+    add_waiter(&mut node, &mut os, 10, 50, 0, 0);
+    add_waiter(&mut node, &mut os, 15, 30, 0, 0);
+    add_waiter(&mut node, &mut os, 40, 60, 0, 0);
+    let cas_before = os.cmpxchg_log.len();
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, None, &mut os);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [50, 30, 60]);
+    assert_eq!(os.read_u64(pages, 0), 60);
     assert!(!node.classes.has_semsurf_waiters());
 }
 
