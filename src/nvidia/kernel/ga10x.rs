@@ -664,6 +664,9 @@ impl Slot {
         self.save_lost_hbm_baseline();
         self.publish_teardown(gpu_id, QUARANTINED_PERMANENT);
         unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+        // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
+        // quarantining/retiring `Ga10xGpu`.
+        crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
         unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
         self.retire_gpu(self.gpu.load(Ordering::Relaxed));
         crate::gsp_route::forget_gpu(gpu_id, None);
@@ -4277,6 +4280,10 @@ fn claim_active_for_teardown(slot: &Slot, gpu_id: u32) -> Option<Heap<Ga10xGpu>>
     }
     unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
     let p = slot.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
+    // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
+    // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
+    // tears down or frees `Ga10xGpu`.
+    crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
     Some(unsafe { Heap::from_raw(p) }.expect("active GA10x slot owns a GPU"))
 }
 

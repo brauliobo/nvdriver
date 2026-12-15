@@ -235,6 +235,10 @@ impl KcbQueue {
         self.stopped.store(stopped, Ordering::Release);
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn drain_stopped(&self) {
         self.lock_ring();
         let tail = self.tail.load(Ordering::Relaxed);
@@ -402,6 +406,9 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
         if p == 0 {
             return;
         }
+        // Pump lock-decoupled `0x00da` SemaphoreSurface waiters immediately BEFORE trying
+        // `nv_rs_rmapi_lock` so GPU-signaled fences fire in <20 us even during RM lock storms.
+        crate::gsp_route::pump_fast_semsurf_waiters(gpu);
         let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
         if n >= 0 {
             posts.fetch_add(1, Ordering::Relaxed);
@@ -649,6 +656,16 @@ impl Events {
     /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
     pub(crate) fn kcb_free_slots(&self) -> usize {
         self.kcb_ref().map_or(0, KcbQueue::free_slots)
+    }
+
+    /// True once kernel-callback delivery has been stopped for GPU teardown.
+    pub(crate) fn kcb_is_stopped(&self) -> bool {
+        self.kcb_ref().is_none_or(KcbQueue::is_stopped)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_stopped_for_test() -> Self {
+        GSP_EVENT_EMPTY.into_inner()
     }
 
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
