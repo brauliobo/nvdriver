@@ -1905,6 +1905,9 @@ impl fw::V3Tables for Ga10xMem {
     fn alloc_table(&mut self) -> Option<u64> {
         self.alloc(0x1000, 0x1000)
     }
+    fn free_table(&mut self, pa: u64) {
+        self.free(pa, 0x1000);
+    }
 }
 
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).
