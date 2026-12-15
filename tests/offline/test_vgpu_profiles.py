@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import errno
 import json
 import os
 import shutil
@@ -87,6 +88,40 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual((pf / "sriov_numvfs").read_text(), "1\n")
             self.assertEqual((bus / "rescan").read_text(), "1\n")
             self.assertEqual((pf / "sriov_drivers_autoprobe").read_text(), "1\n")
+
+    def test_configure_reports_already_committed_vfs_on_later_write_failure(self):
+        profiles = parse_profiles([{"vram_mb": 2048}, {"vram_mb": 4096}])
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = Path(tmp)
+            pf_bdf = "0000:01:00.0"
+            pf = pci / "devices" / pf_bdf
+            pf.mkdir(parents=True)
+            for name in ("nvidia_rs", "nvidia_rs_vfio_pci"):
+                (pci / "drivers" / name).mkdir(parents=True)
+            (pf / "driver").symlink_to(pci / "drivers/nvidia_rs")
+            (pf / "sriov_numvfs").write_text("2\n")
+            (pf / "sriov_totalvfs").write_text("8\n")
+            bdfs = ["0000:02:00.0", "0000:02:00.1"]
+            for index, bdf in enumerate(bdfs):
+                vf = pci / "devices" / bdf
+                (vf / "iommu_group/devices" / bdf).mkdir(parents=True)
+                (vf / "driver").symlink_to(pci / "drivers/nvidia_rs_vfio_pci")
+                (pf / f"virtfn{index}").symlink_to(vf)
+
+            real_write = vgpu_profiles.write_setting
+
+            def fail_second_vf(path: Path, value: str | int) -> None:
+                if path.parent.name == bdfs[1] and path.name == "vgpu_profile":
+                    raise OSError(errno.EBUSY, "Device or resource busy", str(path))
+                real_write(path, value)
+
+            with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_second_vf):
+                with self.assertRaises(OSError) as ctx:
+                    configure(pci, pf_bdf, profiles)
+
+            self.assertEqual(ctx.exception.errno, errno.EBUSY)
+            self.assertIn(bdfs[1], str(ctx.exception))
+            self.assertIn(f"already committed VFs: {bdfs[0]}", str(ctx.exception))
 
     @unittest.skipUnless(shutil.which("qemu-system-x86_64"), "QEMU is required")
     def test_paused_qemu_requires_the_expected_profile_snapshot(self):

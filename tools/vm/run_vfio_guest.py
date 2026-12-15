@@ -1487,11 +1487,15 @@ def run_qemu_streaming(
                     signal.signal(handled_sig, previous)
 
         try:
+            pgrp_kwargs: dict[str, object] = (
+                {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+            )
             proc = subprocess.Popen(
                 list(cmd),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **pgrp_kwargs,
             )
             deadline = time.monotonic() + timeout
             assert proc.stdout is not None
@@ -1520,10 +1524,12 @@ def run_qemu_streaming(
                 timed_out = True
         finally:
             _stop()
-            if output is not None:
-                output.result()
-            if proc is not None and proc.stdout is not None:
-                proc.stdout.close()
+            try:
+                if output is not None:
+                    output.result()
+            finally:
+                if proc is not None and proc.stdout is not None:
+                    proc.stdout.close()
         rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 

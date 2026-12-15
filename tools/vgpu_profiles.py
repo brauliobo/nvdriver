@@ -85,13 +85,24 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
 
     applied = []
     for vf, profile in zip(vfs, profiles, strict=True):
-        if driver(vf) is None:
-            write_setting(vf / "driver_override", DRIVER)
-            write_setting(variant / "bind", vf.name)
-        generation = str(uuid.uuid4())
-        sizes = " ".join(str(profile.get(name, 0)) for name in SETTINGS)
-        snapshot = f"{sizes} {generation}"
-        write_setting(vf / "vgpu_profile", snapshot)
+        try:
+            if driver(vf) is None:
+                write_setting(vf / "driver_override", DRIVER)
+                write_setting(variant / "bind", vf.name)
+            generation = str(uuid.uuid4())
+            sizes = " ".join(str(profile.get(name, 0)) for name in SETTINGS)
+            snapshot = f"{sizes} {generation}"
+            write_setting(vf / "vgpu_profile", snapshot)
+        except OSError as exc:
+            if applied:
+                committed = ", ".join(name for name, _ in applied)
+                raise OSError(
+                    exc.errno,
+                    f"failed configuring VF {vf.name}: {exc.strerror or exc} "
+                    f"(already committed VFs: {committed})",
+                    exc.filename,
+                ) from exc
+            raise
         applied.append((vf.name, snapshot))
     return applied
 

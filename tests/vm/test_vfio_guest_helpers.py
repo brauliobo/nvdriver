@@ -1431,6 +1431,72 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             self.assertEqual(len(opened_logs), 2)
             self.assertTrue(all(getattr(f, "closed", False) for f in opened_logs))
 
+    def test_run_qemu_streaming_preserves_controlling_tty_and_devnull_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            captured_kwargs: list[dict[str, object]] = []
+            real_popen = vfio.subprocess.Popen
+
+            def capturing_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                captured_kwargs.append(dict(kwargs))
+                return real_popen(*args, **kwargs)
+
+            child_script = (
+                "import os; "
+                "print(f'PGRP={os.getpgrp()} PID={os.getpid()} SID={os.getsid(0)}', flush=True)"
+            )
+            with mock.patch.object(vfio.subprocess, "Popen", side_effect=capturing_popen):
+                out, rc, timed_out = vfio.run_qemu_streaming(
+                    [sys.executable, "-c", child_script],
+                    log_out,
+                    timeout=5.0,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(timed_out)
+            self.assertEqual(len(captured_kwargs), 1)
+            kw = captured_kwargs[0]
+            self.assertFalse(kw.get("start_new_session", False))
+            self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+            if sys.version_info >= (3, 11):
+                self.assertEqual(kw.get("process_group"), 0)
+            else:
+                self.assertIs(kw.get("preexec_fn"), os.setpgrp)
+
+            fields = dict(tok.split("=", 1) for tok in out.strip().split())
+            self.assertEqual(int(fields["PGRP"]), int(fields["PID"]))
+            self.assertEqual(int(fields["SID"]), os.getsid(0))
+
+    def test_run_qemu_streaming_closes_stdout_when_reader_future_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            spawned: list[subprocess.Popen[bytes]] = []
+            real_popen = vfio.subprocess.Popen
+
+            def capturing_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            with (
+                mock.patch.object(vfio.subprocess, "Popen", side_effect=capturing_popen),
+                mock.patch.object(vfio.os, "fsync", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    vfio.run_qemu_streaming(
+                        [sys.executable, "-c", "print('hello', flush=True)"],
+                        log_out,
+                        timeout=5.0,
+                    )
+
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.addCleanup(self._cleanup_proc_and_pid, proc)
+            self.assertIsNotNone(proc.poll())
+            self.assertIsNotNone(proc.stdout)
+            assert proc.stdout is not None
+            self.assertTrue(proc.stdout.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
