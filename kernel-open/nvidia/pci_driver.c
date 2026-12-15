@@ -521,12 +521,22 @@ static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
     }
 }
 
-static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev)
+static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, u32 irq_drain_timeout_ms)
 {
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     pci_power_t state;
     int error;
 
     pci_clear_master(pdev);
+    /* Complete any attached or in-progress quarantined IRQ close before leaving D0 so
+     * deferred retirement never touches the MSI-X table after D3hot entry, regardless of
+     * whether the current suspend path classified the GPU as alive or lost. */
+    if (!nv_rs_gpu_pm_drain_quarantined_irq(gpu_id, irq_drain_timeout_ms)) {
+        dev_warn(&pdev->dev,
+                 "quarantined IRQ cleanup did not finish before D3hot entry (gpu_id=0x%08x); leaving device out of D3hot with bus mastering disabled\n",
+                 gpu_id);
+        return -ETIMEDOUT;
+    }
     error = nv_rs_pci_save_state_master_disabled(pdev);
     if (pci_is_enabled(pdev))
         pci_disable_device(pdev);
@@ -564,7 +574,7 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
 
     nv_rs_pci_advance_suspend_dma_gen(lease);
     nv_rs_pci_put(lease);
-    return nv_rs_pm_enter_d3hot(pdev);
+    return nv_rs_pm_enter_d3hot(pdev, NV_RS_PM_LOST_SUSPEND_BUDGET_MS);
 }
 
 static inline u32 nv_rs_pm_remaining_ms(unsigned long deadline)
@@ -589,18 +599,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
     if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, remaining_ms))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
     remaining_ms = nv_rs_pm_remaining_ms(deadline);
-    /* Complete lost-GPU IRQ-thread join and PCI vector release within the remaining
-     * lost-suspend budget while the device is still in D0 so deferred retirement cannot
-     * access the MSI-X table after D3hot entry. On timeout, keep Bus Master revoked and
-     * leave the device out of D3hot until vector release completes. */
-    if (!nv_rs_gpu_pm_drain_quarantined_irq(gpu_id, remaining_ms)) {
-        pci_clear_master(pdev);
-        dev_warn(&pdev->dev,
-                 "quarantined IRQ cleanup did not finish within lost-GPU PM suspend budget (gpu_id=0x%08x); leaving device out of D3hot with bus mastering disabled\n",
-                 gpu_id);
-        return -ETIMEDOUT;
-    }
-    return nv_rs_pm_enter_d3hot(pdev);
+    return nv_rs_pm_enter_d3hot(pdev, remaining_ms);
 }
 
 static int nv_rs_pm_do_resume(struct device *dev);
@@ -655,9 +654,9 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
 
     if (error == -ETIMEDOUT)
-        /* Lost-GPU suspend timed out before entering D3hot; roll back PM_FLAG_SUSPENDED
-         * instead of running nv_rs_pm_do_resume() -> nv_rs_gpu_pm_resume_fail() so a
-         * subsequent suspend/freeze is not treated as nested while IRQ cleanup is pending. */
+        /* Suspend timed out waiting for quarantined IRQ cleanup before D3hot entry; roll back
+         * PM_FLAG_SUSPENDED instead of running nv_rs_pm_do_resume() -> nv_rs_gpu_pm_resume_fail()
+         * so a subsequent suspend/freeze is not treated as nested while IRQ cleanup is pending. */
         nv_rs_gpu_pm_suspend_rollback(gpu);
     else if (error)
         nv_rs_pm_do_resume(dev);
