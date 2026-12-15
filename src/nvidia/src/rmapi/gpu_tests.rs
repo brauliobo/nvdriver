@@ -22442,7 +22442,10 @@ mod pr10_tests {
         assert_eq!(off3, 0x0);
         assert!(eng.bar1_quarantined.is_empty());
 
-        // Freeing `0x203` now that no BAR1 pin exists submits async scrub normally.
+        // The step-2 free was recorded as a pinned span, not skipped. The step-4 grant
+        // released it once the pin was gone, so its scrub ran then (scrub-on-free never
+        // skips a scrub). Freeing `0x203` now that no BAR1 pin exists submits one more.
+        assert_eq!(eng.async_scrubs, vec![(gpu_id, 0x0, 0x20_0000)]);
         free_req[8..12].copy_from_slice(&0x203u32.to_le_bytes());
         assert_eq!(
             run_escape(
@@ -22456,7 +22459,10 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(eng.async_scrubs, vec![(gpu_id, 0x0, 0x20_0000)]);
+        assert_eq!(
+            eng.async_scrubs,
+            vec![(gpu_id, 0x0, 0x20_0000), (gpu_id, 0x0, 0x20_0000)]
+        );
     }
 
     #[test]

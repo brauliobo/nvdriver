@@ -3925,6 +3925,11 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
     mark_suspend_teardown_skipped(gpu_id);
+    // Keep the direct heap-zero forget visible in this entrypoint under NodeLockGuard.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id)
+    };
 }
 
 fn mark_suspend_teardown_skipped(gpu_id: u32) {
@@ -3933,7 +3938,12 @@ fn mark_suspend_teardown_skipped(gpu_id: u32) {
         session.quarantine_skipped();
     }
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+    {
+        crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
+        // heap-zero record here under the node lock so a later boot zeros VRAM again.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+    }
 }
 
 /// Retries releasing retained PCI DMA leases while preserving their backing pages.
@@ -3951,6 +3961,21 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, pci: *mut c_v
     }
 }
 
+/// Forgets this load's heap zero under the node lock, for a Nested suspend that skips
+/// `nv_rs_gpu_pm_suspend_cleanup`. The next boot zeros the heap again.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
 /// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
 /// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
 /// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
@@ -3961,7 +3986,12 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
     #[cfg(not(nv_rs_edu_guest))]
-    let ga10x = crate::ga10x::end(gpu_id, removing);
+    let ga10x = {
+        let r = crate::ga10x::end(gpu_id, removing);
+        // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+        r
+    };
     #[cfg(nv_rs_edu_guest)]
     let ga10x = Ok(());
     #[cfg(not(nv_rs_edu_guest))]
@@ -4000,7 +4030,10 @@ pub extern "C" fn nv_rs_gpu_pm_aer_quiesce(gpu_id: u32, deadline: usize, skip_te
         return -110;
     };
     #[cfg(not(nv_rs_edu_guest))]
-    crate::gsp_route::forget_gpu(gpu_id, None);
+    {
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+        crate::gsp_route::forget_gpu(gpu_id, None);
+    }
     cleanup_status(ga10x, teardown_gsp_rm_without_dma(gpu_id))
 }
 

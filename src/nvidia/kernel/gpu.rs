@@ -2368,8 +2368,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
+        let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
         if !out_gpu_id.is_null() {
-            let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
             ptr::write(out_gpu_id, gpu_id);
         }
         match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
