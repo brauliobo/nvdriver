@@ -5371,7 +5371,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         region: Extent,
     ) -> bool {
-        if region.base > region.last || self.video_held(gpu) {
+        if region.base > region.last {
             return false;
         }
         if !self
@@ -5381,11 +5381,13 @@ impl<A: RmAlloc> Table<A> {
             return false;
         }
         // Settle before collect, matching `scrub_freed_video`: a faulted or held
-        // scrubber must not drop spans via a stale semaphore sample.
+        // scrubber must not drop spans via a stale semaphore sample. Keep the hold
+        // check afterwards because `scrub_hold_overflow` survives `clear_video_hold`.
         if matches!(
             super::channel::settle_scrub_fault(self, engine, gpu),
             super::channel::ScrubSettle::Held
-        ) {
+        ) || self.video_held(gpu)
+        {
             return false;
         }
         if let Some(done) = engine.video_scrub_sample(gpu) {
