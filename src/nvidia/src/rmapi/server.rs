@@ -32,6 +32,21 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
+/// Reserved range of internal client handles used by the driver outside the user handle
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// clients). Non-kernel callers may never allocate or collide with any handle in this range.
+pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
+/// Client handles the driver uses outside this server: the GSP-RM golden-context client
+/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
+pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+
+/// Returns `true` if `handle` falls in the driver's reserved internal client range (including
+/// the legacy `0xc1d0_f000` modeset handle).
+pub const fn is_reserved_internal_client(handle: u32) -> bool {
+    (handle >= INTERNAL_CLIENT_FIRST && handle <= INTERNAL_CLIENT_LAST) || handle == 0xc1d0_f000
+}
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
@@ -637,6 +652,30 @@ pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
     },
 ];
 
+/// `rmControlValidateClientPrivilegeAccess` for a user caller: an INTERNAL control is refused, a PRIVILEGED one
+/// needs admin, and one marked neither NON_PRIVILEGED nor PRIVILEGED is kernel-only. A control with an access right
+/// (RS_ACCESS_NICE) needs admin as in the GSP route `validate`, except SET_INTERLEAVE_LEVEL: the kernel adapter
+/// gates it before this (`on_interleave_request`, the CAP_SYS_NICE and desktop boost rules). Stock RM also grants
+/// RS_ACCESS_NICE to a CAP_SYS_NICE caller (`cliresAccessCallback`); `Caller` carries no such bit yet, so both
+/// routes are stricter there.
+#[inline(never)]
+fn user_control_access(method: &ControlMethod, admin: bool) -> Result<(), NvStatus> {
+    const PRIVILEGED: u32 = 0x4;
+    const NON_PRIVILEGED: u32 = 0x8;
+    const INTERNAL: u32 = 0x80;
+    let flags = method.flags;
+    if flags & INTERNAL != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if flags & (PRIVILEGED | NON_PRIVILEGED) == 0 || (flags & PRIVILEGED != 0 && !admin) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if method.access_right != 0 && !admin && !matches!(method.id, 0xa06c_0107 | 0xa06f_0109) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    Ok(())
+}
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -836,6 +875,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
+    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
+    /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
+    #[inline(never)]
+    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+        // a short buffer reads as zero: the API checks the application's PID, never the layout
+        let field = |at: usize| crate::le::u32(params, at);
+        let app = match field(4) {
+            0 => root,
+            handle => handle,
+        };
+        let object = field(8);
+        if !self.client_exists(app) {
+            return status::INVALID_CLIENT;
+        }
+        if object == app || self.object(app, object).is_none() {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if !self.may_dup_from(caller, app, object) {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
+        status::OK
+    }
+
     /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
     /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
     pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
@@ -1311,7 +1374,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if self.client_exists(request.root) || is_reserved_internal_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -1480,6 +1543,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
+            }
+        }
+        if request.class == 0x83de && !caller.is_kernel() {
+            let st = self.debugger_target(caller, request.root, params);
+            if st != status::OK {
+                return st;
             }
         }
         let root = request.root;
@@ -2318,11 +2387,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL and the
-        // privilege flags of the exported method. The deprecated v1 converters above have no
-        // exported method of their own; they keep their synthetic descriptor's answer.
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
+        // privilege flags, and access_right of the exported method. The deprecated v1
+        // converters above have no exported method of their own; they keep their synthetic
+        // descriptor's answer.
         if !converted {
             if let Err(status) = method.caller_check(caller.priv_level()) {
+                return status;
+            }
+            if !caller.is_kernel()
+                && let Err(status) = user_control_access(method, caller.admin)
+            {
                 return status;
             }
         }
