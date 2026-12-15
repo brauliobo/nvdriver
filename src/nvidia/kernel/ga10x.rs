@@ -197,6 +197,28 @@ impl DetachedQuarantine {
     }
 }
 
+const KCB_REF_RETIRED: u32 = 1 << 31;
+
+#[cfg(test)]
+static TEST_GPU_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct GpuRefGuard(*const Ga10xGpu);
+
+impl Drop for GpuRefGuard {
+    fn drop(&mut self) {
+        release_gpu_ref(self.0);
+    }
+}
+
+fn release_gpu_ref(p: *const Ga10xGpu) {
+    let prev = unsafe { (*p).kcb_refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == (KCB_REF_RETIRED | 1) {
+        #[cfg(test)]
+        TEST_GPU_DROPS.fetch_add(1, Ordering::Relaxed);
+        drop(unsafe { Heap::from_raw(p.cast_mut()) });
+    }
+}
+
 impl Slot {
     fn snapshot(&self) -> SlotState {
         SlotState(self.state.load(Ordering::Acquire))
@@ -204,12 +226,56 @@ impl Slot {
 
     fn publish(&self, gpu_id: u32, state: u32) {
         self.state
-            .store(pack_slot_state(state, gpu_id), Ordering::Release);
+            .store(pack_slot_state(state, gpu_id), Ordering::SeqCst);
     }
 
     fn wait_kcb_readers(&self) {
         while self.kcb_readers.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
+        }
+    }
+
+    fn pin_active_for_events(&self, gpu_id: Option<u32>) -> Option<GpuRefGuard> {
+        struct SlotReaderGuard<'a>(&'a AtomicU32);
+        impl Drop for SlotReaderGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        let matches = |state: SlotState| {
+            state.kind() == ACTIVE && gpu_id.is_none_or(|id| state.gpu_id() == id)
+        };
+        if !matches(self.snapshot()) {
+            return None;
+        }
+        self.kcb_readers.fetch_add(1, Ordering::SeqCst);
+        let _slot_guard = SlotReaderGuard(&self.kcb_readers);
+        if matches(SlotState(self.state.load(Ordering::SeqCst))) {
+            let p = self.gpu.load(Ordering::SeqCst);
+            if !p.is_null() {
+                let prev = unsafe { (*p).kcb_refs.fetch_add(1, Ordering::AcqRel) };
+                if prev & KCB_REF_RETIRED == 0 {
+                    return Some(GpuRefGuard(p));
+                }
+                release_gpu_ref(p);
+            }
+        }
+        None
+    }
+
+    /// Releases an owned `Heap<Ga10xGpu>` once `self.state` is no longer `ACTIVE`.
+    /// Waits only for the lock-free lookup window (`kcb_readers`); if any pinned
+    /// KCB worker holds a `GpuRefGuard`, defers the actual free to the last reader's
+    /// `Drop` outside `nv_rs_rmapi_lock`.
+    fn release_owned_gpu(&self, gpu: Heap<Ga10xGpu>) {
+        self.wait_kcb_readers();
+        let p = gpu.into_raw();
+        let prev = unsafe { (*p).kcb_refs.fetch_or(KCB_REF_RETIRED, Ordering::AcqRel) };
+        if prev == 0 {
+            #[cfg(test)]
+            TEST_GPU_DROPS.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { Heap::from_raw(p) });
         }
     }
 
@@ -313,7 +379,7 @@ impl Slot {
     fn publish_teardown(&self, gpu_id: u32, next: u32) {
         let previous = SlotState(
             self.state
-                .swap(pack_slot_state(next, gpu_id), Ordering::Release),
+                .swap(pack_slot_state(next, gpu_id), Ordering::SeqCst),
         );
         #[cfg(not(any(test, feature = "host")))]
         if matches!(previous.kind(), BOOTING_LOST | ENDING) {
@@ -432,6 +498,7 @@ impl Slot {
             );
         }
         unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
+        self.release_owned_gpu(gpu);
         self.finish_teardown(gpu_id, false, pending_hbm);
         crate::gsp_route::forget_gpu(gpu_id, None);
         if pending_hbm != 0 {
@@ -465,7 +532,9 @@ impl Slot {
             let abandoned = g.quarantine_skipped_teardown() && g.abandon_dma();
             if abandoned {
                 g.objs.unretired_vas.clear_and_free();
-                drop(unsafe { Heap::from_raw(gpu) });
+                if let Some(owned) = unsafe { Heap::from_raw(gpu) } {
+                    self.release_owned_gpu(owned);
+                }
             }
             abandoned
         });
@@ -778,6 +847,10 @@ pub(crate) struct Ga10xGpu {
     pub zbc_mutated: bool,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    /// Lifetime reference count for lock-free KCB dispatch (`with_active_for_events` /
+    /// `each_active_for_events`). Bit 31 (`KCB_REF_RETIRED`) marks owner retirement;
+    /// bits 0..31 count pinned KCB readers. Valid all-zero.
+    kcb_refs: AtomicU32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2882,30 +2955,25 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 }
 
 /// Runs `f` on the active `Ga10xGpu` for `gpu_id` outside `nv_rs_rmapi_lock`.
-/// Pins the slot's `kcb_readers` count across the lookup and callback so teardown
-/// cannot free the `Ga10xGpu` until `f` returns.
+/// Pins the `Ga10xGpu` lifetime across `f` so teardown or quarantine cannot free
+/// the `Ga10xGpu` until `f` returns, without holding the node lock across dispatch.
 #[inline(never)]
 pub(crate) fn with_active_for_events(gpu_id: u32, f: impl FnOnce(&Ga10xGpu)) {
-    struct ReaderGuard<'a>(&'a AtomicU32);
-    impl Drop for ReaderGuard<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
+    for s in SLOTS.iter() {
+        if let Some(guard) = s.pin_active_for_events(Some(gpu_id)) {
+            f(unsafe { &*guard.0 });
+            return;
         }
     }
+}
 
-    let expected = pack_slot_state(ACTIVE, gpu_id);
+/// Runs `f` on every active `Ga10xGpu` outside `nv_rs_rmapi_lock`, pinning each
+/// GPU's lifetime across `f` so teardown or quarantine cannot free it concurrently.
+#[inline(never)]
+pub(crate) fn each_active_for_events(mut f: impl FnMut(&Ga10xGpu)) {
     for s in SLOTS.iter() {
-        if s.snapshot().0 != expected {
-            continue;
-        }
-        s.kcb_readers.fetch_add(1, Ordering::SeqCst);
-        let _guard = ReaderGuard(&s.kcb_readers);
-        if s.state.load(Ordering::SeqCst) == expected {
-            let p = s.gpu.load(Ordering::SeqCst);
-            if !p.is_null() {
-                f(unsafe { &*p });
-                return;
-            }
+        if let Some(guard) = s.pin_active_for_events(None) {
+            f(unsafe { &*guard.0 });
         }
     }
 }
@@ -3374,20 +3442,23 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
                 let (dma_leaked, pending_hbm) = h.get().teardown();
                 if dma_leaked {
                     slot.retire_gpu(h.into_raw());
-                } else if pending_hbm == 0 {
-                    // GSP-RM and the falcons confirmed stopped and its DMA closed (`teardown`): the same clean stop
-                    // that `end` re-arms after, so the next open boots it again, as stock retries `rm_init_adapter` on
-                    // the next open after a failed one (615 nv.c `nv_start_device`); a stop it cannot confirm stays
-                    // refused and quarantined
-                    gmc_rearm(gpu_id, cur_dsn, cur_identity);
-                    ga10x_gsp::note(
-                        pci,
-                        b"gmc: GSP-RM stopped cleanly after a failed setup; the next open boots it again (gpu)\0",
-                        u64::from(gpu_id),
-                        0,
-                        0,
-                        0,
-                    );
+                } else {
+                    if pending_hbm == 0 {
+                        // GSP-RM and the falcons confirmed stopped and its DMA closed (`teardown`): the same clean stop
+                        // that `end` re-arms after, so the next open boots it again, as stock retries `rm_init_adapter` on
+                        // the next open after a failed one (615 nv.c `nv_start_device`); a stop it cannot confirm stays
+                        // refused and quarantined
+                        gmc_rearm(gpu_id, cur_dsn, cur_identity);
+                        ga10x_gsp::note(
+                            pci,
+                            b"gmc: GSP-RM stopped cleanly after a failed setup; the next open boots it again (gpu)\0",
+                            u64::from(gpu_id),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                    slot.release_owned_gpu(h);
                 }
                 slot.refresh_dsn_for_pending_hbm(pci, dma_leaked, pending_hbm);
                 slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
@@ -3768,7 +3839,6 @@ fn finish_active_teardown(
     let pci = slot.pci_token.load(Ordering::Relaxed) as *mut c_void;
     let gmc = gpu.get().gmc();
     let (dma_leaked, mut pending_hbm) = teardown(gpu.get());
-    slot.wait_kcb_readers();
     if dma_leaked {
         slot.retire_gpu(gpu.into_raw());
     } else {
@@ -3784,6 +3854,7 @@ fn finish_active_teardown(
                 slot.pci_identity.load(Ordering::Relaxed),
             );
         }
+        slot.release_owned_gpu(gpu);
     }
     unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
     if removing && !dma_leaked {
@@ -3994,6 +4065,7 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
 
 #[cfg(test)]
 pub(crate) fn reset_slots_for_test() {
+    TEST_GPU_DROPS.store(0, Ordering::Relaxed);
     for s in &SLOTS {
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
         s.kcb_readers.store(0, Ordering::Relaxed);
@@ -6835,6 +6907,141 @@ mod tests {
         slot2.release();
 
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn pinned_kcb_worker_survives_concurrent_quarantine_until_unpinned() {
+        use crate::ga10x_events::PendingKernelCb;
+        use crate::gsp_bringup::{
+            NodeLockGuard, test_clear_pci_suspend_revoked, test_revoke_pci_for_suspend,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        unsafe extern "C" {
+            fn fixture_pci_remove(pci: *mut c_void);
+        }
+
+        static KCB_HITS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn test_kcb(_arg: *mut c_void) {
+            KCB_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        #[derive(Clone, Copy)]
+        enum QuarantinePath {
+            PciRemoved,
+            SuspendDmaRevoked,
+            AerSkipTeardown,
+        }
+
+        let _guard = test_quarantine_lock();
+        for (idx, path) in [
+            QuarantinePath::PciRemoved,
+            QuarantinePath::SuspendDmaRevoked,
+            QuarantinePath::AerSkipTeardown,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reset_native_quarantine_for_test();
+            reset_slots_for_test();
+            KCB_HITS.store(0, Ordering::Relaxed);
+
+            let gpu_id = 0x0004_0200 + idx as u32;
+            let baseline = 0x0001_3c01;
+            let pci = unsafe { fixture_pci_create() };
+            let slot = &SLOTS[0];
+            slot.reserve(pci, gpu_id, 0x20 + idx as u64, 1);
+
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            gpu.get().gsp =
+                Ga10xGsp::test_state_with_hbm_baseline(pci, gpu_id, baseline).into_raw();
+            assert!(gpu.get().ev.queue_kernel_cb(PendingKernelCb {
+                client: 1,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                h_event: 1,
+                data: 0,
+                status: 0,
+                callback_fn: test_kcb as *const () as usize as u64,
+                callback_arg: 0,
+                ev_data: [0; 2],
+                ev_data_words: 0,
+            }));
+            slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+            slot.publish(gpu_id, ACTIVE);
+
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let entered_w = Arc::clone(&entered);
+            let release_w = Arc::clone(&release);
+
+            let worker = std::thread::spawn(move || {
+                let mut ran = false;
+                with_active_for_events(gpu_id, |g| {
+                    ran = true;
+                    // Pause the pinned worker BEFORE its first `kcb_stopped` read.
+                    entered_w.store(true, Ordering::Release);
+                    while !release_w.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    // Safe to read `kcb_stopped` after concurrent quarantine: GPU is still alive
+                    // and `quarantine_skipped_teardown()` marked `kcb_stopped = true`.
+                    assert!(!g.ev.has_pending_kcb());
+                    g.ev.dispatch_kernel_cbs();
+                });
+                assert!(ran, "worker must pin the active GPU before quarantine");
+            });
+
+            while !entered.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+
+            {
+                let _node_guard = NodeLockGuard::acquire();
+                match path {
+                    QuarantinePath::PciRemoved => {
+                        unsafe { fixture_pci_remove(pci) };
+                        assert_eq!(end(gpu_id, false), Err(EIO));
+                    }
+                    QuarantinePath::SuspendDmaRevoked => {
+                        test_revoke_pci_for_suspend(pci);
+                        assert_eq!(end(gpu_id, false), Err(EIO));
+                        test_clear_pci_suspend_revoked(pci);
+                    }
+                    QuarantinePath::AerSkipTeardown => {
+                        mark_suspend_teardown_skipped(gpu_id);
+                    }
+                }
+                assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+                assert!(slot.gpu.load(Ordering::Relaxed).is_null());
+                assert_eq!(
+                    TEST_GPU_DROPS.load(Ordering::Acquire),
+                    0,
+                    "pinned GPU must not be freed while a KCB worker holds a pin"
+                );
+                // Even detaching and releasing the slot while the worker is pinned must not free
+                // the GPU early.
+                finish_remove(gpu_id);
+                assert_slot_released(slot);
+                assert_eq!(TEST_GPU_DROPS.load(Ordering::Acquire), 0);
+            }
+
+            release.store(true, Ordering::Release);
+            worker.join().unwrap();
+
+            assert_eq!(KCB_HITS.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                TEST_GPU_DROPS.load(Ordering::Acquire),
+                1,
+                "GPU must be freed once the last pinned KCB worker releases its pin"
+            );
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
