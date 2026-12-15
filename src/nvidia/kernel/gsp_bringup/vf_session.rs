@@ -1892,10 +1892,75 @@ fn free_vf_object_settling_copy(
     }
     let st = free_vf_object(gpu, i, parent, object);
     if st == NvStatus::OK {
+        if let Err(err) = reconcile_surviving_alias_after_unconfirmed_copy(gpu, gfid, slot) {
+            gpu.vf.pending_pde_copies[gfid].free_pending = true;
+            return err;
+        }
         gpu.vf.pending_pde_copies[gfid].clear();
         gpu.vf.pending_pde_writes[gfid] = PendingPdbWrite::NONE;
     }
     st
+}
+
+/// After an unconfirmed `COPY_SERVER_RESERVED_PDES` target is freed without retrying COPY, check
+/// whether any surviving VA-space alias still reaches the same `(gfid, pde3)` backing. If so,
+/// reconcile the candidate COPY's reserved PDEs against `pre_entries` (converting any SPA entries
+/// GSP-RM wrote if it had applied the timed-out COPY); if the backing changed, update every
+/// surviving alias's revision/levels and drop any stale scan replay.
+#[inline(never)]
+fn reconcile_surviving_alias_after_unconfirmed_copy(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    slot: VfVmmuSlot,
+) -> Result<(), NvStatus> {
+    let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
+        return Err(status::NO_MEMORY);
+    };
+    let block = backing.get();
+    let pending = &gpu.vf.pending_pde_copies[gfid];
+    copy(block, &pending.request);
+    let pre_entries = pending.pre_entries;
+    let virt_lo = rd64(block, 0x10);
+    let mut levels = [(0, 0, 0); COPY_PDE_LEVELS];
+    translate_reserved_pdes(slot, block, &mut levels)?;
+    let pde3 = levels[0].0;
+    if pde3 == 0 {
+        return Ok(());
+    }
+    let has_surviving_alias = gpu
+        .vf
+        .va_spaces
+        .iter()
+        .chain(gpu.vf.device_default_vas.iter())
+        .any(|other| other.client != 0 && other.gfid == gfid && other.pde3 == pde3);
+    if !has_surviving_alias {
+        return Ok(());
+    }
+    let changed = reconcile_vf_reserved_pdes(gpu, gfid, slot, virt_lo, &levels, pre_entries)
+        .map_err(|error| rm_status(Err(error)))?;
+    if changed {
+        let rev = gpu.vf.next_vas_backing_rev();
+        for (other, other_pw) in gpu
+            .vf
+            .va_spaces
+            .iter_mut()
+            .zip(gpu.vf.pending_vas_pde_writes.iter_mut())
+            .chain(
+                gpu.vf
+                    .device_default_vas
+                    .iter_mut()
+                    .zip(gpu.vf.pending_default_vas_pde_writes.iter_mut()),
+            )
+        {
+            if other.client != 0 && other.gfid == gfid && other.pde3 == pde3 {
+                other.backing_rev = rev;
+                other.reserved_va_lo = virt_lo;
+                store_reserved_pde_levels(&mut other.reserved_levels, &levels);
+                *other_pw = PendingPdbWrite::NONE;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Publishes the reserved PDEs of a copy GSP-RM accepted, from the request the guest sent. The copy stays recorded,
@@ -2804,7 +2869,7 @@ fn copy_server_reserved_pdes(
         if gpu.vf.pending_pde_copies[gfid].active() {
             gpu.vf.pending_pde_copies[gfid].confirm(st.0, block);
         }
-        reconcile_vf_reserved_pdes(gpu, gfid, slot, virt_lo, &levels, pre_entries).map(|()| {
+        reconcile_vf_reserved_pdes(gpu, gfid, slot, virt_lo, &levels, pre_entries).map(|_| {
             gpu.vf.pending_pde_copies[gfid].published = true;
         })
     } else {
@@ -4547,8 +4612,8 @@ fn reconcile_vf_reserved_pdes(
     virt_lo: u64,
     levels: &ReservedPdeLevels,
     pre_entries: [u64; 3],
-) -> Result<(), i32> {
-    if convert_vf_reserved_pdes_to_gpa(
+) -> Result<bool, i32> {
+    let changed = convert_vf_reserved_pdes_to_gpa(
         &gpu.mem,
         &mut gpu.vf.slots[gfid].pdb_flush_pending,
         &mut gpu.vf.pending_pde_writes[gfid],
@@ -4557,10 +4622,12 @@ fn reconcile_vf_reserved_pdes(
         virt_lo,
         levels,
         Some(pre_entries),
-    )? {
+    )?;
+    if changed {
         trace(gpu, 119, gfid.get(), (virt_lo >> 20) as u32);
     }
-    complete_vf_pdb_flush(gpu, gfid)
+    complete_vf_pdb_flush(gpu, gfid)?;
+    Ok(changed)
 }
 
 #[inline(never)]
@@ -9668,6 +9735,109 @@ mod tests {
                 assert_eq!(gpu.vf.pending_vas_pde_writes[1].value, saved_replay.value);
                 assert_eq!(gpu.vf.pending_vas_pde_writes[1].rev, saved_replay.rev);
                 gpu.vf.pending_pde_copies[gfid].clear();
+            });
+        });
+    }
+
+    #[test]
+    fn freeing_unconfirmed_copy_target_reconciles_applied_backing_for_surviving_alias() {
+        use crate::ga10x_mem::PraminFixture;
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        let target_vas = 3u32;
+        let alias_vas = 4u32;
+        let slot = ready_slot();
+        // Start with an already-GPA entry before COPY, then simulate GSP-RM applying the timed-out
+        // COPY by writing an SPA video-aperture PDE entry into VRAM before FREE completes.
+        let gpa_entry = VIDEO_APERTURE;
+        let spa_entry = ((slot.base + 0x1000) >> 4) | VIDEO_APERTURE;
+        let expected_gpa = (0x1000u64 >> 4) | VIDEO_APERTURE;
+        let mut pramin = PraminFixture {
+            pde: gpa_entry,
+            read_error_at: u32::MAX,
+            ..PraminFixture::default()
+        };
+        let replies = [
+            (
+                func::GSP_RM_CONTROL,
+                status::TIMEOUT.0,
+                &[0; RM_CONTROL_HEADER_BYTES][..],
+            ),
+            (func::FREE, 0u32, &[0; 24][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                let pde3 = slot.base;
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+
+                let old_rev = gpu.vf.next_vas_backing_rev();
+                let mut old_levels: ReservedPdeLevels = [(0, 0, 0); COPY_PDE_LEVELS];
+                old_levels[0] = (pde3, 8, 29);
+                gpu.vf.va_spaces[0] = GspVaSpace {
+                    client,
+                    handle: target_vas,
+                    pde3,
+                    gfid,
+                    backing_rev: old_rev,
+                    reserved_va_lo: 0x1000_0000,
+                    reserved_levels: [(0, 0, 0); COPY_PDE_LEVELS],
+                };
+                store_reserved_pde_levels(&mut gpu.vf.va_spaces[0].reserved_levels, &old_levels);
+                gpu.vf.va_spaces[1] = GspVaSpace {
+                    client,
+                    handle: alias_vas,
+                    pde3,
+                    gfid,
+                    backing_rev: old_rev,
+                    reserved_va_lo: 0x1000_0000,
+                    reserved_levels: [(0, 0, 0); COPY_PDE_LEVELS],
+                };
+                store_reserved_pde_levels(&mut gpu.vf.va_spaces[1].reserved_levels, &old_levels);
+                gpu.vf.pending_vas_pde_writes[1] = PendingPdbWrite {
+                    addr: pde3,
+                    value: 0xdead_beef_cafe_0003,
+                    rev: old_rev,
+                    active: true,
+                };
+
+                // Ambiguous COPY on `target_vas` with new reserved_va_lo and shift 38.
+                let mut request = [0u8; COPY_PDES_BYTES];
+                wr64(&mut request, 0x10, 0x2000_0000);
+                wr32(&mut request, 0x20, 1);
+                wr64(&mut request, 0x28, 0);
+                wr64(&mut request, 0x30, 8);
+                wr32(&mut request, 0x38, 1);
+                request[0x3c] = 38;
+                let st = forward_vf_copy_server_reserved_pdes(
+                    gpu,
+                    0,
+                    slot,
+                    target_vas,
+                    &mut VfParams(&mut request),
+                );
+                assert_eq!(st, status::BUSY_RETRY);
+                assert!(gpu.vf.pending_pde_copies[gfid].active());
+
+                // Simulate GSP-RM having applied the timed-out COPY (writing an SPA PDE entry).
+                pramin.pde = spa_entry;
+
+                // Freeing `target_vas` without retrying COPY must convert the applied SPA entry,
+                // advance the surviving alias's revision/levels, drop its stale replay, and clear
+                // the COPY fence.
+                assert_eq!(
+                    free_vf_object_settling_copy(gpu, gfid, slot, 0, client, target_vas),
+                    NvStatus::OK
+                );
+                assert!(!gpu.vf.pending_pde_copies[gfid].active());
+                assert_eq!(pramin.pde, expected_gpa);
+                assert_ne!(gpu.vf.va_spaces[1].backing_rev, old_rev);
+                assert_eq!(gpu.vf.va_spaces[1].reserved_va_lo, 0x2000_0000);
+                assert_eq!(gpu.vf.va_spaces[1].reserved_levels[0], (pde3, 8, 38));
+                assert!(!gpu.vf.pending_vas_pde_writes[1].active);
             });
         });
     }
