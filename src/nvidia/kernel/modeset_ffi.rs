@@ -523,10 +523,6 @@ pub(crate) fn dispatch_irq_for_generation(
         // waits cannot block display IRQ delivery. Both locks are released inside
         // `dispatch_irq_locked` before invoking any callback.
         let guard = LockGuard::acquire();
-        #[cfg(test)]
-        if let Some(hook) = TEST_BEFORE_GEN_LOCK.take() {
-            hook();
-        }
         let gen_guard = crate::ga10x::SlotGenLockGuard::acquire();
         if !crate::ga10x::is_active_generation(gpu_id, generation) {
             drop(gen_guard);
@@ -550,18 +546,18 @@ pub(crate) fn dispatch_irq_for_generation(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
-    static TEST_BEFORE_GEN_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
     static TEST_AFTER_GEN_CHECK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
-}
-
-#[cfg(all(test, not(nv_rs_edu_guest)))]
-pub(crate) fn test_set_before_gen_lock_hook(hook: Option<fn()>) {
-    TEST_BEFORE_GEN_LOCK.set(hook);
+    static TEST_AFTER_VBLANK_UPDATE: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_set_after_gen_check_hook(hook: Option<fn()>) {
     TEST_AFTER_GEN_CHECK.set(hook);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_after_vblank_update_hook(hook: Option<fn()>) {
+    TEST_AFTER_VBLANK_UPDATE.set(hook);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -616,6 +612,10 @@ unsafe fn dispatch_irq_locked(
                 }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
+                    #[cfg(all(test, not(nv_rs_edu_guest)))]
+                    if let Some(hook) = TEST_AFTER_VBLANK_UPDATE.take() {
+                        hook();
+                    }
                     for (slot, cb) in vblank_cbs_mut().iter().enumerate() {
                         if cb.active
                             && cb.gpu_id == gpu_id

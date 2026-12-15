@@ -239,30 +239,46 @@ pub(crate) struct SlotGenLockGuard {
 }
 
 #[cfg(test)]
+impl Drop for SlotGenLockGuard {
+    fn drop(&mut self) {
+        TEST_SLOT_GEN_HELD.set(false);
+    }
+}
+
+#[cfg(test)]
 static TEST_SLOT_GEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 std::thread_local! {
     static TEST_IN_RETIRE_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+    static TEST_BEFORE_GEN_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+    static TEST_SLOT_GEN_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 impl SlotGenLockGuard {
     pub(crate) fn acquire() -> Self {
-        Self {
-            _guard: TEST_SLOT_GEN_LOCK.lock().unwrap(),
+        if let Some(hook) = TEST_BEFORE_GEN_LOCK.take() {
+            hook();
         }
+        let _guard = TEST_SLOT_GEN_LOCK.lock().unwrap();
+        TEST_SLOT_GEN_HELD.set(true);
+        Self { _guard }
     }
 
     pub(crate) fn try_acquire() -> Option<Self> {
-        TEST_SLOT_GEN_LOCK
-            .try_lock()
-            .ok()
-            .map(|guard| Self { _guard: guard })
+        TEST_SLOT_GEN_LOCK.try_lock().ok().map(|guard| {
+            TEST_SLOT_GEN_HELD.set(true);
+            Self { _guard: guard }
+        })
     }
 
     pub(crate) fn test_available() -> bool {
         Self::try_acquire().is_some()
+    }
+
+    pub(crate) fn test_held_by_current_thread() -> bool {
+        TEST_SLOT_GEN_HELD.get()
     }
 }
 
@@ -7403,12 +7419,13 @@ mod tests {
                 mpsc::Receiver<()>,
             );
             static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+            static VBLANK_UPDATE_STATE: Mutex<Option<(u32, u64, u32, u32)>> = Mutex::new(None);
             static CB_WAIT: Mutex<Option<(u32, u64, mpsc::Receiver<()>)>> = Mutex::new(None);
             static CB_HITS: AtomicUsize = AtomicUsize::new(0);
 
             fn after_gen_check() {
                 assert!(
-                    !SlotGenLockGuard::test_available(),
+                    SlotGenLockGuard::test_held_by_current_thread(),
                     "dispatch_irq_locked must hold SlotGenLockGuard between generation check and vblank update"
                 );
                 assert!(
@@ -7442,12 +7459,37 @@ mod tests {
                 *CB_WAIT.lock().unwrap() = Some((gpu_id, generation, aer_done_rx));
             }
 
+            fn after_vblank_update() {
+                let (gpu_id, generation, head, before) = VBLANK_UPDATE_STATE
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("vblank update hook state must be armed");
+                assert!(
+                    SlotGenLockGuard::test_held_by_current_thread(),
+                    "dispatch thread must still own SlotGenLockGuard at increment_vblank()"
+                );
+                assert_eq!(
+                    crate::modeset_ffi::test_vblank_counter(head),
+                    before + 1,
+                    "vblank counter must already be incremented while holding SlotGenLockGuard"
+                );
+                assert!(
+                    is_active_generation(gpu_id, generation),
+                    "slot must remain active through increment_vblank() while holding SlotGenLockGuard"
+                );
+            }
+
             extern "C" fn vblank_cb(_user_data: usize, _head: u32) {
                 let (gpu_id, generation, aer_done_rx) = CB_WAIT
                     .lock()
                     .unwrap()
                     .take()
                     .expect("callback wait receiver must be armed");
+                assert!(
+                    !SlotGenLockGuard::test_held_by_current_thread(),
+                    "dispatch thread must release SlotGenLockGuard before invoking callback"
+                );
                 // Waiting for AER teardown (which acquires `SlotGenLockGuard`) inside the
                 // callback proves callbacks run strictly outside `SlotGenLockGuard`.
                 aer_done_rx
@@ -7495,6 +7537,7 @@ mod tests {
             let (aer_done_tx, aer_done_rx) = mpsc::sync_channel::<()>(1);
             *HOOK_STATE.lock().unwrap() =
                 Some((gpu_id, generation, head, before, aer_go_tx, aer_done_rx));
+            *VBLANK_UPDATE_STATE.lock().unwrap() = Some((gpu_id, generation, head, before));
             CB_HITS.store(0, Ordering::Relaxed);
 
             let aer_thread = std::thread::spawn(move || {
@@ -7510,6 +7553,7 @@ mod tests {
             });
 
             crate::modeset_ffi::test_set_after_gen_check_hook(Some(after_gen_check));
+            crate::modeset_ffi::test_set_after_vblank_update_hook(Some(after_vblank_update));
             let dispatched = crate::modeset_ffi::dispatch_irq_for_generation(
                 DispIrqEventKind::Vblank,
                 gpu_id,
@@ -7517,16 +7561,22 @@ mod tests {
                 0,
                 generation,
             );
+            crate::modeset_ffi::test_set_after_vblank_update_hook(None);
             crate::modeset_ffi::test_set_after_gen_check_hook(None);
 
             // If dispatch returned without firing `after_gen_check`, clear `HOOK_STATE` to drop
             // `aer_go_tx` before joining so the worker exits immediately instead of hanging.
             if HOOK_STATE.lock().unwrap().take().is_some() {
+                let _ = VBLANK_UPDATE_STATE.lock().unwrap().take();
                 let _ = aer_thread.join();
                 panic!(
                     "dispatch_irq_for_generation returned {dispatched} without triggering after_gen_check hook"
                 );
             }
+            assert!(
+                VBLANK_UPDATE_STATE.lock().unwrap().take().is_none(),
+                "dispatch_irq_locked must trigger after_vblank_update hook"
+            );
 
             let aer_outcome = aer_thread.join().unwrap();
             assert_eq!(dispatched, 1);
@@ -7582,7 +7632,7 @@ mod tests {
                 let (at_lock_tx, at_lock_rx) = mpsc::sync_channel::<()>(1);
                 *BEFORE_GEN_LOCK_TX.lock().unwrap() = Some(at_lock_tx);
                 let handle = std::thread::spawn(move || {
-                    crate::modeset_ffi::test_set_before_gen_lock_hook(Some(before_gen_lock));
+                    TEST_BEFORE_GEN_LOCK.set(Some(before_gen_lock));
                     let dispatched = crate::modeset_ffi::dispatch_irq_for_generation(
                         DispIrqEventKind::Vblank,
                         gpu_id,
@@ -7590,7 +7640,7 @@ mod tests {
                         0,
                         generation,
                     );
-                    crate::modeset_ffi::test_set_before_gen_lock_hook(None);
+                    TEST_BEFORE_GEN_LOCK.set(None);
                     // Drop any unsent sender so the retirement hook wakes immediately on regression.
                     let _ = BEFORE_GEN_LOCK_TX.lock().unwrap().take();
                     dispatched

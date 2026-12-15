@@ -533,24 +533,29 @@ static bool nv_rs_dma_gpu_session_quiesced(u32 gpu_id, u64 session_id)
 	return false;
 }
 
-/* Consumes QUIESCED verdicts for `gpu_id` after the reclaimer has settled every parked buffer
- * belonging to those sessions.  MAY_WRITE verdicts are never cleared here, so an earlier
+/* Takes up to `max_sessions` QUIESCED session verdicts for `gpu_id` and frees their slots
+ * atomically before the reclaimer settles the parked buffers belonging to those sessions.
+ * Any QUIESCED verdict published concurrently after this call survives in the table for the
+ * next reclaim or module-drain pass.  MAY_WRITE verdicts are never cleared here, so an earlier
  * unconfirmed stop stays recorded across replacement GPU cycles. */
-static void nv_rs_dma_gpu_consume_quiesced(u32 gpu_id)
+static unsigned int nv_rs_dma_gpu_take_quiesced(u32 gpu_id, u64 *out_sessions,
+						unsigned int max_sessions)
 {
-	unsigned int i;
+	unsigned int i, count = 0;
 
 	mutex_lock(&nv_rs_dma_gpu_lock);
-	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS && count < max_sessions; i++) {
 		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
 
 		if (v->state == NV_RS_DMA_GPU_QUIESCED && v->gpu_id == gpu_id) {
+			out_sessions[count++] = v->session_id;
 			v->state = NV_RS_DMA_GPU_SLOT_FREE;
 			v->gpu_id = 0;
 			v->session_id = 0;
 		}
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return count;
 }
 
 /* A teardown that recorded the firmware stopped is the closest thing to a confirmed client free
@@ -812,6 +817,8 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
+#define NV_RS_DMA_QUIESCED_BATCH 16U
+
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
@@ -820,6 +827,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	struct nv_rs_retained_dma *r, *tmp;
 	u64 current_session = nv_rs_dma_gpu_current_session(gpu_id);
 	u32 released = 0;
+	unsigned int batch;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
@@ -830,25 +838,48 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
-	/* Release only buffers whose OWN PCI session recorded a confirmed stop, retry RM free only
-	 * for buffers belonging to the currently bound PCI session, and leave buffers from any
-	 * earlier unconfirmed session parked so a replacement GPU at the same BDF cannot free
-	 * them. */
+	/* Take and consume only the QUIESCED verdicts already published for `gpu_id`, settling
+	 * every parked buffer in `todo` that belongs to those sessions.  A clean stop published
+	 * concurrently for another session after its batch was taken stays in the table for the
+	 * next reclaim or module drain pass. */
+	for (batch = 0;
+	     batch < (NV_RS_MODESET_QUIESCED_VERDICTS + NV_RS_DMA_QUIESCED_BATCH - 1U) /
+		     NV_RS_DMA_QUIESCED_BATCH;
+	     batch++) {
+		u64 quiesced_sessions[NV_RS_DMA_QUIESCED_BATCH];
+		unsigned int n, i;
+
+		n = nv_rs_dma_gpu_take_quiesced(gpu_id, quiesced_sessions,
+						NV_RS_DMA_QUIESCED_BATCH);
+		if (n == 0)
+			break;
+		list_for_each_entry_safe(r, tmp, &todo, link) {
+			for (i = 0; i < n; i++) {
+				if (r->session_id == quiesced_sessions[i]) {
+					list_del(&r->link);
+					pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU session was confirmed stopped\n",
+						r->h_client);
+					nv_rs_modeset_dma_free(&r->buf);
+					kfree(r);
+					released++;
+					break;
+				}
+			}
+		}
+		if (n < NV_RS_DMA_QUIESCED_BATCH)
+			break;
+	}
+
+	/* Retry RM free only for buffers belonging to the currently bound PCI session, and leave
+	 * buffers from any earlier unconfirmed session parked so a replacement GPU at the same
+	 * BDF cannot free them. */
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
-		if (nv_rs_dma_gpu_session_quiesced(gpu_id, r->session_id)) {
-			pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU session was confirmed stopped\n",
-				r->h_client);
-			nv_rs_modeset_dma_free(&r->buf);
-			kfree(r);
-			released++;
-		} else if (r->session_id == current_session) {
+		if (r->session_id == current_session)
 			list_add_tail(&r->link, &retry_todo);
-		} else {
+		else
 			list_add_tail(&r->link, &keep_parked);
-		}
 	}
-	nv_rs_dma_gpu_consume_quiesced(gpu_id);
 
 	if (!list_empty(&keep_parked)) {
 		mutex_lock(&nv_rs_retained_dma_lock);

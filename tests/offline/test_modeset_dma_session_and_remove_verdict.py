@@ -102,6 +102,7 @@ static struct pci_dev *pci_dev_get(struct pci_dev *p) { if (p) p->refcount++; re
 static void pci_dev_put(struct pci_dev *p) { if (p) { assert(p->refcount > 0); p->refcount--; } }
 
 static void (*on_dma_alloc_hook)(struct device *dev);
+static void (*on_dma_free_hook)(struct device *dev);
 static int dma_freed_count;
 static void *dma_alloc_coherent(struct device *dev, size_t sz, dma_addr_t *addr, int flags) {
     (void)flags;
@@ -111,7 +112,9 @@ static void *dma_alloc_coherent(struct device *dev, size_t sz, dma_addr_t *addr,
     return calloc(1, sz);
 }
 static void dma_free_coherent(struct device *dev, size_t sz, void *va, dma_addr_t addr) {
-    (void)dev; (void)sz; (void)addr;
+    (void)sz; (void)addr;
+    if (on_dma_free_hook)
+        on_dma_free_hook(dev);
     dma_freed_count++;
     free(va);
 }
@@ -137,6 +140,7 @@ HARNESS_MAIN = r"""
 static struct pci_dev pdev_old = { .id = 1, .refcount = 1 };
 static struct pci_dev pdev_new = { .id = 2, .refcount = 1 };
 static const u32 TEST_GPU_ID = 0x00000100U;
+static const u32 TEST_GPU_ID_2 = 0x00000200U;
 
 static void race_remove_and_reprobe(struct device *dev) {
     (void)dev;
@@ -145,6 +149,14 @@ static void race_remove_and_reprobe(struct device *dev) {
     nv_rs_modeset_dma_note_gpu_quiescence(TEST_GPU_ID, 100ULL, false);
     nv_rs_modeset_dma_note_gpu_probe(&pdev_new, TEST_GPU_ID, 200ULL);
     on_dma_alloc_hook = NULL;
+}
+
+static void race_publish_quiesced_during_reclaim(struct device *dev) {
+    (void)dev;
+    /* Simulate PCI teardown publishing a clean stop for session 500 after reclaim has already
+     * taken the QUIESCED verdicts for the current pass (session 400). */
+    nv_rs_modeset_dma_note_gpu_quiescence(TEST_GPU_ID_2, 500ULL, true);
+    on_dma_free_hook = NULL;
 }
 
 int main(void) {
@@ -181,9 +193,36 @@ int main(void) {
     assert(dma_freed_count == 1);
     assert(pdev_third.refcount == 1);
 
-    /* 4. Module drain still refuses to free session 100's buffer (MAY_WRITE). */
+    /* 4. A clean stop published concurrently for session 500 while reclaim is settling
+     *    session 400 must NOT be discarded by the in-flight pass; it must survive for the next
+     *    reclaim pass (and stop-confirmed check). */
+    struct pci_dev pdev_s400 = { .id = 4, .refcount = 1 };
+    struct pci_dev pdev_s500 = { .id = 5, .refcount = 1 };
+    nv_rs_modeset_dma_note_gpu_probe(&pdev_s400, TEST_GPU_ID_2, 400ULL);
+    assert(nv_rs_modeset_dma_alloc(TEST_GPU_ID_2, 4096, &buf) == 0);
+    nv_rs_modeset_dma_park(&buf, TEST_GPU_ID_2, 0xc1d00004U);
+    nv_rs_modeset_dma_note_gpu_quiescence(TEST_GPU_ID_2, 400ULL, true);
+
+    nv_rs_modeset_dma_note_gpu_probe(&pdev_s500, TEST_GPU_ID_2, 500ULL);
+    assert(nv_rs_modeset_dma_alloc(TEST_GPU_ID_2, 4096, &buf) == 0);
+    nv_rs_modeset_dma_park(&buf, TEST_GPU_ID_2, 0xc1d00005U);
+
+    on_dma_free_hook = race_publish_quiesced_during_reclaim;
+    assert(nv_rs_modeset_dma_reclaim(TEST_GPU_ID_2) == 1);
+    assert(on_dma_free_hook == NULL);
+    assert(dma_freed_count == 2);
+    assert(pdev_s400.refcount == 1);
+    /* Session 500's QUIESCED verdict must still be intact after pass 1. */
+    assert(nv_rs_modeset_dma_gpu_stop_confirmed(TEST_GPU_ID_2));
+    /* Pass 2 consumes session 500's surviving verdict and frees its parked buffer. */
+    assert(nv_rs_modeset_dma_reclaim(TEST_GPU_ID_2) == 1);
+    assert(dma_freed_count == 3);
+    assert(pdev_s500.refcount == 1);
+    assert(!nv_rs_modeset_dma_gpu_stop_confirmed(TEST_GPU_ID_2));
+
+    /* 5. Module drain still refuses to free session 100's buffer (MAY_WRITE). */
     nv_rs_modeset_dma_drain();
-    assert(dma_freed_count == 1);
+    assert(dma_freed_count == 3);
     assert(pdev_new.refcount == 1);
     return 0;
 }
