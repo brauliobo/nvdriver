@@ -8815,6 +8815,15 @@ fn set_deferred_root_probe_slot_cursor(gpu: u32, cursor: usize) {
     }
 }
 
+fn set_deferred_root_overflow_cursor(gpu: u32, cursor: usize) {
+    let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+    for slot in slots.iter_mut() {
+        if slot.used && slot.gpu == gpu && !slot.probe {
+            slot.overflow_cursor = Some(cursor);
+        }
+    }
+}
+
 fn clear_deferred_root_probe_quota_cancel(gpu: u32) {
     let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
     for slot in slots.iter_mut() {
@@ -9358,6 +9367,38 @@ fn next_eligible_pending_root_pos(
     None
 }
 
+fn next_eligible_overflow_root_pos(
+    g: &Ga10xGpu,
+    gpu: u32,
+    cursor: usize,
+    max_retries: Option<u8>,
+) -> Option<usize> {
+    let hi = mirror_hi();
+    if hi == 0 {
+        return None;
+    }
+    let start_offset = if cursor >= PENDING_ROOTS_CAP && cursor < PENDING_ROOTS_CAP + hi {
+        cursor - PENDING_ROOTS_CAP
+    } else {
+        0
+    };
+    for step in 0..hi {
+        let i = (start_offset + step) % hi;
+        let rr = table()[i];
+        if rr.used
+            && rr.class == CLASS_ROOT
+            && rr.retired.is_some()
+            && rr.root_orphaned
+            && rr.gpu == gpu
+            && max_retries.is_none_or(|limit| rr.root_deferred_retries < limit)
+            && !g.vf.owns_client_handle(rr.client)
+        {
+            return Some(PENDING_ROOTS_CAP + i);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OrphanRootSweepScope {
     All,
@@ -9373,7 +9414,7 @@ fn sweep_orphaned_roots(
     cursor: &mut usize,
     max_retries: Option<u8>,
     scope: OrphanRootSweepScope,
-) -> (bool, bool, Option<usize>) {
+) -> (bool, bool, Option<usize>, bool) {
     let hi = if scope == OrphanRootSweepScope::PendingOnly {
         0
     } else {
@@ -9381,7 +9422,7 @@ fn sweep_orphaned_roots(
     };
     let total = PENDING_ROOTS_CAP + hi;
     if total == 0 || (scope == OrphanRootSweepScope::OverflowOnly && hi == 0) {
-        return (false, false, None);
+        return (false, false, None, false);
     }
     let (range_base, range_len) = if scope == OrphanRootSweepScope::OverflowOnly {
         (PENDING_ROOTS_CAP, hi)
@@ -9393,10 +9434,11 @@ fn sweep_orphaned_roots(
     } else {
         0
     };
+    let norm_start = range_base + start_offset;
     let mut released = false;
     let mut stopped = false;
     let mut attempted_pos = None;
-    let mut next_cursor = range_base + start_offset;
+    let mut next_cursor = norm_start;
     for step in 0..range_len {
         let pos = range_base + ((start_offset + step) % range_len);
         if pos < PENDING_ROOTS_CAP {
@@ -9469,8 +9511,9 @@ fn sweep_orphaned_roots(
         }
         next_cursor = range_base + ((pos - range_base + 1) % range_len);
     }
+    let wrapped = attempted_pos.is_some() && next_cursor <= norm_start;
     *cursor = next_cursor;
-    (released, stopped, attempted_pos)
+    (released, stopped, attempted_pos, wrapped)
 }
 
 #[inline(never)]
@@ -9581,7 +9624,7 @@ fn retry_orphaned_roots_inner(
         {
             let followup_cursor = slots[idx].cursor;
             let mut probe_cursor = deferred_root_probe_cursor(deferred_root_probe_cooldown_for(gpu));
-            let (released, stopped, attempted_pos) = sweep_orphaned_roots(
+            let (released, stopped, attempted_pos, _) = sweep_orphaned_roots(
                 g,
                 gpu,
                 gpu_nice.as_deref_mut(),
@@ -9668,10 +9711,16 @@ fn retry_orphaned_roots_inner(
                         && has_deferred_retryable_orphaned_overflow_root_for(g, gpu, entry_max) =>
                 {
                     // The extra alternating pending turn was canceled because pending-root quota
-                    // opened; hand off to the saved overflow successor so the mixed sweep resumes
-                    // at the next eligible overflow root instead of an older pending cursor.
+                    // opened; resolve the next eligible overflow root in overflow order before
+                    // resuming the mixed sweep so an ineligible saved overflow slot cannot wrap
+                    // into pending ahead of an earlier overflow root.
                     slots[idx].followup_turn = FollowupTurn::Normal;
-                    handoff_cursor = saved_overflow_cursor;
+                    handoff_cursor = next_eligible_overflow_root_pos(
+                        g,
+                        gpu,
+                        saved_overflow_cursor.unwrap_or(saved_cursor),
+                        entry_max,
+                    );
                     OrphanRootSweepScope::All
                 }
                 _ => {
@@ -9698,7 +9747,7 @@ fn retry_orphaned_roots_inner(
         } else {
             handoff_cursor.unwrap_or(saved_cursor)
         };
-        let (released, stopped, attempted_pos) = sweep_orphaned_roots(
+        let (released, stopped, attempted_pos, wrapped) = sweep_orphaned_roots(
             g,
             gpu,
             gpu_nice.as_deref_mut(),
@@ -9718,7 +9767,7 @@ fn retry_orphaned_roots_inner(
         if scope == OrphanRootSweepScope::OverflowOnly {
             slots[idx].overflow_cursor = Some(root_cursor);
             if saved_cursor >= PENDING_ROOTS_CAP && attempted_pos.is_some() {
-                if root_cursor <= saved_cursor {
+                if wrapped {
                     // The overflow-only sweep crossed the end of the mixed table: keep
                     // `overflow_cursor` wrapped in the overflow range, move the mixed cursor
                     // into the pending range, and let the next `PendingNext` turn advance it.
@@ -10228,12 +10277,25 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
             None
         }
     });
+    let queued_followup_overflow_target = deferred_root_retry_for(gpu).and_then(|slot| {
+        if !slot.probe && slot.cutoff_followup {
+            let overflow_cursor = slot.overflow_cursor?;
+            let entry_max = if slot.remaining == 0 {
+                Some(1)
+            } else {
+                Some(DEFERRED_ROOT_RETRY_MAX)
+            };
+            next_eligible_overflow_root_pos(g, gpu, overflow_cursor, entry_max)
+        } else {
+            None
+        }
+    });
     let mut root_cursor = deferred_root_cursor(gpu);
     let mut roots_released = false;
     let mut swept_pos = None;
     let swept_roots = !stopped;
     if swept_roots {
-        let (freed_root, roots_stopped, attempted_pos) = sweep_orphaned_roots(
+        let (freed_root, roots_stopped, attempted_pos, _) = sweep_orphaned_roots(
             g,
             gpu,
             Some(&mut node.gpu_nice),
@@ -10286,10 +10348,19 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
                 let _ = arm_deferred_root_retry(gpu);
                 if swept_roots {
                     set_deferred_root_cursor(gpu, root_cursor);
-                    if let Some(pos) = swept_pos
-                        && queued_followup_pending_target == Some(pos)
-                    {
-                        set_deferred_root_probe_cursor(gpu, (pos + 1) % PENDING_ROOTS_CAP);
+                    if let Some(pos) = swept_pos {
+                        if queued_followup_pending_target == Some(pos) {
+                            set_deferred_root_probe_cursor(gpu, (pos + 1) % PENDING_ROOTS_CAP);
+                        }
+                        if queued_followup_overflow_target == Some(pos) {
+                            let hi = mirror_hi();
+                            if hi > 0 && pos >= PENDING_ROOTS_CAP {
+                                set_deferred_root_overflow_cursor(
+                                    gpu,
+                                    PENDING_ROOTS_CAP + ((pos - PENDING_ROOTS_CAP + 1) % hi),
+                                );
+                            }
+                        }
                     }
                 }
             } else if slot.probe {
@@ -10306,10 +10377,19 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
                 }
             } else if swept_roots {
                 set_deferred_root_cursor(gpu, root_cursor);
-                if let Some(pos) = swept_pos
-                    && queued_followup_pending_target == Some(pos)
-                {
-                    set_deferred_root_probe_cursor(gpu, (pos + 1) % PENDING_ROOTS_CAP);
+                if let Some(pos) = swept_pos {
+                    if queued_followup_pending_target == Some(pos) {
+                        set_deferred_root_probe_cursor(gpu, (pos + 1) % PENDING_ROOTS_CAP);
+                    }
+                    if queued_followup_overflow_target == Some(pos) {
+                        let hi = mirror_hi();
+                        if hi > 0 && pos >= PENDING_ROOTS_CAP {
+                            set_deferred_root_overflow_cursor(
+                                gpu,
+                                PENDING_ROOTS_CAP + ((pos - PENDING_ROOTS_CAP + 1) % hi),
+                            );
+                        }
+                    }
                 }
             }
             crate::uvm_interface_ffi::schedule_retirement_retry(true);
@@ -23247,5 +23327,311 @@ mod tests {
         clear_pending_roots_gpu(gpu);
         clear_all_deferred_root_retries();
         clear_sync_gpu_device_cursor(gpu);
+    }
+
+    #[test]
+    fn cutoff_followup_quota_open_handoff_wraps_within_overflow_before_pending() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let owner_p = 203u64;
+        let owner_ovf = 204u64;
+        let base_client = 0xc1d7_9c00u32;
+        let base_ovf = 0xc1d7_9d00u32;
+        let freed = [0u8; 24];
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+
+        // Pending slot 0 is an eligible orphaned pending root; quota is open (< 64 used).
+        assert!(record_pending_root(gpu, base_client, owner_p, false));
+        let p0_idx = find_pending_root(gpu, base_client).unwrap();
+        pending_roots()[p0_idx].orphaned = true;
+        pending_roots()[p0_idx].deferred_retries = 0;
+        assert!(has_fresh_pending_root_slot(gpu));
+
+        // Overflow slot 0 is an eligible orphaned overflow root; a later mirror slot is a live
+        // (ineligible) mirror. `saved_overflow_cursor` points at the live mirror past slot 0.
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf,
+            parent: 0,
+            object: base_ovf,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 1,
+            parent: 0,
+            object: base_ovf + 1,
+            class: CLASS_ROOT,
+            retired: None,
+            ..EMPTY
+        }));
+        let live_mirror_idx = (0..mirror_hi())
+            .find(|&i| table()[i].used && table()[i].client == base_ovf + 1)
+            .unwrap();
+
+        let t0 = 63_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let mut slot = make_cutoff_followup_slot(gpu, p0_idx, 0, true);
+            slot.followup_turn = FollowupTurn::PendingNextIfQuotaFull;
+            slot.overflow_cursor = Some(PENDING_ROOTS_CAP + live_mirror_idx);
+            slot.consecutive_timeouts = 7;
+            slots[0] = slot;
+        }
+        DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
+
+        // Quota is open, so PendingNextIfQuotaFull cancels and must resolve the earlier eligible
+        // overflow root in overflow order instead of wrapping from the live mirror into P0.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(
+            find_retired_root(gpu, base_ovf).is_none(),
+            "quota-open handoff must wrap within overflow and free earlier overflow root before pending"
+        );
+        assert!(
+            find_pending_root(gpu, base_client).is_some(),
+            "pending slot 0 must not be attempted ahead of the earlier eligible overflow root"
+        );
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+    }
+
+    #[test]
+    fn sync_gpu_timeout_on_queued_overflow_target_advances_overflow_cursor() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let owner_p = 205u64;
+        let owner_ovf = 206u64;
+        let base_client = 0xc1d7_9e00u32;
+        let base_ovf = 0xc1d7_9f00u32;
+        let freed = [0u8; 24];
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+
+        // Fill pending quota so OverflowAlternating stays active.
+        for i in 0..MAX_PENDING_ROOTS_PER_GPU {
+            let c = base_client + i as u32;
+            assert!(record_pending_root(gpu, c, owner_p, false));
+        }
+        assert!(!has_fresh_pending_root_slot(gpu));
+
+        // Add three untried orphaned overflow roots O0, O1, O2.
+        for i in 0..3u32 {
+            let c = base_ovf + i;
+            assert!(add(Mirror {
+                gpu,
+                owner: owner_ovf,
+                client: c,
+                parent: 0,
+                object: c,
+                class: CLASS_ROOT,
+                retired: Some(RetiredTree::next(gpu)),
+                root_orphaned: true,
+                root_deferred_retries: 0,
+                ..EMPTY
+            }));
+        }
+        let o0_pos = PENDING_ROOTS_CAP
+            + (0..mirror_hi())
+                .find(|&i| table()[i].used && table()[i].client == base_ovf)
+                .unwrap();
+        let o1_pos = PENDING_ROOTS_CAP
+            + (0..mirror_hi())
+                .find(|&i| table()[i].used && table()[i].client == base_ovf + 1)
+                .unwrap();
+        let o2_pos = PENDING_ROOTS_CAP
+            + (0..mirror_hi())
+                .find(|&i| table()[i].used && table()[i].client == base_ovf + 2)
+                .unwrap();
+
+        let t0 = 64_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+
+        // Case A: OverflowAlternating targets O1, mixed cursor is at O0. sync_gpu times out on O0
+        // (a different root) -> overflow_cursor must remain at O1.
+        record_deferred_root_cooldown(gpu, Some(t0), Some(o0_pos), false);
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let mut slot = make_cutoff_followup_slot(gpu, o0_pos, 0, true);
+            slot.followup_turn = FollowupTurn::OverflowAlternating;
+            slot.overflow_cursor = Some(o1_pos);
+            slots[0] = slot;
+        }
+        DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
+
+        let mut node = Node::default();
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let outcome = sync_gpu(&mut node, gpu);
+                assert!(!outcome.released && outcome.timed_out);
+            });
+        });
+        assert_eq!(
+            deferred_root_retry_for(gpu).unwrap().overflow_cursor,
+            Some(o1_pos),
+            "sync_gpu timeout on O0 must leave queued overflow_cursor at O1"
+        );
+        assert_eq!(deferred_root_retry_for(gpu).unwrap().cursor, o1_pos);
+
+        // Case B: Now both cursors point to O1. sync_gpu times out on O1 (the exact queued
+        // overflow target) -> overflow_cursor must advance to O2 so the next worker pass frees O2.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let outcome = sync_gpu(&mut node, gpu);
+                assert!(!outcome.released && outcome.timed_out);
+            });
+        });
+        assert_eq!(
+            deferred_root_retry_for(gpu).unwrap().overflow_cursor,
+            Some(o2_pos),
+            "sync_gpu timeout on queued overflow target O1 must advance overflow_cursor to O2"
+        );
+
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(
+            find_retired_root(gpu, base_ovf + 2).is_none(),
+            "queued OverflowAlternating must move on to O2 after sync_gpu timed out on O1"
+        );
+        assert!(find_retired_root(gpu, base_ovf + 1).is_some());
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+    }
+
+    #[test]
+    fn cutoff_followup_overflow_wrap_uses_current_table_bounds() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let owner_ovf = 207u64;
+        let base_ovf = 0xc1d7_a000u32;
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+
+        // Populate 3 overflow roots so mirror_hi() >= 3, then remove the highest slot so
+        // saved_cursor lies outside the current table bounds.
+        for i in 0..3u32 {
+            let c = base_ovf + i;
+            assert!(add(Mirror {
+                gpu,
+                owner: owner_ovf,
+                client: c,
+                parent: 0,
+                object: c,
+                class: CLASS_ROOT,
+                retired: Some(RetiredTree::next(gpu)),
+                root_orphaned: true,
+                root_deferred_retries: 0,
+                ..EMPTY
+            }));
+        }
+        let o0_idx = (0..mirror_hi())
+            .find(|&i| table()[i].used && table()[i].client == base_ovf)
+            .unwrap();
+        let o1_idx = (0..mirror_hi())
+            .find(|&i| table()[i].used && table()[i].client == base_ovf + 1)
+            .unwrap();
+        let o2_idx = (0..mirror_hi())
+            .find(|&i| table()[i].used && table()[i].client == base_ovf + 2)
+            .unwrap();
+        assert_eq!(o0_idx, 0);
+        assert_eq!(o1_idx, 1);
+        assert_eq!(o2_idx, 2);
+
+        // Peer GPU frees the highest mirror slot (slot 2), shrinking mirror_hi() to 2.
+        clear_client_mirrors(base_ovf + 2);
+        assert_eq!(mirror_hi(), 2);
+
+        let t0 = 65_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let mut slot = make_cutoff_followup_slot(gpu, PENDING_ROOTS_CAP + o2_idx, 0, true);
+            slot.followup_turn = FollowupTurn::OverflowFirst;
+            slots[0] = slot;
+        }
+        DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
+
+        // OverflowFirst starts at normalized slot 0, times out on O0, and advances to O1.
+        // Because it did not cross the current end of the overflow table (slot 1), it must NOT
+        // falsely wrap the mixed cursor into pending (0).
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        let slot = deferred_root_retry_for(gpu).unwrap();
+        assert_eq!(
+            slot.overflow_cursor,
+            Some(PENDING_ROOTS_CAP + o1_idx),
+            "overflow_cursor should advance to slot 1"
+        );
+        assert_eq!(
+            slot.cursor,
+            PENDING_ROOTS_CAP + o1_idx,
+            "mixed cursor must advance to slot 1 instead of falsely wrapping to pending"
+        );
+        assert!(
+            !slot.mixed_wrapped_to_pending,
+            "normalized sweep from slot 0 to slot 1 did not cross the overflow boundary"
+        );
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
     }
 }
