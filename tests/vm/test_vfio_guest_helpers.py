@@ -370,6 +370,41 @@ class GuestVmlinuzTests(unittest.TestCase):
             self.assertIn(str(boot_img), calls[1])
             self.assertEqual(staged.read_bytes(), b"boot-kernel")
 
+    def test_same_release_host_kernel_update_refreshes_cached_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-refresh/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel-v1")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                parts = vfio.shlex.split(cmd)
+                src = Path(parts[3])
+                dst = Path(parts[-1])
+                dst.write_bytes(src.read_bytes())
+
+            exists = lambda p: p.is_file() and p.stat().st_size > 0
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(staged.read_bytes(), b"kernel-v1")
+
+                # Unchanged host image reuses the cached image without re-staging.
+                staged_cached = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_cached, staged)
+                self.assertEqual(len(calls), 1)
+
+                # Same-release rebuild (even with identical size) refreshes the cached image.
+                mod_img.write_bytes(b"kernel-v2")
+                staged_refreshed = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_refreshed, staged)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(staged_refreshed.read_bytes(), b"kernel-v2")
+                self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
 
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
