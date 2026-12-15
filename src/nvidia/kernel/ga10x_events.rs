@@ -313,11 +313,18 @@ impl Events {
         result
     }
 
-    pub(crate) fn register_semsurf_notify(&self, index: u32) -> NvStatus {
+    pub(crate) fn supports_semsurf_notify(&self, index: u32) -> bool {
+        if self.irq.load(Ordering::Acquire).is_null() {
+            return false;
+        }
         let slots = nonstall_notifier_mask(index & event::NOTIFY_INDEX_MASK);
-        if self.vec.iter().enumerate().any(|(slot, &vector)| {
+        self.vec.iter().enumerate().any(|(slot, &vector)| {
             slots & (1 << slot) != 0 && vector != u32::MAX
-        }) {
+        })
+    }
+
+    pub(crate) fn register_semsurf_notify(&self, index: u32) -> NvStatus {
+        if self.supports_semsurf_notify(index) {
             self.arm()
         } else {
             status::NOT_SUPPORTED
@@ -1307,9 +1314,15 @@ fn semsurf_notification_requires_a_routed_nonstall_vector() {
     events.vec[SLOT_DISP] = 0x22;
     events.irq.store(core::ptr::dangling_mut(), Ordering::Relaxed);
     events.armed.store(true, Ordering::Relaxed);
+    assert!(!events.supports_semsurf_notify(0x23));
     assert_eq!(events.register_semsurf_notify(0x23), status::NOT_SUPPORTED);
 
     events.vec[0] = 0x30;
+    assert!(events.supports_semsurf_notify(0x0c));
+    assert!(events.supports_semsurf_notify(0x3800_000c));
+    assert!(events.supports_semsurf_notify(0x23));
+    assert!(!events.supports_semsurf_notify(0x17));
+    assert!(!events.supports_semsurf_notify(0xffff));
     assert_eq!(events.register_semsurf_notify(0x0c), status::OK);
     assert_eq!(events.register_semsurf_notify(0x3800_000c), status::OK);
     assert_eq!(events.register_semsurf_notify(0x23), status::OK);
@@ -1318,6 +1331,7 @@ fn semsurf_notification_requires_a_routed_nonstall_vector() {
 
     events.irq.store(core::ptr::null_mut(), Ordering::Relaxed);
     events.armed.store(false, Ordering::Relaxed);
+    assert!(!events.supports_semsurf_notify(0x0c));
     assert_eq!(events.register_semsurf_notify(0x0c), status::NOT_SUPPORTED);
 }
 

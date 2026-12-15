@@ -14592,6 +14592,7 @@ pub(in crate::rmapi) mod pr10_tests {
         pub(in crate::rmapi) semsurf_notify_regs: Vec<(u32, u32)>,
         pub(in crate::rmapi) semsurf_notify_unregs: Vec<(u32, u32)>,
         pub(in crate::rmapi) fail_semsurf_notify_on: Option<u32>,
+        pub(in crate::rmapi) unsupported_semsurf_notify: Option<u32>,
         bar1_quarantined: Vec<(u32, u64, u64)>,
         bar1_can_retire: bool,
         disp_bind_status: Option<nv_rs_abi::NvStatus>,
@@ -14919,8 +14920,11 @@ pub(in crate::rmapi) mod pr10_tests {
         fn defers_dma_map_commit(&self, _: u32) -> bool {
             self.defer_dma_commit
         }
+        fn supports_semsurf_notify(&self, _gpu: u32, notify_index: u32) -> bool {
+            self.space_active && self.unsupported_semsurf_notify != Some(notify_index)
+        }
         fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> nv_rs_abi::NvStatus {
-            if !self.space_active {
+            if !self.supports_semsurf_notify(gpu, notify_index) {
                 return status::NOT_SUPPORTED;
             }
             if self.fail_semsurf_notify_on == Some(notify_index) {

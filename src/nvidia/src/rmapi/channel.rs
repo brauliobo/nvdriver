@@ -668,6 +668,12 @@ pub trait Engine {
     /// Pre-GSP chips stay on this no-op, and their alloc path still zeroes synchronously.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// True when `register_semsurf_notify(gpu, notify_index)` can route `notify_index` on `gpu`
+    /// without arming hardware interrupts yet.
+    fn supports_semsurf_notify(&self, _gpu: u32, _notify_index: u32) -> bool {
+        true
+    }
+
     /// Called when the first surface binding references this GPU and notification index.
     fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
         status::NOT_SUPPORTED

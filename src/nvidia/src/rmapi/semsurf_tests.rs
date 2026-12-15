@@ -3198,6 +3198,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     assert_eq!(os.atomic_pins, vec![tok_64]);
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
+    os.threshold_write_attempts.clear();
     let mut fault = ThresholdWriteFault {
         inner: &mut os,
         fail_token: tok_64,
@@ -3207,6 +3208,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     };
     node.classes
         .service_user_semsurf_waiters(None, None, None, &mut fault);
+    assert!(os.threshold_write_attempts.contains(&(tok_64, 0)));
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.posted_event_files, [who.owner]);
@@ -3233,6 +3235,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
+    os.threshold_write_attempts.clear();
     let mut fault = ThresholdWriteFault {
         inner: &mut os,
         fail_token: tok_64,
@@ -3246,6 +3249,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             .poll_semsurf_waiters(None, &mut fault, &mut fired),
         1
     );
+    assert!(os.threshold_write_attempts.contains(&(tok_64, 0)));
     assert_eq!(fired[0].status, status::INVALID_STATE);
     assert_eq!(os.posted_event_files, [who.owner, who.owner]);
     assert_eq!(os.read_u64(tok_64, 0), 20);
@@ -10616,6 +10620,7 @@ fn freeing_semsurf_alias_cancels_only_its_waiter() {
     );
     assert_eq!(fired[0].handle, surface);
     assert_eq!(fired[0].callback_arg, u64::from(surface));
+    assert_eq!(fired[0].status, status::OK);
 }
 
 #[test]
@@ -11385,6 +11390,7 @@ fn unbuffered_threshold_rescan_retry_keeps_other_backings_bounded() {
 
     os.write_u64(b, offset(0), 17);
     os.write_u64(c, offset(0), 17);
+    os.threshold_write_attempts.clear();
     let before = os.write_log.len();
     node.classes
         .flush_pending_semsurf_thresholds(&mut ThresholdWriteFault {
@@ -11398,6 +11404,13 @@ fn unbuffered_threshold_rescan_retry_keeps_other_backings_bounded() {
     assert_eq!(os.read_u64(a, a_failed), u64::MAX);
     assert_eq!(os.read_u64(b, offset(0)), 17);
     assert_eq!(os.read_u64(c, offset(0)), u64::MAX);
+    let b_attempts = os
+        .threshold_write_attempts
+        .iter()
+        .filter(|&&(tok, _)| tok == b)
+        .count();
+    assert_eq!(b_attempts, 8);
+    assert!(os.threshold_write_attempts.len() <= MAX_UNBUFFERED_RESCAN_SLOTS);
     let expected: Vec<_> = (slots - 16..slots)
         .map(|slot| (a, offset(slot)))
         .chain((0..MAX_UNBUFFERED_RESCAN_SLOTS as u64 - 16 - 8).map(|slot| (c, offset(slot))))
@@ -12706,6 +12719,7 @@ fn semsurf_register_waiter_latches_older_satisfied_waiter_before_lower_write() {
 
     // Already-satisfied REGISTER_WAITER A (wait_val=10, new_val=15) lowers counter to 15,
     // but must preserve B's pre-write satisfaction so B still completes and writes 40.
+    let cas_before = os.cmpxchg_log.len();
     let mut reg_a = [0u8; 32];
     reg_a[0..8].copy_from_slice(&0u64.to_le_bytes());
     reg_a[8..16].copy_from_slice(&10u64.to_le_bytes());
@@ -12724,6 +12738,12 @@ fn semsurf_register_waiter_latches_older_satisfied_waiter_before_lower_write() {
         ),
         0
     );
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [15, 40]);
     assert_eq!(os.read_u64(pages, 0), 40);
     assert!(!node.classes.has_semsurf_waiters());
 }
@@ -12832,12 +12852,20 @@ fn semsurf_set_value_stops_user_waiter_behind_satisfied_kernel_callback_waiter()
     assert!(node.classes.has_semsurf_waiters());
 
     let mut fired = [FiredSemWaiter::default(); 4];
+    let cas_before = os.cmpxchg_log.len();
     let emitted = node
         .classes
         .poll_semsurf_waiters(Some(gpu), &mut os, &mut fired);
     assert_eq!(emitted, 1);
     assert_eq!(fired[0].callback_fn, 0x1001);
     assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(fired[0].status, status::OK);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
     assert_eq!(os.read_u64(pages, 0), 40);
     assert!(!node.classes.has_semsurf_waiters());
 
@@ -12866,12 +12894,328 @@ fn semsurf_set_value_stops_user_waiter_behind_satisfied_kernel_callback_waiter()
     assert_eq!(os.read_u64(pages, 0), 12);
     assert!(node.classes.has_semsurf_waiters());
 
+    let cas_before = os.cmpxchg_log.len();
     let emitted = node
         .classes
         .poll_semsurf_waiters(Some(gpu), &mut os, &mut fired);
     assert_eq!(emitted, 1);
     assert_eq!(fired[0].callback_fn, 0x1002);
     assert_eq!(fired[0].callback_arg, 10);
+    assert_eq!(fired[0].status, status::OK);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
     assert_eq!(os.read_u64(pages, 0), 40);
     assert!(!node.classes.has_semsurf_waiters());
+}
+
+#[test]
+fn semsurf_gpu_filtered_poll_preserves_cross_gpu_shared_counter_order() {
+    let gpu_a = 0x1124u32;
+    let gpu_b = 0x1125u32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu_a)).unwrap();
+    node.gpus.add(ga106(1, gpu_b)).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(416, false, 3);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (dev_a, sub_a) = subdevice_on(&mut node, &who, client, 0);
+    let (_dev_b, sub_b) = subdevice_on(&mut node, &who, client, 1);
+
+    let backing = 0x5160;
+    let backing_other = 0x5161;
+    let surf_a = 0x5162;
+    let surf_b = 0x5163;
+    let surf_other = 0x5164;
+    for handle in [backing, backing_other] {
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                dev_a,
+                handle,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+    }
+    for (subdev, surf, mem) in [
+        (sub_a, surf_a, backing),
+        (sub_b, surf_b, backing),
+        (sub_a, surf_other, backing_other),
+    ] {
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                subdev,
+                surf,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut surface_params(mem),
+            ),
+            0
+        );
+    }
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let memory::Backing::System {
+        pages: pages_other, ..
+    } = node
+        .classes
+        .memory
+        .find(client, backing_other)
+        .unwrap()
+        .backing
+    else {
+        panic!("expected system memory");
+    };
+    let sid_a = node.classes.find(client, surf_a).unwrap().instance;
+    let sid_b = node.classes.find(client, surf_b).unwrap().instance;
+    let sid_other = node.classes.find(client, surf_other).unwrap().instance;
+    let rec_a = node.classes.find_semsurf(sid_a).unwrap();
+    let rec_b = node.classes.find_semsurf(sid_b).unwrap();
+    let rec_other = node.classes.find_semsurf(sid_other).unwrap();
+
+    let add_waiter = |node: &mut Node,
+                      os: &mut TestOs,
+                      rec: &SemSurfEntry,
+                      gpu: u32,
+                      handle: u32,
+                      wait_val: u64,
+                      new_val: u64,
+                      callback_fn: u64,
+                      callback_arg: u64| {
+        node.classes.pin_semsurf_atomic_backing(rec, 0, os).unwrap();
+        node.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: rec.id,
+                gpu,
+                client,
+                handle,
+                index: 0,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn,
+                callback_arg,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+                satisfied: false,
+            })
+            .unwrap();
+    };
+
+    // 1. B (10->30, GPU B) in lower slot, A (20->40, GPU A) in higher slot.
+    //    GPU A's filtered poll must run B then A, leaving 40 and preserving each destination GPU.
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 10, 30, 0x2001, 1);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 20, 40, 0x2002, 2);
+    os.write_u64(pages, 0, 25);
+
+    let cas_before = os.cmpxchg_log.len();
+    let mut fired = [FiredSemWaiter::default(); 4];
+    let emitted = node
+        .classes
+        .poll_semsurf_waiters(Some(gpu_a), &mut os, &mut fired);
+    assert_eq!(emitted, 2);
+    assert_eq!(fired[0].gpu, gpu_b);
+    assert_eq!(fired[0].callback_fn, 0x2001);
+    assert_eq!(fired[0].status, status::OK);
+    assert_eq!(fired[1].gpu, gpu_a);
+    assert_eq!(fired[1].callback_fn, 0x2002);
+    assert_eq!(fired[1].status, status::OK);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 2. Reverse slot order: A (20->40, GPU A) in lower slot, B (10->30, GPU B) in higher slot.
+    os.write_u64(pages, 0, 0);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 20, 40, 0x2003, 3);
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 10, 30, 0x2004, 4);
+    os.write_u64(pages, 0, 25);
+
+    let cas_before = os.cmpxchg_log.len();
+    let emitted = node
+        .classes
+        .poll_semsurf_waiters(Some(gpu_a), &mut os, &mut fired);
+    assert_eq!(emitted, 2);
+    assert_eq!(fired[0].gpu, gpu_b);
+    assert_eq!(fired[0].callback_fn, 0x2004);
+    assert_eq!(fired[0].status, status::OK);
+    assert_eq!(fired[1].gpu, gpu_a);
+    assert_eq!(fired[1].callback_fn, 0x2003);
+    assert_eq!(fired[1].status, status::OK);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 3. When earlier waiter B's destination GPU cannot reserve a callback slot, defer the shared
+    //    group without completing A, while still completing an unrelated GPU A group.
+    os.write_u64(pages, 0, 25);
+    os.write_u64(pages_other, 0, 10);
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 10, 30, 0x2005, 5);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 20, 40, 0x2006, 6);
+    add_waiter(
+        &mut node, &mut os, &rec_other, gpu_a, surf_other, 5, 15, 0x2007, 7,
+    );
+
+    let mut reserved_gpus = Vec::new();
+    let mut emitted_list = Vec::new();
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu_a),
+            &mut os,
+            4,
+            |gpu| {
+                reserved_gpus.push(gpu);
+                (gpu == gpu_a).then_some(())
+            },
+            |_, f, _| emitted_list.push(f),
+        );
+    assert_eq!(emitted, 1);
+    assert_eq!(emitted_list[0].gpu, gpu_a);
+    assert_eq!(emitted_list[0].callback_fn, 0x2007);
+    assert_eq!(emitted_list[0].status, status::OK);
+    assert_eq!(os.read_u64(pages_other, 0), 15);
+    assert_eq!(os.read_u64(pages, 0), 25);
+    assert!(reserved_gpus.contains(&gpu_b));
+
+    // Once GPU B can reserve again, the deferred shared group completes in order (30 -> 40).
+    let cas_before = os.cmpxchg_log.len();
+    let emitted = node
+        .classes
+        .poll_semsurf_waiters(Some(gpu_a), &mut os, &mut fired);
+    assert_eq!(emitted, 2);
+    assert_eq!(fired[0].gpu, gpu_b);
+    assert_eq!(fired[0].callback_fn, 0x2005);
+    assert_eq!(fired[1].gpu, gpu_a);
+    assert_eq!(fired[1].callback_fn, 0x2006);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 4. GPU-filtered user waiter service also preserves cross-GPU shared-counter order.
+    os.write_u64(pages, 0, 25);
+    add_waiter(&mut node, &mut os, &rec_b, gpu_b, surf_b, 10, 30, 0, 0);
+    add_waiter(&mut node, &mut os, &rec_a, gpu_a, surf_a, 20, 40, 0, 0);
+    let cas_before = os.cmpxchg_log.len();
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, Some(gpu_a), &mut os);
+    let payload_writes: Vec<u64> = os.cmpxchg_log[cas_before..]
+        .iter()
+        .filter(|&&(tok, off, width, _, _, ok)| tok == pages && off == 0 && width == 8 && ok)
+        .map(|&(_, _, _, _, desired, _)| desired)
+        .collect();
+    assert_eq!(payload_writes, [30, 40]);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+}
+
+#[test]
+fn semsurf_refused_bind_does_not_arm_earlier_routable_notify_index() {
+    let gpu = 0x1126u32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(417, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    eng.unsupported_semsurf_notify = Some(0xffff);
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5170;
+    let surface = 0x5171;
+    let channel = 0x5172;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    assert_eq!(
+        node.mirror_gsp_placeholder(&who, client, device, 0x6c01, 0xa06c),
+        status::OK
+    );
+    assert_eq!(
+        node.mirror_gsp_placeholder(&who, client, 0x6c01, channel, 0xc76f),
+        status::OK
+    );
+
+    let mut bind = [0u8; 40];
+    bind[0..4].copy_from_slice(&channel.to_le_bytes());
+    bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+    bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+    bind[12..16].copy_from_slice(&0xffffu32.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0002,
+            0,
+            &mut bind,
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(
+        eng.semsurf_notify_regs.is_empty(),
+        "refused bind must not call register_semsurf_notify on earlier routable indices"
+    );
 }
