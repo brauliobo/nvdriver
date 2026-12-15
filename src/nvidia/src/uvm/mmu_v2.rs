@@ -734,7 +734,7 @@ mod tests {
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
         for (f, teardown) in [
-            ("fn end_with_restore(", ".teardown()"),
+            ("fn end_with_restore(", ".teardown("),
             (
                 "pub(crate) fn mark_suspend_teardown_skipped(",
                 ".quarantine_skipped_teardown()",
