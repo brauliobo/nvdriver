@@ -49,6 +49,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
+    /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
+    fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
@@ -3523,6 +3525,7 @@ fn end_with_restore(
                 .is_ok()
             {
                 s.irq_clear.store(false, Ordering::Release);
+                unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
                 s.wait_dispatch_refs_drain(holds_node_lock);
                 let skipped_teardown = s.skipped_teardown_pending.swap(false, Ordering::AcqRel);
                 let mut dma_leaked = skipped_teardown;
@@ -3714,6 +3717,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .is_ok()
         {
             s.irq_clear.store(false, Ordering::Release);
+            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.load(Ordering::Acquire);
             let mut has_irq = false;
             if !p.is_null() {
@@ -4254,6 +4258,21 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.state.store(ACTIVE, Ordering::Release);
     run()
+}
+
+/// One slot for a flush test. `clean_stop`: teardown finished and DMA was not left running
+/// (`FREE`). Otherwise the slot has left `ACTIVE` and the stop is not finished (`ENDING`).
+#[cfg(test)]
+pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
+    let slot = &SLOTS[0];
+    slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.pci_token.store(0, Ordering::Relaxed);
+    slot.dsn.store(0, Ordering::Relaxed);
+    slot.dma_leaked.store(false, Ordering::Relaxed);
+    slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
+    slot.state
+        .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
 }
 
 #[cfg(test)]
