@@ -404,9 +404,9 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
         events = re.findall(r"\b(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
-                            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(", body)
+                            r"|\bnv_rs_rmapi_(close_and_gpu_release|close|gpu_release)\s*\(", body)
         self.assertEqual([lock or call for lock, call in events],
-                         ["mutex_lock", "close", "gpu_release", "mutex_unlock"])
+                         ["mutex_lock", "close_and_gpu_release", "close", "mutex_unlock"])
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)

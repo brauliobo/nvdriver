@@ -1708,3 +1708,42 @@ fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
         Ok(PAGE_64K)
     );
 }
+
+#[test]
+fn vf_video_region_free_rejects_pending_bar1_unmap_and_scrub_spans() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+    let upper = memory::Extent {
+        base: 2 * PAGE_64K,
+        last: 4 * PAGE_64K - 1,
+    };
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Quarantined/pending BAR1 unmap overlapping [PAGE_64K, 2 * PAGE_64K - 1] blocks VF admission.
+    engine.pins.push((PAGE_64K, PAGE_64K));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    engine.pins.clear();
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Queued (unpinned) CE scrub span at [0, PAGE_64K - 1] blocks VF admission until retired.
+    free_frame(&mut table, &mut engine);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    table.collect_scrubbed(7, 1);
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Pinned scrub span stays occupied even after the BAR1 pin itself retires.
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+
+    // Active video hold fails closed for any region on that GPU.
+    assert!(table.hold_video(7));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, upper));
+}

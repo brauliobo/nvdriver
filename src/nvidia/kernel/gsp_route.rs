@@ -10389,8 +10389,22 @@ pub(crate) struct SyncGpuOutcome {
 /// retried. A retired device's native object is already gone, so a native object under a reused handle never holds
 /// back its retry. Returns whether a device/root tree GSP-RM confirmed freed went with its kernel-side state and
 /// whether any synchronous FREE timed out on this GPU.
+#[cfg(test)]
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
+    sync_gpu_with_timeout_exclusion(node, gpu, false)
+}
+
+/// Like [`sync_gpu`], carrying whether `gpu` already timed out during the same file-close
+/// sequence (`already_timed_out`). When true, skips synchronous device/root FREE RPCs under
+/// `nv_rs_rmapi_lock`, retires any remaining orphaned device mirrors locally, preserves
+/// deferred root retry scheduling, and reports `timed_out: true` so RUSD reconciliation defers.
+#[inline(never)]
+pub(crate) fn sync_gpu_with_timeout_exclusion(
+    node: &mut Node,
+    gpu: u32,
+    already_timed_out: bool,
+) -> SyncGpuOutcome {
     let Some(g) = ga10x::get(gpu) else {
         return SyncGpuOutcome {
             released: false,
@@ -10400,7 +10414,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
     let mut released = false;
     let mut devices_released = false;
     let mut root_unblocked = false;
-    let mut stopped = false;
+    let mut stopped = already_timed_out;
     let mut next_cursor_on_timeout: Option<usize> = None;
     let hi = mirror_hi();
     if hi == 0 {
@@ -10439,7 +10453,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) -> SyncGpuOutcome {
         }
         if let Some(next) = next_cursor_on_timeout {
             set_sync_gpu_device_cursor(gpu, next);
-        } else {
+        } else if !already_timed_out {
             clear_sync_gpu_device_cursor(gpu);
         }
     }
@@ -24532,5 +24546,120 @@ mod tests {
         for i in 0..4u32 {
             clear_client_mirrors(base_ovf + i);
         }
+    }
+
+    #[test]
+    fn close_and_gpu_release_preserves_timeout_exclusion_and_reclaims_healthy_gpu() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let (domain, bus, slot) = (0u32, 0u8, 7u8);
+        let gpu = ((domain & 0xffff) << 16) | ((bus as u32) << 8) | (slot as u32);
+        let minor = 0u32;
+        let owner_timeout = 141u64;
+        let owner_healthy = 142u64;
+        let client_timeout = 0xc1d9_1001;
+        let client_healthy = 0xc1d9_1002;
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_timeout);
+        clear_client_mirrors(client_healthy);
+
+        let mut node = Node::new();
+        let info = crate::rmapi_node::RmapiGpu {
+            domain,
+            bus,
+            slot,
+            function: 0,
+            reserved: 0,
+            vendor: 0x10de,
+            device: 0x2204,
+            irq: 0,
+            bar0: 0x1000_0000,
+            bar0_size: 0x0100_0000,
+            bar1: 0x2000_0000,
+            bar1_size: 0x1000_0000,
+            bar2: 0x3000_0000,
+            bar2_size: 0x0200_0000,
+            subsystem_vendor: 0x10de,
+            subsystem: 0x2204,
+            revision: 0xa1,
+            boot0: 0x1720_00a1,
+            pci_class: 0x0300_00,
+        };
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut node as *mut Node, &info) },
+            0
+        );
+
+        // Case 1: Last-open release after a root FREE timeout during close must NOT issue a
+        // second synchronous FREE RPC in `sync_gpu`, and must keep deferred retry armed.
+        // `with_test_rpc_replies` verifies exact RPC count: only the single close FREE RPC is sent.
+        let freed_reply = [0u8; 24];
+        node.gpu_open(minor).unwrap();
+        assert!(record_pending_root(gpu, client_timeout, owner_timeout, false));
+        let single_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&single_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let freed = unsafe {
+                    crate::rmapi_node::nv_rs_rmapi_close_and_gpu_release(
+                        &mut node as *mut Node,
+                        owner_timeout,
+                        minor,
+                    )
+                };
+                assert_eq!(freed, 0);
+                assert!(
+                    pending_roots()
+                        .iter()
+                        .any(|pr| pr.used && pr.gpu == gpu && pr.client == client_timeout && pr.orphaned),
+                    "timed-out pending root must remain orphaned for deferred recovery"
+                );
+                assert!(
+                    deferred_root_retry_for(gpu).is_some(),
+                    "deferred root retry must stay armed after close timeout"
+                );
+            });
+        });
+
+        // Case 2: On a healthy GPU (no timeout during close), last-open release still runs
+        // `sync_gpu` and reclaims orphaned pending roots.
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        node.gpu_open(minor).unwrap();
+        assert!(record_pending_root(gpu, client_healthy, owner_timeout, false));
+        for pr in pending_roots().iter_mut() {
+            if pr.used && pr.gpu == gpu && pr.client == client_healthy {
+                pr.orphaned = true;
+            }
+        }
+        let single_ok = [(func::FREE, 0u32, &freed_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&single_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let freed = unsafe {
+                    crate::rmapi_node::nv_rs_rmapi_close_and_gpu_release(
+                        &mut node as *mut Node,
+                        owner_healthy,
+                        minor,
+                    )
+                };
+                assert_eq!(freed, 0);
+                assert!(
+                    !pending_roots()
+                        .iter()
+                        .any(|pr| pr.used && pr.gpu == gpu && pr.client == client_healthy),
+                    "healthy last-open release must reclaim orphaned pending root via sync_gpu"
+                );
+            });
+        });
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        clear_client_mirrors(client_timeout);
+        clear_client_mirrors(client_healthy);
     }
 }
