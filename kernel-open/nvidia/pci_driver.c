@@ -131,12 +131,25 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
         dev_err(&pdev->dev, "%s; probe refused\n", refusal);
-        if (pdev->is_physfn && pci_num_vf(pdev) > 0)
-            dev_err(&pdev->dev,
-                    "%d SR-IOV VF(s) still enabled: release and unbind all VFs first, "
-                    "then set driver_override=pci-pf-stub, bind pci-pf-stub, write 0 "
-                    "to sriov_numvfs, unbind pci-pf-stub, clear driver_override, and retry\n",
-                    pci_num_vf(pdev));
+        if (pdev->is_physfn) {
+            int vf_state = nv_rs_pci_vf_enable_clear(pdev);
+            if (pci_num_vf(pdev) > 0)
+                dev_err(&pdev->dev,
+                        "%d SR-IOV VF(s) still enabled: release and unbind all VFs first, "
+                        "then set driver_override=pci-pf-stub, bind pci-pf-stub, write 0 "
+                        "to sriov_numvfs, unbind pci-pf-stub, clear driver_override, and retry\n",
+                        pci_num_vf(pdev));
+            else if (vf_state == -EBUSY)
+                dev_err(&pdev->dev,
+                        "hardware SR-IOV VF Enable is still set despite sriov_numvfs=0: "
+                        "verify no VF remains active and clear hardware VF Enable (or reset/reboot host) "
+                        "before retrying probe\n");
+            else if (vf_state < 0)
+                dev_err(&pdev->dev,
+                        "unable to verify hardware SR-IOV VF Enable (%d) despite sriov_numvfs=0: "
+                        "verify PF config space and SR-IOV state before retrying probe\n",
+                        vf_state);
+        }
         return -EBUSY;
     }
     error = nv_rs_pci_open(pdev, &lease);
