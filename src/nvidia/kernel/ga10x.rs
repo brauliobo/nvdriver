@@ -272,6 +272,7 @@ pub(crate) struct Ga10xGpu {
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
+    pub scrub: crate::ga10x_scrub::CeScrubber,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -524,6 +525,34 @@ impl Ga10xGpu {
         ga10x_gsp::free(raw);
     }
 
+    /// Records `chid` as the CE scrubber channel. A later RC event for it sets `scrub_rc`.
+    pub(crate) fn arm_scrub_watch(&mut self, chid: u32) {
+        if self.gsp.is_null() || chid == 0 {
+            return;
+        }
+        unsafe {
+            let gsp = &mut *self.gsp;
+            gsp.scrub_watch_chid = chid;
+            gsp.scrub_rc = false;
+        }
+    }
+
+    pub(crate) fn clear_scrub_watch(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_watch_chid = 0 };
+        }
+    }
+
+    pub(crate) fn scrub_rc_pending(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
+    }
+
+    pub(crate) fn clear_scrub_rc(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = false };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -587,6 +616,20 @@ impl Ga10xGpu {
     pub fn gmk_only_kinds(&self) -> bool {
         use nv_rs_core::gpu::gsp_resource_profile::MemoryKinds;
         MemoryKinds::for_existing_boot(self.boot_id()) == MemoryKinds::GenericOnly
+    }
+
+    /// Returns `(gpfifo_channel_class, ce_copy_class)` for internal CE scrubbing across all
+    /// GSP-RM generations (Turing `0xc5b5` through Blackwell `0xcab5`). Unlike
+    /// [`Self::ce_classes`], an unknown copy class is `None`: the scrubber's methods are
+    /// known only for these.
+    pub fn scrub_ce_classes(&self) -> Option<(u32, u32)> {
+        let profile = self.boot_id().profile()?;
+        let copy = u32::from(profile.copy_engine_class);
+        if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
+            Some((u32::from(profile.channel_class), copy))
+        } else {
+            None
+        }
     }
 
     /// Existing golden capture classes, separate from primary class identity.
@@ -2284,6 +2327,8 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
+        let down = crate::ga10x_scrub::teardown(self);
+        self.apply_scrub_release(down);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -2301,6 +2346,7 @@ impl Ga10xGpu {
             let fini = gsp.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();
@@ -2332,9 +2378,31 @@ impl Ga10xGpu {
         (dma_leaked, pending_hbm_baseline)
     }
 
+    /// Stock `scrubberDestruct` waits, then the next scheduling enable constructs again.
+    /// A wait that finished drops the channel without closing. A wait that did not
+    /// finishes the pending frees on the CPU and stays on the synchronous path.
+    #[inline(never)]
+    fn apply_scrub_release(&mut self, down: crate::ga10x_scrub::ScrubDown) {
+        let gpu_id = self.gpu_id;
+        unsafe {
+            crate::rmapi_node::ga10x_apply_scrub_release(
+                gpu_id,
+                down.waited,
+                down.client_stopped,
+                down.reached,
+                &mut |base, len| crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok(),
+            );
+        }
+    }
+
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         crate::ga10x_events::stop(self, false);
+        let gpu_id = self.gpu_id;
+        unsafe {
+            let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+            crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
+        }
         self.mem.fini();
         if !self.gsp.is_null() {
             unsafe { &mut *self.gsp }.release_os();
@@ -2669,10 +2737,17 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 return Err(EIO);
             }
             let _ = h.into_raw();
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
+            // Facts and the armed scrubber are published before this lock drops, so a
+            // client alloc cannot run against a heap whose scrubber is still down.
             #[cfg(not(test))]
-            drop(publish_guard);
-            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
-            nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            {
+                publish_heap_locked(gpu_id);
+                drop(publish_guard);
+            }
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
@@ -2685,15 +2760,145 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     }
 }
 
+fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
+    if crate::ga10x_scrub::unclean(g) {
+        let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
+    }
+}
+
+/// Zeros frees parked after this load dropped the scrub channel. False: the zero
+/// failed and the gpu is closed, so this boot must not arm.
+#[inline(never)]
+fn boot_dropped_spans(gpu_id: u32, g: &mut Ga10xGpu) -> bool {
+    unsafe {
+        crate::rmapi_node::ga10x_prepare_dropped_boot(gpu_id, &mut |base, len| {
+            crate::ga10x_scrub::sync_zero_vram(g, base, len).is_ok()
+        })
+    }
+}
+
+/// Queues this load's CE zero of the free client heap. Nothing is submitted when this
+/// load already queued it. False: the gpu is closed; the caller stops the channel.
+#[inline(never)]
+fn boot_zero_heap(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) -> bool {
+    let (mut bytes, mut chunks, mut seq) = (0u64, 0u64, 0u32);
+    let queued = unsafe {
+        crate::rmapi_node::ga10x_zero_client_heap(gpu_id, base, last, &mut |b, l, note| {
+            crate::ga10x_scrub::submit_noted(g, b, l, &mut |chunk_base, chunk_len, s| {
+                bytes = bytes.saturating_add(chunk_len);
+                chunks += 1;
+                seq = s;
+                note(chunk_base, chunk_len, s)
+            })
+        })
+    };
+    if !queued {
+        ga10x_gsp::error(
+            g.pci,
+            b"CE scrubber: client heap zero not queued, alloc-time zero for this load (bytes, chunks, base, last)\0",
+            bytes,
+            chunks,
+            base,
+            last,
+        );
+    } else if chunks != 0 {
+        ga10x_gsp::note(
+            g.pci,
+            b"CE scrubber: client heap zero queued, allocs wait for its chunks (bytes, chunks, last seq, base)\0",
+            bytes,
+            chunks,
+            u64::from(seq),
+            base,
+        );
+    }
+    queued
+}
+
+/// Arms scrub-on-free, then queues the zero of the free client heap once per load, once
+/// per PCI bind and once per resume.
+/// Runs under the RM node lock.
+///
+/// Open 580.178.04 registers that region with `memmgrEccScrubInProgress`, and the wired
+/// stub returns false (`g_mem_mgr_nvoc.h`). The CE scrubber is constructed afterwards
+/// and used when pages are freed (`mem_mgr_scrub_gp100.c`). Stock does not zero at load.
+/// This driver does, once per load and again after a PCI remove (`nv_rs_rmapi_gpu_remove`
+/// forgets the zero) or a PM suspend (`nv_rs_gpu_pm_suspend_cleanup` forgets it), because
+/// a new RM node table cannot tell which free frames an earlier load or driver left dirty,
+/// an unbound card may be written by another driver, and a hibernated card by another OS
+/// before resume. The zero runs on the first async CE
+/// (COPY4, engine 0xd), which is also the H2D engine, so the first userspace copies
+/// share it until it finishes. `base` and `last` are the client heap.
+#[inline(never)]
+fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) {
+    if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
+        return;
+    }
+    // A new `Ga10xGpu` has no record of frames freed under the previous channel.
+    // Arming again would grant those frames Clean. Stay on the synchronous path.
+    if crate::ga10x_scrub::is_fresh(g)
+        && unsafe {
+            crate::rmapi_node::ga10x_scrub_closed(gpu_id)
+                || crate::rmapi_node::ga10x_scrub_armed(gpu_id)
+        }
+    {
+        if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+        }
+        unsafe { crate::rmapi_node::ga10x_clear_video_hold(gpu_id) };
+        return;
+    }
+    // A live scrubber that already owns this heap must not be rebuilt under it.
+    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } && crate::ga10x_scrub::is_active(g)
+    {
+        return;
+    }
+    // Retire did not stop the client. Keep the hold; do not hand the heap out.
+    if crate::ga10x_scrub::unclean(g) {
+        return;
+    }
+    unsafe { crate::rmapi_node::ga10x_clear_video_hold(gpu_id) };
+    // Armed from a previous boot whose CE is gone: drop the stale spans.
+    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+    }
+    // Frames freed after the drop, while no `Ga10xGpu` existed, are parked on the
+    // RM node. Zero them before arm. A failed zero has already closed the gpu.
+    if !boot_dropped_spans(gpu_id, g) {
+        return;
+    }
+    if !crate::ga10x_scrub::activate(g) {
+        hold_if_unclean(gpu_id, g);
+        // Never armed, so a later fresh boot must not grant frames freed in this
+        // window as Clean.
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+        return;
+    }
+    if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) }
+        || !boot_zero_heap(gpu_id, g, base, last)
+    {
+        crate::ga10x_scrub::fail(g);
+        hold_if_unclean(gpu_id, g);
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+    }
+}
+
+/// Facts and the armed scrubber. The caller holds the RM node lock.
+fn publish_heap_locked(gpu_id: u32) {
+    if let Some(g) = get(gpu_id) {
+        let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
+        let mobile = g.mem.info.is_mobile;
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
+        start_client_heap_scrub(gpu_id, g, base, last);
+    }
+}
+
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
 fn publish_facts(gpu_id: u32) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
+    publish_heap_locked(gpu_id);
     if let Some(g) = get(gpu_id) {
-        let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
-        let mobile = g.mem.info.is_mobile;
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.apply_boot_clock_offsets_locked();
         g.poll_telemetry_locked(true);
