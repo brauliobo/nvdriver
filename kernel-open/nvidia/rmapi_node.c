@@ -184,10 +184,16 @@ extern u32 nv_rs_rmapi_drain_mappers(void *node, u32 retry_mode);
 extern bool nv_rs_rmapi_has_pending_mappers(void *node);
 extern bool nv_rs_rmapi_take_mapper_wake(void *node);
 #ifndef NV_RS_PCI_TEST_EDU
+struct nv_rs_kcb_join_batch {
+    u32 mask;
+    u32 seq[8];
+};
 extern bool nv_rs_gpu_has_pending_kcbs(void);
 extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
 extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
 extern void nv_rs_ga10x_retry_deferred_retire(void);
+extern void nv_rs_ga10x_take_pending_kcb_joins(struct nv_rs_kcb_join_batch *out);
+extern void nv_rs_ga10x_finish_pending_kcb_joins(const struct nv_rs_kcb_join_batch *batch);
 #endif
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
@@ -8785,6 +8791,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     bool had_map;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_kcb_join_batch kcb_joins;
+#endif
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
@@ -8806,7 +8815,14 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+#endif
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (kcb_joins.mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+#endif
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
@@ -9532,13 +9548,17 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         bool wake_mapper = nv_rs_rmapi_take_mapper_wake(nv_rs_rmapi_state);
         u32 kcb_mask = 0;
 #ifndef NV_RS_PCI_TEST_EDU
+        struct nv_rs_kcb_join_batch kcb_joins;
         kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+        nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
 #endif
         mutex_unlock(&nv_rs_rmapi_lock);
         if (wake_mapper)
             nv_rs_mapper_schedule(true);
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
 #ifndef NV_RS_PCI_TEST_EDU
+        if (kcb_joins.mask)
+            nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
         if (kcb_mask)
             nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
 #endif

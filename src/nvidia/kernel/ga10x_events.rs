@@ -205,6 +205,10 @@ pub(crate) struct Events {
     kcb_exec_active: AtomicBool,
     kcb_exec_client: AtomicU32,
     kcb_exec_handle: AtomicU32,
+    /// Monotonically incremented whenever a `0x78`/`0x7e` callback finishes executing so
+    /// deferred cancel-join waiters outside `nv_rs_rmapi_node_lock` can join that specific
+    /// callback execution without deadlocking if the callback re-enters RMAPI.
+    kcb_exec_seq: AtomicU32,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
@@ -425,10 +429,11 @@ impl Events {
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
-    /// `client` when `h_event == 0`) and waits until any currently executing matching callback
-    /// returns so the caller can safely free callback state.
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing, returns `Some(seq)` so the caller can pin the slot and join that execution via
+    /// [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
     #[inline(never)]
-    pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
+    pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
         self.lock_kcb();
         let head = self.kcb_head.load(Ordering::Relaxed);
         let tail = self.kcb_tail.load(Ordering::Relaxed);
@@ -440,17 +445,28 @@ impl Events {
             }
             idx = idx.wrapping_add(1);
         }
-        let mut wait = self.kcb_exec_active.load(Ordering::Acquire)
+        let active = self.kcb_exec_active.load(Ordering::Acquire)
             && self.kcb_exec_client.load(Ordering::Relaxed) == client
             && (h_event == 0 || self.kcb_exec_handle.load(Ordering::Relaxed) == h_event);
+        let seq = if active {
+            Some(self.kcb_exec_seq.load(Ordering::Acquire))
+        } else {
+            None
+        };
         self.unlock_kcb();
-        while wait {
+        seq
+    }
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock` (a running callback may
+    /// re-enter RMAPI) and must keep `self` alive via `Slot::dispatch_refs`.
+    #[inline(never)]
+    pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
+        while self.kcb_exec_seq.load(Ordering::Acquire) == seq {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
             core::hint::spin_loop();
-            self.lock_kcb();
-            wait = self.kcb_exec_active.load(Ordering::Acquire)
-                && self.kcb_exec_client.load(Ordering::Relaxed) == client
-                && (h_event == 0 || self.kcb_exec_handle.load(Ordering::Relaxed) == h_event);
-            self.unlock_kcb();
         }
     }
 
@@ -578,6 +594,7 @@ impl Events {
                     }
                 }
                 self.kcb_exec_active.store(false, Ordering::Release);
+                self.kcb_exec_seq.fetch_add(1, Ordering::AcqRel);
             }
             self.kcb_draining.store(false, Ordering::Release);
             // Re-check after releasing `kcb_draining` to eliminate the 2-CPU lost-wakeup race
@@ -1344,6 +1361,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     kcb_exec_active: AtomicBool::new(false),
     kcb_exec_client: AtomicU32::new(0),
     kcb_exec_handle: AtomicU32::new(0),
+    kcb_exec_seq: AtomicU32::new(0),
     irqs: AtomicU64::new(0),
     seen: [const { AtomicU64::new(0) }; SLOTS],
     posts: AtomicU64::new(0),

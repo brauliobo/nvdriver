@@ -962,6 +962,8 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         let wake_mapper = crate::gsp_route::take_mem_mapper_wake();
         #[cfg(nv_rs_edu_guest)]
         let wake_mapper = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
         if wake_mapper {
             nv_rs_rmapi_mapper_wake_now();
@@ -986,6 +988,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     i += 1;
                 }
             }
+        }
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if kcb_joins.mask != 0 {
+            crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
         }
     }
 }

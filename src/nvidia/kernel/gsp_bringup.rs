@@ -3122,6 +3122,18 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
+/// Drains any attached or in-progress lost-GPU IRQ close for `gpu_id` before the PCI device
+/// transitions to D3hot so `pci_free_irq_vectors()` / `pci_msix_shutdown()` never accesses the
+/// MSI-X BAR in D3hot. Caller must NOT hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_drain_quarantined_irq(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ga10x::drain_quarantined_irq(gpu_id);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
 /// A quarantined GPU still returns `-EIO` and must keep Bus Master disabled.
 #[unsafe(no_mangle)]

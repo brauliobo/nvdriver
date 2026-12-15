@@ -38,6 +38,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
+extern void nv_rs_gpu_pm_drain_quarantined_irq(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
@@ -569,6 +570,9 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
     if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
+    /* Complete lost-GPU IRQ-thread join and PCI vector release while the device is still in D0
+     * so deferred retirement cannot access the MSI-X table after D3hot entry. */
+    nv_rs_gpu_pm_drain_quarantined_irq(gpu_id);
     return nv_rs_pm_enter_d3hot(pdev);
 }
 

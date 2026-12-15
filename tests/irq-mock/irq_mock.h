@@ -33,10 +33,18 @@ static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
 /* This standalone host fixture cannot use the kernel spinlock header. */
 typedef struct { bool locked; } spinlock_t;
+static int top_lock_acquires;
+static void (*top_lock_hook)(spinlock_t *lock);
 static void spin_lock_init(spinlock_t *lock) { lock->locked = false; }
 #define spin_lock_irqsave(lock, flags) do { \
+    if (top_lock_hook) { \
+        void (*hook_fn)(spinlock_t *) = top_lock_hook; \
+        top_lock_hook = NULL; \
+        hook_fn(lock); \
+    } \
     assert(!(lock)->locked); \
     (lock)->locked = true; \
+    top_lock_acquires++; \
     (flags) = 0; \
 } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { \
