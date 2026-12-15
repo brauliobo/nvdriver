@@ -387,6 +387,27 @@ int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true);
 }
+/* Hard-IRQ-only quiesce for a lost GPU before D3hot: disarms handlers, disables
+ * dedicated MSI/MSI-X lines without waiting for threaded IRQ handlers, and waits
+ * only for any in-flight hardirq top half. Safe to call while holding locks that
+ * a running IRQ-thread callback may acquire; follow with nv_rs_irq_close_lost()
+ * outside those locks to join the IRQ thread and free handlers/vectors. */
+int nv_rs_irq_quiesce_hardirq_lost(struct nv_rs_irq *owner)
+{
+    unsigned int i;
+    if (!owner) return -EINVAL;
+    mutex_lock(&owner->transition);
+    smp_store_release(&owner->armed, false);
+    if (owner->lines_enabled) {
+        for (i = 0; i < owner->count; i++)
+            disable_irq_nosync(owner->vectors[i].linux_irq);
+        owner->lines_enabled = false;
+    }
+    for (i = 0; i < owner->count; i++)
+        synchronize_hardirq(owner->vectors[i].linux_irq);
+    mutex_unlock(&owner->transition);
+    return 0;
+}
 static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)(void *))
 {
     int error;

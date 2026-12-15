@@ -46,6 +46,8 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress);
 #endif
 int nv_rs_irq_arm(struct nv_rs_irq *irq);
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
+/* Hard-IRQ-only quiesce for a lost GPU before D3hot (does not join IRQ threads). */
+int nv_rs_irq_quiesce_hardirq_lost(struct nv_rs_irq *irq);
 /* Failed mask retains every handler/vector/PCI/module lease for retry. */
 int nv_rs_irq_close(struct nv_rs_irq *irq);
 int nv_rs_irq_close_lost(struct nv_rs_irq *irq);

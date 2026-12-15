@@ -11,7 +11,7 @@ static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
-static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;}
+static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=hard_syncs=enables=disables=nosync_disables=intx_disabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;}
 static struct nv_rs_irq *expected_retired;
 static unsigned int retire_calls;
 
@@ -169,5 +169,25 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 24 ? 0 : 1;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ masks = c.masks;
+ c.mask_error = -EIO;
+ assert(!nv_rs_irq_quiesce_hardirq_lost(irq));
+ assert(c.masks == masks && nosync_disables == 2 && hard_syncs == 2 && disables == 0 && syncs == 0);
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
+ assert(requested_handlers == 2 && allocated_vectors == 2 && pci.refs == 2);
+ /* Idempotent: second hardirq quiesce must not double-disable lines. */
+ assert(!nv_rs_irq_quiesce_hardirq_lost(irq));
+ assert(nosync_disables == 2 && hard_syncs == 4 && disables == 0 && syncs == 0);
+ /* Deferred close joins IRQ threads without disabling already-disabled lines. */
+ assert(!nv_rs_irq_close_lost(irq));
+ assert(c.masks == masks && disables == 0 && nosync_disables == 2 && syncs >= 2);
+ assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ c.mask_error = 0;
+ tests++;
+
+ reset();
+ return tests == 25 ? 0 : 1;
 }

@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce_hardirq_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -458,6 +459,25 @@ impl Events {
             && self.kcb_head.load(Ordering::Acquire) != self.kcb_tail.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_irq(&self) -> bool {
+        !self.irq.load(Ordering::Acquire).is_null()
+    }
+
+    pub(crate) fn take_irq(&self) -> *mut c_void {
+        self.irq.swap(core::ptr::null_mut(), Ordering::AcqRel)
+    }
+
+    pub(crate) fn restore_irq(&self, irq: *mut c_void) {
+        self.irq.store(irq, Ordering::Release);
+    }
+
+    pub(crate) fn clear_after_irq_closed(&self) {
+        self.vblank_pending.store(0, Ordering::Release);
+        self.hotplug_plug_pending.store(0, Ordering::Release);
+        self.hotplug_unplug_pending.store(0, Ordering::Release);
+        self.armed.store(false, Ordering::Release);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_set_irq_state(&self, irq: *mut c_void, on: bool, armed: bool) {
         self.irq.store(irq, Ordering::Release);
@@ -483,6 +503,11 @@ impl Events {
     #[cfg(test)]
     pub(crate) fn test_invoke_top(&self) -> u32 {
         unsafe { ga10x_top((self as *const Events as *mut Events).cast(), 0) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_invoke_thread(&self) {
+        unsafe { ga10x_thread((self as *const Events as *mut Events).cast(), 0) }
     }
 
     /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
@@ -1017,36 +1042,50 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
     );
 }
 
-/// Quiesces and closes the GA10x IRQ owner for a lost GPU without waiting for
-/// external `0x78`/`0x7e` kernel callback dispatchers to drain. Safe to call
-/// before entering D3hot while `dispatch_refs` keeps `Ga10xGpu` pinned; a later
-/// [`stop`] call sees a null `e.irq` and skips closing a second time.
+/// Disarms GA10x event delivery and quiesces only the hard-IRQ handler (`ga10x_top`) for a lost
+/// GPU before entering D3hot, WITHOUT waiting for the threaded IRQ handler (`ga10x_thread`) to
+/// exit.
+///
+/// Safe to call while holding `nv_rs_rmapi_node_lock`: if `ga10x_thread` is currently executing a
+/// `0x78`/`0x7e` kernel callback that re-enters RMAPI, this does not wait on the IRQ thread and
+/// cannot deadlock. The IRQ owner (`e.irq`) is retained so the caller can defer
+/// [`close_lost_irq_raw`] (IRQ-thread join + `free_irq`) to run outside `nv_rs_rmapi_node_lock`.
+///
+/// Returns `true` if an IRQ owner is still attached and requires a deferred close/join.
 #[inline(never)]
-pub(crate) fn close_lost_irq(g: &Ga10xGpu) {
+pub(crate) fn quiesce_hardirq_lost(g: &Ga10xGpu) -> bool {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
-    e.kcb_stopped.store(true, Ordering::Release);
+    e.cancel_pending_kcbs();
     e.pending.store(0, Ordering::Release);
-    let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    e.armed.store(false, Ordering::Release);
+    let irq = e.irq.load(Ordering::Acquire);
     if !irq.is_null() {
-        let close_rc = unsafe { nv_rs_irq_close_lost(irq) };
-        if close_rc != 0 {
-            e.irq.store(irq, Ordering::Release);
+        let rc = unsafe { nv_rs_irq_quiesce_hardirq_lost(irq) };
+        if rc != 0 {
             ga10x_gsp::note(
                 g.pci,
-                b"events: lost irq close failed (rc, GPU)\0",
-                close_rc as u64,
+                b"events: lost hardirq quiesce failed (rc, GPU)\0",
+                rc as u64,
                 u64::from(g.gpu_id),
                 0,
                 0,
             );
-        } else {
-            e.vblank_pending.store(0, Ordering::Release);
-            e.hotplug_plug_pending.store(0, Ordering::Release);
-            e.hotplug_unplug_pending.store(0, Ordering::Release);
-            e.armed.store(false, Ordering::Release);
         }
+        true
+    } else {
+        false
     }
+}
+
+/// Joins the IRQ thread and frees a lost GPU's IRQ owner.
+///
+/// # Safety
+/// Caller MUST NOT hold `nv_rs_rmapi_node_lock` (an in-flight IRQ-thread kernel callback may
+/// re-enter RMAPI) and MUST keep `Ga10xGpu` pinned alive until this returns.
+#[inline(never)]
+pub(crate) unsafe fn close_lost_irq_raw(irq: *mut c_void) -> i32 {
+    unsafe { nv_rs_irq_close_lost(irq) }
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
