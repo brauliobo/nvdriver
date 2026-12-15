@@ -9438,7 +9438,6 @@ fn sweep_orphaned_roots(
     let mut released = false;
     let mut stopped = false;
     let mut attempted_pos = None;
-    let mut next_cursor = norm_start;
     for step in 0..range_len {
         let pos = range_base + ((start_offset + step) % range_len);
         if pos < PENDING_ROOTS_CAP {
@@ -9473,7 +9472,6 @@ fn sweep_orphaned_roots(
                         stopped = true;
                     }
                 }
-                next_cursor = range_base + ((pos - range_base + 1) % range_len);
                 break;
             }
         } else {
@@ -9505,12 +9503,30 @@ fn sweep_orphaned_roots(
                         stopped = true;
                     }
                 }
-                next_cursor = range_base + ((pos - range_base + 1) % range_len);
                 break;
             }
         }
-        next_cursor = range_base + ((pos - range_base + 1) % range_len);
     }
+    let next_cursor = if let Some(pos) = attempted_pos {
+        let post_hi = if scope == OrphanRootSweepScope::PendingOnly {
+            0
+        } else {
+            mirror_hi()
+        };
+        let post_range_len = if scope == OrphanRootSweepScope::OverflowOnly {
+            post_hi
+        } else {
+            PENDING_ROOTS_CAP + post_hi
+        };
+        let next_offset = (pos - range_base) + 1;
+        if next_offset < post_range_len {
+            range_base + next_offset
+        } else {
+            range_base
+        }
+    } else {
+        norm_start
+    };
     let wrapped = attempted_pos.is_some() && next_cursor <= norm_start;
     *cursor = next_cursor;
     (released, stopped, attempted_pos, wrapped)
@@ -23624,6 +23640,237 @@ mod tests {
         assert!(
             !slot.mixed_wrapped_to_pending,
             "normalized sweep from slot 0 to slot 1 did not cross the overflow boundary"
+        );
+
+        set_test_deferred_root_now_ns(0);
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+    }
+
+    #[test]
+    fn cutoff_followup_overflow_free_shrink_uses_post_free_bounds() {
+        use nv_rs_core::gpu::gsp_rpc::func;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 7;
+        let owner_ovf = 208u64;
+        let base_pending = 0xc1d8_0000u32;
+        let base_ovf = 0xc1d8_a000u32;
+        let freed = [0u8; 24];
+        let one_ok = [(func::FREE, 0u32, &freed[..])];
+        let one_timeout = [(func::FREE, ST_TIMEOUT, &[][..])];
+
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        clear_sync_gpu_device_cursor(gpu);
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+
+        // Case 1: Confirmed overflow FREE removes the mirror-table suffix (slot 1 root + slot 2
+        // retired device of the same client), shrinking mirror_hi() from 3 to 1. The sweep must
+        // report a mixed wrap so the queued PendingNext turn (timing out on P8) advances the mixed
+        // cursor to P9 instead of leaving an out-of-range cursor that restarts at P0.
+        for i in 0..10usize {
+            pending_roots()[i] = PendingRoot {
+                used: true,
+                gpu,
+                owner: owner_ovf,
+                client: base_pending + i as u32,
+                orphaned: true,
+                from_free: false,
+                deferred_retries: 0,
+            };
+        }
+        assert!(has_fresh_pending_root_slot(gpu));
+
+        // Mirror slot 0: another client's orphaned root (survives).
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf,
+            parent: 0,
+            object: base_ovf,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        // Mirror slot 1: client 1's orphaned root; slot 2: client 1's retired device.
+        let c1_retired = RetiredTree::next(gpu);
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 1,
+            parent: 0,
+            object: base_ovf + 1,
+            class: CLASS_ROOT,
+            retired: Some(c1_retired),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 1,
+            parent: base_ovf + 1,
+            object: base_ovf + 0x101,
+            class: 0x0080,
+            retired: Some(c1_retired),
+            ..EMPTY
+        }));
+        assert_eq!(mirror_hi(), 3);
+
+        let t0 = 66_000_000_000u64;
+        set_test_deferred_root_now_ns(t0);
+        set_deferred_root_probe_cursor(gpu, 8);
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let mut slot = make_cutoff_followup_slot(gpu, PENDING_ROOTS_CAP + 1, 0, true);
+            slot.followup_turn = FollowupTurn::OverflowFirst;
+            slots[0] = slot;
+        }
+        DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
+
+        // Pass 1 (OverflowFirst): confirmed FREE on slot 1 drops slots 1 and 2 -> mirror_hi() == 1.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert_eq!(mirror_hi(), 1);
+        let slot = deferred_root_retry_for(gpu).unwrap();
+        assert_eq!(
+            slot.overflow_cursor,
+            Some(PENDING_ROOTS_CAP),
+            "overflow_cursor must normalize to overflow slot 0 after tail removal"
+        );
+        assert_eq!(
+            slot.cursor, 0,
+            "mixed cursor must wrap into pending range when FREE removes overflow suffix"
+        );
+        assert!(
+            slot.mixed_wrapped_to_pending,
+            "removing the overflow suffix must record mixed_wrapped_to_pending"
+        );
+
+        // Pass 2 (PendingNext): timeout on P8 while quota is open must advance mixed cursor to P9.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_timeout, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        let slot = deferred_root_retry_for(gpu).unwrap();
+        assert_eq!(
+            slot.cursor, 9,
+            "PendingNext timeout on P8 must advance wrapped mixed cursor to P9"
+        );
+        assert!(!slot.mixed_wrapped_to_pending);
+
+        // Pass 3 (mixed sweep): resumes at P9 (not P0) and frees P9.
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert!(
+            !pending_roots()[9].used,
+            "next mixed sweep must resume at P9 after PendingNext timeout on P8"
+        );
+        assert!(
+            pending_roots()[0].used,
+            "next mixed sweep must not restart at P0"
+        );
+
+        // Case 2: Confirmed overflow FREE shrinks mirror_hi() (4 -> 3) while the successor slot 2
+        // survives -> keep successor slot 2 and do not wrap into pending.
+        clear_pending_roots_gpu(gpu);
+        clear_all_deferred_root_retries();
+        for i in 0..4u32 {
+            clear_client_mirrors(base_ovf + i);
+        }
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf,
+            parent: 0,
+            object: base_ovf,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        let c1_retired = RetiredTree::next(gpu);
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 1,
+            parent: 0,
+            object: base_ovf + 1,
+            class: CLASS_ROOT,
+            retired: Some(c1_retired),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 2,
+            parent: 0,
+            object: base_ovf + 2,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            root_orphaned: true,
+            root_deferred_retries: 0,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_ovf,
+            client: base_ovf + 1,
+            parent: base_ovf + 1,
+            object: base_ovf + 0x102,
+            class: 0x0080,
+            retired: Some(c1_retired),
+            ..EMPTY
+        }));
+        assert_eq!(mirror_hi(), 4);
+        {
+            let slots = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_ROOT_RETRIES) };
+            let mut slot = make_cutoff_followup_slot(gpu, PENDING_ROOTS_CAP + 1, 0, true);
+            slot.followup_turn = FollowupTurn::OverflowFirst;
+            slots[0] = slot;
+        }
+        DEFERRED_ROOT_RETRY_ARMED.store(true, core::sync::atomic::Ordering::Release);
+
+        crate::ga10x_gsp::with_test_rpc_replies(&one_ok, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(retry_orphaned_roots_locked(None));
+            });
+        });
+        assert_eq!(mirror_hi(), 3);
+        let slot = deferred_root_retry_for(gpu).unwrap();
+        assert_eq!(
+            slot.overflow_cursor,
+            Some(PENDING_ROOTS_CAP + 2),
+            "overflow_cursor must preserve surviving successor slot 2"
+        );
+        assert_eq!(
+            slot.cursor,
+            PENDING_ROOTS_CAP + 2,
+            "mixed cursor must preserve surviving successor slot 2"
+        );
+        assert!(
+            !slot.mixed_wrapped_to_pending,
+            "surviving successor slot 2 must not falsely wrap into pending"
         );
 
         set_test_deferred_root_now_ns(0);
