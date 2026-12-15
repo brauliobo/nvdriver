@@ -8002,11 +8002,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 }
 
+/// The space a device of VA mode 0 or 1 is constructed with, on its chip's format: what
+/// stock's `pDevice->pVASpace` is, for the client's view and for the instance block alike.
+fn device_default_space(gpus: &GpuTable, device: &Entry) -> VaSpace {
+    gpus.facts(device.gpu_id)
+        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+}
+
 /// The other objects of a client as the channel classes look them up.
 struct View<'a, A: RmAlloc> {
     entries: &'a [Option<Entry>],
     spaces: &'a [Option<SpaceEntry>],
     memory: &'a memory::Table<A>,
+    /// The GPUs, for the default space of the device.
+    gpus: &'a GpuTable,
     /// The device above the object of the request.
     device: Option<Entry>,
 }
@@ -8018,10 +8027,10 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
-                    // The channel classes read only the limit of this, for the instance
-                    // block; it stays the version 2 one until the instance block has a
-                    // version 1 form (see `Bound::default_space` for the client's view).
-                    space: VaSpace::DEVICE_DEFAULT,
+                    // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
+                    // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
+                    // limit is 40 bits for both selectors.
+                    space: device_default_space(self.gpus, &device),
                     directory: None,
                 }),
                 _ => Err(status::INVALID_STATE),
@@ -8493,9 +8502,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format.
     fn default_space(&self, device: &Entry) -> VaSpace {
-        self.gpus
-            .facts(device.gpu_id)
-            .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+        device_default_space(self.gpus, device)
     }
 
     /// The device above the parent of a new object, with the GPU id.
@@ -9259,6 +9266,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.group_alloc(
@@ -9296,6 +9304,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.share_alloc(
@@ -9339,6 +9348,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let owner = (scope.isolation_of)(object.client).unwrap_or(scope.caller.owner);
@@ -9465,6 +9475,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device: Some(device),
         };
         let result = classes.channels.object_alloc(
@@ -9489,6 +9500,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 entries: &classes.entries,
                 spaces: &classes.spaces,
                 memory: &classes.memory,
+                gpus: &*self.gpus,
                 device: Some(device),
             };
             classes
@@ -9572,6 +9584,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             entries: &classes.entries,
             spaces: &classes.spaces,
             memory: &classes.memory,
+            gpus: &*self.gpus,
             device,
         };
         let (client, handle) = (object.client, object.handle);
@@ -10719,6 +10732,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     entries: &classes.entries,
                     spaces: &classes.spaces,
                     memory: &classes.memory,
+                    gpus: &*self.gpus,
                     device: None,
                 };
                 classes.channels.object_free(
