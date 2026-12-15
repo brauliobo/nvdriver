@@ -7929,9 +7929,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
-    ga10x::each_active_for_events(|g| {
-        if g.ev.has_pending_kcb() {
-            g.ev.dispatch_kernel_cbs();
+    ga10x::each_active_for_events(|kcb| {
+        if kcb.has_pending() {
+            kcb.dispatch();
         }
     });
 }
