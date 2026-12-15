@@ -328,7 +328,10 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(EIO);
     }
 
-    let chid = g.objs.alloc_internal_chid().ok_or(ENOSPC)?;
+    let chid = g
+        .objs
+        .alloc_internal_chid(g.vf.pf_chid_limit())
+        .ok_or(ENOSPC)?;
     g.scrub.chid = chid;
     g.arm_scrub_watch(chid);
     g.scrub.engine = engine;

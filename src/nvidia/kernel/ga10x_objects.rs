@@ -419,8 +419,11 @@ impl Objects {
         })
     }
 
-    pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
+    pub(crate) fn alloc_internal_chid(&mut self, limit: usize) -> Option<u32> {
         let chid = self.free_chid(CHID_MIN)?;
+        if chid >= limit {
+            return None;
+        }
         self.chid_set(chid, true);
         Some(chid as u32)
     }
@@ -3538,5 +3541,25 @@ mod tests {
             fixture_mmio_disable();
             let _ = fixture_pci_close(pci);
         }
+    }
+
+    #[test]
+    fn alloc_internal_chid_respects_pf_chid_limit() {
+        let mut objs: Objects = unsafe { core::mem::zeroed() };
+        let limit = CHID_MIN + 2;
+
+        let first = objs.alloc_internal_chid(limit);
+        let second = objs.alloc_internal_chid(limit);
+        assert_eq!(first, Some(CHID_MIN as u32));
+        assert_eq!(second, Some((CHID_MIN + 1) as u32));
+
+        // Once all PF-range ChIDs below `limit` are taken, `alloc_internal_chid` must refuse
+        // instead of handing out a VF-range ChID, and must leave `limit` unmarked.
+        assert_eq!(objs.alloc_internal_chid(limit), None);
+        assert_eq!(objs.free_chid(CHID_MIN), Some(limit));
+
+        // Freeing a PF-range ChID makes it allocatable again.
+        objs.free_internal_chid(CHID_MIN as u32);
+        assert_eq!(objs.alloc_internal_chid(limit), Some(CHID_MIN as u32));
     }
 }
