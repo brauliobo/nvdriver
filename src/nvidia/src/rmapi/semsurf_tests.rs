@@ -13651,20 +13651,22 @@ fn semsurf_intermediate_latch_joins_ready_mask_before_higher_waiter() {
     assert_eq!(os.read_u64(pages, 0), 40);
     assert!(!node.classes.has_semsurf_waiters());
 
-    // 2. User service path: same B/C/D ordering when B was pre-latched by an earlier snapshot
-    //    (e.g. a zero-capacity poll pass) and left queued with `satisfied = true`.
+    // 2. User service path: same B/C/D ordering when B was pre-latched by an earlier poll
+    //    (callback waiter A consumes capacity 1, leaving user waiter B queued with `satisfied = true`).
     os.write_u64(pages, 0, 20);
-    add_waiter(&mut node, &mut os, 20, 40, 0, 0);
+    add_waiter(&mut node, &mut os, 5, 0, 0x4101, 1); // A (consumes capacity 1)
+    add_waiter(&mut node, &mut os, 20, 40, 0, 0); // B (latched satisfied, left queued)
     let emitted = node
         .classes
         .poll_ready_semsurf_waiters_with_callback_reservations(
             Some(gpu),
             &mut os,
-            0,
+            1,
             |_| Some(()),
-            |_, _, _| {},
+            |i, completion, _| fired[i] = completion,
         );
-    assert_eq!(emitted, 0);
+    assert_eq!(emitted, 1);
+    assert_eq!(fired[0].callback_fn, 0x4101);
     assert!(node.classes.has_semsurf_waiters());
     os.write_u64(pages, 0, 0);
     add_waiter(&mut node, &mut os, 18, 30, 0, 0);
