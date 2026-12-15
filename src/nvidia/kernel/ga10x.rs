@@ -3049,14 +3049,30 @@ pub(crate) fn each_active_for_events(mut f: impl FnMut(&KcbQueue)) {
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
 pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
+    each_active_with_generation(|g, _| f(g));
+}
+
+/// `f` on every published GA10x GPU together with its active boot generation.
+/// The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active_with_generation(mut f: impl FnMut(&mut Ga10xGpu, u64)) {
     for s in SLOTS.iter() {
         if s.snapshot().kind() == ACTIVE {
+            let generation = s.boot_generation.load(Ordering::Acquire);
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
-                f(unsafe { &mut *p });
+                f(unsafe { &mut *p }, generation);
             }
         }
     }
+}
+
+/// Returns true iff `gpu_id` is still active with the exact `generation` captured when deferred work was queued.
+pub(crate) fn is_active_generation(gpu_id: u32, generation: u64) -> bool {
+    generation != 0
+        && SLOTS.iter().any(|slot| {
+            slot.snapshot().0 == pack_slot_state(ACTIVE, gpu_id)
+                && slot.boot_generation.load(Ordering::Acquire) == generation
+        })
 }
 
 /// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
@@ -3861,7 +3877,7 @@ fn open_with(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ga10xEndOutcome {
+pub(crate) enum Ga10xEndOutcome {
     NotOwned,
     Clean,
     Quarantined,
@@ -3869,7 +3885,7 @@ enum Ga10xEndOutcome {
 }
 
 impl Ga10xEndOutcome {
-    fn result(self) -> Result<(), i32> {
+    pub(crate) fn result(self) -> Result<(), i32> {
         match self {
             Self::Quarantined => Err(EIO),
             Self::TimedOut => Err(ETIMEDOUT),
@@ -3878,16 +3894,22 @@ impl Ga10xEndOutcome {
     }
 }
 
-/// Ends GSP-RM under the RM API node lock, preserving a bound PCI identity across suspend.
+/// Ends GSP-RM under the RM API node lock, preserving a bound PCI identity across suspend,
+/// and returns the raw outcome so remove paths can distinguish a confirmed stop from `NotOwned`.
 #[inline(never)]
-pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
+pub(crate) fn end_outcome(gpu_id: u32, removing: bool) -> Ga10xEndOutcome {
     end_with_restore(
         gpu_id,
         None,
         removing,
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
     )
-    .result()
+}
+
+/// Ends GSP-RM under the RM API node lock, preserving a bound PCI identity across suspend.
+#[inline(never)]
+pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
+    end_outcome(gpu_id, removing).result()
 }
 
 /// Quiesces or confirms stopped any active GA10x GSP-RM session for `gpu_id` during
@@ -7130,8 +7152,6 @@ mod tests {
         use crate::gsp_bringup::{
             NodeLockGuard, test_clear_pci_suspend_revoked, test_revoke_pci_for_suspend,
         };
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
 
         unsafe extern "C" {
             fn fixture_pci_remove(pci: *mut c_void);
@@ -7190,20 +7210,20 @@ mod tests {
             slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
             slot.publish(gpu_id, ACTIVE);
 
-            let entered = Arc::new(AtomicBool::new(false));
-            let release = Arc::new(AtomicBool::new(false));
-            let entered_w = Arc::clone(&entered);
-            let release_w = Arc::clone(&release);
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
             let worker = std::thread::spawn(move || {
                 let mut ran = false;
                 with_active_for_events(gpu_id, |kcb| {
                     ran = true;
                     // Pause the pinned worker BEFORE its first `stopped` read.
-                    entered_w.store(true, Ordering::Release);
-                    while !release_w.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
+                    entered_tx
+                        .send(())
+                        .expect("test thread must wait for pinned KCB notification");
+                    release_rx
+                        .recv()
+                        .expect("test thread must release pinned KCB worker");
                     // Safe to read `stopped` after concurrent quarantine: the separately owned
                     // `KcbQueue` is still alive without aliasing `&mut Ga10xGpu`, and
                     // `quarantine_skipped_teardown()` marked `stopped = true`.
@@ -7213,8 +7233,14 @@ mod tests {
                 assert!(ran, "worker must pin the active KCB queue before quarantine");
             });
 
-            while !entered.load(Ordering::Acquire) {
-                std::thread::yield_now();
+            if let Err(err) = entered_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                let _ = release_tx.try_send(());
+                match worker.join() {
+                    Ok(()) => panic!(
+                        "pinned KCB worker exited without sending pin notification: {err:?}"
+                    ),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
             }
 
             {
@@ -7251,7 +7277,9 @@ mod tests {
                 );
             }
 
-            release.store(true, Ordering::Release);
+            release_tx
+                .send(())
+                .expect("pinned KCB worker must still be waiting for release");
             worker.join().unwrap();
 
             assert_eq!(KCB_HITS.load(Ordering::Relaxed), 0);

@@ -85,7 +85,27 @@ STAGE2 = (
 HEADER = "#!/bin/sh\nexec tail -n +3 $0\n# Managed by tools/install_desktop_boot.sh — do not edit manually.\n"
 
 
-@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+def desktop_sandbox_works():
+    if not sandbox_works():
+        return False
+    bwrap = shutil.which("bwrap")
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = subprocess.run(
+            [bwrap, "--unshare-all", "--uid", "0", "--gid", "0",
+             "--die-with-parent", "--cap-drop", "ALL",
+             "--ro-bind", "/usr", "/usr",
+             "--symlink", "usr/bin", "/bin",
+             "--symlink", "usr/lib", "/lib",
+             "--symlink", "usr/lib64", "/lib64",
+             "--bind", tmp, "/usr/lib/modules",
+             "--bind", tmp, "/usr/local/sbin",
+             "/usr/bin/true"],
+            capture_output=True, timeout=15,
+        )
+        return probe.returncode == 0
+
+
+@unittest.skipUnless(desktop_sandbox_works(), "requires bubblewrap with /usr/lib/modules and /usr/local/sbin binds")
 class DesktopInstallRetryTests(unittest.TestCase):
     def retry(self, fail_update_at=0, after_uninstall=False, source_left=False, grub_cmdline="",
               published_arguments="", allow_unsigned=False, firmware=True, ada_gpu=False, ada_ucode=False,

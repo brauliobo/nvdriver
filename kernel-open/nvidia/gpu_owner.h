@@ -36,6 +36,7 @@ void nv_rs_gpu_owner_aer_teardown_join(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);

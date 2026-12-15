@@ -2042,31 +2042,36 @@ pub fn complete_cc_boot_handshake(
 pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    fn read(
+        io: &mut impl super::registers::RegisterIo,
+        reg: u32,
+    ) -> Result<u32, nv_rs_abi::NvStatus> {
+        let value = io.read32(reg)?;
+        if super::gr_golden::is_pri_error(value) {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        Ok(value)
+    }
+
     for _ in 0..GSP_PRE_RESET_POLL_ITERS {
-        if io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & riscv_reg::FALCON_HWCFG2_RESET_READY != 0
-        {
+        if read(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)? & riscv_reg::FALCON_HWCFG2_RESET_READY != 0 {
             break;
         }
     }
 
-    let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+    let v = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
-    let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+    let v2 = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
 
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
-        // A card that has fallen off the bus reads all ones; stop instead of spinning the
-        // full poll budget on a register that cannot change.
-        if dmactl == u32::MAX {
-            break;
-        }
+        let dmactl = read(io, riscv_reg::NV_PGSP_FALCON_DMACTL)?;
         let scrubbing =
             riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
         if dmactl & scrubbing == 0 {
@@ -2570,5 +2575,52 @@ mod ada_class_tests {
                 "pre-GSP arch {arch:#x}"
             );
         }
+    }
+
+    #[test]
+    fn reset_gsp_falcon_rejects_pri_fault_and_accepts_scrub_complete() {
+        struct MockIo {
+            dmactl: u32,
+            writes: [(u32, u32); 4],
+            count: usize,
+        }
+        impl crate::gpu::registers::RegisterIo for MockIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(match offset {
+                    riscv_reg::NV_PGSP_FALCON_HWCFG2 => riscv_reg::FALCON_HWCFG2_RESET_READY,
+                    riscv_reg::NV_PGSP_FALCON_ENGINE => 0,
+                    riscv_reg::NV_PGSP_FALCON_DMACTL => self.dmactl,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.writes[self.count] = (offset, value);
+                self.count += 1;
+                Ok(())
+            }
+        }
+
+        // PRI fault with scrub bits clear (bits 1 & 2 == 0) must be rejected, not treated as scrub complete.
+        let mut pri_fault = MockIo {
+            dmactl: 0xbadf_1100,
+            writes: [(0, 0); 4],
+            count: 0,
+        };
+        assert_eq!(reset_gsp_falcon(&mut pri_fault), Err(NV_ERR_TIMEOUT));
+
+        // Valid scrub-complete readback must still succeed.
+        let mut ok_io = MockIo {
+            dmactl: 0,
+            writes: [(0, 0); 4],
+            count: 0,
+        };
+        assert_eq!(reset_gsp_falcon(&mut ok_io), Ok(()));
+        assert_eq!(
+            &ok_io.writes[..ok_io.count],
+            &[
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 1),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
+            ]
+        );
     }
 }

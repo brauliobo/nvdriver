@@ -33,14 +33,41 @@ rm -f /etc/systemd/system/nvidia-rs-boot.service
 rm -f "${NV_RS_RUNIT_HOOK}"
 rm -f /usr/local/sbin/nvidia-rs-boot.sh{,.previous}
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
-if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
+clean_desktop_module_dir() {
+    local dir="$1" kver="$2" has_desktop_install=0
+    [[ -d "$dir" && ! -L "$dir" ]] || return 0
+    if [[ -f "$dir/nvidia-rs-boot.sh" || -f "$dir/dma-retention-install.paired" ||
+          -f "$dir/dma-retention-pair.sha256" ]]; then
+        has_desktop_install=1
+    fi
+    # For non-running kernel trees, only touch directories that carry installer-owned desktop markers.
+    if [[ "$dir" != "$DEST_DIR" && "$has_desktop_install" -eq 0 ]]; then
+        return 0
+    fi
     for module in nvidia_rs nvidia_rs_dma_retention nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem \
                   nvidia_rs_modeset_bridge; do
-        rm -f -- "$DEST_DIR/$module.ko"
+        rm -f -- "$dir/$module.ko"
     done
-    rm -f -- "$DEST_DIR"/{dma-retention-pair.sha256,dma-retention-install.paired,dma_retention_module.sh,nvidia-rs-boot.sh}
-    rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"
-fi
+    # Remove nvidia_rs_uvm_bridge.ko only when published by the desktop installer;
+    # preserve bridge files owned by a separate installation.
+    if [ -f "$dir/desktop-uvm-bridge.owned" ]; then
+        rm -f -- "$dir/nvidia_rs_uvm_bridge.ko" "$dir/desktop-uvm-bridge.owned"
+    fi
+    rm -f -- "$dir"/{dma-retention-pair.sha256,dma-retention-install.paired,dma_retention_module.sh,nvidia-rs-boot.sh}
+    rmdir --ignore-fail-on-non-empty -- "$dir" 2>/dev/null || true
+    if [ "$kver" != "$KVER" ] && [ -d "/lib/modules/$kver" ]; then
+        depmod -a "$kver" 2>/dev/null || true
+    fi
+}
+
+clean_desktop_module_dir "$DEST_DIR" "$KVER"
+for other_dir in /lib/modules/*/updates/nvidia-rs; do
+    [ -d "$other_dir" ] || continue
+    [ "$other_dir" != "$DEST_DIR" ] || continue
+    other_kver="${other_dir#/lib/modules/}"
+    other_kver="${other_kver%/updates/nvidia-rs}"
+    clean_desktop_module_dir "$other_dir" "$other_kver"
+done
 
 depmod -a "${KVER}"
 udevadm control --reload-rules

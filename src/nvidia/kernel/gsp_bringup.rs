@@ -2010,13 +2010,22 @@ impl LiveGspSession {
             };
             unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, note_val) };
         }
+        unsafe extern "C" {
+            fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
+        }
+        // On the no-DMA AER path, verify Bus Master disablement and pending-transaction drain
+        // BEFORE issuing any Falcon reset writes; if verification fails, retain backing without
+        // touching the Falcon. Ordinary unload (`allow_dma == true`) keeps its existing path.
+        let dma_quiesced = allow_dma
+            || (!was_active && self.dma.is_none())
+            || (!self.pci.is_null() && unsafe { nv_rs_pci_quiesce_dma(self.pci) == 0 });
         // `kgspTeardown_TU102` resets the GSP before FWSEC-SB and Booter Unload, so the
         // engine can no longer write through the addresses it was handed before anything
         // it addressed is torn down. A failed `UNLOADING_GUEST_DRIVER` leaves GSP-RM
         // running, which is exactly when that ordering matters.
         let engine_stopped = if !was_active {
             true
-        } else if self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
+        } else if !dma_quiesced || self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
             false
         } else if !allow_dma && self.family == ArchFamily::Blackwell2 {
             let mut host = GspPciHost {
@@ -2038,11 +2047,7 @@ impl LiveGspSession {
                 })
                 .is_ok()
         };
-        unsafe extern "C" {
-            fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
-        }
-        let backing_safe = engine_stopped
-            && (allow_dma || self.dma.is_none() || unsafe { nv_rs_pci_quiesce_dma(self.pci) == 0 });
+        let backing_safe = engine_stopped && dma_quiesced;
         let mut dma_closed = true;
         if let Some(mut dma) = self.dma.take() {
             if backing_safe {
@@ -3280,10 +3285,17 @@ pub fn teardown_gsp_rm_without_dma(gpu_id: u32) -> bool {
 }
 
 #[inline(never)]
-fn teardown_gsp_rm_with_mode(gpu_id: u32, allow_dma: bool) -> bool {
+fn teardown_gsp_rm_with_mode_detail(gpu_id: u32, allow_dma: bool) -> (bool, bool) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    pool.by_gpu_mut(gpu_id)
-        .is_none_or(|session| session.teardown_with_mode(allow_dma))
+    match pool.by_gpu_mut(gpu_id) {
+        Some(session) => (true, session.teardown_with_mode(allow_dma)),
+        None => (false, true),
+    }
+}
+
+#[inline(never)]
+fn teardown_gsp_rm_with_mode(gpu_id: u32, allow_dma: bool) -> bool {
+    teardown_gsp_rm_with_mode_detail(gpu_id, allow_dma).1
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
@@ -4018,6 +4030,37 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
         crate::ga10x::finish_remove(gpu_id);
     }
     cleanup_status(ga10x, native_ok)
+}
+
+/// PCI remove variant of `nv_rs_gpu_pm_suspend_cleanup` that also reports whether an owned
+/// GA10x or native GSP-RM session was actually stopped cleanly (`*out_owned_clean = true`),
+/// rather than succeeding as a no-op `NotOwned` cleanup on a refused rebind.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_remove_cleanup(gpu_id: u32, out_owned_clean: *mut bool) -> i32 {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    let (ga10x, ga10x_owned_clean) = {
+        let outcome = crate::ga10x::end_outcome(gpu_id, true);
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+        (
+            outcome.result(),
+            outcome == crate::ga10x::Ga10xEndOutcome::Clean,
+        )
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let (ga10x, ga10x_owned_clean) = (Ok(()), false);
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::gsp_route::forget_gpu(gpu_id, None);
+    let (native_had_session, native_ok) = teardown_gsp_rm_with_mode_detail(gpu_id, true);
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ga10x::finish_remove(gpu_id);
+    let status = cleanup_status(ga10x, native_ok);
+    if !out_owned_clean.is_null() {
+        unsafe { *out_owned_clean = status == 0 && (ga10x_owned_clean || native_had_session) };
+    }
+    status
 }
 
 /// Quiesces or confirms stopped any remaining GA10x or native GSP-RM session for `gpu_id`
@@ -7315,6 +7358,20 @@ mod tests {
         assert!(writes.is_empty());
 
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn native_remove_cleanup_reports_not_owned_as_unconfirmed() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let mut owned_clean = true;
+        assert_eq!(nv_rs_gpu_pm_remove_cleanup(0x0000_9900, &mut owned_clean), 0);
+        assert!(
+            !owned_clean,
+            "remove cleanup with no owned session must not certify an older stop"
+        );
         reset_native_quarantine_for_test();
     }
 }

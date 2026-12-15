@@ -1073,6 +1073,14 @@ EOF
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
     acquire_dma_retention_lock || die_disarmed "nvdriver activation is busy; not starting"
+    # Recheck conflicting modules and target binding under the activation lock before
+    # disabling the console or arming the restart path: another loader may have run while
+    # waiting for YES.
+    for m in $CONFLICTING_MODULES; do
+        [ ! -e "/sys/module/$m" ] || die_disarmed "module $m loaded while waiting to start; not starting"
+    done
+    [ -e "/sys/bus/pci/devices/$BDF" ] || die_disarmed "GPU $BDF not present; not starting"
+    [ ! -e "/sys/bus/pci/devices/$BDF/driver" ] || die_disarmed "GPU $BDF is bound to $(basename "$(readlink -f "/sys/bus/pci/devices/$BDF/driver")"); not starting"
 
     # From here on the screen is dark, so any interrupt ends in the restart path.
     trap 'finish "interrupted"' INT TERM

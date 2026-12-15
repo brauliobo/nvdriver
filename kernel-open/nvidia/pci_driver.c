@@ -39,12 +39,16 @@ extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
+extern int nv_rs_gpu_pm_remove_cleanup(u32 gpu_id, bool *out_owned_clean);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id, struct nv_rs_pci *lease);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
+extern void nv_rs_modeset_dma_note_gpu_probe(u32 gpu_id, u64 session_id);
+extern void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id);
+extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quiesced);
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -204,6 +208,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
+    nv_rs_modeset_dma_note_gpu_probe(nv_rs_pdev_gpu_id(pdev),
+                                     nv_rs_gpu_owner_session_id(owner));
 #ifdef CONFIG_PM_SLEEP
     /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
      * failed system resume can disable direct_complete while cleanly
@@ -358,9 +364,12 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
+        u64 session_id = nv_rs_gpu_owner_session_id(owner);
+        bool runtime_was_active = nv_rs_gpu_owner_runtime_active(owner);
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        bool owned_clean = false;
+        int clean_err = nv_rs_gpu_pm_remove_cleanup(gpu_id, &owned_clean);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
@@ -370,9 +379,16 @@ static void nv_rs_remove(struct pci_dev *pdev)
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
         /* A teardown that failed may have left the firmware able to keep writing through the
-         * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
-         * the allocator, including by the drain that runs when this module unloads. */
-        nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+         * ctxdmas it still owns.  Parked display buffers of this PCI session must then not be
+         * returned to the allocator, including by the drain that runs when this module unloads.
+         * A clean removal with no owned session (e.g. a refused rebind) must not produce a
+         * positive stop verdict that could certify an older session. */
+        if (stop_err != 0 || clean_err != 0)
+            nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id, false);
+        else if (owned_clean || runtime_was_active)
+            nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id, true);
+        else
+            nv_rs_modeset_dma_note_gpu_remove(gpu_id, session_id);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {

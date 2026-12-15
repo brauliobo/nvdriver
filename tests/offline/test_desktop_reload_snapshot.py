@@ -50,6 +50,7 @@ class ReloadSnapshotTests(unittest.TestCase):
             bridge.parent.mkdir(parents=True)
             bridge.touch()
             (work / "kernel-open/nvidia_rs.ko").touch()
+            (work / "kernel-open/nvidia_rs_dma_retention.ko").touch()
             (work / "stock").mkdir()
             (work / "stock/nvidia-modeset.ko").write_text("modeset")
             if drm_present:

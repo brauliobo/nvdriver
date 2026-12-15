@@ -78,9 +78,11 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     done
 fi
 companion_modules+=("${KERNEL_OPEN}/nvidia_rs_peermem.ko" "${BRIDGE_KO}")
+desktop_owns_uvm_bridge=0
 for bridge in "${DEST_DIR}"/nvidia_rs_uvm_bridge.ko{,.gz,.xz,.zst}; do
     if [[ -f "$bridge" ]]; then
         companion_modules+=("${KERNEL_OPEN}/uvm_bridge/nvidia_rs_uvm_bridge.ko")
+        desktop_owns_uvm_bridge=1
         break
     fi
 done
@@ -370,7 +372,7 @@ check_nvidia_rs_param() {
     local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
     if [ ! -r "${pfile}" ]; then
         echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '${param}' (${pfile})" >&2
-        exit 1
+        return 1
     fi
     actual="$(cat "${pfile}")"
     if [ "${expected}" = "__BOOL_TRUE__" ]; then
@@ -378,10 +380,10 @@ check_nvidia_rs_param() {
             Y|1) return 0 ;;
         esac
         echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected enabled (Y/1)" >&2
-        exit 1
+        return 1
     elif [ "${actual}" != "${expected}" ]; then
         echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected '${expected}'" >&2
-        exit 1
+        return 1
     fi
 }
 
@@ -396,15 +398,15 @@ load_desktop_core() {
             "${RELEASE_ARGS[@]}"
         return
     fi
-    check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__
+    check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__ || return
     # Stage 1's CUDA needs it (stock libcuda with the built-in UVM); Stage 2 runs without it, as before this check
     if [ "$STAGE" = "stage1" ]; then
-        check_nvidia_rs_param uvm_sysfs_compat __BOOL_TRUE__
+        check_nvidia_rs_param uvm_sysfs_compat __BOOL_TRUE__ || return
     fi
-    check_nvidia_rs_param pci_target "${PCI_BDF}"
-    check_nvidia_rs_param runtime_engines __BOOL_TRUE__
+    check_nvidia_rs_param pci_target "${PCI_BDF}" || return
+    check_nvidia_rs_param runtime_engines __BOOL_TRUE__ || return
     for arg in "${RELEASE_ARGS[@]}"; do
-        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
+        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}" || return
     done
 }
 activate_dma_retention_pair "${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
@@ -451,9 +453,16 @@ EOF
 } > "$stage_dir/nvidia-rs-boot.sh"
 chmod 0755 "$stage_dir/nvidia-rs-boot.sh"
 
+if [ "$desktop_owns_uvm_bridge" -eq 1 ]; then
+    : > "$stage_dir/desktop-uvm-bridge.owned"
+fi
+
+launcher_published=0
+launcher_had_previous=0
 if ! desktop_boot_uses_module_payload "$BOOT_LOADER"; then
     if [ -f "$BOOT_LOADER" ]; then
         install -m 0755 "$BOOT_LOADER" "$BOOT_LOADER.previous"
+        launcher_had_previous=1
     fi
     launcher=$(mktemp "${BOOT_LOADER}.XXXXXX")
     cat > "$launcher" <<EOF
@@ -468,6 +477,7 @@ EOF
     chmod 0755 "$launcher"
     mv -fT -- "$launcher" "$BOOT_LOADER"
     launcher=""
+    launcher_published=1
 fi
 
 exchange_module_directories "$stage_dir" "$DEST_DIR"
@@ -478,6 +488,13 @@ if [ "$depmod_status" -ne 0 ]; then
         echo "ABORT: could not restore the previous desktop installation at $stage_dir." >&2
         staged_identity=""
         exit "$depmod_status"
+    fi
+    if [ "$launcher_published" -eq 1 ]; then
+        if [ "$launcher_had_previous" -eq 1 ] && [ -f "$BOOT_LOADER.previous" ]; then
+            mv -fT -- "$BOOT_LOADER.previous" "$BOOT_LOADER"
+        else
+            rm -f -- "$BOOT_LOADER"
+        fi
     fi
     if ! depmod -a "$KVER"; then
         echo "ABORT: could not refresh module dependencies after restoring $DEST_DIR." >&2

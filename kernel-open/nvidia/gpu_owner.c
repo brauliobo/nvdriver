@@ -33,6 +33,7 @@ extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
+    u64 session_id;
     struct delayed_work retry;
     struct mutex operation;
     struct mutex diagnostic_open;
@@ -1509,6 +1510,8 @@ void nv_rs_gpu_owner_queue_destroy(void)
         cleanup_queue = NULL;
     }
 }
+static atomic64_t next_owner_session_id = ATOMIC64_INIT(0);
+
 int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
         struct nv_rs_gpu_owner **result)
 {
@@ -1522,6 +1525,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->session_id = (u64)atomic64_inc_return(&next_owner_session_id);
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
@@ -1561,6 +1565,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *owner) { return owner ? owner->session_id : 0; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !owner->pci)

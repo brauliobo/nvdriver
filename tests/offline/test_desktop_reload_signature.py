@@ -14,9 +14,13 @@ RELEASE = "615.71.09"
 # Every step that would change the running stack or the installed files is recorded. The running kernel loads
 # unsigned modules (lockdown none below, no Secure Boot, no sig_enforce parameter) and no signing key is there.
 HOOKS = r'''
-for cmd in rmmod insmod modprobe sv systemctl depmod udevadm; do
+for cmd in rmmod insmod sv systemctl depmod udevadm; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
 done
+modprobe() {
+    local core="/lib/modules/$(uname -r)/updates/nvidia-rs/nvidia_rs.ko"
+    echo "modprobe $* core=$(cat "$core" 2>/dev/null || echo missing)" >> /work/ops
+}
 install() { echo "install $*" >> /work/ops; command install "$@"; }
 mokutil() { echo "SecureBoot disabled"; }
 modinfo() {
@@ -36,7 +40,26 @@ def stage1(arguments):
             f"\tlinux\t/vmlinuz root=UUID=root-uuid ro {arguments} nv_rs_desktop=stage1\n}}\n")
 
 
-@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+def reload_sandbox_works():
+    if not sandbox_works():
+        return False
+    bwrap = shutil.which("bwrap")
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = subprocess.run(
+            [bwrap, "--unshare-all", "--uid", "0", "--gid", "0",
+             "--die-with-parent", "--cap-drop", "ALL",
+             "--ro-bind", "/usr", "/usr",
+             "--symlink", "usr/bin", "/bin",
+             "--symlink", "usr/lib", "/lib",
+             "--symlink", "usr/lib64", "/lib64",
+             "--bind", tmp, "/usr/lib/modules",
+             "/usr/bin/true"],
+            capture_output=True, timeout=15,
+        )
+        return probe.returncode == 0
+
+
+@unittest.skipUnless(reload_sandbox_works(), "requires bubblewrap with /usr/lib/modules bind")
 class ReloadSignaturePolicyTests(unittest.TestCase):
     def reload(self, published_arguments):
         """Runs the reload with NV_RS_ALLOW_UNSIGNED=1; /boot/grub/grub.cfg offers a Stage 1 entry with
@@ -51,7 +74,7 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
             bridge = work / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
             bridge.parent.mkdir(parents=True)
             bridge.touch()
-            (work / "kernel-open/nvidia_rs.ko").touch()
+            (work / "kernel-open/nvidia_rs.ko").write_bytes(b"replacement-core")
             (work / "kernel-open/nvidia_rs_dma_retention.ko").touch()
             (work / "modules").mkdir()
             (work / "stock").mkdir()
@@ -83,13 +106,14 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
             return result, ops
 
     @staticmethod
-    def replaced(ops):
-        return any(op.startswith("install -m 0644 ") and "/nvidia_rs.ko" in op for op in ops)
+    def published(ops):
+        return any(op.startswith("modprobe ") and op.endswith(" core=replacement-core") for op in ops)
 
     def test_unsigned_replacement_for_entries_that_load_unsigned_modules(self):
-        # The reload goes on past the replacement (it stops later, at the bind the sandbox has no driver for).
+        # The reload publishes the replacement core into the installed module directory before
+        # stopping later at the load/bind step that the sandbox has no driver for.
         result, ops = self.reload("quiet")
-        self.assertTrue(self.replaced(ops), result.stdout + result.stderr)
+        self.assertTrue(self.published(ops), result.stdout + result.stderr)
 
     def test_unsigned_replacement_refused_for_an_enforcing_entry(self):
         # GRUB removes the quotes before the kernel reads the arguments.

@@ -495,6 +495,30 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
+            None,
+        )
+    }
+}
+
+/// Dispatches a deferred display IRQ only if `gpu_id` is still active at `generation` when
+/// checked under `nv_rs_rm_api_lock`. Callbacks still run strictly outside the lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn dispatch_irq_for_generation(
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+    generation: u64,
+) -> u32 {
+    unsafe {
+        dispatch_irq_locked(
+            LockGuard::acquire(),
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+            Some(generation),
         )
     }
 }
@@ -510,7 +534,7 @@ pub(crate) fn try_dispatch_irq(
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask, None);
         true
     }
 }
@@ -522,8 +546,18 @@ unsafe fn dispatch_irq_locked(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    expected_generation: Option<u64>,
 ) -> u32 {
     unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(generation) = expected_generation {
+            if !crate::ga10x::is_active_generation(gpu_id, generation) {
+                drop(guard);
+                return 0;
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = expected_generation;
         let mut batch = [IrqDispatchItem::default(); 4];
         let mut vb_batch =
             [core::mem::MaybeUninit::<VblankDispatchItem>::uninit(); MAX_NVOS61_VBLANK_CBS];

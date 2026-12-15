@@ -327,8 +327,13 @@ case "$MODE" in
                 fi
                 created_node=0
                 if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
-                    if mountpoint -q "$dst" 2>/dev/null; then
-                        umount "$dst"
+                    if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
+                        rc=0
+                        inspect_owned_mount "$dst" "$src" || rc=$?
+                        case "$rc" in
+                            0|2) umount "$dst" || { record_alias_failure; continue; } ;;
+                            *) record_alias_failure; continue ;;
+                        esac
                     fi
                     rm -f "$dst"
                     mknod -m 666 "$dst" c 195 "$idx"

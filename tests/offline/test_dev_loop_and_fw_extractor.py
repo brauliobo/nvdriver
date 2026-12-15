@@ -1667,6 +1667,8 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 code = (REPO / "tools/bind_dev_nodes.sh").read_text()
                 for name in ("dev", "sys", "proc"):
                     code = code.replace(f"/{name}/", f"{root}/{name}/")
+                code = code.replace("/.dockerenv", f"{root}/.dockerenv")
+                code = code.replace("/run/.containerenv", f"{root}/run/.containerenv")
                 code = code.replace(f"{root}/proc/self/fd/", "/proc/self/fd/")
                 script.write_text(code.replace(" -c ", " -f ").replace("stat.S_ISCHR", "stat.S_ISREG"))
                 tools = root / "bin"

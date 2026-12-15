@@ -103,6 +103,7 @@ pub(crate) struct PendingModeset {
     pub vblank_heads: u32,
     pub plug_mask: u32,
     pub unplug_mask: u32,
+    pub generation: u64,
 }
 
 /// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
@@ -574,6 +575,7 @@ impl Events {
             vblank_heads: self.vblank_pending.swap(0, Ordering::AcqRel),
             plug_mask: self.hotplug_plug_pending.swap(0, Ordering::AcqRel),
             unplug_mask: self.hotplug_unplug_pending.swap(0, Ordering::AcqRel),
+            generation: 0,
         }
     }
 
@@ -724,19 +726,20 @@ fn dispatch_modeset_masks(
 #[inline(never)]
 pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
     dispatch_modeset_masks(pm, |kind, head_or_dpy, unplug_mask| {
-        unsafe {
-            crate::modeset_ffi::nv_rs_modeset_dispatch_irq(
-                kind as u32,
-                pm.gpu_id,
-                head_or_dpy,
-                unplug_mask,
-            );
-        }
+        crate::modeset_ffi::dispatch_irq_for_generation(
+            kind,
+            pm.gpu_id,
+            head_or_dpy,
+            unplug_mask,
+            pm.generation,
+        );
         true
     });
-    crate::ga10x::with_active_for_events(pm.gpu_id, |kcb| {
-        kcb.dispatch();
-    });
+    if crate::ga10x::is_active_generation(pm.gpu_id, pm.generation) {
+        crate::ga10x::with_active_for_events(pm.gpu_id, |kcb| {
+            kcb.dispatch();
+        });
+    }
 }
 
 struct EventsTopBus<'a> {
@@ -1235,7 +1238,7 @@ pub(crate) fn retry(
     modeset_out: &mut [PendingModeset],
 ) -> usize {
     let mut modeset_n = 0usize;
-    crate::ga10x::each_active(|g| {
+    crate::ga10x::each_active_with_generation(|g, generation| {
         let e = &g.ev;
         if e.on.load(Ordering::Acquire) {
             let mut p = e.pending.swap(0, Ordering::AcqRel);
@@ -1249,7 +1252,8 @@ pub(crate) fn retry(
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
-            let pm = e.take_pending_modeset();
+            let mut pm = e.take_pending_modeset();
+            pm.generation = generation;
             if (pm.vblank_heads != 0
                 || pm.plug_mask != 0
                 || pm.unplug_mask != 0
@@ -1265,6 +1269,7 @@ pub(crate) fn retry(
                 vblank_heads: 0,
                 plug_mask: 0,
                 unplug_mask: 0,
+                generation,
             };
             modeset_n += 1;
         }

@@ -564,7 +564,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         missing = [tool for tool, path in tools.items() if not path]
         if missing:
             raise unittest.SkipTest(f"requires installed binutils ({', '.join(missing)} missing)")
-        return tools
+        return {tool: str(Path(path).resolve()) for tool, path in tools.items()}
 
     @staticmethod
     def module_with_build_id(work, name, uvm_sysfs_compat=False, depends="", extra_assembly=""):
