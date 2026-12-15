@@ -179,6 +179,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
+                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
