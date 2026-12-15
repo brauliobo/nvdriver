@@ -6094,11 +6094,10 @@ fn rm_free_object(
     drop_on_failure: bool,
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
-    // returning to the caller.
+    // returning to the caller, including on `ENDING`/`QUARANTINED` slots that still
+    // retain `Ga10xGpu` for live callback ownership.
     purge_deferred_kcbs(root, object);
-    ga10x::each_active(|g| {
-        g.ev.cancel_kernel_cb(root, object);
-    });
+    ga10x::cancel_kernel_cb_all(root, object);
     // host-side state keyed by `object`: `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
@@ -7465,12 +7464,8 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
-    if let Some(g) = ga10x::get(gpu) {
-        g.ev.cancel_kernel_cb(client, handle);
-    } else {
-        ga10x::each_active(|g| {
-            g.ev.cancel_kernel_cb(client, handle);
-        });
+    if gpu == 0 || !ga10x::cancel_kernel_cb_for_gpu(gpu, client, handle) {
+        ga10x::cancel_kernel_cb_all(client, handle);
     }
 }
 #[inline(never)]
@@ -7517,9 +7512,7 @@ fn free_client(
     // its firmware root bound.
     purge_deferred_kcbs_scoped(client, 0, Some(authorized));
     for &gpu in authorized {
-        if let Some(g) = ga10x::get(gpu) {
-            g.ev.cancel_kernel_cb(client, 0);
-        }
+        ga10x::cancel_kernel_cb_for_gpu(gpu, client, 0);
     }
     drop_mem_mapper_client(client, owner);
     clear_nonstall_actions_client(client, authorized);

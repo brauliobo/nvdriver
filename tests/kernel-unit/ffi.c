@@ -364,7 +364,21 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
+static unsigned int g_irq_close_lost_calls;
+static void *g_irq_close_lost_last;
+int nv_rs_irq_close_lost(void *irq)
+{
+    g_irq_close_lost_calls++;
+    g_irq_close_lost_last = irq;
+    return 0;
+}
+unsigned int test_irq_close_lost_calls(void) { return g_irq_close_lost_calls; }
+void *test_irq_close_lost_last(void) { return g_irq_close_lost_last; }
+void test_irq_close_lost_reset(void)
+{
+    g_irq_close_lost_calls = 0;
+    g_irq_close_lost_last = NULL;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)

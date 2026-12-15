@@ -187,6 +187,7 @@ extern bool nv_rs_rmapi_take_mapper_wake(void *node);
 extern bool nv_rs_gpu_has_pending_kcbs(void);
 extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
 extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
+extern void nv_rs_ga10x_retry_deferred_retire(void);
 #endif
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
@@ -2115,6 +2116,28 @@ static void nv_rs_mapper_schedule_kcb_dispatch(void)
     if (!atomic_read(&nv_rs_mapper_stopping))
         schedule_work(&nv_rs_mapper_kcb_work);
     spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+}
+
+static DEFINE_SPINLOCK(nv_rs_ga10x_retire_lock);
+static bool nv_rs_ga10x_retire_stopping;
+
+static void nv_rs_ga10x_retire_work_fn(struct work_struct *work)
+{
+    (void)work;
+    if (nv_rs_rmapi_state && !READ_ONCE(nv_rs_ga10x_retire_stopping))
+        nv_rs_ga10x_retry_deferred_retire();
+}
+static DECLARE_WORK(nv_rs_ga10x_retire_work, nv_rs_ga10x_retire_work_fn);
+
+void nv_rs_ga10x_schedule_deferred_retire(void);
+void nv_rs_ga10x_schedule_deferred_retire(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+    if (!nv_rs_ga10x_retire_stopping)
+        schedule_work(&nv_rs_ga10x_retire_work);
+    spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
 }
 #endif
 
@@ -12273,6 +12296,14 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    {
+        unsigned long flags;
+
+        spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+        nv_rs_ga10x_retire_stopping = true;
+        spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+    }
+    cancel_work_sync(&nv_rs_ga10x_retire_work);
     {
         unsigned long flags;
 

@@ -52,6 +52,8 @@ unsafe extern "C" {
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_mem_clk_offset_mhz() -> i32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_ga10x_schedule_deferred_retire();
 }
 
 #[inline]
@@ -104,11 +106,29 @@ const EMPTY: Slot = Slot {
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 #[cfg(test)]
 static TEST_WAIT_ENDING_ENTERED: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_DEFERRED_RETIRE_SCHEDULED: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn schedule_deferred_retire() {
+    #[cfg(not(any(test, feature = "host")))]
+    unsafe {
+        nv_rs_ga10x_schedule_deferred_retire();
+    }
+    #[cfg(test)]
+    {
+        TEST_DEFERRED_RETIRE_SCHEDULED.fetch_add(1, Ordering::Release);
+    }
+}
+
 struct DispatchRefGuard(&'static Slot);
 
 impl Drop for DispatchRefGuard {
     fn drop(&mut self) {
-        self.0.dispatch_refs.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.0.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.0.skipped_teardown_pending.load(Ordering::SeqCst) {
+            schedule_deferred_retire();
+        }
     }
 }
 
@@ -2591,6 +2611,48 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     }
 }
 
+/// Cancels queued `0x78`/`0x7e` callbacks for `(client, handle)` (or all callbacks for
+/// `client` when `handle == 0`) and joins any currently executing matching callback on `gpu_id`,
+/// including `ENDING` and `QUARANTINED` slots that still retain `s.gpu` for live callback
+/// ownership. Returns `true` if a slot for `gpu_id` was found.
+///
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn cancel_kernel_cb_for_gpu(gpu_id: u32, client: u32, handle: u32) -> bool {
+    let mut matched = false;
+    for s in SLOTS.iter() {
+        let st = s.state.load(Ordering::Acquire);
+        if matches!(st, ACTIVE | ENDING | QUARANTINED)
+            && s.gpu_id.load(Ordering::Acquire) == gpu_id
+        {
+            matched = true;
+            let p = s.gpu.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe { (&*p).ev.cancel_kernel_cb(client, handle) };
+            }
+        }
+    }
+    matched
+}
+
+/// Cancels queued `0x78`/`0x7e` callbacks for `(client, handle)` (or all callbacks for
+/// `client` when `handle == 0`) and joins any currently executing matching callback across all
+/// `ACTIVE`, `ENDING`, and `QUARANTINED` slots that still retain `s.gpu`.
+///
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn cancel_kernel_cb_all(client: u32, handle: u32) {
+    for s in SLOTS.iter() {
+        let st = s.state.load(Ordering::Acquire);
+        if matches!(st, ACTIVE | ENDING | QUARANTINED) {
+            let p = s.gpu.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe { (&*p).ev.cancel_kernel_cb(client, handle) };
+            }
+        }
+    }
+}
+
 /// Returns whether `gpu_id` currently has a GA10x slot in `ENDING` (teardown is waiting for
 /// external callback references to drain before confirming stop or publishing quarantine).
 pub(crate) fn is_ending(gpu_id: u32) -> bool {
@@ -3356,18 +3418,30 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         {
             let p = s.gpu.load(Ordering::Acquire);
             if !p.is_null() {
-                unsafe { (&*p).ev.cancel_pending_kcbs() };
+                unsafe {
+                    (&*p).ev.cancel_pending_kcbs();
+                    crate::ga10x_events::close_lost_irq(&*p);
+                }
             }
             s.pci_token.store(0, Ordering::Relaxed);
             s.dma_leaked.store(true, Ordering::Release);
-            if s.dispatch_refs.load(Ordering::SeqCst) == 0 {
+            let mut retire_now = s.dispatch_refs.load(Ordering::SeqCst) == 0;
+            if !retire_now {
+                s.skipped_teardown_pending.store(true, Ordering::SeqCst);
+                // Re-check `dispatch_refs` with SeqCst ordering after publishing
+                // `skipped_teardown_pending` so a final reference drop racing before the store
+                // cannot leave the retained GPU unscheduled.
+                if s.dispatch_refs.load(Ordering::SeqCst) == 0 {
+                    s.skipped_teardown_pending.store(false, Ordering::Release);
+                    retire_now = true;
+                }
+            }
+            if retire_now {
                 let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
                 if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                     h.get().quarantine_skipped_teardown();
                     s.retire_gpu(h.into_raw());
                 }
-            } else {
-                s.skipped_teardown_pending.store(true, Ordering::Release);
             }
             s.state.store(QUARANTINED, Ordering::Release);
             #[cfg(not(any(test, feature = "host")))]
@@ -3381,7 +3455,10 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         if st == ENDING {
             let p = s.gpu.load(Ordering::Acquire);
             if !p.is_null() {
-                unsafe { (&*p).ev.cancel_pending_kcbs() };
+                unsafe {
+                    (&*p).ev.cancel_pending_kcbs();
+                    crate::ga10x_events::close_lost_irq(&*p);
+                }
             }
             s.dma_leaked.store(true, Ordering::Release);
             s.skipped_teardown_pending.store(true, Ordering::Release);
@@ -3416,6 +3493,34 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
         }
     }
     drained
+}
+
+/// Caller holds the RM API node lock.
+pub(crate) fn retry_all_retained_dma() {
+    for s in &SLOTS {
+        if s.state.load(Ordering::Acquire) == QUARANTINED
+            && s.dma_leaked.load(Ordering::Relaxed)
+            && s.dispatch_refs.load(Ordering::SeqCst) == 0
+        {
+            s.retire_quarantined_gpu();
+        }
+    }
+}
+
+/// Process-context retirement retry scheduled when the final `dispatch_refs` pin drops on a
+/// quarantined GA10x slot whose skipped-teardown retirement was deferred.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_ga10x_retry_deferred_retire() {
+    #[cfg(not(any(test, feature = "host")))]
+    unsafe {
+        nv_rs_rmapi_node_lock();
+    }
+    retry_all_retained_dma();
+    #[cfg(not(any(test, feature = "host")))]
+    unsafe {
+        nv_rs_rmapi_node_unlock();
+    }
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -4023,9 +4128,35 @@ mod tests {
         assert!(slot.try_pin_active_dispatch(gpu_id + 1).is_none());
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
 
-        // `dispatch_pending_kcb_for_gpu` acquires and releases `dispatch_refs` cleanly.
+        // `dispatch_pending_kcb_for_gpu` acquires and releases `dispatch_refs` cleanly while
+        // running a queued callback on a live `Ga10xGpu`.
+        extern "C" fn record_modeset_kcb(arg: *mut c_void) {
+            let ran = unsafe { &*(arg as *const AtomicU32) };
+            let refs = SLOTS[0].dispatch_refs.load(Ordering::Acquire);
+            ran.store(refs, Ordering::Release);
+        }
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let observed_refs = AtomicU32::new(0);
+        assert!(device.get().ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client: 0xc1d0_0001,
+                h_event: 0xe000_0001,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: record_modeset_kcb as *const () as usize as u64,
+                callback_arg: (&observed_refs as *const AtomicU32) as usize as u64,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        let gpu_ptr = device.into_raw();
+        slot.gpu.store(gpu_ptr, Ordering::Release);
         dispatch_pending_kcb_for_gpu(gpu_id);
+        assert_eq!(observed_refs.load(Ordering::Acquire), 1);
         assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+        let p = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        drop(unsafe { Heap::from_raw(p) });
 
         reset_slots_for_test();
     }
@@ -4089,6 +4220,225 @@ mod tests {
         assert!(slot.dma_leaked.load(Ordering::Acquire));
         assert!(slot.skipped_teardown_pending.load(Ordering::Acquire));
         assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_BOOT_IN_PROGRESS);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_mark_suspend_teardown_skipped_quiesces_lost_irq_even_while_pinned() {
+        unsafe extern "C" {
+            fn test_irq_close_lost_calls() -> u32;
+            fn test_irq_close_lost_last() -> *mut c_void;
+            fn test_irq_close_lost_reset();
+        }
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        unsafe { test_irq_close_lost_reset() };
+
+        let gpu_id = 0x000a_0000u32;
+        let slot = &SLOTS[0];
+        let device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let gpu_ptr = device.into_raw();
+        let irq_sentinel_1 = 0x1234_usize as *mut c_void;
+        unsafe { (*gpu_ptr).ev.test_set_irq_state(irq_sentinel_1, true, true) };
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        // Pin dispatch_refs so `quarantine_skipped_teardown()` is deferred; lost-suspend must
+        // still quiesce and close the IRQ before entering D3hot.
+        let pin = slot
+            .try_pin_active_dispatch(gpu_id)
+            .expect("ACTIVE slot must pin");
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(unsafe { test_irq_close_lost_calls() }, 1);
+        assert_eq!(unsafe { test_irq_close_lost_last() }, irq_sentinel_1);
+        assert!(unsafe { (*gpu_ptr).ev.test_irq_ptr() }.is_null());
+        assert!(!unsafe { (*gpu_ptr).ev.test_irq_on() });
+        assert!(!unsafe { (*gpu_ptr).ev.test_irq_armed() });
+        assert_eq!(unsafe { (*gpu_ptr).ev.test_invoke_top() }, 0);
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+
+        // If another teardown already owns `ENDING`, lost-suspend must also close the IRQ.
+        let irq_sentinel_2 = 0x5678_usize as *mut c_void;
+        unsafe { (*gpu_ptr).ev.test_set_irq_state(irq_sentinel_2, true, true) };
+        slot.state.store(ENDING, Ordering::Release);
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(unsafe { test_irq_close_lost_calls() }, 2);
+        assert_eq!(unsafe { test_irq_close_lost_last() }, irq_sentinel_2);
+        assert!(unsafe { (*gpu_ptr).ev.test_irq_ptr() }.is_null());
+        assert!(!unsafe { (*gpu_ptr).ev.test_irq_on() });
+
+        slot.state.store(QUARANTINED, Ordering::Release);
+        drop(pin);
+        nv_rs_ga10x_retry_deferred_retire();
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_final_dispatch_ref_drop_schedules_deferred_retire_and_retries_cleanup() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        TEST_DEFERRED_RETIRE_SCHEDULED.store(0, Ordering::Release);
+
+        let gpu_id = 0x000b_0000u32;
+        let slot = &SLOTS[0];
+        let device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let gpu_ptr = device.into_raw();
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        let pin1 = slot
+            .try_pin_active_dispatch(gpu_id)
+            .expect("first pin must succeed");
+        let pin2 = slot
+            .try_pin_active_dispatch(gpu_id)
+            .expect("second pin must succeed");
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 2);
+
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+        assert_eq!(TEST_DEFERRED_RETIRE_SCHEDULED.load(Ordering::Acquire), 0);
+
+        // Dropping a non-final reference must not schedule retirement yet.
+        drop(pin1);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+        assert_eq!(TEST_DEFERRED_RETIRE_SCHEDULED.load(Ordering::Acquire), 0);
+
+        // Dropping the final reference while `skipped_teardown_pending` is set schedules the
+        // process-context retirement retry; running it retires `Ga10xGpu` while preserving
+        // permanent DMA quarantine.
+        drop(pin2);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+        assert_eq!(TEST_DEFERRED_RETIRE_SCHEDULED.load(Ordering::Acquire), 1);
+        nv_rs_ga10x_retry_deferred_retire();
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+        assert!(!slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+
+        // Zero-reference fast path retires immediately without scheduling a deferred retry.
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        TEST_DEFERRED_RETIRE_SCHEDULED.store(0, Ordering::Release);
+        let device2 = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        slot.gpu.store(device2.into_raw(), Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+        mark_suspend_teardown_skipped(gpu_id);
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
+        assert!(!slot.skipped_teardown_pending.load(Ordering::Acquire));
+        assert_eq!(TEST_DEFERRED_RETIRE_SCHEDULED.load(Ordering::Acquire), 0);
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_quarantined_slot_registration_free_joins_live_callback() {
+        struct CbSync {
+            entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            finished: AtomicBool,
+        }
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            let sync = unsafe { &*(arg as *const CbSync) };
+            if let Some(tx) = sync.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = sync.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            sync.finished.store(true, Ordering::Release);
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x000c_0000u32;
+        let client = 0xc1d0_000c_u32;
+        let h_event = 0xe000_000c_u32;
+        let slot = &SLOTS[0];
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sync = std::sync::Arc::new(CbSync {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            finished: AtomicBool::new(false),
+        });
+        assert!(device.get().ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: blocking_kcb as *const () as usize as u64,
+                callback_arg: (std::sync::Arc::as_ptr(&sync)) as usize as u64,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        let gpu_ptr = device.into_raw();
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        // Acquire a slot pin just like `nv_rs_mapper_kcb_work_fn` and execute the callback on a
+        // worker thread.
+        let mask = acquire_pending_kcb_slot(0);
+        assert_eq!(mask, 1u32 << 0);
+        let worker = std::thread::spawn(move || {
+            dispatch_pending_kcb_slots(mask);
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("callback worker did not enter blocking_kcb");
+
+        // Lost-GPU suspend / AER fault handoff stays nonblocking, publishes QUARANTINED, and
+        // retains `s.gpu` while the callback is still running.
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(slot.gpu.load(Ordering::Acquire), gpu_ptr);
+        assert!(!sync.finished.load(Ordering::Acquire));
+
+        // Native event registration destruction must recognize the QUARANTINED slot with live
+        // callback ownership and join the running callback before returning.
+        let (cancel_done_tx, cancel_done_rx) = std::sync::mpsc::channel();
+        let destroyer = std::thread::spawn(move || {
+            crate::gsp_route::cancel_kernel_event(gpu_id, client, h_event);
+            let _ = cancel_done_tx.send(());
+        });
+        assert!(
+            cancel_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "cancel_kernel_event returned before live callback on QUARANTINED slot finished"
+        );
+
+        // Let the callback finish; registration destruction must now complete and observe
+        // `sync.finished == true`.
+        let _ = release_tx.send(());
+        destroyer.join().unwrap();
+        assert!(sync.finished.load(Ordering::Acquire));
+        worker.join().unwrap();
+
+        // Deferred retirement now frees `Ga10xGpu` cleanly.
+        nv_rs_ga10x_retry_deferred_retire();
+        assert!(slot.gpu.load(Ordering::Acquire).is_null());
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
