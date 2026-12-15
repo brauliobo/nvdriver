@@ -13539,3 +13539,139 @@ fn semsurf_refused_bind_does_not_arm_earlier_routable_notify_index() {
         "refused bind must not call register_semsurf_notify on earlier routable indices"
     );
 }
+
+#[test]
+fn semsurf_intermediate_latch_joins_ready_mask_before_higher_waiter() {
+    let gpu = 0x1127u32;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(ga106(0, gpu)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(418, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    let backing = 0x5180;
+    let surface = 0x5181;
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        ),
+        0
+    );
+    let memory::Backing::System { pages, .. } =
+        node.classes.memory.find(client, backing).unwrap().backing
+    else {
+        panic!("expected system memory");
+    };
+    let sid = node.classes.find(client, surface).unwrap().instance;
+    let rec = node.classes.find_semsurf(sid).unwrap();
+
+    let add_waiter =
+        |node: &mut Node, os: &mut TestOs, wait_val: u64, new_val: u64, cb_fn: u64, cb_arg: u64| {
+            node.classes
+                .pin_semsurf_atomic_backing(&rec, 0, os)
+                .unwrap();
+            node.classes
+                .add_semsurf_waiter(SemSurfWaiter {
+                    semsurf_id: rec.id,
+                    gpu,
+                    client,
+                    handle: surface,
+                    index: 0,
+                    wait_val,
+                    new_val,
+                    notify_handle: 0,
+                    callback_fn: cb_fn,
+                    callback_arg: cb_arg,
+                    os_record: 0,
+                    atomic_pinned: true,
+                    order: 0,
+                    satisfied: false,
+                })
+                .unwrap();
+        };
+
+    // 1. Poll path: B (wait 20, new 40) is pre-latched while callback reservation is unavailable,
+    //    then counter drops below 10 and C (wait 18, new 30) + D (wait 10, new 19) are registered.
+    //    When counter rises to 10, D stores 19 -> latches C -> C must fire BEFORE B so counter
+    //    ends at 40 (not 30).
+    os.write_u64(pages, 0, 20);
+    add_waiter(&mut node, &mut os, 20, 40, 0x4102, 2);
+    let mut fired = [FiredSemWaiter::default(); 4];
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            4,
+            |_| None::<()>,
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 0);
+    os.write_u64(pages, 0, 0);
+    add_waiter(&mut node, &mut os, 18, 30, 0x4103, 3);
+    add_waiter(&mut node, &mut os, 10, 19, 0x4104, 4);
+    os.write_u64(pages, 0, 10);
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            4,
+            |_| Some(()),
+            |i, completion, _| fired[i] = completion,
+        );
+    assert_eq!(emitted, 3);
+    assert_eq!(fired[0].callback_fn, 0x4104); // D (wait 10 -> 19)
+    assert_eq!(fired[1].callback_fn, 0x4103); // C (wait 18 -> 30)
+    assert_eq!(fired[2].callback_fn, 0x4102); // B (wait 20 -> 40)
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // 2. User service path: same B/C/D ordering when B was pre-latched by an earlier snapshot
+    //    (e.g. a zero-capacity poll pass) and left queued with `satisfied = true`.
+    os.write_u64(pages, 0, 20);
+    add_waiter(&mut node, &mut os, 20, 40, 0, 0);
+    let emitted = node
+        .classes
+        .poll_ready_semsurf_waiters_with_callback_reservations(
+            Some(gpu),
+            &mut os,
+            0,
+            |_| Some(()),
+            |_, _, _| {},
+        );
+    assert_eq!(emitted, 0);
+    assert!(node.classes.has_semsurf_waiters());
+    os.write_u64(pages, 0, 0);
+    add_waiter(&mut node, &mut os, 18, 30, 0, 0);
+    add_waiter(&mut node, &mut os, 10, 19, 0, 0);
+    os.write_u64(pages, 0, 10);
+    node.classes
+        .service_ready_user_semsurf_waiters(None, None, None, &mut os);
+    assert_eq!(os.read_u64(pages, 0), 40);
+    assert!(!node.classes.has_semsurf_waiters());
+}

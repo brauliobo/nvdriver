@@ -9420,6 +9420,54 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    #[inline(never)]
+    fn latch_and_mark_ready_semsurf_waiters(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        stored: u64,
+        group_mask: &SemSurfWaiterMask,
+        ready_mask: &mut SemSurfWaiterMask,
+    ) {
+        self.latch_satisfied_semsurf_waiters_for_slot(rec, index, stored);
+        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
+            if waiter_mask_contains(group_mask, idx) && slot.is_some_and(|x| x.satisfied) {
+                waiter_mask_insert(ready_mask, idx);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn latch_and_mark_ready_user_semsurf_waiters(
+        &mut self,
+        anchor_rec: &SemSurfEntry,
+        index: u64,
+        stored: u64,
+        group_mask: &SemSurfWaiterMask,
+        ready_mask: &mut SemSurfWaiterMask,
+    ) {
+        self.latch_satisfied_semsurf_waiters_for_slot(anchor_rec, index, stored);
+        let total = self.semsurf_waiters.len();
+        for idx in 0..total {
+            let Some(x) = self.semsurf_waiters[idx] else {
+                continue;
+            };
+            if !x.satisfied || x.index != index {
+                continue;
+            }
+            if x.callback_fn != 0 {
+                if self
+                    .find_semsurf(x.semsurf_id)
+                    .is_some_and(|r| Self::semsurf_shares_backing_in(&self.memory, &r, anchor_rec))
+                {
+                    waiter_mask_insert(ready_mask, idx);
+                }
+            } else if waiter_mask_contains(group_mask, idx) {
+                waiter_mask_insert(ready_mask, idx);
+            }
+        }
+    }
+
     /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
@@ -9440,6 +9488,184 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             |_| Some(()),
             |i, fired, _| out[i] = fired,
         )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn poll_semsurf_group_at_anchor<R>(
+        &mut self,
+        anchor_idx: usize,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        capacity: usize,
+        emitted: &mut usize,
+        wrote_new: &mut bool,
+        dirty_overflow: &mut bool,
+        dirty_slots: &mut [(u32, u64); 16],
+        dirty_count: &mut usize,
+        selected_mask: &mut SemSurfWaiterMask,
+        visited_mask: &mut SemSurfWaiterMask,
+        reserve_callback: &mut impl FnMut(u32) -> Option<R>,
+        emit: &mut impl FnMut(usize, FiredSemWaiter, Option<R>),
+    ) {
+        let total = self.semsurf_waiters.len();
+        let Some((anchor_semsurf_id, anchor_index)) = self.semsurf_waiters[anchor_idx]
+            .as_ref()
+            .map(|w| (w.semsurf_id, w.index))
+        else {
+            return;
+        };
+        let Some(anchor_rec) = Self::find_semsurf_in(&self.semsurfs, anchor_semsurf_id) else {
+            self.semsurf_waiters[anchor_idx] = None;
+            return;
+        };
+        let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+        waiter_mask_insert(&mut group_mask, anchor_idx);
+        let mut group_matches_gpu = waiter_mask_contains(selected_mask, anchor_idx)
+            || gpu_filter.is_none_or(|gpu| {
+                Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &anchor_rec, gpu)
+            });
+        for slot_idx in (anchor_idx + 1)..total {
+            if waiter_mask_contains(visited_mask, slot_idx) {
+                continue;
+            }
+            let Some((w_index, w_semsurf_id)) = self.semsurf_waiters[slot_idx]
+                .as_ref()
+                .map(|w| (w.index, w.semsurf_id))
+            else {
+                continue;
+            };
+            if w_index != anchor_index {
+                continue;
+            }
+            let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w_semsurf_id) else {
+                self.semsurf_waiters[slot_idx] = None;
+                waiter_mask_insert(visited_mask, slot_idx);
+                continue;
+            };
+            if !Self::semsurf_shares_backing_in(&self.memory, &rec, &anchor_rec) {
+                continue;
+            }
+            waiter_mask_insert(visited_mask, slot_idx);
+            waiter_mask_insert(&mut group_mask, slot_idx);
+            if !group_matches_gpu {
+                group_matches_gpu = waiter_mask_contains(selected_mask, slot_idx)
+                    || gpu_filter.is_none_or(|gpu| {
+                        Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
+                    });
+            }
+        }
+        if !group_matches_gpu {
+            return;
+        }
+        for (dst, src) in selected_mask.iter_mut().zip(group_mask.iter()) {
+            *dst |= *src;
+        }
+        let current = Self::read_semsurf_value_in_mut(
+            &self.memory,
+            &self.in_flight_split,
+            &mut self.split_failures,
+            &anchor_rec,
+            anchor_index,
+            os,
+        );
+        let transient_read_err = matches!(
+            current,
+            Err(st) if !is_permanent_semsurf_waiter_error(st)
+        );
+        if let Ok(cur) = current {
+            self.latch_satisfied_semsurf_waiters_for_slot(&anchor_rec, anchor_index, cur);
+        }
+        let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+        if !transient_read_err {
+            for slot_idx in anchor_idx..total {
+                if !waiter_mask_contains(&group_mask, slot_idx) {
+                    continue;
+                }
+                if self.semsurf_waiters[slot_idx].is_some_and(|w| w.satisfied) || current.is_err() {
+                    waiter_mask_insert(&mut ready_mask, slot_idx);
+                }
+            }
+        }
+        while let Some(slot_idx) =
+            pop_next_ready_semsurf_waiter(&self.semsurf_waiters, &mut ready_mask)
+        {
+            if *emitted >= capacity {
+                break;
+            }
+            let Some(w) = self.semsurf_waiters[slot_idx] else {
+                continue;
+            };
+            let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) else {
+                self.semsurf_waiters[slot_idx] = None;
+                continue;
+            };
+            let dirty = Self::monitored_threshold_surface(&self.memory, &self.semsurfs, &rec)
+                .map(|target| (target.id, w.index))
+                .filter(|key| !dirty_slots[..*dirty_count].contains(key));
+            if dirty.is_some() && *dirty_count == dirty_slots.len() {
+                *dirty_overflow = true;
+                break;
+            }
+            let reservation = if w.callback_fn != 0 {
+                let Some(slot) = reserve_callback(w.gpu) else {
+                    break;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            let completion_status = match Self::apply_semsurf_waiter_update(
+                &self.memory,
+                &self.in_flight_split,
+                &mut self.split_failures,
+                &rec,
+                &w,
+                current,
+                os,
+            ) {
+                Ok(updated) => {
+                    if let Some(stored) = updated {
+                        *wrote_new = true;
+                        self.latch_and_mark_ready_semsurf_waiters(
+                            &rec,
+                            w.index,
+                            stored,
+                            &group_mask,
+                            &mut ready_mask,
+                        );
+                    }
+                    status::OK
+                }
+                Err(st) if !is_permanent_semsurf_waiter_error(st) => break,
+                Err(st) => st,
+            };
+            self.semsurf_waiters[slot_idx] = None;
+            if w.atomic_pinned {
+                Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
+            }
+            if let Some(key) = dirty {
+                dirty_slots[*dirty_count] = key;
+                *dirty_count += 1;
+            }
+            let os_file = w.notify_user(&self.events, os);
+            if w.callback_fn != 0 || os_file != 0 {
+                emit(
+                    *emitted,
+                    FiredSemWaiter {
+                        gpu: w.gpu,
+                        client: w.client,
+                        handle: w.handle,
+                        callback_fn: w.callback_fn,
+                        callback_arg: w.callback_arg,
+                        os_file,
+                        status: completion_status,
+                    },
+                    reservation,
+                );
+                *emitted += 1;
+            }
+        }
     }
 
     /// Reserves delivery for a completing callback waiter before applying its update.
@@ -9471,157 +9697,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 }
                 waiter_mask_insert(&mut visited_mask, anchor_idx);
-                let Some(anchor_w) = self.semsurf_waiters[anchor_idx] else {
-                    continue;
-                };
-                let Some(anchor_rec) = Self::find_semsurf_in(&self.semsurfs, anchor_w.semsurf_id)
-                else {
-                    self.semsurf_waiters[anchor_idx] = None;
-                    continue;
-                };
-                let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
-                waiter_mask_insert(&mut group_mask, anchor_idx);
-                let mut group_matches_gpu = waiter_mask_contains(&selected_mask, anchor_idx)
-                    || gpu_filter.is_none_or(|gpu| {
-                        Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &anchor_rec, gpu)
-                    });
-                for slot_idx in (anchor_idx + 1)..total {
-                    if waiter_mask_contains(&visited_mask, slot_idx) {
-                        continue;
-                    }
-                    let Some(w) = self.semsurf_waiters[slot_idx] else {
-                        continue;
-                    };
-                    if w.index != anchor_w.index {
-                        continue;
-                    }
-                    let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) else {
-                        self.semsurf_waiters[slot_idx] = None;
-                        waiter_mask_insert(&mut visited_mask, slot_idx);
-                        continue;
-                    };
-                    if !Self::semsurf_shares_backing_in(&self.memory, &rec, &anchor_rec) {
-                        continue;
-                    }
-                    waiter_mask_insert(&mut visited_mask, slot_idx);
-                    waiter_mask_insert(&mut group_mask, slot_idx);
-                    if !group_matches_gpu {
-                        group_matches_gpu = waiter_mask_contains(&selected_mask, slot_idx)
-                            || gpu_filter.is_none_or(|gpu| {
-                                Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
-                            });
-                    }
-                }
-                if !group_matches_gpu {
-                    continue;
-                }
-                for (dst, src) in selected_mask.iter_mut().zip(group_mask.iter()) {
-                    *dst |= *src;
-                }
-                let current = Self::read_semsurf_value_in_mut(
-                    &self.memory,
-                    &self.in_flight_split,
-                    &mut self.split_failures,
-                    &anchor_rec,
-                    anchor_w.index,
+                self.poll_semsurf_group_at_anchor(
+                    anchor_idx,
+                    gpu_filter,
                     os,
+                    capacity,
+                    &mut emitted,
+                    &mut wrote_new,
+                    &mut dirty_overflow,
+                    &mut dirty_slots,
+                    &mut dirty_count,
+                    &mut selected_mask,
+                    &mut visited_mask,
+                    &mut reserve_callback,
+                    &mut emit,
                 );
-                let transient_read_err = matches!(
-                    current,
-                    Err(st) if !is_permanent_semsurf_waiter_error(st)
-                );
-                if let Ok(cur) = current {
-                    self.latch_satisfied_semsurf_waiters_for_slot(&anchor_rec, anchor_w.index, cur);
-                }
-                let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
-                if !transient_read_err {
-                    for slot_idx in anchor_idx..total {
-                        if !waiter_mask_contains(&group_mask, slot_idx) {
-                            continue;
-                        }
-                        if self.semsurf_waiters[slot_idx].is_some_and(|w| w.satisfied)
-                            || current.is_err()
-                        {
-                            waiter_mask_insert(&mut ready_mask, slot_idx);
-                        }
-                    }
-                }
-                while let Some(slot_idx) =
-                    pop_next_ready_semsurf_waiter(&self.semsurf_waiters, &mut ready_mask)
-                {
-                    if emitted >= capacity {
-                        break;
-                    }
-                    let Some(w) = self.semsurf_waiters[slot_idx] else {
-                        continue;
-                    };
-                    let Some(rec) = Self::find_semsurf_in(&self.semsurfs, w.semsurf_id) else {
-                        self.semsurf_waiters[slot_idx] = None;
-                        continue;
-                    };
-                    let dirty =
-                        Self::monitored_threshold_surface(&self.memory, &self.semsurfs, &rec)
-                            .map(|target| (target.id, w.index))
-                            .filter(|key| !dirty_slots[..dirty_count].contains(key));
-                    if dirty.is_some() && dirty_count == dirty_slots.len() {
-                        dirty_overflow = true;
-                        break;
-                    }
-                    let reservation = if w.callback_fn != 0 {
-                        let Some(slot) = reserve_callback(w.gpu) else {
-                            break;
-                        };
-                        Some(slot)
-                    } else {
-                        None
-                    };
-                    let completion_status = match Self::apply_semsurf_waiter_update(
-                        &self.memory,
-                        &self.in_flight_split,
-                        &mut self.split_failures,
-                        &rec,
-                        &w,
-                        current,
-                        os,
-                    ) {
-                        Ok(updated) => {
-                            if let Some(stored) = updated {
-                                wrote_new = true;
-                                self.latch_satisfied_semsurf_waiters_for_slot(
-                                    &rec, w.index, stored,
-                                );
-                            }
-                            status::OK
-                        }
-                        Err(st) if !is_permanent_semsurf_waiter_error(st) => break,
-                        Err(st) => st,
-                    };
-                    self.semsurf_waiters[slot_idx] = None;
-                    if w.atomic_pinned {
-                        Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
-                    }
-                    if let Some(key) = dirty {
-                        dirty_slots[dirty_count] = key;
-                        dirty_count += 1;
-                    }
-                    let os_file = w.notify_user(&self.events, os);
-                    if w.callback_fn != 0 || os_file != 0 {
-                        emit(
-                            emitted,
-                            FiredSemWaiter {
-                                gpu: w.gpu,
-                                client: w.client,
-                                handle: w.handle,
-                                callback_fn: w.callback_fn,
-                                callback_arg: w.callback_arg,
-                                os_file,
-                                status: completion_status,
-                            },
-                            reservation,
-                        );
-                        emitted += 1;
-                    }
-                }
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
@@ -9833,8 +9923,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         Ok(updated) => {
                             if let Some(stored) = updated {
                                 progressed = true;
-                                self.latch_satisfied_semsurf_waiters_for_slot(
-                                    &rec, w.index, stored,
+                                self.latch_and_mark_ready_user_semsurf_waiters(
+                                    &anchor_rec,
+                                    anchor_w.index,
+                                    stored,
+                                    &group_mask,
+                                    &mut ready_mask,
                                 );
                             }
                         }
