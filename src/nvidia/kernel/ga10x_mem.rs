@@ -1899,8 +1899,8 @@ impl fw::V3Tables for Ga10xMem {
     fn rd64(&self, pa: u64) -> u64 {
         Ga10xMem::rd64(self, pa)
     }
-    fn wr64(&mut self, pa: u64, v: u64) {
-        let _ = Ga10xMem::wr64(self, pa, v);
+    fn wr64(&mut self, pa: u64, v: u64) -> Result<(), i32> {
+        Ga10xMem::wr64(self, pa, v)
     }
     fn alloc_table(&mut self) -> Option<u64> {
         self.alloc(0x1000, 0x1000)
@@ -2069,6 +2069,44 @@ fn a_confirmed_write_fails_unless_it_reads_back() {
     unsafe { (*fixture).read_error_at = (*fixture).reads };
     assert_eq!(mem.wr64_confirmed(16, 5), Err(EIO));
     assert_eq!(memory, [0, 0x1111_2222_3333_4444, 5, 0]);
+}
+
+#[cfg(test)]
+#[test]
+fn v3_failed_pramin_write_propagates_error() {
+    const ROOT: u64 = 0x1000;
+    const VA: u64 = 0x1_0000;
+    let mut memory = std::vec![0u64; 0x8_0000 / 8];
+    let mut pramin = PraminFixture {
+        read_error_at: u32::MAX,
+        memory: memory.as_mut_ptr() as usize,
+        memory_bytes: 0x8_0000,
+        ..PraminFixture::default()
+    };
+    let fixture = &raw mut pramin;
+    let mut bitmap = [0u64; 2];
+    let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+    mem.v3 = true;
+    mem.regs = Regs(fixture.cast());
+    mem.map = bitmap.as_mut_ptr();
+    mem.int_floor = 0x1_0000;
+    mem.int_top = 0x8_0000;
+    mem.int_pages = 0x70;
+
+    // Map 2 pages cleanly first.
+    assert_eq!(
+        mem.map4k_range_vram_flags_tracked(ROOT, VA, 0x200_0000, 2, 0, false, false),
+        Ok(())
+    );
+
+    // Once PRAMIN writes fail, v3 unmap/map/sparsify/unsparsify must all report an error.
+    unsafe { (*fixture).write_error = EIO };
+    assert!(mem.unmap4k_range_opt(ROOT, VA, 2, false).is_err());
+    assert!(mem
+        .map4k_range_vram_flags_tracked(ROOT, VA, 0x200_0000, 2, 0, false, false)
+        .is_err());
+    assert!(mem.sparsify_range(ROOT, VA + 0x2000, 0x1000).is_err());
+    assert!(mem.unsparsify_range(ROOT, VA, 0x2000).is_err());
 }
 
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {

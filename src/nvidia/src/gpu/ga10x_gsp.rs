@@ -2615,7 +2615,7 @@ pub fn walk_4k(
 /// Video memory holding an MMU version 3 page tree, as [`v3_set_4k`] reads, writes and grows it.
 pub trait V3Tables {
     fn rd64(&self, pa: u64) -> u64;
-    fn wr64(&mut self, pa: u64, v: u64);
+    fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32>;
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
 }
@@ -2656,17 +2656,18 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
         mmu_v3::make_sparse_single_pde(false)
     };
     for idx in 0..512u64 {
-        t.wr64(child + idx * 8, fill);
+        t.wr64(child + idx * 8, fill).ok()?;
     }
     if depth == 4 {
         // Clear the 64 KiB big-page half of the PD0 dual entry before pointing the small half at
         // the new 4 KiB page table.
-        t.wr64(t_pa + off - 8, 0);
+        t.wr64(t_pa + off - 8, 0).ok()?;
     }
     t.wr64(
         t_pa + off,
         mmu_v3::make_single_pde(Some((child, true)), false),
-    );
+    )
+    .ok()?;
     Some(child)
 }
 
@@ -2703,7 +2704,8 @@ pub fn v3_set_4k<T: V3Tables>(
                         t.wr64(
                             t_pa + off,
                             mmu_v3::make_single_pde(Some((child, true)), false),
-                        );
+                        )
+                        .map_err(|_| i)?;
                         Some(child)
                     }
                 };
@@ -2713,7 +2715,7 @@ pub fn v3_set_4k<T: V3Tables>(
         if let Some(pt) = pt_for.1 {
             let a = pt + ((cur >> 12) & 0x1ff) * 8;
             let old = t.rd64(a);
-            t.wr64(a, entry(i, old));
+            t.wr64(a, entry(i, old)).map_err(|_| i)?;
         }
     }
     Ok(())
@@ -2742,7 +2744,8 @@ fn v3_ensure_dir<T: V3Tables>(
             t.wr64(
                 table + off,
                 mmu_v3::make_single_pde(Some((child, true)), false),
-            );
+            )
+            .map_err(|_| ())?;
             table = child;
         }
     }
@@ -2776,7 +2779,7 @@ pub fn v3_sparsify<T: V3Tables>(
                     let off = v3_dirs(cur)[3];
                     let e = t.rd64(pd1 + off);
                     if e == 0 {
-                        t.wr64(pd1 + off, sparse_pde);
+                        t.wr64(pd1 + off, sparse_pde).map_err(|_| done)?;
                         done += 1 << 17;
                         continue;
                     } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
@@ -2802,8 +2805,8 @@ pub fn v3_sparsify<T: V3Tables>(
         let small = t.rd64(pd0 + slot_off + 8);
         if (cur & 0x1f_ffff) == 0 && rem >= 512 {
             if big == 0 && small == 0 {
-                t.wr64(pd0 + slot_off, sparse_pde);
-                t.wr64(pd0 + slot_off + 8, sparse_pde);
+                t.wr64(pd0 + slot_off, sparse_pde).map_err(|_| done)?;
+                t.wr64(pd0 + slot_off + 8, sparse_pde).map_err(|_| done)?;
                 done += 512;
                 continue;
             } else if mmu_v3::is_sparse_single_pde(small)
@@ -2870,7 +2873,7 @@ pub fn v3_unsparsify<T: V3Tables>(
         }
         if mmu_v3::is_sparse_single_pde(pd1_e) {
             if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
-                t.wr64(pd1 + pd1_off, 0);
+                t.wr64(pd1 + pd1_off, 0).map_err(|_| done)?;
                 done += 1 << 17;
                 continue;
             }
@@ -2890,20 +2893,20 @@ pub fn v3_unsparsify<T: V3Tables>(
         if mmu_v3::is_sparse_single_pde(small) || (small == 0 && mmu_v3::is_sparse_single_pde(big))
         {
             if (cur & 0x1f_ffff) == 0 && step == 512 {
-                t.wr64(pd0 + slot_off, 0);
-                t.wr64(pd0 + slot_off + 8, 0);
+                t.wr64(pd0 + slot_off, 0).map_err(|_| done)?;
+                t.wr64(pd0 + slot_off + 8, 0).map_err(|_| done)?;
             } else {
                 let pt = v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?;
-                for idx in pt_idx..pt_idx + step {
-                    t.wr64(pt + idx * 8, 0);
+                for (k, idx) in (pt_idx..pt_idx + step).enumerate() {
+                    t.wr64(pt + idx * 8, 0).map_err(|_| done + k as u64)?;
                 }
             }
             done += step;
             continue;
         }
         if let Some(pt) = mmu_v3::pde_child(small) {
-            for idx in pt_idx..pt_idx + step {
-                t.wr64(pt + idx * 8, 0);
+            for (k, idx) in (pt_idx..pt_idx + step).enumerate() {
+                t.wr64(pt + idx * 8, 0).map_err(|_| done + k as u64)?;
             }
         }
         done += step;
@@ -7806,8 +7809,9 @@ mod tests {
         fn rd64(&self, pa: u64) -> u64 {
             self.words.get(&pa).copied().unwrap_or(0)
         }
-        fn wr64(&mut self, pa: u64, v: u64) {
+        fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32> {
             self.words.insert(pa, v);
+            Ok(())
         }
         fn alloc_table(&mut self) -> Option<u64> {
             self.room = self.room.checked_sub(1)?;
@@ -7829,7 +7833,7 @@ mod tests {
             room: 64,
         };
         for (a, v) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1 + 8 * 8, gsp_pd0)] {
-            f.wr64(a, pde(v));
+            f.wr64(a, pde(v)).unwrap();
         }
         // HW-CODEC5: hMem 0x80000012 at 0x120080000, 0x30000 bytes; the GPFIFO at 0x1200a0000
         let (va, n) = (0x1_2008_0000u64, 0x30u64);
@@ -7892,7 +7896,7 @@ mod tests {
 
         // a leaf PTE above the page table is kept, and so are the pages set before it
         let leaf_va = 0x1_4000_0000u64;
-        f.wr64(pd1 + 10 * 8, 0x8000_0001);
+        f.wr64(pd1 + 10 * 8, 0x8000_0001).unwrap();
         assert_eq!(
             v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |i, _| pte(i)),
             Err(2)
@@ -7965,5 +7969,62 @@ mod tests {
         assert_eq!(walk(&f, target), (5, 0, 0));
         assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
         assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
+    }
+
+    #[test]
+    fn v3_write_failures_propagate_instead_of_reporting_success() {
+        struct FailingVram {
+            inner: FakeVram,
+            writes_remaining: u32,
+        }
+        impl V3Tables for FailingVram {
+            fn rd64(&self, pa: u64) -> u64 {
+                self.inner.rd64(pa)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32> {
+                if self.writes_remaining == 0 {
+                    return Err(-5);
+                }
+                self.writes_remaining -= 1;
+                self.inner.wr64(pa, v)
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                self.inner.alloc_table()
+            }
+        }
+
+        let root = 0x1000u64;
+        let va = 0x20_0000_0000u64;
+        let mut f = FailingVram {
+            inner: FakeVram {
+                words: Default::default(),
+                next: 0x10_0000,
+                room: 32,
+            },
+            writes_remaining: u32::MAX,
+        };
+        let pte = |i: u64| v3_range_pte(0x8000_0000 + (i << 12), false, 6, false, false);
+
+        // Populate directory + 4 mapped pages cleanly.
+        v3_set_4k(&mut f, root, va, 4, true, |i, _| pte(i)).unwrap();
+
+        // Failing the 3rd leaf PTE write during unmap must stop at page 2 and return Err(2).
+        f.writes_remaining = 2;
+        assert_eq!(v3_set_4k(&mut f, root, va, 4, false, |_, _| 0), Err(2));
+
+        // Failing the 2nd leaf PTE write during unsparsify must stop at page 1 and return Err(1).
+        f.writes_remaining = 1;
+        assert_eq!(v3_unsparsify(&mut f, root, va, 4), Err(1));
+
+        // Failing the PD1 sparse PDE write during sparsify must return Err(0).
+        let sparse_va = 0x20_2000_0000u64;
+        f.writes_remaining = 0;
+        assert_eq!(v3_sparsify(&mut f, root, sparse_va, 1 << 17), Err(0));
+
+        // Populate sparse PD1 cleanly, then fail the PD1 clear in unsparsify.
+        f.writes_remaining = u32::MAX;
+        v3_sparsify(&mut f, root, sparse_va, 1 << 17).unwrap();
+        f.writes_remaining = 0;
+        assert_eq!(v3_unsparsify(&mut f, root, sparse_va, 1 << 17), Err(0));
     }
 }
