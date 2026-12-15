@@ -6224,8 +6224,8 @@ mod tests {
 
         extern "C" fn self_free_kcb(arg: *mut c_void) {
             let st = unsafe { &*(arg as *const SelfFreeSync) };
-            // 1. Self-cancel by `(gpu_id, client, h_event)` on the executing thread must drain
-            //    queued duplicates without recording a pending join or pinning `dispatch_refs`.
+            // Exact-handle self-cancel on the executing thread must drain queued duplicates
+            // without recording a pending join or pinning `dispatch_refs`.
             let joins = {
                 let _lock = st.rmapi_lock.lock().unwrap();
                 assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 1);
@@ -6236,8 +6236,11 @@ mod tests {
                 batch
             };
             finish_pending_kcb_joins(&joins);
+            st.finished.store(true, Ordering::Release);
+        }
 
-            // 2. Signal the test to cancel from another thread while this callback is still active.
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SelfFreeSync) };
             if let Some(tx) = st.self_freed_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -6306,7 +6309,8 @@ mod tests {
                 ev_data: [0; 2],
             },
         ));
-        // Queue a duplicate callback for the same event; the exact-handle self-free must cancel it.
+        // Queue a duplicate callback for the same event; the exact-handle self-free must cancel it
+        // with no other cancellation running in parallel.
         assert!(device.get().ev.queue_kernel_cb(
             crate::ga10x_events::PendingKernelCb {
                 client,
@@ -6327,56 +6331,19 @@ mod tests {
         slot.gpu_id.store(gpu_id, Ordering::Release);
         slot.state.store(ACTIVE, Ordering::Release);
 
-        let mask = acquire_pending_kcb_slot(0);
-        assert_eq!(mask, 1u32 << 0);
-        let worker = std::thread::spawn(move || {
-            dispatch_pending_kcb_slots(mask);
+        // 1. Exact-handle self-cancel drains its own queued duplicate without self-joining.
+        let mask_exact = acquire_pending_kcb_slot(0);
+        assert_eq!(mask_exact, 1u32 << 0);
+        let worker_exact = std::thread::spawn(move || {
+            dispatch_pending_kcb_slots(mask_exact);
         });
-
-        self_freed_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("self-freeing callback deadlocked or did not complete self-cancel");
-        assert!(!sync.finished.load(Ordering::Acquire));
-
-        // A cancel from a different thread must still pin `dispatch_refs` and wait for completion.
-        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
-        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some((ev_addr, waiting_tx)));
-        let (other_done_tx, other_done_rx) = std::sync::mpsc::channel();
-        let sync_other = std::sync::Arc::clone(&sync);
-        let other_canceller = std::thread::spawn(move || {
-            let joins = {
-                let _lock = sync_other.rmapi_lock.lock().unwrap();
-                assert!(cancel_kernel_cb_for_gpu(gpu_id, client, h_event));
-                let batch = take_pending_kcb_joins();
-                assert_eq!(batch.mask, 1u32 << 0);
-                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 2);
-                batch
-            };
-            finish_pending_kcb_joins(&joins);
-            let _ = other_done_tx.send(());
-        });
-
-        waiting_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("other-thread canceller did not enter wait_kernel_cb_exec");
-        crate::ga10x_events::test_set_kcb_wait_checkpoint(None);
-        assert!(
-            other_done_rx.try_recv().is_err(),
-            "other-thread canceller returned before active callback finished"
-        );
-
-        let _ = release_tx.send(());
-        worker.join().unwrap();
-        other_canceller.join().unwrap();
-        other_done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("other-thread canceller did not finish after callback returned");
+        worker_exact.join().unwrap();
         assert!(sync.finished.load(Ordering::Acquire));
         assert_eq!(sync.dup_ran.load(Ordering::Acquire), 0);
         assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
 
-        // Separately verify wildcard client-wide self-cancel drains its own queued duplicate
-        // without deadlocking or leaking `dispatch_refs`.
+        // 2. Wildcard client-wide self-cancel independently drains its own queued duplicate
+        //    without deadlocking or leaking `dispatch_refs`.
         assert!(unsafe { &(*gpu_ptr).ev }.queue_kernel_cb(
             crate::ga10x_events::PendingKernelCb {
                 client,
@@ -6411,6 +6378,67 @@ mod tests {
         worker_wildcard.join().unwrap();
         assert!(sync.wildcard_finished.load(Ordering::Acquire));
         assert_eq!(sync.dup_ran.load(Ordering::Acquire), 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
+
+        // 3. A cancel from a different thread still pins `dispatch_refs` and waits for completion.
+        sync.finished.store(false, Ordering::Release);
+        assert!(unsafe { &(*gpu_ptr).ev }.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: blocking_kcb as *const () as usize as u64,
+                callback_arg: arg_ptr,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+        let mask = acquire_pending_kcb_slot(0);
+        assert_eq!(mask, 1u32 << 0);
+        let worker = std::thread::spawn(move || {
+            dispatch_pending_kcb_slots(mask);
+        });
+
+        self_freed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking callback did not enter execution");
+        assert!(!sync.finished.load(Ordering::Acquire));
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(Some((ev_addr, waiting_tx)));
+        let (other_done_tx, other_done_rx) = std::sync::mpsc::channel();
+        let sync_other = std::sync::Arc::clone(&sync);
+        let other_canceller = std::thread::spawn(move || {
+            let joins = {
+                let _lock = sync_other.rmapi_lock.lock().unwrap();
+                assert!(cancel_kernel_cb_for_gpu(gpu_id, client, h_event));
+                let batch = take_pending_kcb_joins();
+                assert_eq!(batch.mask, 1u32 << 0);
+                assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::SeqCst), 2);
+                batch
+            };
+            finish_pending_kcb_joins(&joins);
+            let _ = other_done_tx.send(());
+        });
+
+        waiting_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("other-thread canceller did not enter wait_kernel_cb_exec");
+        crate::ga10x_events::test_set_kcb_wait_checkpoint(None);
+        assert!(
+            other_done_rx.try_recv().is_err(),
+            "other-thread canceller returned before active callback finished"
+        );
+
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        other_canceller.join().unwrap();
+        other_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("other-thread canceller did not finish after callback returned");
+        assert!(sync.finished.load(Ordering::Acquire));
         assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
 
         let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
