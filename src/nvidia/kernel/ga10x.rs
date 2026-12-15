@@ -6019,7 +6019,44 @@ mod tests {
             fn test_irq_close_lost_reset();
             fn test_irq_quiesce_hardirq_lost_reset();
         }
+        struct TestNodeMutex {
+            locked: std::sync::Mutex<bool>,
+            cv: std::sync::Condvar,
+        }
+        impl TestNodeMutex {
+            fn new(initially_locked: bool) -> Self {
+                Self {
+                    locked: std::sync::Mutex::new(initially_locked),
+                    cv: std::sync::Condvar::new(),
+                }
+            }
+            fn lock(&self) {
+                let mut held = self.locked.lock().unwrap();
+                while *held {
+                    held = self.cv.wait(held).unwrap();
+                }
+                *held = true;
+            }
+            fn unlock(&self) {
+                let mut held = self.locked.lock().unwrap();
+                assert!(*held, "test node mutex unlocked when not held");
+                *held = false;
+                self.cv.notify_all();
+            }
+            fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+                struct Guard<'a>(&'a TestNodeMutex);
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        self.0.unlock();
+                    }
+                }
+                self.lock();
+                let _guard = Guard(self);
+                f()
+            }
+        }
         struct HookState {
+            node_lock: TestNodeMutex,
             lock_held: AtomicBool,
             unlocks: AtomicU32,
             relocks: AtomicU32,
@@ -6029,11 +6066,14 @@ mod tests {
             std::sync::Mutex::new(None);
         fn node_lock_hook(locked: bool) {
             let st = HOOK_STATE.lock().unwrap().clone().expect("hook state");
-            st.lock_held.store(locked, Ordering::Release);
             if locked {
+                st.node_lock.lock();
+                st.lock_held.store(true, Ordering::Release);
                 st.relocks.fetch_add(1, Ordering::SeqCst);
             } else {
+                st.lock_held.store(false, Ordering::Release);
                 st.unlocks.fetch_add(1, Ordering::SeqCst);
+                st.node_lock.unlock();
                 if let Some(tx) = st.unlocked_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -6078,6 +6118,7 @@ mod tests {
 
         let (unlocked_tx, unlocked_rx) = std::sync::mpsc::channel();
         let st = std::sync::Arc::new(HookState {
+            node_lock: TestNodeMutex::new(true),
             lock_held: AtomicBool::new(true),
             unlocks: AtomicU32::new(0),
             relocks: AtomicU32::new(0),
@@ -6100,8 +6141,10 @@ mod tests {
         assert!(!st.lock_held.load(Ordering::Acquire));
         assert!(!done.load(Ordering::Acquire));
 
-        // Deferred worker finishes its IRQ close and publishes completion.
-        slot.finish_quarantined_irq_close(taken_irq, taken_p, 0);
+        // Deferred worker finishes its IRQ close and publishes completion under the node lock.
+        st.node_lock.with_lock(|| {
+            slot.finish_quarantined_irq_close(taken_irq, taken_p, 0);
+        });
         assert_eq!(remover.join().unwrap(), Err(EIO));
         assert!(done.load(Ordering::Acquire));
         assert!(st.lock_held.load(Ordering::Acquire));
@@ -6131,6 +6174,7 @@ mod tests {
             .expect("worker takes quarantined IRQ");
         let (unlocked_tx2, unlocked_rx2) = std::sync::mpsc::channel();
         let st2 = std::sync::Arc::new(HookState {
+            node_lock: TestNodeMutex::new(true),
             lock_held: AtomicBool::new(true),
             unlocks: AtomicU32::new(0),
             relocks: AtomicU32::new(0),
@@ -6144,8 +6188,11 @@ mod tests {
             .expect("removing end did not unlock node lock while waiting on irq_closing");
         assert!(!st2.lock_held.load(Ordering::Acquire));
 
-        // Worker fails close and restores the IRQ; remover rechecks and closes it directly.
-        slot.finish_quarantined_irq_close(taken_irq2, taken_p2, -EIO);
+        // Worker fails close and restores the IRQ under the node lock; remover rechecks and
+        // closes it directly.
+        st2.node_lock.with_lock(|| {
+            slot.finish_quarantined_irq_close(taken_irq2, taken_p2, -EIO);
+        });
         assert_eq!(remover2.join().unwrap(), Err(EIO));
         assert!(st2.lock_held.load(Ordering::Acquire));
         // 1 unlock/relock for waiting on `irq_closing` + 1 unlock/relock for direct IRQ close.

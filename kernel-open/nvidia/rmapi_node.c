@@ -9555,19 +9555,30 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         bool wake_mapper = nv_rs_rmapi_take_mapper_wake(nv_rs_rmapi_state);
-        u32 kcb_mask = 0;
 #ifndef NV_RS_PCI_TEST_EDU
+        u32 kcb_mask = 0;
         struct nv_rs_kcb_join_batch kcb_joins;
-        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
         nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+        if (!kcb_joins.mask && !atomic_read(&nv_rs_mapper_stopping))
+            kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
 #endif
         mutex_unlock(&nv_rs_rmapi_lock);
         if (wake_mapper)
             nv_rs_mapper_schedule(true);
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
 #ifndef NV_RS_PCI_TEST_EDU
-        if (kcb_joins.mask)
+        if (kcb_joins.mask) {
+            /*
+             * Finish cancellation joins before acquiring any dispatch pin so a
+             * slow callback on GPU A cannot hold GPU B's dispatch pin across the
+             * join wait.
+             */
             nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+            mutex_lock(&nv_rs_rmapi_lock);
+            if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+                kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
         if (kcb_mask)
             nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
 #endif
