@@ -1,5 +1,6 @@
 """Exercise desktop GRUB entry generation without touching the host."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -51,10 +52,15 @@ class DesktopBootGrubTests(unittest.TestCase):
                 module.touch()
             script = "install_desktop_boot.sh"
             (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
-            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", work / "tools/dma_retention_module.sh")
+            for helper in ("dma_retention_module.sh", "desktop_release.sh"):
+                shutil.copyfile(ROOT / "tools" / helper, work / "tools" / helper)
+            # an Ubuntu machine under systemd (tools/desktop_release.sh, nv_rs_init_system; GRUB_STYLE=debian)
+            (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/default/grub").write_text(defaults)
             (work / "etc/default/grub.d/60-local.cfg").write_text(dropin)
+            (work / "boot" / f"initrd.img-{os.uname().release}").touch()
+            (work / "boot" / f"vmlinuz-{os.uname().release}").touch()
             (work / "boot/grub/grub.cfg").write_text("menuentry Ubuntu {}\n")
             (work / "hooks.sh").write_text(HOOKS)
             result = subprocess.run(
@@ -64,8 +70,10 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
-                 "--ro-bind", str(work / "boot"), "/boot",
+                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 "--ro-bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "NV_RS_DRIVER_VERSION", "580.178.04",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
                 capture_output=True, text=True, timeout=15,
@@ -98,6 +106,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
                  "--bind", tmp, "/work", "--bind", str(work / "run"), "/run",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "NV_RS_DRIVER_VERSION", "580.178.04",
                  "--setenv", "BASH_ENV", "/work/hooks.sh", "/bin/bash", "/work/boot.sh"],
                 capture_output=True, text=True, timeout=10,
             )
@@ -105,6 +114,52 @@ class DesktopBootGrubTests(unittest.TestCase):
             self.assertFalse((work / "operations").exists(), result.stderr)
             self.assertFalse((work / "run/modprobe.d/nvidia-rs-mask.conf").exists())
             self.assertIn("unknown stage 'stgae2'", result.stderr)
+
+    def test_stage2_accepts_a_preloaded_module_without_uvm_sysfs_compat(self):
+        # The parameter is read-only on a loaded module: Stage 2, which does not need it, must not stop on it.
+        self.install("")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "cmdline").write_text("root=/dev/mock nv_rs_desktop=stage2\n")
+            (work / "boot.sh").write_text(self.boot_loader)
+            desktop = work / "modules" / os.uname().release / "updates/nvidia-rs"
+            desktop.mkdir(parents=True)
+            pair = ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko")
+            for module in pair:
+                (desktop / module).touch()
+            with (desktop / "dma-retention-pair.sha256").open("w") as record:
+                subprocess.run(["sha256sum", *pair], cwd=desktop, stdout=record, check=True)
+            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", desktop / "dma_retention_module.sh")
+            (work / "hooks.sh").write_text(
+                "modprobe() { echo \"modprobe $*\" >> /work/operations; }\n"
+                "insmod() { echo \"insmod $*\" >> /work/operations; }\n"
+                "modinfo() { echo fixture; }\n"
+            )
+            params = work / "sys/module/nvidia_rs/parameters"
+            params.mkdir(parents=True)
+            for name, value in (("compat_chardev_major", "Y"), ("uvm_sysfs_compat", "N"),
+                                ("pci_target", "0000:01:00.0"), ("runtime_engines", "Y"), ("gsp_abi", "580"),
+                                ("driver_version", "fixture")):
+                (params / name).write_text(value + "\n")
+            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            (work / "run").mkdir()
+            result = subprocess.run(
+                [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
+                 "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--bind", str(work / "sys"), "/sys", "--dir", "/proc",
+                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                 "--bind", tmp, "/work", "--bind", str(work / "run"), "/run",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "NV_RS_DRIVER_VERSION", "580.178.04",
+                 "--setenv", "BASH_ENV", "/work/hooks.sh", "/bin/bash", "/work/boot.sh"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotIn("uvm_sysfs_compat", result.stderr)
+            operations = (work / "operations").read_text() if (work / "operations").exists() else ""
+            # past the parameter checks and the bind: Stage 2's own modules are loaded
+            self.assertIn("nvidia_rs_modeset", operations, result.stderr)
 
     def test_optional_kernel_command_lines(self):
         for defaults, expected in (

@@ -127,6 +127,17 @@ mount_alias_source() {
     verify_or_mount_gpu_node "$src" "$gpu" "$dst"
 }
 
+# A raw rmmod without --unbind lets udev delete our node but leaves the bind mount on the alias. mountinfo then
+# shows the alias mount's root as "/<node>//deleted" on the filesystem mounted at /dev. Only that exact source
+# (this alias's own nvidia-rs node, deleted) counts as stale; any other mount stays unrelated. More than one
+# record at the alias means an overmount: the visible one cannot be told from a hidden one, so none is stale.
+stale_alias_mount() {
+    awk -v dst="$1" -v dir="${1%/*}" -v root="/${2##*/}//deleted" '
+        $5 == dir { dev = $3 }
+        $5 == dst { mnt = $3 " " $4; n++ }
+        END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
+}
+
 bind_one() {
     local src="$1"
     local dst="$2"
@@ -138,6 +149,18 @@ bind_one() {
         inspect_owned_mount "$dst" "$src" || mount_status=$?
         case "$mount_status" in
             0) verify_gpu_binding "$gpu" && verify_gpu_device "$dst" "$gpu" && verify_gpu_binding "$gpu"; return $? ;;
+            2)
+                local src_dev dst_dev
+                src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+                dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
+                # A mount with the source's device number still opens the live device, stale or not: keep it rather
+                # than unmount it and risk leaving the alias offline if the new bind fails.
+                if [ "$dst_dev" = "$src_dev" ]; then
+                    verify_gpu_binding "$gpu" && verify_gpu_device "$dst" "$gpu" && verify_gpu_binding "$gpu"
+                    return $?
+                fi
+                umount "$dst" || return 1
+                ;;
             32) ;;
             *) return 1 ;;
         esac
@@ -180,6 +203,9 @@ inspect_owned_mount() {
     local dst=$1 src=$2 rc
     if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
         if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+            if stale_alias_mount "$dst" "$src"; then
+                return 2
+            fi
             echo "refusing unrelated mount at $dst" >&2
             return 1
         fi
@@ -201,7 +227,7 @@ unbind_one() {
         rc=0
         inspect_owned_mount "$dst" "$src" || rc=$?
         case "$rc" in
-            0) umount "$dst" || return 1 ;;
+            0|2) umount "$dst" || return 1 ;;
             32) ;;
             *) return 1 ;;
         esac
@@ -221,11 +247,13 @@ case "$MODE" in
             alias=${dst##*/}
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
-            if inspect_owned_mount "$dst" "$src"; then
-                printf '%s\n' "$alias"
-            else
-                [ "$?" -eq 32 ] || exit 1
-            fi
+            rc=0
+            inspect_owned_mount "$dst" "$src" || rc=$?
+            case "$rc" in
+                0|2) printf '%s\n' "$alias" ;;
+                32) ;;
+                *) exit 1 ;;
+            esac
         done
         exit 0 ;;
     --bind)

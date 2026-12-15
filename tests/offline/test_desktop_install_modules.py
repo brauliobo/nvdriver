@@ -44,7 +44,10 @@ depmod() {
 }
 mokutil() { :; }
 mknod() { :; }
-modinfo() { echo fixture; }
+modinfo() {
+    if [ "${1:-}" = -F ] && [ "${2:-}" = depends ]; then return 0; fi
+    echo fixture
+}
 modprobe() { :; }
 rmmod() {
     printf 'rmmod %s\n' "$1" >> /work/loads
@@ -62,7 +65,7 @@ insmod() {
             if [ "${1##*/}" = nvidia_rs_modeset_bridge.ko ]; then
                 image=/work/kernel-open/modeset_bridge/${1##*/}
             fi
-            cmp "$1" "$image" || return
+            cmp "$1" <(cat "$image"; printf signed) || return
             if [ "${CHECK_PUBLICATION_LOCK:-}" = 1 ]; then
                 local status=0
                 flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?
@@ -96,23 +99,28 @@ class DesktopInstallModules(unittest.TestCase):
         self.record = self.installed / RECORD
         self.mask = work / "run/modprobe.d/nvidia-rs-mask.conf"
         for directory in (
-            self.installed, work / "tools", work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0",
+            self.installed, work / "modules/test-kernel/kernel/nvidia-580-open",
+            work / "tools", work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0",
             work / "etc/default/grub.d", work / "etc/grub.d", work / "etc/udev/rules.d",
             work / "etc/systemd/system", work / "sbin", work / "boot/grub", work / "run",
         ):
             directory.mkdir(parents=True)
+        for stock in ("nvidia-modeset.ko", "nvidia-drm.ko"):
+            (work / "modules/test-kernel/kernel/nvidia-580-open" / stock).write_text("stock " + stock)
         script = "install_desktop_boot.sh"
         (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
         reload = "reload_stage1.sh"
         (work / "tools" / reload).write_text(desktop_fixture_script((ROOT / "tools" / reload).read_text()))
-        for script in ("sign_modules.sh", "dma_retention_module.sh",
+        for script in ("sign_modules.sh", "dma_retention_module.sh", "desktop_release.sh",
                        "load_nvdriver_module.sh", "bind_dev_nodes.sh"):
             shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
         sign_file = work / "sign-file"
         sign_file.write_text('#!/bin/sh\nprintf "%s\\n" "$4" >> /work/signed\nprintf signed >> "$4"\n')
         sign_file.chmod(0o755)
-        for name in ("fixture.key", "fixture.der", "etc/default/grub"):
+        for name in ("fixture.key", "fixture.der", "etc/default/grub",
+                     "boot/vmlinuz-test-kernel", "boot/initrd.img-test-kernel", "boot/initramfs-test-kernel.img"):
             (work / name).touch()
+        (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
         (work / "boot/grub/grub.cfg").write_text("menuentry Ubuntu {}\n")
         (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
         (work / "hooks.sh").write_text(HOOKS)
@@ -127,9 +135,12 @@ class DesktopInstallModules(unittest.TestCase):
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
             "--bind", scratch, "/work", "--bind", str(work / "etc"), "/etc",
+            "--bind", str(work / "modules"), "/usr/lib/modules",
             "--bind", str(work / "sys"), "/sys", "--bind", str(work / "run"), "/run",
+            "--dir", "/run/systemd/system",
             "--ro-bind", str(work / "boot"), "/boot", "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "TMPDIR", "/run",
+            "--setenv", "NV_RS_DRIVER_VERSION", "580.178.04",
             "--setenv", "SIGN_FILE", "/work/sign-file",
             "--setenv", "MOK_KEY", "/work/fixture.key", "--setenv", "MOK_CERT", "/work/fixture.der",
             "--setenv", "BASH_ENV", "/work/hooks.sh",
@@ -340,8 +351,9 @@ insmod() {
         self.install()
         for relative in DESKTOP_MODULES:
             self.assertEqual((self.installed / Path(relative).name).read_text(), "updated " + relative + "signed")
-        self.assertCountEqual((self.work / "signed").read_text().splitlines(),
-                              ["/work/kernel-open/" + r for r in DESKTOP_MODULES])
+        signed = (self.work / "signed").read_text().splitlines()
+        self.assertCountEqual([Path(p).name for p in signed], [Path(r).name for r in DESKTOP_MODULES])
+        self.assertTrue(all(p.startswith("/run/nvidia-rs-install.") for p in signed), signed)
         self.assertEqual(self.record.read_text().splitlines(), [
             f"{hashlib.sha256((self.installed / name).read_bytes()).hexdigest()}  {name}" for name in PAIR
         ])
@@ -431,6 +443,24 @@ insmod() {
         self.install()
         self.boot(status=87, FAIL_MODULE=RETENTION)
         self.assertEqual([Path(load).name for load in self.loads()], [RETENTION])
+
+    def test_missing_initramfs_stops_before_anything_is_signed_or_replaced(self):
+        # The entries name the initramfs: without it the install stops while the earlier entries are still offered.
+        (self.work / "boot/initrd.img-test-kernel").unlink()
+        (self.work / "boot/initramfs-test-kernel.img").unlink()
+        result = self.run_script("/work/tools/install_desktop_boot.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no initramfs for test-kernel", result.stderr)
+        for relative in DESKTOP_MODULES:
+            self.assertEqual((self.installed / Path(relative).name).read_text(), "previous " + relative)
+        self.assertFalse((self.work / "signed").exists())
+
+    def test_complete_build_signs_private_copies_in_one_staging_dir(self):
+        self.install()
+        signed = (self.work / "signed").read_text().splitlines()
+        self.assertCountEqual([Path(p).name for p in signed], [Path(r).name for r in DESKTOP_MODULES])
+        self.assertEqual(len({str(Path(p).parent) for p in signed}), 1, signed)
+        self.assertTrue(all(p.startswith("/run/nvidia-rs-install.") for p in signed), signed)
 
 
 if __name__ == "__main__":

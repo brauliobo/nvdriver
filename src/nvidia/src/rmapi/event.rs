@@ -58,6 +58,15 @@ pub struct OsEvent {
 }
 
 impl OsEvent {
+    pub fn new(client: u32, fd: u32, file: u64, serial: u64) -> Self {
+        Self {
+            client: NonZeroU32::new(client),
+            fd,
+            file,
+            serial,
+        }
+    }
+
     pub(crate) fn belongs_to_client(&self, client: u32) -> bool {
         self.client.is_some_and(|handle| handle.get() == client)
     }
