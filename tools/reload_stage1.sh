@@ -24,9 +24,10 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
 if [ "${NV_RS_FORM}" = 580 ]; then
-    STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
-    STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
-    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
+    STOCK_MODESET="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-modeset)"
+    STOCK_DRM="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-drm)"
+    STOCK_MODESET_DIR="$(basename -- "$(dirname -- "${STOCK_MODESET}")")"
+    STOCK_DRM_DIR="$(basename -- "$(dirname -- "${STOCK_DRM}")")"
     # the dependencies are read from the canonical files this reload loads
     DEPS_MODESET="${STOCK_MODESET}"
     DEPS_DRM="${STOCK_DRM}"
@@ -61,6 +62,29 @@ STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
 # the stock modules' dependencies are read from the copies this reload loads
 DEPS_MODESET="${STOCK_MODESET}"
 DEPS_DRM="${STOCK_DRM}"
+if [ "${NV_RS_FORM}" = 580 ]; then
+    # Derive and validate the 580 release from the staged private copies so a concurrent package
+    # update or mismatched NV_RS_DRIVER_VERSION override cannot separate the checked release from
+    # the bytes loaded below.
+    if [ "${STOCK_MODESET_DIR}" != "${STOCK_DRM_DIR}" ]; then
+        echo "error: stock nvidia-modeset (kernel/${STOCK_MODESET_DIR}) and nvidia-drm" \
+            "(kernel/${STOCK_DRM_DIR}) come from different trees; refusing to mix releases." >&2
+        exit 1
+    fi
+    STOCK_MODESET_VER="$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || true)"
+    STOCK_DRM_VER="$(modinfo -F version "${STOCK_DRM}" 2>/dev/null || true)"
+    DRIVER_VER="${NV_RS_DRIVER_VERSION:-${STOCK_MODESET_VER:-580.178.04}}"
+    if [ -n "${STOCK_MODESET_VER}" ] && [ "${STOCK_MODESET_VER}" != "${DRIVER_VER}" ]; then
+        echo "error: staged stock nvidia-modeset (${STOCK_MODESET_VER}) does not match selected" \
+            "release ${DRIVER_VER}; refusing to tear down the running desktop." >&2
+        exit 1
+    fi
+    if [ -n "${STOCK_DRM_VER}" ] && [ "${STOCK_DRM_VER}" != "${DRIVER_VER}" ]; then
+        echo "error: staged stock nvidia-drm (${STOCK_DRM_VER}) does not match selected" \
+            "release ${DRIVER_VER}; refusing to tear down the running desktop." >&2
+        exit 1
+    fi
+fi
 if [ "${NV_RS_FORM}" = 615 ]; then
     # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
     # the copies, which are the bytes installed and loaded below.
@@ -99,12 +123,37 @@ if nv_rs_hook_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
         "or select the hook's release with NV_RS_DRIVER_VERSION." >&2
     exit 1
 fi
+if [ "${NV_RS_FORM}" = 580 ]; then
+    for stock_dir in "${STOCK_MODESET_DIR}" "${STOCK_DRM_DIR}"; do
+        if nv_rs_hook_missing_580_dir "${stock_dir}"; then
+            echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) does not resolve stock modules under" \
+                "kernel/${stock_dir}; run install_desktop_boot.sh first so Stage 1 boot can load them." >&2
+            exit 1
+        fi
+    done
+    if [ "${STOCK_MODESET_DIR}" != "nvidia-580-open" ] && \
+       [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]; then
+        GSP_RC=0
+        nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}" || GSP_RC=$?
+        if [ "${GSP_RC}" -eq 2 ]; then
+            echo "error: GSP-RM ${DRIVER_VER} firmware for ${PCI_BDF} is compressed and kernel ${KVER}" \
+                "decompression support is unknown; refusing to tear down the running desktop" \
+                "(set NV_RS_FW_COMPRESSION or NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+            exit 1
+        elif [ "${GSP_RC}" -ne 0 ]; then
+            echo "error: GSP-RM ${DRIVER_VER} firmware not found for ${PCI_BDF} (needed by Stage 1 under" \
+                "kernel/${STOCK_MODESET_DIR}); refusing to tear down the running desktop" \
+                "(set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+            exit 1
+        fi
+    fi
+fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
 
 # Pre-flight health check (allow nvidia_rs_rt* normally parked in nv_rs_runtime_park_wait)
-STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [ -n "${STUCK_NV}" ]; then
     echo "error: found uninterruptible (D-state) nvidia process; refusing to reload" >&2
     echo "${STUCK_NV}" >&2
