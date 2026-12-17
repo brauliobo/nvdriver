@@ -56,6 +56,7 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+AUTO_TUNE=${AUTO_TUNE:-1}
 modprobe_conf=/etc/modprobe.d/nvdriver.conf
 managed_modprobe_header='# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)'
 managed_modprobe_trial_header='# Managed by nvdriver ./install.sh (AUTOLOAD=0: stock nvidia stays loadable on purpose)'
@@ -404,6 +405,14 @@ build_modules() {
       kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
     )
   fi
+  HAS_NVDRIVER_TUNE_BIN=0
+  if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+    echo "== build nvdriver-tune =="
+    cargo build --release --manifest-path src/tools/nvdriver-tune/Cargo.toml
+    if [ -x target/release/nvdriver-tune ]; then
+      HAS_NVDRIVER_TUNE_BIN=1
+    fi
+  fi
 
   if sb_enabled; then
     echo "== Secure Boot is enabled: signing =="
@@ -422,6 +431,10 @@ build_modules() {
       sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
       modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
     done
+  fi
+  if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/stage_ad102_firmware.sh ]; then
+    source tools/stage_ad102_firmware.sh
+    stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
   fi
 }
 
@@ -752,7 +765,8 @@ recover_pending_activation
 check_saved_module_policy
 require_kernel_module_build_ids
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
-   [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
+   [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ -e /etc/systemd/system/nvdriver-tune.service ]; then
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
   # install that enables it: without the lock an all-off rerun could disable the
@@ -1198,6 +1212,42 @@ if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-dev
   fi
 fi
 
+if [ "$HAS_NVDRIVER_TUNE_BIN" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "== install automatic per-GPU calibrator & fault ratchet (nvdriver-tune.service) =="
+  sudo install -m 0755 target/release/nvdriver-tune /usr/local/sbin/nvdriver-tune || return
+  activation_write_configuration /etc/systemd/system/nvdriver-tune.service <<'EOF' || return
+[Unit]
+Description=Per-GPU silicon calibrator, profile applier, and fault ratchet for nvidia_rs
+ConditionPathIsDirectory=/sys/module/nvidia_rs/parameters
+After=systemd-modules-load.service systemd-udev-trigger.service nvdriver-devnodes.service
+
+[Service]
+Type=simple
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/nvdriver-tune watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload 2>/dev/null || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  activation_save_configuration /etc/systemd/system/multi-user.target.wants/nvdriver-tune.service || return
+  if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
+    sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
+  else
+    sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
+    if [ "$AUTO_TUNE" != "1" ]; then
+      echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+    else
+      echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+    fi
+  fi
+fi
+
 if [ "$CONFIGURE_UDEV" = "1" ]; then
   activation_reload_udev_rules "$journal_kind" || return
 fi
@@ -1222,6 +1272,10 @@ if [ "$preflight_status" = 2 ]; then
 fi
 
 echo "nvdriver installed and verified."
+
+if [ "$AUTO_TUNE" = "1" ] && [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
+  sudo systemctl start nvdriver-tune.service 2>/dev/null || true
+fi
 
 sudo rm -rf -- "$restore_dir"
 release_sudo_dma_retention_lock

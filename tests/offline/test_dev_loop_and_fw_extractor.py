@@ -1121,6 +1121,8 @@ activation_verify_kmod_selection "$PWD"
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
             env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            env.pop("NV_CAPTURE_ROOT", None)
+            env.pop("NV_CAPTURE_BUILD_DIR", None)
             explicit = str(root / "versioned libs") + ":/another"
             for value, sudo, expected, status in (
                 (None, True, "", 0),
@@ -1247,6 +1249,26 @@ activation_verify_kmod_selection "$PWD"
         self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidiactl nvidia-uvm", proc.stdout)
         self.assertNotIn("rmmod ", proc.stdout)
         self.assertNotIn("insmod ", proc.stdout)
+
+    def test_failed_unbind_restores_persistence_without_unloading(self):
+        for options in ({}, {"bind_status": 1}, {"start_status": 1},
+                        {"verify_status": 1}, {"start_timeout": True}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload("nvidiactl nvidia-uvm",
+                    unbind_status=1, persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("failed to unbind", proc.stderr)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
+                self.assertNotIn("sudo:rmmod", proc.stderr)
+                self.assertNotIn("sudo:insmod", proc.stderr)
+                self.assertNotIn("health:post", calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                if options.get("start_timeout"):
+                    self.assertIn("systemd job may still be running", proc.stderr)
+                    self.assertNotIn("is-active --quiet", calls)
+                else:
+                    self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
 
     def test_display_timeout_does_not_restore_aliases_or_persistence(self):
         for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
@@ -1823,6 +1845,55 @@ fi
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
+    def test_all_rejects_conflicting_pack_and_manifest_paths_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for out, manifest in (("gp104-runtime.fw", "gv100.json"),
+                                  ("custom.fw", "gp100.fw"), ("custom.fw", "custom.fw")):
+                with self.subTest(out=out, manifest=manifest):
+                    pack = root / out
+                    pack.write_bytes(b"existing pack")
+                    proc = subprocess.run(
+                        [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                         "--family", "all", "--out", str(pack), "--manifest", str(root / manifest),
+                         "--rm-object", str(root / "missing-object")],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("output path conflict", proc.stderr)
+                    self.assertEqual(pack.read_bytes(), b"existing pack")
+                    self.assertEqual(list(root.iterdir()), [pack])
+                    pack.unlink()
+
+    def test_all_rejects_implied_output_alias_of_rm_source(self):
+        for alias in ("direct", "symlink", "hardlink", "directory-symlink"):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                implied = root / "gp104-runtime.fw"
+                source = implied if alias == "direct" else root / "rm-object"
+                source.write_bytes(b"source")
+                if alias == "symlink":
+                    implied.symlink_to(source)
+                if alias == "hardlink":
+                    implied.hardlink_to(source)
+                if alias == "directory-symlink":
+                    directory = root / "inputs"
+                    directory.mkdir()
+                    implied.symlink_to(directory, target_is_directory=True)
+                    (directory / "rm").symlink_to(source)
+                    source = implied / "rm"
+                before = set(root.iterdir())
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                     "--family", "all", "--out", str(root / "gv100.fw"),
+                     "--manifest", str(root / "manifest.json"), "--rm-object", str(source)],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("output path conflict", proc.stderr)
+                self.assertEqual(set(root.iterdir()), before)
+                self.assertEqual(source.read_bytes(), b"source")
+
     def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):
         spec = importlib.util.spec_from_file_location(
             "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"

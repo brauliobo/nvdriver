@@ -96,6 +96,11 @@ module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
 #endif
 
+bool nv_rs_pci_resizable_bar_enabled(void)
+{
+    return enable_resizable_bar;
+}
+
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {
 #if defined(NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE) && IS_ENABLED(CONFIG_VIDEO)
@@ -168,12 +173,18 @@ static bool nv_rs_pci_bar_is_assigned(const struct pci_dev *pdev, int bar)
            resource_size(r) != 0;
 }
 #endif
+#else
+bool nv_rs_pci_resizable_bar_enabled(void)
+{
+    return false;
+}
 #endif
 struct nv_rs_pci {
     struct pci_dev *pdev;
     struct nv_rs_pci_claim *claim;
     void __iomem *bar0;
     resource_size_t length;
+    resource_size_t bar0_physical;
     void __iomem *bar2;
     resource_size_t bar2_length;
     void __iomem *bar1;
@@ -289,8 +300,11 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
 {
     if (!p || !mapped || !physical || !bytes) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    /* Do not pair a stale CPU mapping with freshly rebased Linux metadata. */
+    if (!p->bar0 || p->bar0_physical != pci_resource_start(p->pdev, 0) ||
+        p->length != pci_resource_len(p->pdev, 0)) return -EIO;
     *mapped=(u64)(unsigned long)p->bar0;
-    *physical=pci_resource_start(p->pdev,0);
+    *physical=p->bar0_physical;
     *bytes=p->length;
     return 0;
 }
@@ -1049,6 +1063,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = pci_request_region(pdev, 0, p->claim->name);
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
+    p->bar0_physical = pci_resource_start(pdev, 0);
     p->bar0 = pci_iomap(pdev, 0, 0);
     if (!p->bar0) { error = -ENOMEM; goto fail_region; }
     /* Matches original probe's conservative initial addressability. A chip/HAL

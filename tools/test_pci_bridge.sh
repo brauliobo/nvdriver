@@ -19,6 +19,7 @@ sed -n '/^static pci_ers_result_t nv_rs_aer_error_detected(/,/^static void nv_rs
 cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia -I "$TASK_OUT" \
     tests/pci-mock/aer_recovery_fixture.c -o "$TASK_OUT/aer-recovery-fixture"
 "$TASK_OUT/aer-recovery-fixture"
+python3 tools/test_bar_resources.py
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_semsurf_budget.py
 python3 tests/offline/test_rmapi_attach_registers.py

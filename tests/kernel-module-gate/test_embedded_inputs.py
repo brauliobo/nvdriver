@@ -29,7 +29,7 @@ class EmbeddedInputTests(unittest.TestCase):
             compiler.write_text(
                 '#!/bin/sh\n'
                 'while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done\n'
-                '[ "$1" = -o ] && touch "$2"\n'
+                'if [ "${1:-}" = -o ]; then touch "$2"; fi\n'
             )
             compiler.chmod(0o755)
             target = str(objects / "libnv_rs_core.rlib")

@@ -8,6 +8,12 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#ifdef CONFIG_X86
+#include <asm/cacheflush.h>
+#endif
+#ifndef NV_RS_DMA_HOST_FIXTURE
+#include <linux/module.h>
+#endif
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
@@ -17,6 +23,10 @@
 #include "dma_context_storage.h"
 #ifdef NV_RS_DMA_HOST_FIXTURE
 #include "pci_dma_retention.c"
+#endif
+#ifdef CONFIG_X86
+#include <asm/cacheflush.h>
+#include <asm/processor.h>
 #endif
 #define NV_RS_DMA_MAX_MASK_BITS 64
 /*
@@ -284,6 +294,46 @@ int nv_rs_dma_map(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing 
     *result = (struct nv_rs_dma_mapping){.token = s->token, .address = s->dma, .bytes = s->bytes};
     mutex_unlock(&ctx->lock); return 0;
 }
+#ifdef CONFIG_X86
+/*
+ * dma_alloc_coherent() returns write-back cacheable memory on x86, where
+ * the DMA layer treats the CPU and device views as coherent and its sync
+ * operations are no-ops. A device that fetches with PCIe No-Snoop
+ * transactions breaks that assumption: it reads DRAM directly and can
+ * observe stale bytes the CPU still holds in its caches. The GV100 ACR
+ * unload image is such a fetch (its FBIF slot is programmed
+ * NONCOHERENT_SYSMEM), and on a cold boot the falcon could execute a stale
+ * image whose HS authentication then failed silently (#558). Flush the
+ * synced range so a for-device sync really publishes the CPU's writes.
+ */
+static void nv_rs_dma_flush_for_device(const void *cpu, u64 offset, u64 bytes)
+{
+    unsigned long line = boot_cpu_data.x86_clflush_size ?
+                         boot_cpu_data.x86_clflush_size : 64;
+    unsigned long start = (unsigned long)cpu + (unsigned long)offset;
+    unsigned long end = start + (unsigned long)bytes;
+    unsigned long p;
+
+    if (!cpu || !bytes)
+        return;
+    /* CLFLUSHOPT is weakly ordered with prior stores; order them before
+     * the flush, matching clflush_cache_range(). */
+    mb();
+    for (p = start & ~(line - 1); p < end; p += line)
+        clflushopt((void *)p);
+    /* clflushopt is weakly ordered; keep the flush ahead of the caller's
+     * doorbell or descriptor publication. */
+    mb();
+}
+#else
+static void nv_rs_dma_flush_for_device(const void *cpu, u64 offset, u64 bytes)
+{
+    (void)cpu;
+    (void)offset;
+    (void)bytes;
+}
+#endif
+
 static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
                       const struct nv_rs_dma_mapping *mapping, u64 offset, u64 bytes,
                       bool for_device)
@@ -296,8 +346,15 @@ static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
         mutex_unlock(&ctx->lock); return -EINVAL;
     }
     /* Coherent memory needs no streaming DMA sync, but ordering remains explicit.
-     * Neither barrier waits for GPU work; caller must retain in-flight pins. */
-    if (for_device) dma_wmb(); else dma_rmb();
+     * Neither barrier waits for GPU work; caller must retain in-flight pins.
+     * On x86 the coherent allocation is write-back cacheable, so a for-device
+     * sync must also flush the range for No-Snoop device fetches (#558). */
+    if (for_device) {
+        nv_rs_dma_flush_for_device(s->cpu, offset, bytes);
+        dma_wmb();
+    } else {
+        dma_rmb();
+    }
     mutex_unlock(&ctx->lock); return 0;
 }
 int nv_rs_dma_sync_device(struct nv_rs_dma_context *c, const struct nv_rs_dma_backing *b,

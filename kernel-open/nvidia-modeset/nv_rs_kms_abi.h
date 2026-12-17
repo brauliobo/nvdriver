@@ -18,6 +18,7 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
@@ -203,6 +204,10 @@ struct nv_rs_kms_head_commit {
 	u32 fb_format;        /* DRM_FORMAT_* fourcc */
 	u64 fb_modifier;      /* DRM_FORMAT_MOD_* */
 	u32 fb_offset;
+	u32 src_x;            /* Primary plane source crop origin X in pixels */
+	u32 src_y;            /* Primary plane source crop origin Y in pixels */
+	u32 src_w;            /* Primary plane source crop width in pixels (0 = fb_width) */
+	u32 src_h;            /* Primary plane source crop height in pixels (0 = fb_height) */
 	struct nv_rs_kms_memory *cursor_mem;
 	s32 cursor_x;
 	s32 cursor_y;
@@ -303,6 +308,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
 #define NV_RS_KMS_ABI_VERSION      2U
