@@ -6,7 +6,7 @@
 #
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
-#   Ubuntu's kernel/nvidia-580-open (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
+#   Ubuntu's kernel/nvidia-580{,srv}{-open,} (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
 # - 615.71.09: nvidia_rs boots GSP-RM 615 through its driver profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`, MODULE_VERSION = the release); the stock modules are
@@ -19,16 +19,46 @@ NV_RS_RELEASE_615=615.71.09
 NV_RS_RELEASE_DEFAULT=580.178.04
 
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
-# none is, so diagnostics name it).
+# none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
-    local base="/lib/modules/$1/kernel/nvidia-580-open/$2.ko" path
-    for path in "$base"{,.zst,.xz,.gz}; do
-        if [ -f "$path" ]; then
-            printf '%s\n' "$path"
-            return
+    local dir base path
+    for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
+        base="/lib/modules/$1/kernel/${dir}/$2.ko"
+        for path in "$base"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then
+                printf '%s\n' "$path"
+                return
+            fi
+        done
+    done
+    printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
+}
+
+# Stage 1 matched-pair resolver: resolves MODULE only from the first 580 tree containing BOTH
+# nvidia-modeset and nvidia-drm so Stage 1 never mixes modules across mismatched package releases.
+nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
+    local dir base path modeset_ok drm_ok
+    for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
+        modeset_ok=0
+        drm_ok=0
+        for path in "/lib/modules/$1/kernel/${dir}/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then modeset_ok=1; break; fi
+        done
+        for path in "/lib/modules/$1/kernel/${dir}/nvidia-drm.ko"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then drm_ok=1; break; fi
+        done
+        if [ "${modeset_ok}" = 1 ] && [ "${drm_ok}" = 1 ]; then
+            base="/lib/modules/$1/kernel/${dir}/$2.ko"
+            for path in "$base"{,.zst,.xz,.gz}; do
+                if [ -f "$path" ]; then
+                    printf '%s\n' "$path"
+                    return
+                fi
+            done
         fi
     done
-    printf '%s\n' "$base"
+    printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
 
 # A stock module of the installed driver as the kernel's module index resolves it (`modinfo -n`, inside the
@@ -368,6 +398,62 @@ nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
     [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
+}
+
+# 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
+# (e.g. an older hook that only searches kernel/nvidia-580-open on a host using nvidia-580srv-open
+# or proprietary nvidia-580). Matches complete directory tokens so nvidia-580 never matches nvidia-580-open.
+nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
+    [ "$1" = "nvidia-580-open" ] && return 1
+    ! grep -Eq -- "(^|[[:space:]/\"'])$1([[:space:]/\"';]|$)" "${NV_RS_BOOT_HOOK}"
+}
+
+# 0 when a kernel-loadable GSP-RM firmware file for VER matching PCI_BDF's chip family is
+# found by fw_file_exists; 2 when only a compressed file exists and kernel decompression
+# support is unknown (preserving fw_file_exists's note on stderr); 1 when absent.
+# Maps 580.x driver versions onto the exact GSP-RM release directory the R580 runtime loads
+# (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
+# `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
+nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
+    local names=(gsp_ga10x.bin gsp_tu10x.bin)
+    case "${ver}" in
+        580.196.07) fw_ver="580.196.07" ;;
+        580.*)      fw_ver="580.178.04" ;;
+    esac
+    if [ -r "${dev_file}" ]; then
+        dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
+        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
+            names=(gsp_tu10x.bin)
+            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
+        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
+            names=(gsp_tu10x.bin)
+        elif [ "${dev_id}" -ge $((0x2200)) ]; then
+            names=(gsp_ga10x.bin)
+        fi
+    fi
+    for name in "${names[@]}"; do
+        rc=0
+        fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?
+        if [ "${rc}" -eq 0 ]; then
+            return 0
+        elif [ "${rc}" -eq 2 ]; then
+            # Stock path exists compressed with unknown kernel decompression;
+            # match firmware_store.h (only falls back to nvdriver/ on -ENOENT).
+            unknown=1
+            continue
+        fi
+        rc=0
+        fw_file_exists "${kver}" "nvdriver/${fw_ver}/${name}" || rc=$?
+        case "${rc}" in
+            0) return 0 ;;
+            2) unknown=1 ;;
+        esac
+    done
+    [ "${unknown}" = 1 ] && return 2
+    return 1
 }
 
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
