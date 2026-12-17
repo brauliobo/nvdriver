@@ -286,8 +286,8 @@ restore_reload_devices() {
         done
     fi
     activation_loader --restore-desktop "$restore_dir" || status=1
-    restore_aliases || return
-    restore_persistence || return
+    restore_aliases || status=1
+    restore_persistence || status=1
     return "$status"
 }
 
