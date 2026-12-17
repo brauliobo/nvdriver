@@ -938,7 +938,16 @@ fn gfid_for_chid(chid: u32) -> Option<Gfid> {
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     gpu.mem.client_last = last;
     let info = &gpu.mem.info;
-    unsafe { rmapi_node::ga10x_facts(gpu.gpu_id, gpu.mem.client_base, last, info.uuid, info.is_mobile) };
+    unsafe {
+        rmapi_node::ga10x_facts(
+            gpu.gpu_id,
+            gpu.mem.client_base,
+            last,
+            info.uuid,
+            info.is_mobile,
+            info.gcx,
+        )
+    };
 }
 
 fn invalidate_pf(mem: &Ga10xMem) -> Result<(), i32> {

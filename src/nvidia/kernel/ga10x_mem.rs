@@ -141,6 +141,17 @@ impl PraminGuard {
         offset
     }
 
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    fn try_window(&self, fb: u64) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.try_rd(selector)? != window {
+            regs.try_wr(selector, window)?;
+            let _ = regs.try_rd(selector)?;
+        }
+        Ok(offset)
+    }
+
     /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
     fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
         let (window, offset) = Pramin::address(fb);
@@ -173,6 +184,8 @@ pub(crate) struct Ga10xMem {
     pub regs: Regs,
     /// Hopper and later: MMU format version 3 (`MmuFormat::Ver3`).
     pub v3: bool,
+    /// Per-chip sysmembar flush transport (stock 580.178.04 `kbusSendSysmembarSingle`).
+    pub flush_mode: fw::SysmembarFlush,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -199,9 +212,12 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
+    /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
+    /// SEC2 is an exposed engine: the static 580 class database of the board has a SEC2 class (AD106M [O]), set
+    /// in `class_list_580_boot`. False on Turing, GB20x and the 615/GMC path (no evidence there).
+    pub sec2_class: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
@@ -361,7 +377,7 @@ impl Ga10xMem {
 
     pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
         let pramin = self.pramin().lock();
-        let a = pramin.window(fb);
+        let a = pramin.try_window(fb)?;
         self.regs.try_rd(a)
     }
     pub fn wr32(&self, fb: u64, v: u32) {
@@ -372,7 +388,7 @@ impl Ga10xMem {
 
     pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
         let pramin = self.pramin().lock();
-        let a = pramin.window(fb);
+        let a = pramin.try_window(fb)?;
         self.regs.try_wr(a, v)
     }
 
@@ -396,30 +412,59 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
-    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
-    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
+    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback).
+    pub fn drain_bar1_wc(&self) {
+        if self.pt_wc {
+            let mut dummy = 0u64;
+            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+        }
+    }
+
+    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
+    /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
+    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
+    /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
+    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
         if self.pt_wc {
             self.rd64_checked(self.int_floor)?;
         }
-        self.regs.wr_checked(fw::UFLUSH_FB_FLUSH, 1)?;
         let mut rd_err = None;
-        let done = fw::fb_flush_wait(
-            || match self.regs.rd_checked(fw::UFLUSH_FB_FLUSH) {
-                Ok(v) => v,
-                Err(e) => {
-                    rd_err = Some(e);
-                    0
-                }
-            },
-            crate::ga10x_gsp::now_ns,
-            || crate::ga10x_gsp::busy_us(1),
-        );
+        let ok = match self.flush_mode {
+            fw::SysmembarFlush::XalUflush => {
+                let start = self.regs.rd_checked(fw::XAL_UFLUSH_FB_FLUSH)?;
+                fw::xal_fb_flush_wait(
+                    start,
+                    || match self.regs.rd_checked(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            rd_err = Some(e);
+                            start.wrapping_add(1)
+                        }
+                    },
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::LegacyUflush => {
+                self.regs.wr_checked(fw::UFLUSH_FB_FLUSH, 1)?;
+                fw::fb_flush_wait(
+                    || match self.regs.rd_checked(fw::UFLUSH_FB_FLUSH) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            rd_err = Some(e);
+                            0
+                        }
+                    },
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
+        };
         if let Some(e) = rd_err {
             Err(e)
-        } else if done {
+        } else if ok {
             Ok(())
         } else {
             Err(ETIMEDOUT)
@@ -1922,12 +1967,16 @@ impl Ga10xMem {
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
-    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
-    /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
+    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). On the RTX 3090 NVIDIA's kernel side exposes all but SEC2 and
+    /// COPY4 (its GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on that card; CE4 work faults with RC 71 when a client
+    /// uses it); with `ce_class_db` the rule is `ExposurePolicy::ClassDatabase` (SEC2 only with `sec2_class`).
     pub fn exposed_engines(&self) -> nv_rs_core::gpu::gsp_split_turing::ExposedEngines {
         use nv_rs_core::gpu::gsp_split_turing::{ExposedEngines, ExposurePolicy};
         let policy = if self.ce_class_db {
-            ExposurePolicy::ClassDatabase { stubbed_ce_mask: self.ce_stubbed }
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask: self.ce_stubbed,
+                sec2_class: self.sec2_class,
+            }
         } else {
             ExposurePolicy::LegacySplit
         };
