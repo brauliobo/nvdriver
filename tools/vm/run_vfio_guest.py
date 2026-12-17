@@ -573,11 +573,15 @@ def check_no_active_gpu_clients(
 def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """Name of the driver currently bound to `bdf`, or None when the device is unbound.
 
+    Uses `os.lstat` + `os.readlink` rather than `Path.exists()` so I/O errors (e.g. EIO)
+    propagate instead of silently reading as unbound on Python 3.14+.
     `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
     link = sys_root / "bus/pci/devices" / bdf / "driver"
-    if not link.exists():
+    try:
+        os.lstat(link)
+    except FileNotFoundError:
         return None
-    return link.resolve().name
+    return Path(os.readlink(link)).name
 
 
 def _read_sysfs_hex(path: Path) -> str:
@@ -803,12 +807,27 @@ def ensure_all_vfio_bound(
                     check_oops_taint(taint_file, f"binding {dev}", record)
                 try:
                     sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
-                except subprocess.CalledProcessError:
+                except subprocess.CalledProcessError as exc:
                     # Writing driver_override can make the driver core bind the device on its own, in
                     # which case the explicit bind returns EBUSY even though the device is where we
                     # want it. Only re-raise if it really did not end up on vfio-pci.
                     if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
-                        raise
+                        # Do not write to sysfs if the failed bind itself oopsed the kernel.
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"clearing driver_override of {dev}", record)
+                        # Best-effort clear of the dangling driver_override so a later probe does not
+                        # unexpectedly bind vfio-pci; never swallow HostStepStuck so stuck PIDs stay reported.
+                        clear_cmd = f'echo "" > /sys/bus/pci/devices/{dev}/driver_override'
+                        try:
+                            sh(clear_cmd)
+                        except HostStepStuck:
+                            raise
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"failed to bind {dev} to vfio-pci (attempted to clear driver_override; "
+                            f"if still set, run: {clear_cmd}): {exc}"
+                        ) from exc
             finally:
                 # re-read after every step, also after a failure at any of them; a failed lookup must not replace
                 # the exception in flight (HostStepStuck carries the live PIDs), the driver is then recorded as unknown
@@ -1227,7 +1246,7 @@ def git_cmd(repo: Path, *a: str, extra: Sequence[str] = ()) -> str:
     return shlex.join(["env", *unset, "git", "--no-optional-locks", "-c", f"safe.directory={repo}", *extra, "-C", str(repo), *a])
 
 def tree_identity(repo: Optional[Path] = None) -> Any:
-    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
+    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff-index -p --binary
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
     filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
     optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
@@ -1240,7 +1259,9 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
     try:
         head = git("rev-parse", "HEAD").decode().strip()
-        diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
+        # diff-index, not diff: `git diff` refreshes and rewrites the index when it holds a racily-clean timestamp,
+        # even with --no-optional-locks; the plumbing never writes it and prints the same patch.
+        diff = hashlib.sha256(git("diff-index", "-p", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
         tracked = names("ls-files", "-z")
         untracked = names("ls-files", "-z", "--others", "--exclude-standard")
         bad = next((n for n in untracked if not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None), None)
@@ -2850,6 +2871,17 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     why = validate_inputs(args, sys_root)
     if why:
         ap.error(why)
+    # QEMU consumes -m in MiB. Reject a size that cannot fit in a 64-bit byte
+    # count even when an explicit CPU model skips the host aperture check.
+    try:
+        ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+    except ValueError:
+        ap.error("NV_RS_VM_RAM_MB must be an integer in MiB")
+    if not 0 < ram_mb < (1 << 44):
+        ap.error("NV_RS_VM_RAM_MB must be positive and fit in 64 bits after conversion to bytes")
+    cpu_override = os.environ.get("NV_RS_VM_CPU")
+    if cpu_override is not None and not cpu_override.partition(",")[0].strip():
+        ap.error("NV_RS_VM_CPU must name a CPU model before any comma-separated options")
     home_real: Optional[str] = None
     if args.home_mount:  # resolved ONCE: the overlap check and the QEMU export below both use this path
         home_real = os.path.realpath(args.home_mount)
@@ -2907,8 +2939,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     mount_block = "\n".join(mount_lines)
 
     hole64_gb = hole64_gb_for(bdfs)
-    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
-    if os.environ.get("NV_RS_VM_CPU") is None:
+    if cpu_override is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
     rust_module = stage_rust_module(out_dir / "rust") if args.driver == "rust" else None
@@ -2960,8 +2991,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.romfile:
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
+    cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
     qemu_cmd = build_qemu_cmd(
         bdfs,
+        cpu=cpu_effective,
         ram_mb=ram_mb,
         hole64_gb=hole64_gb,
         root=ROOT,
@@ -3000,9 +3033,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
-            "cpu": os.environ.get("NV_RS_VM_CPU"),
+            "cpu": cpu_override,
             # Host-derived inputs of the effective experiment (the checkout the guest sees, read-only, is identified by `tree`).
-            "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
+            "cpu_effective": cpu_effective,
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
