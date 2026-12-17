@@ -2015,6 +2015,39 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+def stage_rust_kmod_depends(
+    rust_ko: Path,
+    kbase: Path,
+    fs: Path,
+    staged_kmods: List[str],
+    builtin_lines: Optional[set] = None,
+) -> None:
+    """Stage host kernel module dependencies declared by the staged `rust_ko`."""
+    depends = subprocess.run(
+        ["modinfo", "-F", "depends", str(rust_ko)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip().split(",")
+    names = [name for name in depends if name]
+    if not names:
+        return
+    for rel in host_module_load_order(names, (kbase / "modules.dep").read_text()):
+        rel_ko = rel.split(".ko")[0] + ".ko"
+        kind, src = resolve_host_kmod_kind(kbase, rel_ko, builtin_lines)
+        if kind == "builtin":
+            continue
+        if kind == "missing" or src is None:
+            raise FileNotFoundError(
+                f"Missing host kernel module: {kbase / rel_ko} (also checked .zst/.xz/.gz/builtin)"
+            )
+        ko_name = Path(rel_ko).name
+        if ko_name in staged_kmods:
+            continue
+        stage_host_kmod(kind, src, fs / "kmods" / ko_name)
+        staged_kmods.append(ko_name)
+
+
 def build_initramfs(
     guest_cmd: str,
     extra_modparams: str,
@@ -2068,14 +2101,9 @@ def build_initramfs(
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
     else:
-        depends = subprocess.run(["modinfo", "-F", "depends", str(ROOT / "kernel-open/nvidia_rs.ko")],
-                                 capture_output=True, text=True, check=True).stdout.strip().split(",")
-        for rel in host_module_load_order([name for name in depends if name], (kbase / "modules.dep").read_text()):
-            ko_name = Path(rel).name.split(".ko")[0] + ".ko"
-            kind, src = resolve_host_kmod_kind(kbase, rel.split(".ko")[0] + ".ko", builtin_lines)
-            if kind not in ("builtin", "missing") and src is not None:
-                stage_host_kmod(kind, src, fs / "kmods" / ko_name)
-                staged_kmods.append(ko_name)
+        if rust_ko is None:
+            raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
+        stage_rust_kmod_depends(rust_ko, kbase, fs, staged_kmods, builtin_lines)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -2505,6 +2533,14 @@ def guest_devices(qemu_cmd: Sequence[str], romfile: Optional[str] = None) -> Lis
 STOP_LOG_BUFFER_MAX = 4 * 1024 * 1024  # output kept in memory while QEMU is being stopped; the rest is dropped
 
 
+def _signal_process_group(pid: int, sig: signal.Signals) -> None:
+    """Signal every process in `pid`'s process group."""
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
@@ -2592,12 +2628,6 @@ def run_qemu_streaming(
                 late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
                 wait_s = 0.0
 
-        def _signal_pgrp(pid: int, sig: signal.Signals) -> None:
-            try:
-                os.killpg(pid, sig)
-            except OSError:
-                pass
-
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
             while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
@@ -2607,10 +2637,7 @@ def run_qemu_streaming(
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
-                try:
-                    p.terminate()
-                except OSError:
-                    pass
+                _signal_process_group(p.pid, signal.SIGTERM)
                 term_deadline = time.monotonic() + QEMU_TERM_WAIT_S
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
@@ -2627,16 +2654,14 @@ def run_qemu_streaming(
                             pass
                         break
             if p.poll() is None:
-                try:
-                    p.kill()
-                except OSError:
-                    pass
+                _signal_process_group(p.pid, signal.SIGKILL)
                 try:
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
-            if p.poll() is not None:
-                _signal_pgrp(p.pid, signal.SIGKILL)
+            # Ensure no descendant in the process group survived wrapper exit
+            # holding the stdout pipe or VFIO device open.
+            _signal_process_group(p.pid, signal.SIGKILL)
             if drain_output:
                 try:
                     _read_late(p.stdout.fileno(), late, 0.0, None)
