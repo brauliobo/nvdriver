@@ -43,7 +43,9 @@ extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
 extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic);
+                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
+                                bool rm_lock_held);
+extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
@@ -130,6 +132,10 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
+void nv_rs_uvm_tools_lock(void);
+void nv_rs_uvm_tools_unlock(void);
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len);
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -198,11 +204,13 @@ struct nv_rs_uvm_cpu_dma_record {
 };
 
 extern bool nv_rs_uvm_dma_find(void *cpu_ptr, u32 gpu_id, u64 *dma_out);
+extern int nv_rs_uvm_dma_cached_prefix(void *const *cpu_pages, u32 gpu_id, u64 first_dma, u32 count);
 extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
                                 struct device *dev, u64 dma, u64 *existing_dma_out);
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
 extern u32 nv_rs_uvm_dma_detach_dev(struct device *dev);
-extern bool nv_rs_uvm_dma_pop_detached(u32 *head, struct nv_rs_uvm_cpu_dma_record *out);
+extern u32 nv_rs_uvm_dma_pop_detached_batch(u32 *head,
+                                          struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern u32 nv_rs_uvm_dma_pop_batch(struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern void nv_rs_uvm_dma_release_storage(void);
 
@@ -395,6 +403,21 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     return rc == 1 ? existing : 0;
 }
 
+/* Read-only batch of already mapped pages, never creates a DMA mapping.
+ * The outer fault-service locks retain the existing range/engine lifetime;
+ * this leaf mutex is acquired in the same order as cpu_to_dma(). */
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count);
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    int matched;
+    if (!cpu_pages || !count || count > 32 || !cpu_pages[0])
+        return -1;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    matched = nv_rs_uvm_dma_cached_prefix(cpu_pages, gpu_id, first_dma, count);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    return matched;
+}
+
 static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
@@ -417,7 +440,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
-    struct nv_rs_uvm_cpu_dma_record rec;
+    struct nv_rs_uvm_cpu_dma_record records[16] = {};
     u32 dead_head;
 
     if (!dev)
@@ -426,16 +449,19 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     while (dead_head) {
-        bool found;
+        u32 count, i;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
+        count = nv_rs_uvm_dma_pop_detached_batch(&dead_head, records, ARRAY_SIZE(records));
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
+        if (!count)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+        for (i = 0; i < count; i++) {
+            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(records[i].page);
+            put_device(records[i].dev);
+        }
     }
 }
 
@@ -486,6 +512,31 @@ void nv_rs_uvm_kvfree(void *ptr)
 void nv_rs_uvm_cond_resched(void)
 {
     cond_resched();
+}
+
+/* The UVM tools commands that copy to or from user memory (nv_rs_uvm_file_tools_copy) run with no
+ * lock held and take nv_rs_uvm_lock only around each look at the VA space, as stock uvm_tools.c
+ * drops the VA space lock around its user copies: a user page fault under nv_rs_uvm_lock would
+ * invert the order nv_rs_uvm_mmap takes (mmap_lock, then nv_rs_uvm_lock). */
+void nv_rs_uvm_tools_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_tools_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* Bytes not copied, as copy_to_user / copy_from_user. */
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len)
+{
+    return copy_to_user(u64_to_user_ptr(user), src, len);
+}
+
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len)
+{
+    return copy_from_user(dst, u64_to_user_ptr(user), len);
 }
 
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
@@ -715,13 +766,52 @@ out:
     return 0;
 }
 
+/*
+ * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
+ * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
+ * or rmapi_node state (protected by nv_rs_uvm_lock alone, while
+ * drain_deferred_tlb_and_frees(false) uses non-blocking flush_gpu_tlb_trylock
+ * to prevent lock-order inversion).
+ *
+ * [S] 580.178.04 OGKM evidence (zero uvm_rm_locked_call / uvm_va_space_down_read_rm /
+ * nvUvmInterface* calls; hold only uvm_va_space_down_write or down_read):
+ * - 0x2a UVM_SET_PREFERRED_LOCATION:   uvm_policy.c:322-454  (va_space.rs: ManagedPolicy only)
+ * - 0x2b UVM_UNSET_PREFERRED_LOCATION: uvm_policy.c:456-501  (va_space.rs: ManagedPolicy only)
+ * - 0x2c UVM_ENABLE_READ_DUPLICATION:  uvm_policy.c:949-954  (va_space.rs: ManagedPolicy only)
+ * - 0x2d UVM_DISABLE_READ_DUPLICATION: uvm_policy.c:956-961  (va_space.rs: ManagedPolicy only)
+ * - 0x2f UVM_UNSET_ACCESSED_BY:        uvm_policy.c:692-697  (va_space.rs: set_bit=false, no prefetch)
+ * - 0x48 UVM_VALIDATE_VA_RANGE:        uvm_va_range.c:762-776 (va_space.rs: &self lookup only)
+ *
+ * All other opcodes — including 0x2e (UVM_SET_ACCESSED_BY -> managed_prefetch_gpu),
+ * 0x17/0x18/0x28/0x29 (range groups), 0x49 (UVM_CREATE_EXTERNAL_RANGE),
+ * 0x4e (UVM_ALLOC_DEVICE_P2P -> stock uvm_va_range_device_p2p.c:515 calls RM),
+ * and 0x51 (R615+ query residency) — keep nv_rs_rmapi_node_lock held.
+ */
+static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd)
+{
+    switch (cmd) {
+    case 0x2a: /* UVM_SET_PREFERRED_LOCATION */
+    case 0x2b: /* UVM_UNSET_PREFERRED_LOCATION */
+    case 0x2c: /* UVM_ENABLE_READ_DUPLICATION */
+    case 0x2d: /* UVM_DISABLE_READ_DUPLICATION */
+    case 0x2f: /* UVM_UNSET_ACCESSED_BY (never calls RM / managed_prefetch_gpu) */
+    case 0x48: /* UVM_VALIDATE_VA_RANGE */
+        return false;
+    default:
+        return true;
+    }
+}
+
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     struct file *target_file = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
-    size_t size = 0;
+    bool need_rm_lock;
+    bool log_runtime, have_status = false;
+    size_t size = 0, status_off = 0;
+    u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
@@ -735,14 +825,15 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return route;
     if (route == 1)
         return 0;
-    buf = kvmalloc(size ? size : 1, GFP_KERNEL_ACCOUNT);
+    buf = size <= sizeof(stack_buf) ? stack_buf : kvmalloc(size ? size : 1, GFP_KERNEL_ACCOUNT);
     if (!buf)
         return -ENOMEM;
     if (size && copy_from_user(buf, (void __user *)arg, size)) {
-        kvfree(buf);
+        if (buf != stack_buf)
+            kvfree(buf);
         return -EFAULT;
     }
-    if (cmd == NV_RS_UVM_MM_INITIALIZE && size >= 4) {
+    if (unlikely(cmd == NV_RS_UVM_MM_INITIALIZE) && size >= 4) {
         s32 target_fd;
         memcpy(&target_fd, buf, sizeof(target_fd));
         target_file = fget(target_fd);
@@ -754,19 +845,36 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
-    nv_rs_rmapi_node_lock();
+    need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
+    if (need_rm_lock)
+        nv_rs_rmapi_node_lock();
     if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        nv_rs_rmapi_node_unlock();
+        if (need_rm_lock)
+            nv_rs_rmapi_node_unlock();
         if (target_file)
             fput(target_file);
-        kvfree(buf);
+        if (buf != stack_buf)
+            kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, &diagnostic);
-    if (nv_rs_runtime_engines()) {
-        size_t status_off = 0;
+    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
+                              &diagnostic, need_rm_lock);
+    /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
+    log_runtime = nv_rs_runtime_engines();
+    if (log_runtime)
+        have_status = nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 &&
+                      status_off + sizeof(u32) <= size;
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (need_rm_lock)
+        nv_rs_rmapi_node_unlock();
+    if (target_file)
+        fput(target_file);
+    /* the tools commands that move data through user memory finish here, outside both locks */
+    if (rc == 0)
+        rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
+    if (log_runtime) {
         u32 rm_st = 0;
-        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (have_status)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         /* Skip benign NV_WARN_* status codes (0x10000..=0x1ffff, e.g.
          * NV_WARN_NOTHING_TO_DO 0x10006 from UVM_MM_INITIALIZE when HMM is off)
@@ -790,13 +898,10 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
-    mutex_unlock(&nv_rs_uvm_lock);
-    nv_rs_rmapi_node_unlock();
-    if (target_file)
-        fput(target_file);
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
-    kvfree(buf);
+    if (buf != stack_buf)
+        kvfree(buf);
     return rc;
 }
 

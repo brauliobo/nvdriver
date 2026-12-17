@@ -19,6 +19,7 @@ cc -std=c11 -Wall -Wextra -Werror -I tests/vgpu-bridge-mock -c kernel-open/nvidi
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -DNV_RS_HAVE_IOMMUFD_DEVICE_UNBIND -I tests/vgpu-bridge-mock tests/vfio-retirement-mock/retirement_fixture.c -o "$TASK_OUT/vfio-retirement-fixture"
 "$TASK_OUT/vfio-retirement-fixture"
 "$TASK_OUT/c-fixture"
+python3 tools/test_bar_resources.py
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_attach_registers.py
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
