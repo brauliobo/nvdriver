@@ -103,6 +103,7 @@ static int power_get_calls;
 static int power_put_calls;
 static int kthread_create_calls;
 static bool set_aer_on_power_get;
+static bool set_aer_on_runtime_lock;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
@@ -110,6 +111,10 @@ static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bo
 static void mutex_lock(struct mutex *m)
 {
     assert(!m->locked);
+    if (set_aer_on_runtime_lock && aer_hook_owner && m == &aer_hook_owner->runtime_lock) {
+        set_aer_on_runtime_lock = false;
+        nv_rs_gpu_owner_set_aer_recovering(aer_hook_owner, true);
+    }
     m->locked = true;
 }
 
@@ -197,6 +202,7 @@ static void reset_counters(void)
     power_put_calls = 0;
     kthread_create_calls = 0;
     set_aer_on_power_get = false;
+    set_aer_on_runtime_lock = false;
     aer_hook_owner = NULL;
     for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         nv_rs_runtime_owners[i] = NULL;
@@ -233,11 +239,12 @@ int main(void)
     assert(kthread_create_calls == 0);
     assert(!owner.runtime_lock.locked);
 
-    /* 3. Same race even when runtime_started is still true: aer_recovering
-     *    takes precedence under runtime_lock and returns -EAGAIN instead of 0. */
+    /* 3. Lock-boundary race: aer_recovering becomes true right as runtime_lock
+     *    is acquired (after any unlocked check before mutex_lock). Moving the
+     *    check outside runtime_lock fails this case. */
     reset_counters();
-    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = true };
-    set_aer_on_power_get = true;
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    set_aer_on_runtime_lock = true;
     aer_hook_owner = &owner;
     assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
     assert(pci_get_calls == 1 && pci_put_calls == 1);
@@ -245,7 +252,20 @@ int main(void)
     assert(kthread_create_calls == 0);
     assert(!owner.runtime_lock.locked);
 
-    /* 4. Once AER recovery completes (aer_recovering cleared), start proceeds. */
+    /* 4. Same lock-boundary race even when runtime_started is still true:
+     *    aer_recovering takes precedence under runtime_lock and returns -EAGAIN
+     *    instead of 0. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = true };
+    set_aer_on_runtime_lock = true;
+    aer_hook_owner = &owner;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0);
+    assert(!owner.runtime_lock.locked);
+
+    /* 5. Once AER recovery completes (aer_recovering cleared), start proceeds. */
     reset_counters();
     owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
     nv_rs_gpu_owner_set_aer_recovering(&owner, true);
