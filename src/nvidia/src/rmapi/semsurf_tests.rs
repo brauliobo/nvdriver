@@ -2947,14 +2947,16 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     os.write_u64(tok_64, 0, 10);
 
     // Split 32-bit `SET_VALUE` on bounced `max` backing raises `maxSubmitted` via
-    // `kernel_write` before writing the low word; a subsequent equal/lower write on bounced
-    // `sem` backing updates only the low word via `kernel_write`.
+    // `kernel_write` while keeping atomic `sem` backing on `kernel_cmpxchg_u32`; a
+    // subsequent equal/lower write on bounced `sem` backing updates only the low word
+    // via `kernel_write`.
     os.write_u64(tok_x, 0, 10);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
     os.non_atomic_tokens.push(tok_m1);
     let mut sv_split_hi = [0u8; 16];
     sv_split_hi[8..16].copy_from_slice(&0x1_0000_0025u64.to_le_bytes());
     let log_before = os.write_log.len();
+    let cas_split_before = os.cas_attempts;
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2971,8 +2973,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
     assert_eq!(
         os.write_log[log_before..],
-        [(tok_m1, SEMSURF_MAX_SUBMITTED_OFF), (tok_x, 0)]
+        [(tok_m1, SEMSURF_MAX_SUBMITTED_OFF)]
     );
+    assert_eq!(os.cas_attempts, cas_split_before + 1);
     assert_eq!(
         os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
         0x1_0000_0025
@@ -3004,7 +3007,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
 
     os.non_atomic_tokens.clear();
+    os.non_atomic_tokens.push(tok_x);
     os.non_atomic_tokens.push(tok_m1);
+    let cas_before = os.cas_attempts;
     os.write_u64(tok_x, 0, 10);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
     let mut sv_retry = [0u8; 16];
@@ -13676,4 +13681,140 @@ fn semsurf_intermediate_latch_joins_ready_mask_before_higher_waiter() {
         .service_ready_user_semsurf_waiters(None, None, None, &mut os);
     assert_eq!(os.read_u64(pages, 0), 40);
     assert!(!node.classes.has_semsurf_waiters());
+}
+
+#[test]
+fn semsurf_bounced_payload_preserves_atomic_max_submitted_on_concurrent_raise() {
+    struct ConcurrentMaxRaiseOs<'a> {
+        inner: &'a mut TestOs,
+        max_token: OsToken,
+        injected: bool,
+    }
+
+    impl OsMemory for ConcurrentMaxRaiseOs<'_> {
+        forward_page_memory!();
+        forward_memory!(
+            kernel_read,
+            kernel_write,
+            check_atomic_backing,
+            kernel_cmpxchg_u32
+        );
+        typed_reads_from_u64!(u64, u32);
+        pin_via_backing_check!();
+
+        fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+            let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == pages)?;
+            let off = offset as usize;
+            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+        }
+
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            if !self.injected && pages == self.max_token && offset == SEMSURF_MAX_SUBMITTED_OFF {
+                self.injected = true;
+                // Simulate another writer advancing maxSubmitted from 10 to 30 before our CAS.
+                self.inner
+                    .write_u64(self.max_token, SEMSURF_MAX_SUBMITTED_OFF, 30);
+            }
+            self.inner
+                .kernel_cmpxchg_u64(gpu, pages, offset, expected, desired)
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(8411, false, 1);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let client = root(&mut node, &who);
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+
+    let (sem_h, max_h) = (0x501u32, 0x502u32);
+    for h in [sem_h, max_h] {
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                device,
+                h,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+    }
+    let memory::Backing::System { pages: sem_tok, .. } =
+        node.classes.memory.find(client, sem_h).unwrap().backing
+    else {
+        panic!("expected system memory for payload");
+    };
+    let memory::Backing::System { pages: max_tok, .. } =
+        node.classes.memory.find(client, max_h).unwrap().backing
+    else {
+        panic!("expected system memory for maxSubmitted");
+    };
+
+    let mut ss_params = [0u8; 16];
+    ss_params[0..4].copy_from_slice(&sem_h.to_le_bytes());
+    ss_params[4..8].copy_from_slice(&max_h.to_le_bytes());
+    assert_eq!(
+        alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            subdevice,
+            0xda99,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut ss_params,
+        ),
+        status::OK.0
+    );
+
+    // Payload backing is bounced (rejects atomics), while maxSubmitted backing supports CAS.
+    os.write_u64(sem_tok, 0, 10);
+    os.write_u64(max_tok, SEMSURF_MAX_SUBMITTED_OFF, 10);
+    os.non_atomic_tokens.push(sem_tok);
+
+    let mut race_os = ConcurrentMaxRaiseOs {
+        inner: &mut os,
+        max_token: max_tok,
+        injected: false,
+    };
+    let mut sv = [0u8; 16];
+    sv[8..16].copy_from_slice(&20u64.to_le_bytes());
+    let log_before = race_os.inner.write_log.len();
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut race_os,
+            &mut eng,
+            who,
+            client,
+            0xda99,
+            0x00da_0004,
+            0,
+            &mut sv,
+        ),
+        status::OK.0
+    );
+    assert!(race_os.injected, "atomic maxSubmitted backing must use CAS");
+    assert_eq!(
+        race_os.inner.read_u64(max_tok, SEMSURF_MAX_SUBMITTED_OFF),
+        30,
+        "concurrent higher maxSubmitted must not be overwritten by desired=20"
+    );
+    assert_eq!(race_os.inner.read_u64(sem_tok, 0) & 0xffff_ffff, 20);
+    assert_eq!(race_os.inner.write_log[log_before..], [(sem_tok, 0)]);
 }

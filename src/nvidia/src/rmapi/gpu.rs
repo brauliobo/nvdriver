@@ -6804,7 +6804,8 @@ fn atomic_set_split_32<A: RmAlloc>(
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
     recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off)?;
-    let mut bounced_backing = None;
+    let mut payload_bounced = None;
+    let mut max_bounced = None;
     for _ in 0..64 {
         let (cur_max, mut expected_lo) = match read_split_consistent(
             in_flight,
@@ -6823,18 +6824,27 @@ fn atomic_set_split_32<A: RmAlloc>(
             SplitReadResult::Poisoned => return Err(status::INVALID_STATE),
             SplitReadResult::Error(st) => return Err(semsurf_set_error(st)),
         };
-        let bounced = match bounced_backing {
+        let sem_bounced = match payload_bounced {
             Some(bounced) => bounced,
             None => {
-                let bounced = match os
-                    .check_atomic_backing(sem_gpu, sem_pages, slot_off, 4)
-                    .and_then(|()| os.check_atomic_backing(max_gpu, max_pages, max_off, 8))
-                {
+                let bounced = match os.check_atomic_backing(sem_gpu, sem_pages, slot_off, 4) {
                     Ok(()) => false,
                     Err(st) if st == status::NOT_SUPPORTED => true,
                     Err(st) => return Err(semsurf_set_error(st)),
                 };
-                bounced_backing = Some(bounced);
+                payload_bounced = Some(bounced);
+                bounced
+            }
+        };
+        let max_is_bounced = match max_bounced {
+            Some(bounced) => bounced,
+            None => {
+                let bounced = match os.check_atomic_backing(max_gpu, max_pages, max_off, 8) {
+                    Ok(()) => false,
+                    Err(st) if st == status::NOT_SUPPORTED => true,
+                    Err(st) => return Err(semsurf_set_error(st)),
+                };
+                max_bounced = Some(bounced);
                 bounced
             }
         };
@@ -6857,7 +6867,7 @@ fn atomic_set_split_32<A: RmAlloc>(
             failure_slot,
         );
         if needs_max_bump {
-            if bounced {
+            if max_is_bounced {
                 let st = os.kernel_write(max_gpu, max_pages, max_off, &desired.to_le_bytes());
                 if st != status::OK {
                     return Err(semsurf_kernel_write_set_status(st));
@@ -6867,7 +6877,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                     Ok(observed) if observed == cur_max => {}
                     Ok(_) => continue,
                     Err(st) if st == status::NOT_SUPPORTED => {
-                        bounced_backing = Some(true);
+                        max_bounced = Some(true);
                         continue;
                     }
                     Err(st) => return Err(semsurf_set_error(st)),
@@ -6876,7 +6886,7 @@ fn atomic_set_split_32<A: RmAlloc>(
         }
 
         let mut failure = status::BUSY_RETRY;
-        let mut write_payload = bounced;
+        let mut write_payload = sem_bounced;
         if !write_payload {
             for _ in 0..64 {
                 match os.kernel_cmpxchg_u32(sem_gpu, sem_pages, slot_off, expected_lo, desired_lo) {
@@ -6907,7 +6917,7 @@ fn atomic_set_split_32<A: RmAlloc>(
         let rollback = SplitMaxRollback {
             orig_max: cur_max,
             provisional_max: desired,
-            bounced,
+            bounced: max_is_bounced,
         };
         if needs_max_bump
             && rollback_split_max(os, &mut guard, max_gpu, max_pages, slot_off, rollback)
