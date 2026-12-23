@@ -2126,23 +2126,27 @@ impl Ga10xGpu {
                     return Err(EREMOTEIO);
                 }
             }
+            let layout = nv_rs_core::gpu::gsp_device_info::PageLayout {
+                stride,
+                entries_offset: entries_off,
+                engine_offset: eng_off,
+                runlist_offset: rl_off,
+            };
             let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
-                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
-                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
-                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+                b,
+                layout,
+                &mut self.runlist,
+                &mut self.runlist_valid,
+                &mut self.engines,
+                &mut count,
             );
             #[cfg(not(test))]
-            for i in 0..page.consumed as usize {
-                let e = entries_off + stride * i;
-                let rl = fw::rd32(b, e + rl_off).unwrap_or(0);
-                if fw::rd32(b, e + 48).unwrap_or(0) != 0 {
-                    self.vf.record_runlist(
-                        rl,
-                        fw::rd32(b, e + 44).unwrap_or(0),
-                        fw::rd32(b, e + 56).unwrap_or(0),
-                    );
-                }
-            }
+            nv_rs_core::gpu::gsp_device_info::for_each_host_driven_runlist_pri_base(
+                b,
+                layout,
+                page.consumed,
+                |rl, pri, chram| self.vf.record_runlist(rl, pri, chram),
+            );
             if diagnostic {
                 if page.reported != page.consumed || page.missing_header_fields != 0
                     || page.incomplete_entries != 0 || page.wide_ids != 0

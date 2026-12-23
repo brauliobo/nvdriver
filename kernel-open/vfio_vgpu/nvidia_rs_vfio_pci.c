@@ -82,6 +82,7 @@ struct nv_rs_vfio_vdev {
 	struct nv_rs_vfio_profile_mb profile_mb;
 	struct nv_rs_vfio_profile_mb active_profile;
 	int irq_index;
+	bool irq_single_vector;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];
 	bool no_flr_reset;
 };
@@ -294,7 +295,8 @@ static int nv_rs_vfio_hw_bar0_read32(void *opaque, u64 offset, u32 *val_out)
 
 	if (!nv_vdev || !val_out)
 		return -EINVAL;
-	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+	if (!nv_vdev->bar0_io || (u64)nv_vdev->bar0_len < 4 ||
+	    offset > (u64)nv_vdev->bar0_len - 4)
 		return -ENODEV;
 	return vfio_pci_core_ioread32(&nv_vdev->core_vdev, true, val_out, nv_vdev->bar0_io + offset);
 }
@@ -305,7 +307,8 @@ static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
 
 	if (!nv_vdev)
 		return -EINVAL;
-	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+	if (!nv_vdev->bar0_io || (u64)nv_vdev->bar0_len < 4 ||
+	    offset > (u64)nv_vdev->bar0_len - 4)
 		return -ENODEV;
 	return vfio_pci_core_iowrite32(&nv_vdev->core_vdev, true, val, nv_vdev->bar0_io + offset);
 }
@@ -321,7 +324,12 @@ static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
 	if (vector < nv_vdev->irq_capacity)
 		ctx = nv_vdev->irq_triggers[vector];
-	if (!ctx)
+	/*
+	 * Single-vector interrupt modes (INTx and 1-vector MSI) deliver all
+	 * interrupts on vector 0. Multi-vector modes (MSI-X / multi-vector MSI)
+	 * never fall back from an unregistered nonzero vector to vector 0.
+	 */
+	if (!ctx && nv_vdev->irq_single_vector)
 		ctx = nv_vdev->irq_triggers[0];
 	if (ctx)
 		eventfd_signal(ctx);
@@ -360,6 +368,7 @@ static void nv_rs_vfio_clear_irq_triggers(struct nv_rs_vfio_vdev *nv_vdev)
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
 	memcpy(nv_vdev->irq_update, nv_vdev->irq_triggers, bytes);
 	memset(nv_vdev->irq_triggers, 0, bytes);
+	nv_vdev->irq_single_vector = false;
 	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
 	nv_vdev->irq_index = -1;
 	nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, nv_vdev->irq_capacity);
@@ -825,7 +834,8 @@ static int nv_rs_vfio_stage_eventfds(struct nv_rs_vfio_vdev *nv_vdev, unsigned l
 }
 
 /* Swaps the staged eventfds into vectors start.. of index, then drops the ones they replace. */
-static void nv_rs_vfio_install_eventfds(struct nv_rs_vfio_vdev *nv_vdev, u32 index, u32 start, u32 count)
+static void nv_rs_vfio_install_eventfds(struct nv_rs_vfio_vdev *nv_vdev, u32 index, u32 start,
+					u32 count, bool single_vector)
 {
 	struct eventfd_ctx **updates = nv_vdev->irq_update;
 	unsigned long flags;
@@ -833,6 +843,7 @@ static void nv_rs_vfio_install_eventfds(struct nv_rs_vfio_vdev *nv_vdev, u32 ind
 
 	nv_vdev->irq_index = index;
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	nv_vdev->irq_single_vector = single_vector;
 	for (i = 0; i < count; i++)
 		swap(updates[i], nv_vdev->irq_triggers[start + i]);
 	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
@@ -855,6 +866,8 @@ static void nv_rs_vfio_follow_core_irqs(struct nv_rs_vfio_vdev *nv_vdev)
 	if (core->irq_type != nv_vdev->irq_index)
 		nv_vdev->irq_index = -1;
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	if (nv_vdev->irq_index < 0)
+		nv_vdev->irq_single_vector = false;
 	for (i = 0; i < nv_vdev->irq_capacity; i++)
 		if (nv_vdev->irq_index < 0 || !xa_load(&core->ctx, i))
 			swap(dropped[i], nv_vdev->irq_triggers[i]);
@@ -886,7 +899,8 @@ static int nv_rs_vfio_set_virtual_irqs(struct nv_rs_vfio_vdev *nv_vdev, const st
 		if (ret)
 			nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, hdr->count);
 		else
-			nv_rs_vfio_install_eventfds(nv_vdev, hdr->index, hdr->start, hdr->count);
+			nv_rs_vfio_install_eventfds(nv_vdev, hdr->index, hdr->start, hdr->count,
+						    true);
 		return ret;
 	}
 	if (!armed)
@@ -945,7 +959,8 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	}
 	ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
 	if (eventfds && !ret)
-		nv_rs_vfio_install_eventfds(nv_vdev, hdr.index, hdr.start, hdr.count);
+		nv_rs_vfio_install_eventfds(nv_vdev, hdr.index, hdr.start, hdr.count,
+					    max_vecs == 1);
 	else if (eventfds)
 		nv_rs_vfio_put_irq_contexts(nv_vdev->irq_update, hdr.count);
 	nv_rs_vfio_follow_core_irqs(nv_vdev);
