@@ -12226,11 +12226,21 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     if (nv_rs_rmapi_state) {
         active = true;
         count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
-        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+        /* Do not pin a GPU slot's dispatch_refs across modeset dispatch. */
+        if (count == 0)
+            kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (count > 0)
+    if (count > 0) {
         nv_rs_gpu_events_dispatch_modeset(pending, count);
+        if (mutex_trylock(&nv_rs_rmapi_lock)) {
+            if (nv_rs_rmapi_state)
+                kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        } else {
+            schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+        }
+    }
     if (kcb_mask)
         nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
     else if (active)
@@ -12898,6 +12908,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
     u32 generation = 0;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_kcb_join_batch kcb_joins;
+#endif
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
@@ -12955,7 +12968,14 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         }
         minor = -1;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+#endif
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (kcb_joins.mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+#endif
     if (minor >= 0) {
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);

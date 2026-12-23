@@ -209,13 +209,30 @@ impl Slot {
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
     }
 
-    fn wait_dispatch_refs_drain_with(&self, mut unlock: impl FnMut(), mut relock: impl FnMut()) {
+    fn wait_dispatch_refs_drain_with(
+        &self,
+        holds_node_lock: bool,
+        mut unlock: impl FnMut(),
+        mut relock: impl FnMut(),
+    ) {
         let p = self.gpu.load(Ordering::Acquire);
         if !p.is_null() {
             unsafe { (&*p).ev.cancel_pending_kcbs() };
         }
         loop {
-            if self.dispatch_refs.load(Ordering::SeqCst) == 0 {
+            // Take any deferred KCB joins recorded under `nv_rs_rmapi_node_lock` before
+            // releasing the lock so a caller entering teardown with an unfinished join batch
+            // does not wait on its own `dispatch_refs` pin (and no other node-lock holder
+            // observes an unfinished `PENDING_KCB_JOIN_MASK`).
+            let pending_joins = if holds_node_lock {
+                take_pending_kcb_joins()
+            } else {
+                NvRsKcbJoinBatch {
+                    mask: 0,
+                    seq: [0; MAX_GPUS],
+                }
+            };
+            if pending_joins.mask == 0 && self.dispatch_refs.load(Ordering::SeqCst) == 0 {
                 return;
             }
             // Release `nv_rs_rmapi_lock` before waiting for an external KCB dispatcher or
@@ -229,6 +246,9 @@ impl Slot {
             // the mutex guarantees no live `NvRsKcbJoinBatch` exists before `self.gpu` is
             // detached or `FREE` is published.
             unlock();
+            if pending_joins.mask != 0 {
+                finish_pending_kcb_joins(&pending_joins);
+            }
             while self.dispatch_refs.load(Ordering::SeqCst) != 0 {
                 #[cfg(not(any(test, feature = "host")))]
                 ga10x_gsp::sleep_us(50);
@@ -241,6 +261,7 @@ impl Slot {
 
     fn wait_dispatch_refs_drain(&self, holds_node_lock: bool) {
         self.wait_dispatch_refs_drain_with(
+            holds_node_lock,
             || {
                 #[cfg(not(any(test, feature = "host")))]
                 if holds_node_lock {
@@ -4810,6 +4831,7 @@ mod tests {
             let lock_for_unlock = std::sync::Arc::clone(&lock_held_bg);
             let lock_for_relock = std::sync::Arc::clone(&lock_held_bg);
             SLOTS[0].wait_dispatch_refs_drain_with(
+                true,
                 move || {
                     lock_for_unlock.store(false, Ordering::Release);
                     let _ = unlock_tx.send(());
@@ -4832,6 +4854,7 @@ mod tests {
         // Fast path (dispatch_refs == 0) does not release/re-acquire the node lock.
         let unlocked = AtomicBool::new(false);
         SLOTS[0].wait_dispatch_refs_drain_with(
+            true,
             || unlocked.store(true, Ordering::Release),
             || unlocked.store(true, Ordering::Release),
         );
@@ -4925,6 +4948,7 @@ mod tests {
         let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             SLOTS[0].wait_dispatch_refs_drain_with(
+                true,
                 move || {
                     let _ = unlock_tx.send(());
                 },
@@ -6097,6 +6121,7 @@ mod tests {
         let unlocks = AtomicU32::new(0);
         let relocks = AtomicU32::new(0);
         slot.wait_dispatch_refs_drain_with(
+            true,
             || {
                 let n = unlocks.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
@@ -6765,7 +6790,7 @@ mod tests {
         //    `dispatch_refs` to drain before transitioning out of `ENDING`.
         slot.state.store(ENDING, Ordering::Release);
         let ender = std::thread::spawn(|| {
-            SLOTS[0].wait_dispatch_refs_drain_with(|| {}, || {});
+            SLOTS[0].wait_dispatch_refs_drain_with(false, || {}, || {});
             SLOTS[0].state.store(FREE, Ordering::Release);
         });
 
@@ -6812,6 +6837,128 @@ mod tests {
         assert!(sync.lock_held.load(Ordering::Acquire));
         assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
         assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+
+        let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        drop(unsafe { Heap::from_raw(leaked) });
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_wait_dispatch_refs_drain_finishes_pending_kcb_joins_unlocked_without_deadlock() {
+        struct SyncState {
+            entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            lock_held: AtomicBool,
+            callback_saw_unlocked: AtomicBool,
+            finished: AtomicBool,
+        }
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            let st = unsafe { &*(arg as *const SyncState) };
+            if let Some(tx) = st.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = st.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            st.callback_saw_unlocked
+                .store(!st.lock_held.load(Ordering::Acquire), Ordering::Release);
+            st.finished.store(true, Ordering::Release);
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0011_0000u32;
+        let client = 0xc1d0_00aa_u32;
+        let h_event = 0xe000_00aa_u32;
+        let slot = &SLOTS[0];
+        let device = unsafe { Heap::<Ga10xGpu>::zeroed() }.expect("allocate zeroed Ga10xGpu");
+        let gpu_ptr = device.into_raw();
+        let gpu_addr = gpu_ptr as usize;
+        slot.gpu.store(gpu_ptr, Ordering::Release);
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sync = std::sync::Arc::new(SyncState {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            lock_held: AtomicBool::new(true),
+            callback_saw_unlocked: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        assert!(unsafe { &*gpu_ptr }.ev.queue_kernel_cb(
+            crate::ga10x_events::PendingKernelCb {
+                gpu: 0,
+                client,
+                h_event,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                callback_fn: blocking_kcb as *const () as usize as u64,
+                callback_arg: std::sync::Arc::as_ptr(&sync) as usize as u64,
+                data: 0,
+                status: 0,
+                ev_data_words: 0,
+                ev_data: [0; 2],
+            },
+        ));
+
+        let cb_thread = std::thread::spawn(move || {
+            let gpu = gpu_addr as *const Ga10xGpu;
+            unsafe { (*gpu).ev.dispatch_kernel_cbs() };
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking callback did not enter execution");
+
+        // Record a deferred KCB join on slot 0 while holding the node lock, pinning
+        // `dispatch_refs += 1`, then enter `wait_dispatch_refs_drain_with(true, ...)`
+        // before handing off the batch. It must take and finish the batch unlocked so
+        // teardown does not wait on its own `dispatch_refs` reference.
+        assert!(cancel_kernel_cb_for_gpu(gpu_id, client, h_event));
+        assert_eq!(PENDING_KCB_JOIN_MASK.load(Ordering::Acquire), 1u32 << 0);
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 1);
+
+        slot.state.store(ENDING, Ordering::Release);
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let (drain_done_tx, drain_done_rx) = std::sync::mpsc::channel();
+        let sync_drain = std::sync::Arc::clone(&sync);
+        let drainer = std::thread::spawn(move || {
+            let sync_unlock = std::sync::Arc::clone(&sync_drain);
+            let sync_relock = std::sync::Arc::clone(&sync_drain);
+            let mut unlock_tx = Some(unlock_tx);
+            SLOTS[0].wait_dispatch_refs_drain_with(
+                true,
+                move || {
+                    sync_unlock.lock_held.store(false, Ordering::Release);
+                    if let Some(tx) = unlock_tx.take() {
+                        let _ = tx.send(());
+                    }
+                },
+                move || sync_relock.lock_held.store(true, Ordering::Release),
+            );
+            let _ = drain_done_tx.send(());
+        });
+
+        unlock_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_dispatch_refs_drain_with did not release node lock");
+        assert_eq!(PENDING_KCB_JOIN_MASK.load(Ordering::Acquire), 0);
+        assert!(!sync.lock_held.load(Ordering::Acquire));
+
+        let _ = release_tx.send(());
+        drain_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_dispatch_refs_drain_with deadlocked on pending KCB join pin");
+        cb_thread.join().unwrap();
+        drainer.join().unwrap();
+
+        assert!(sync.finished.load(Ordering::Acquire));
+        assert!(sync.callback_saw_unlocked.load(Ordering::Acquire));
+        assert!(sync.lock_held.load(Ordering::Acquire));
+        assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
 
         let leaked = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
         drop(unsafe { Heap::from_raw(leaked) });
