@@ -40,12 +40,18 @@ repo_or_installed() { # repo_or_installed REPO_PATH NAME
     if [ -f "$1" ]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
 }
 save_stage1_stock_module() { # save_stage1_stock_module NAME SRC_PATH
-    local name="$1" src="$2" base sha dst
-    base="$(basename -- "${src}")"
+    local name="$1" src="$2" base sha dst note
+    [ -d "/sys/module/${name}" ] || return 0
+    require_loaded_module_build_id "${name}" || return 1
     mkdir -p -m 0700 -- "${RUNNING}/stock" || return 1
+    note="${RUNNING}/stock/${name}.build-id"
+    cp -- "/sys/module/${name}/notes/.note.gnu.build-id" "${note}" || return 1
+    base="${name}.ko"
     dst="${RUNNING}/stock/${base}"
-    cp -- "${src}" "${dst}" || return 1
-    cmp -- "${src}" "${dst}" || return 1
+    if ! save_matching_module_image "${name}" "${note}" "${dst}" "${src}"; then
+        rm -f -- "${dst}" "${note}"
+        return 1
+    fi
     sha="$(sha256sum -- "${dst}" | awk '{print $1}')" || return 1
     [ -n "${sha}" ] || return 1
     printf '%s %s\n' "${sha}" "${base}" > "${RUNNING}/stock/${name}.meta"
@@ -78,6 +84,7 @@ stage1_saved_stock_module() { # stage1_saved_stock_module NAME
 activation_tools_dir=${REPO_ROOT}/tools
 activation_label="Stage 1 reload"
 INSTALL_DIR=$MOD_DIR
+activation_kernel_release=$KVER
 MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 
 restore_module() {
@@ -195,8 +202,7 @@ verify_stage1_binding() {
 restore_stage1_devices() {
     local status=0
     if [ -n "$binding_identity" ]; then
-        bind_nvidia_rs || return
-        activation_verify_binding "$PCI_BDF" "$binding_identity" "/sys/bus/pci/drivers/nvidia_rs/$PCI_BDF" || return
+        activation_require_bound_binding "$PCI_BDF" "$binding_identity" || return
     fi
     restore_removed_modules || status=1
     activation_restore_alias_snapshot || status=1
@@ -596,6 +602,18 @@ printf '%s\n' "$STOCK_MODESET_PROVIDER" > "$RUNNING/stage1-modeset-provider"
 REMOVED_MODS=()
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
     if [ -d "/sys/module/$mod" ]; then REMOVED_MODS+=("$mod"); fi
+done
+for mod in "${REMOVED_MODS[@]}"; do
+    case "${mod}" in
+        nvidia_modeset)
+            [ -f "${RUNNING}/stock/nvidia_modeset.meta" ] || save_stage1_stock_module nvidia_modeset "${STOCK_MODESET}"
+            stage1_saved_stock_module nvidia_modeset >/dev/null || exit 1
+            ;;
+        nvidia_drm)
+            [ -f "${RUNNING}/stock/nvidia_drm.meta" ] || save_stage1_stock_module nvidia_drm "${STOCK_DRM}"
+            stage1_saved_stock_module nvidia_drm >/dev/null || exit 1
+            ;;
+    esac
 done
 : > "$RUNNING/stage1-modules"
 if [ "${#REMOVED_MODS[@]}" -gt 0 ]; then

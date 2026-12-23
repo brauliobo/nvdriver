@@ -191,10 +191,11 @@ class ReloadSnapshotTests(unittest.TestCase):
             sys_mod = work / "sys_module"
             (sys_mod / "nvidia_rs_modeset_bridge").mkdir(parents=True)
             # Live stock modules do not exist and modinfo fails; recovery must load the saved copies.
+            (running / "depmod-pending").touch()
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\n"
                 "systemctl() { :; }\n"
-                "depmod() { :; }\n"
+                "depmod() { echo \"depmod $*\" >> /work/ops; }\n"
                 "modinfo() { return 1; }\n"
                 "insmod() {\n"
                 "    echo \"insmod $*\" >> /work/ops\n"
@@ -227,12 +228,107 @@ class ReloadSnapshotTests(unittest.TestCase):
             self.assertEqual(
                 ops,
                 [
+                    "depmod -a test-kernel",
                     "insmod /work/rollback/running/stock/nvidia-modeset.ko",
                     "insmod /work/rollback/running/stock/nvidia-drm.ko modeset=1",
                 ],
             )
             self.assertFalse(rollback_dir.exists(), "rollback dir should be cleaned after commit")
             self.assertFalse(publish_dir.exists(), "publish dir should be cleaned after commit")
+
+    def test_pending_recovery_does_not_manually_bind_unbound_bdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            rollback_dir, publish_dir, running, _ = self._make_pending_stage1_workspace(
+                work, tamper_drm=False
+            )
+            sys_pci_dev = work / "sys_pci_devices/0000:01:00.0"
+            sys_pci_dev.mkdir(parents=True)
+            dev_st = os.stat(sys_pci_dev)
+            dev_id = f"{dev_st.st_dev}:{dev_st.st_ino}"
+            (running / "pci-bindings").write_text(f"0000:01:00.0 {dev_id} 0\n")
+            sys_drv = work / "sys_pci_drivers/nvidia_rs"
+            sys_drv.mkdir(parents=True)
+            bind_file = sys_drv / "bind"
+            bind_file.write_text("")
+            sys_mod = work / "sys_module"
+            (sys_mod / "nvidia_rs_modeset_bridge").mkdir(parents=True)
+            (work / "hooks.sh").write_text(
+                "uname() { echo test-kernel; }\n"
+                "systemctl() { :; }\n"
+                "depmod() { :; }\n"
+                "modinfo() { return 1; }\n"
+            )
+            (work / "modules/test-kernel/updates").mkdir(parents=True)
+            result = subprocess.run(
+                [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
+                 "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                 "--bind", str(work / "run"), "/run",
+                 "--bind", str(sys_mod), "/sys/module",
+                 "--bind", str(work / "sys_pci_devices"), "/sys/bus/pci/devices",
+                 "--bind", str(work / "sys_pci_drivers"), "/sys/bus/pci/drivers",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
+                 "--bind", tmp, "/work",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "NV_RS_PCI_TARGET", "0000:01:00.0",
+                 "--setenv", "BASH_ENV", "/work/hooks.sh",
+                 "/bin/bash", "/work/tools/reload_stage1.sh"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("the driver did not bind the saved PCI function", result.stderr)
+            self.assertEqual(bind_file.read_text(), "", "recovery must never write to driver/bind")
+            self.assertTrue(rollback_dir.is_dir(), "rollback dir must survive failed recovery")
+            self.assertTrue(publish_dir.is_dir(), "publish dir must survive failed recovery")
+
+    def test_save_stage1_stock_module_requires_matching_running_build_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sys_mod = work / "sys_module/nvidia_modeset/notes"
+            sys_mod.mkdir(parents=True)
+            (sys_mod / ".note.gnu.build-id").write_bytes(b"running-build-id")
+            running = work / "running"
+            running.mkdir()
+            staged_ko = work / "nvidia-modeset.ko"
+            staged_ko.write_bytes(b"new-package-bytes")
+
+            def run_save(objcopy_note_bytes):
+                helper = (
+                    f'. "{ROOT / "tools/dma_retention_module.sh"}"\n'
+                    f'RUNNING=/work/running\n'
+                    f'modinfo() {{ return 1; }}\n'
+                    f'objcopy() {{ printf %s "{objcopy_note_bytes}" > "$5"; }}\n'
+                    f'eval "$(sed -n "/^save_stage1_stock_module()/,/^}}/p" "{ROOT / "tools/reload_stage1.sh"}")"\n'
+                    f'eval "$(sed -n "/^stage1_saved_stock_module()/,/^}}/p" "{ROOT / "tools/reload_stage1.sh"}")"\n'
+                    f'save_stage1_stock_module nvidia_modeset /work/nvidia-modeset.ko && '
+                    f'stage1_saved_stock_module nvidia_modeset\n'
+                )
+                return subprocess.run(
+                    [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
+                     "--die-with-parent", "--cap-drop", "ALL",
+                     "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                     "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                     "--ro-bind", str(ROOT), str(ROOT),
+                     "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                     "--bind", str(work / "sys_module"), "/sys/module",
+                     "--bind", tmp, "/work",
+                     "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                     "/bin/bash", "-c", helper],
+                    capture_output=True, text=True, timeout=15,
+                )
+
+            mismatch = run_save("different-build-id")
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("matches the loaded build ID", mismatch.stderr)
+            self.assertFalse((running / "stock/nvidia_modeset.meta").exists())
+
+            matched = run_save("running-build-id")
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertEqual(matched.stdout.strip(), "/work/running/stock/nvidia_modeset.ko")
+            self.assertTrue((running / "stock/nvidia_modeset.meta").is_file())
 
 
 if __name__ == "__main__":

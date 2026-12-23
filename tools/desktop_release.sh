@@ -367,18 +367,20 @@ nv_rs_desktop_lock() {
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # Resolves the active boot-hook payload: either NV_RS_BOOT_HOOK itself or, when it is the v1 payload launcher
-# written by install_desktop_boot.sh, the per-kernel payload under /lib/modules/<KVER>/updates/nvidia-rs.
+# written by install_desktop_boot.sh, the executable per-kernel payload under /lib/modules/<KVER>/updates/nvidia-rs
+# (falling back to an executable NV_RS_BOOT_HOOK.previous, matching the launcher's selection rule).
 nv_rs_boot_hook_source() { # nv_rs_boot_hook_source [KVER]
-    local kver="${1:-$(uname -r)}" payload
+    local kver="${1:-$(uname -r)}" payload fallback
     [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
     if grep -qx '# nvdriver desktop boot payload v1' "${NV_RS_BOOT_HOOK}" 2>/dev/null; then
-        payload="/lib/modules/${kver}/updates/nvidia-rs/nvidia-rs-boot.sh"
-        if [ -f "${payload}" ]; then
+        payload="${NV_RS_MODULES_ROOT:-/lib/modules}/${kver}/updates/nvidia-rs/nvidia-rs-boot.sh"
+        if [ -f "${payload}" ] && [ -x "${payload}" ]; then
             printf '%s\n' "${payload}"
             return 0
         fi
-        if [ -f "${NV_RS_BOOT_HOOK}.previous" ]; then
-            printf '%s\n' "${NV_RS_BOOT_HOOK}.previous"
+        fallback="${NV_RS_BOOT_HOOK}.previous"
+        if [ -f "${fallback}" ] && [ -x "${fallback}" ]; then
+            printf '%s\n' "${fallback}"
             return 0
         fi
         return 1
@@ -478,6 +480,29 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     return 1
 }
 
+# Extracts the kernel release from each GRUB `linux` argument string passed as arguments into
+# NV_RS_PUBLISHED_ENTRY_KVERS (empty string when an entry's kernel image cannot be parsed as vmlinuz-<kver>).
+nv_rs_entry_kernels() { # nv_rs_entry_kernels CMDLINE...
+    local cmdline image base
+    local -a NV_RS_GRUB_WORDS=()
+    local NV_RS_GRUB_WHY=""
+    NV_RS_PUBLISHED_ENTRY_KVERS=()
+    for cmdline in "$@"; do
+        NV_RS_GRUB_WORDS=()
+        if ! nv_rs_grub_words "${cmdline}" || [ "${#NV_RS_GRUB_WORDS[@]}" -eq 0 ]; then
+            NV_RS_PUBLISHED_ENTRY_KVERS+=("")
+            continue
+        fi
+        image="${NV_RS_GRUB_WORDS[0]}"
+        base="${image##*/}"
+        if [[ "${base}" == vmlinuz-* ]] && [ -n "${base#vmlinuz-}" ]; then
+            NV_RS_PUBLISHED_ENTRY_KVERS+=("${base#vmlinuz-}")
+        else
+            NV_RS_PUBLISHED_ENTRY_KVERS+=("")
+        fi
+    done
+}
+
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the
@@ -485,19 +510,37 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
 # other than its INSTALL_KVER, whose stock modules it pins). A 580 hook loads from the booted kernel's module tree
 # whatever kernel it was written for, so the entries of another kernel keep working with the hook a 580 install
 # writes and stay published until its final regeneration, as long as that hook binds the same GPU (PCI_BDF): with
-# another target an entry of another kernel would run a hook that may not bind there, so they are withdrawn. Sets
-# HOOK_FORM, HOOK_VER, HOOK_KVER and HOOK_TARGET.
-nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
-    HOOK_KVER="$(nv_rs_hook_kernel "$3")"
-    HOOK_TARGET="$(nv_rs_hook_target "$3")"
-    if nv_rs_hook_differs "$1" "$2" "$3" || ! nv_rs_boot_hook_source "$3" >/dev/null; then
-        return 0
+# another target an entry of another kernel would run a hook that may not bind there, so they are withdrawn. When
+# ENTRY_KVER arguments are given, each published entry's own kernel payload is checked. Sets HOOK_FORM, HOOK_VER,
+# HOOK_KVER and HOOK_TARGET.
+nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF [ENTRY_KVER...]
+    local form="$1" release="$2" kver="$3" target="$4" ekver
+    shift 4
+    if [ "$#" -eq 0 ]; then
+        set -- "${kver}"
     fi
-    if [ "$1" = 580 ]; then
-        [ "${HOOK_TARGET}" != "$4" ]
-    else
-        [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
-    fi
+    for ekver in "$@"; do
+        HOOK_FORM=""
+        HOOK_VER=""
+        HOOK_KVER=""
+        HOOK_TARGET=""
+        [ -n "${ekver}" ] || return 0
+        HOOK_KVER="$(nv_rs_hook_kernel "${ekver}")"
+        HOOK_TARGET="$(nv_rs_hook_target "${ekver}")"
+        if nv_rs_hook_differs "${form}" "${release}" "${ekver}" || ! nv_rs_boot_hook_source "${ekver}" >/dev/null; then
+            return 0
+        fi
+        if [ "${form}" = 580 ]; then
+            if [ "${HOOK_TARGET}" != "${target}" ]; then
+                return 0
+            fi
+        else
+            if [ "${HOOK_KVER}" != "${ekver}" ] || [ "${HOOK_TARGET}" != "${target}" ]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
 }
 
 nv_rs_init_system() { # prints systemd or runit

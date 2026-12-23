@@ -241,8 +241,9 @@ published_has() { # published_has PATTERN: the generated menu boots an entry mat
 # removes it before the menu source and regenerates the menu last) the entries still offered have no known owner:
 # they may select another kernel, which the hook installed below refuses, so they are withdrawn the same way
 # (nv_rs_entries_withdrawn). A hook that binds another GPU than this install's is withdrawn as well.
-if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_BDF}"; then
-    if nv_rs_boot_hook_source "${KVER}" >/dev/null; then
+nv_rs_entry_kernels "${NV_RS_ENTRY_CMDLINES[@]:1}"
+if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_BDF}" "${NV_RS_PUBLISHED_ENTRY_KVERS[@]}"; then
+    if [ -n "${HOOK_FORM:-}" ]; then
         HOOK_DESC="the installed boot hook (${HOOK_FORM} ${HOOK_VER}, kernel ${HOOK_KVER:-?}, GPU ${HOOK_TARGET:-?})"
     else
         HOOK_DESC="no installed boot hook"

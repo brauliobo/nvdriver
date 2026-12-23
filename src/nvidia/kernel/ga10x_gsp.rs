@@ -1362,8 +1362,7 @@ impl Ga10xGsp {
         if gate_boot {
             self.launch_write(b + o, v)
         } else {
-            self.fwr(b, o, v);
-            Ok(())
+            self.fwr_unless_revoked(b, o, v)
         }
     }
 
@@ -11041,6 +11040,10 @@ mod tests {
             test_revoke_pci_for_suspend, test_with_pci_register_writes,
         };
 
+        unsafe extern "C" {
+            fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
+        }
+
         let _guard = test_quarantine_lock();
         reset_native_quarantine_for_test();
         reset_slots_for_test();
@@ -11813,6 +11816,10 @@ mod tests {
             test_revoke_pci_for_suspend, test_with_pci_register_writes,
         };
 
+        unsafe extern "C" {
+            fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
+        }
+
         let _guard = test_quarantine_lock();
         reset_native_quarantine_for_test();
         reset_slots_for_test();
@@ -11844,8 +11851,6 @@ mod tests {
         assert!(!gsp.boot_cancelled.get());
         assert!(!gsp.fini().dma_closed);
         assert!(gsp.sysmem_flush.live);
-        gsp.sysmem_flush.free(&mut gsp.dma);
-        gsp.sysmem_flush.live = true;
 
         let failed = finish_boot_failure(state, pci, 0, EIO);
         assert_eq!(failed.error, ENODEV);
@@ -11854,6 +11859,7 @@ mod tests {
         assert!(!failed.cancelled_cleanly);
         assert!(failed.retained.is_none());
         test_clear_pci_suspend_revoked(pci);
+        assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
@@ -12264,6 +12270,37 @@ mod tests {
         assert_eq!(res, Ok(()));
         assert!(writes.contains(&(GSP + 0x084, 0x1620_00a1)));
         assert!(!gsp.boot_aer_aborted.get());
+
+        // 4. gate_boot = false propagates refused writes when DMA revocation is active.
+        crate::gsp_bringup::test_revoke_pci_for_suspend(pci);
+        let writes = test_with_pci_register_writes(
+            pci,
+            [
+                (GSP + RV + 0x668, 0),
+                (GSP + 0x048, 3),
+                (GSP + 0x0f4, 0x8000_0000),
+                (GSP + 0x3c0, 0),
+                (0, 0x1720_00a1),
+            ],
+            None,
+            || {
+                res = gsp.flcn_reset_with(GSP, false);
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.is_empty());
+        let writes = test_with_pci_register_writes(
+            pci,
+            [(GSP + 0x3c0, 0), (GSP + 0x10c, 0), (0, 0x1620_00a1)],
+            None,
+            || {
+                res = gsp.tu_reset_with(GSP, false);
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(writes.is_empty());
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(pci);
+
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
