@@ -445,12 +445,20 @@ int nv_rs_vgpu_attach_vf(int vf_handle, u64 vram_bytes, u64 bar1_size_bytes, u32
 	} else if (rc == -EBUSY) {
 		ctx->step = NV_RS_VGPU_PF_PENDING;
 	}
+	if (ctx->step != NV_RS_VGPU_PF_PENDING) {
+		ctx->retirement_inflight = false;
+		mutex_unlock(&nv_rs_vgpu_lock);
+		return rc;
+	}
+	mutex_unlock(&nv_rs_vgpu_lock);
+
+	if (nv_rs_vgpu_retire_pf(ctx))
+		*retire = true;
+	mutex_lock(&nv_rs_vgpu_lock);
+	if (ctx->step == NV_RS_VGPU_FENCE_PENDING)
+		ctx->step = NV_RS_VGPU_IDLE;
 	ctx->retirement_inflight = false;
 	mutex_unlock(&nv_rs_vgpu_lock);
-	if (ctx->step == NV_RS_VGPU_PF_PENDING && nv_rs_vgpu_retire_pf(ctx))
-		*retire = true;
-	else if (ctx->step == NV_RS_VGPU_FENCE_PENDING)
-		ctx->step = NV_RS_VGPU_IDLE;
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);

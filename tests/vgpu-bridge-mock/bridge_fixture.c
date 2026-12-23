@@ -3,7 +3,8 @@
 #include <stdio.h>
 
 static unsigned int checks, allocations, module_refs, queued, fail_workqueue, unprovisions;
-static int unprovision_status;
+static int unprovision_status, attach_status;
+static bool check_inflight_on_unprovision, saw_inflight_on_unprovision;
 static bool mediator_attached[NV_RS_VGPU_MAX_SLOTS], reservation_held[NV_RS_VGPU_MAX_SLOTS];
 static struct workqueue_struct workqueue;
 static struct delayed_work *pending;
@@ -114,6 +115,13 @@ int nv_rs_vgpu_ffi_unprovision_vf(u32 pf, u32 gfid, const u32 *reservation)
 
 	(void)pf, (void)gfid;
 	assert(reservation_held[handle]);
+	if (check_inflight_on_unprovision) {
+		assert(nv_rs_vgpu_ctxs[handle]->retirement_inflight);
+		assert(nv_rs_vgpu_detach_vf(handle) == -EBUSY);
+		assert(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -EBUSY);
+		assert(nv_rs_vgpu_unregister_vf(handle) == -EBUSY);
+		saw_inflight_on_unprovision = true;
+	}
 	unprovisions++;
 	if (!unprovision_status)
 		reservation_held[handle] = false;
@@ -122,6 +130,8 @@ int nv_rs_vgpu_ffi_unprovision_vf(u32 pf, u32 gfid, const u32 *reservation)
 int nv_rs_vgpu_ffi_attach_vf(int handle, u32 pf, u32 gfid, u64 bytes, u64 bar1, u32 boot42, void *ctx)
 {
 	(void)pf, (void)gfid, (void)bytes, (void)bar1, (void)boot42, (void)ctx;
+	if (attach_status)
+		return attach_status;
 	mediator_attached[handle] = true;
 	return 0;
 }
@@ -332,6 +342,28 @@ int main(void)
 	vf.master_stuck = false;
 	run_pending();
 	CHECK(!pending && unprovisions == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
+
+	/* Failed attach rolls back PF provisioning while retirement_inflight stays set so concurrent
+	 * teardown/handoff/unregister cannot race with nv_rs_vgpu_retire_pf(). */
+	handle = nv_rs_vgpu_register_vf(pf, gfid);
+	CHECK(handle >= 0);
+	attach_status = -EIO;
+	unprovision_status = 0;
+	check_inflight_on_unprovision = true;
+	saw_inflight_on_unprovision = false;
+	CHECK(nv_rs_vgpu_attach_vf(handle, 1u << 30, 0, 0, &cbs, NULL, &retire) == -EIO && !retire);
+	CHECK(saw_inflight_on_unprovision && !nv_rs_vgpu_ctxs[handle]->retirement_inflight);
+	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_IDLE && !reservation_held[handle]);
+	unprovision_status = -EBUSY;
+	saw_inflight_on_unprovision = false;
+	CHECK(nv_rs_vgpu_attach_vf(handle, 1u << 30, 0, 0, &cbs, NULL, &retire) == -EIO && retire);
+	CHECK(saw_inflight_on_unprovision && !nv_rs_vgpu_ctxs[handle]->retirement_inflight);
+	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_PF_PENDING && reservation_held[handle]);
+	check_inflight_on_unprovision = false;
+	attach_status = 0;
+	unprovision_status = 0;
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && nv_rs_vgpu_settle_vf(handle) == 0);
+	CHECK(nv_rs_vgpu_unregister_vf(handle) == 0 && !nv_rs_vgpu_ctxs[handle]);
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);
