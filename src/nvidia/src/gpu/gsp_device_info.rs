@@ -5,6 +5,13 @@
 //! the report is diagnostic, not a hardware compatibility or admission decision.
 use super::kchan::DeviceInfoEngine;
 use crate::le::get;
+use crate::uvm::r620_nonreplay::{ENGINE_DATA_CHRAM_PRI_BASE, ENGINE_DATA_RUNLIST_PRI_BASE};
+
+/// Tail fields after `engineData[N]` in `NV2080_CTRL_FIFO_DEVICE_ENTRY`:
+/// `pbdmaIds[2]` (8) + `pbdmaFaultIds[2]` (8) + `numPbdmas` (4) + `engineName[16]` (16).
+const DEVICE_INFO_TAIL_BYTES: usize = 36;
+const RUNLIST_PRI_BASE_OFFSET: usize = ENGINE_DATA_RUNLIST_PRI_BASE * 4;
+const CHRAM_PRI_BASE_OFFSET: usize = ENGINE_DATA_CHRAM_PRI_BASE * 4;
 
 #[derive(Clone, Copy)]
 pub struct PageLayout {
@@ -95,6 +102,53 @@ pub fn apply_runlist_page(
         valid[t] = true;
     }
     summary
+}
+
+/// Decode `(runlist, runlist_pri_base, chram_pri_base)` from each complete
+/// entry in a `NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE` page, verifying that
+/// `ENGINE_INFO_TYPE_RUNLIST`, `ENGINE_INFO_TYPE_RUNLIST_PRI_BASE` (44), and
+/// `ENGINE_INFO_TYPE_CHRAM_PRI_BASE` (56) all fit inside `engineData[]` (before
+/// the 36-byte tail) for the selected firmware layout.
+pub fn for_each_runlist_pri_base(
+    bytes: &[u8],
+    layout: PageLayout,
+    consumed: u32,
+    mut f: impl FnMut(u32, u32, u32),
+) {
+    let Some(engine_data_bytes) = layout.stride.checked_sub(DEVICE_INFO_TAIL_BYTES) else {
+        return;
+    };
+    if layout
+        .runlist_offset
+        .checked_add(4)
+        .is_none_or(|end| end > engine_data_bytes)
+        || RUNLIST_PRI_BASE_OFFSET + 4 > engine_data_bytes
+        || CHRAM_PRI_BASE_OFFSET + 4 > engine_data_bytes
+    {
+        return;
+    }
+    for i in 0..consumed as usize {
+        let Some(entry) = layout
+            .stride
+            .checked_mul(i)
+            .and_then(|n| n.checked_add(layout.entries_offset))
+            .and_then(|start| {
+                start
+                    .checked_add(layout.stride)
+                    .and_then(|end| bytes.get(start..end))
+            })
+        else {
+            continue;
+        };
+        let engine_data = &entry[..engine_data_bytes];
+        if let (Some(rl), Some(pri), Some(chram)) = (
+            get::u32(engine_data, layout.runlist_offset),
+            get::u32(engine_data, RUNLIST_PRI_BASE_OFFSET),
+            get::u32(engine_data, CHRAM_PRI_BASE_OFFSET),
+        ) {
+            f(rl, pri, chram);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +318,59 @@ mod tests {
             project(&[], usize::MAX, &mut map, &mut valid).missing_header_fields,
             2
         );
+    }
+
+    #[test]
+    fn runlist_pri_bases_respect_layout_bounds() {
+        // Supported firmware layouts: 580 (100 B, engineData[16]), 615 (104 B, engineData[17]),
+        // 620.85/621.73 (108 B, engineData[18]). Offsets 44 (index 11) and 56 (index 14) fit in
+        // engineData[] for all of them.
+        for stride in [100usize, 104, 108] {
+            let mut bytes = vec![0u8; 12 + 2 * stride];
+            let layout = PageLayout {
+                stride,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: 12,
+            };
+            fw::wr32(&mut bytes, 12 + 12, 3).unwrap();
+            fw::wr32(&mut bytes, 12 + 44, 0x0044_0000).unwrap();
+            fw::wr32(&mut bytes, 12 + 56, 0x0059_0000).unwrap();
+            fw::wr32(&mut bytes, 12 + stride + 12, 7).unwrap();
+            fw::wr32(&mut bytes, 12 + stride + 44, 0x0044_4000).unwrap();
+            fw::wr32(&mut bytes, 12 + stride + 56, 0x0059_4000).unwrap();
+
+            let mut out = std::vec::Vec::new();
+            for_each_runlist_pri_base(&bytes, layout, 2, |rl, pri, chram| {
+                out.push((rl, pri, chram));
+            });
+            assert_eq!(
+                out,
+                vec![(3, 0x0044_0000, 0x0059_0000), (7, 0x0044_4000, 0x0059_4000)]
+            );
+
+            // Truncated second entry must be skipped rather than reading past the entry.
+            let mut truncated = std::vec::Vec::new();
+            for_each_runlist_pri_base(&bytes[..12 + stride + 60], layout, 2, |rl, pri, chram| {
+                truncated.push((rl, pri, chram));
+            });
+            assert_eq!(truncated, vec![(3, 0x0044_0000, 0x0059_0000)]);
+        }
+
+        // Unsupported shorter strides (tail overlaps offset 56, or stride < tail) yield nothing.
+        for bad_stride in [32usize, 36, 92] {
+            let bytes = vec![0xaa; 12 + 2 * 108];
+            let layout = PageLayout {
+                stride: bad_stride,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: 12,
+            };
+            let mut out = std::vec::Vec::new();
+            for_each_runlist_pri_base(&bytes, layout, 2, |rl, pri, chram| {
+                out.push((rl, pri, chram));
+            });
+            assert!(out.is_empty(), "stride {bad_stride} should not decode");
+        }
     }
 }
