@@ -1,4 +1,5 @@
-//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04).
+//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04 and the 615 form of the
+//! driver profiles, `nv_rs_core::gpu::display::ModesetInterface`).
 //!
 //! Exposes `nv_rs_modeset_*` entry points backed by `nv_rs_core::gpu::display::ModesetRegistry`,
 //! synchronized via `nv_rs_rm_api_lock`/`unlock`. Prefixed `nv_rs_modeset_*` so `nvidia_rs.ko`
@@ -6,7 +7,7 @@
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
 use crate::rmapi_node::RmapiNodeLockGuard;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
@@ -14,16 +15,16 @@ use nv_rs_core::gpu::display::display_channels::{
     NV_OK,
 };
 use nv_rs_core::gpu::display::{
-    DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
-    NvModesetSystemInfo, NV_MAX_GPUS, NV_MODESET_VERSION_STRING,
+    DisplayProfile, ModesetInterface, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks,
+    NvModesetRmOps, NvModesetSystemInfo, NV_MAX_GPUS,
 };
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
-    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -33,14 +34,25 @@ struct Nvos61VblankCb {
     active: bool,
     h_client: u32,
     h_vblank: u32,
+    /// The callback object's ancestors below the client root (parent first, 0 past the last), recorded at allocation:
+    /// a free of one of them acknowledges this registration even after the tree is gone.
+    ancestors: [u32; VBLANK_CB_ANCESTORS],
     gpu_id: u32,
     head: u32,
+    /// The head's vblank edges this callback has been notified for (`ga10x_events::vblank_edges`): the count when
+    /// it was installed, then the count each notification of it read. It is notified only when the count has moved
+    /// past this, so an edge queued before it existed is never its own, and a later dispatch whose edges an earlier
+    /// notification already covered does not notify it again.
+    seen_edge: u64,
     p_proc: usize,
     p_parm1: usize,
     p_parm2: usize,
 }
 
-const MAX_NVOS61_VBLANK_CBS: usize = 16;
+pub(crate) const MAX_NVOS61_VBLANK_CBS: usize = 16;
+/// Ancestors kept per callback: its parent is a device or a subdevice (`resource_list.h`), so at most subdevice and
+/// device lie between it and the client root.
+const VBLANK_CB_ANCESTORS: usize = 3;
 
 /// Compact dispatch record for `NVOS61` vblank callbacks (24 bytes each, keeping
 /// `[VblankDispatchItem; MAX_NVOS61_VBLANK_CBS]` at 384 bytes on the kernel stack).
@@ -66,12 +78,46 @@ struct IrqDispatchItem {
 static IRQ_SLOT_INFLIGHT: [AtomicU32; MAX_DISP_IRQ_CALLBACKS] =
     [const { AtomicU32::new(0) }; MAX_DISP_IRQ_CALLBACKS];
 
-/// Per-slot in-flight callback counters for `NVOS61_VBLANK_CBS`.
-/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects an entry
-/// and decremented (`Release`) after its callback returns, so `NVOS61` removal can release
-/// `nv_rs_rm_api_lock` and wait (`Acquire`) before returning `NV_OK` or allowing slot reuse.
-static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
-    [const { AtomicU32::new(0) }; MAX_NVOS61_VBLANK_CBS];
+/// Per-slot in-flight state for `NVOS61_VBLANK_CBS`: the registration generation in the high 32 bits, the number of
+/// running invocations of that registration in the low 32 bits. The count is incremented under `nv_rs_rm_api_lock`
+/// when `nv_rs_modeset_dispatch_irq` collects an entry and decremented (`Release`) after its callback returns, so a
+/// free can release `nv_rs_rm_api_lock` and wait (`Acquire`) for that registration's invocations. A new registration
+/// takes a slot only at count 0 and bumps the generation (under `nv_rs_rm_api_lock`), so a waiter tells the retired
+/// registration's completion apart from a successor's work in the same slot.
+static NVOS61_VBLANK_INFLIGHT: [AtomicU64; MAX_NVOS61_VBLANK_CBS] =
+    [const { AtomicU64::new(0) }; MAX_NVOS61_VBLANK_CBS];
+
+/// Running invocations in an `NVOS61_VBLANK_INFLIGHT` value.
+#[inline(always)]
+fn vblank_inflight_count(v: u64) -> u32 {
+    v as u32
+}
+
+/// Registration generation in an `NVOS61_VBLANK_INFLIGHT` value.
+#[inline(always)]
+fn vblank_inflight_gen(v: u64) -> u32 {
+    (v >> 32) as u32
+}
+
+/// Retired registrations a free waits for: the slots in `mask`, each with the generation it had when retired.
+#[derive(Clone, Copy)]
+struct VblankDrain {
+    mask: u32,
+    gens: [u32; MAX_NVOS61_VBLANK_CBS],
+}
+/// `NV9010_VBLANK_CALLBACK` (`cl9010.h`).
+const NV9010_VBLANK_CALLBACK: u32 = 0x9010;
+/// VBLANK events dispatched to modeset (diagnostic for `vblank_trace`).
+static VBLANK_DISPATCHES: AtomicU32 = AtomicU32::new(0);
+
+/// Route trace (`gsp_route_trace=1`) for the VBLANK path; the EDU guest has no GSP route.
+#[inline(always)]
+fn vblank_trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::gsp_route::trace(what, a, b, c, d);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (what, a, b, c, d);
+}
 
 #[inline(always)]
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
@@ -90,8 +136,10 @@ static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61V
     active: false,
     h_client: 0,
     h_vblank: 0,
+    ancestors: [0; VBLANK_CB_ANCESTORS],
     gpu_id: 0,
     head: 0,
+    seen_edge: 0,
     p_proc: 0,
     p_parm1: 0,
     p_parm2: 0,
@@ -173,13 +221,286 @@ unsafe fn any_vblank_listener(gpu_id: u32, head: u32) -> bool {
     }
 }
 
-/// Handles `NVOS61_PARAMETERS` (`op = 0x3d`, `Nv04AddVblankCallbackKernel`, verified at `0x134ee0`).
+/// Allocates the `NV9010_VBLANK_CALLBACK` object `(h_client, h_handle)` under `h_parent` (a device or subdevice):
+/// `p_proc(p_parm1, p_parm2)` runs on each VBLANK of `head`. As stock, the resource server first allocates the handle
+/// (handle, duplicate, parent and owner checks), then the constructor registers the callback and turns on the head's
+/// VBLANK interrupt (615 `vblcbConstruct_IMPL`), and a refused constructor leaves no object. Here the handle is
+/// reserved in the RM namespace, so generic allocations, duplications and frees see it, and a free of the parent or
+/// the client removes it (`vblank_cb_reconcile`). Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
+#[inline(never)]
+unsafe fn vblank_cb_alloc(
+    h_client: u32,
+    h_parent: u32,
+    h_handle: u32,
+    head: u32,
+    p_proc: usize,
+    p_parm1: usize,
+    p_parm2: usize,
+) -> u32 {
+    unsafe {
+        let mut ancestors = [0u32; VBLANK_CB_ANCESTORS];
+        let reserved = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let r = crate::rmapi_node::reserve_modeset_object(h_client, h_parent, h_handle, NV9010_VBLANK_CALLBACK);
+            if r.is_ok() {
+                crate::rmapi_node::object_ancestors(h_client, h_handle, &mut ancestors);
+            }
+            r
+        };
+        let gpu_id = match reserved {
+            Ok(gpu_id) => gpu_id,
+            Err(st) => {
+                vblank_trace(b"vblank cb alloc refused by RM (client, parent, handle, status)\0", h_client, h_parent, h_handle, st);
+                return st;
+            }
+        };
+        let st = vblank_cb_add(h_client, h_handle, ancestors, gpu_id, head, p_proc, p_parm1, p_parm2);
+        if st != NV_OK {
+            // The reservation took the room its release needs, so this frees it; a failure is reported, not dropped.
+            let released = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                crate::rmapi_node::release_modeset_object(h_client, h_handle)
+            };
+            if released != NV_OK {
+                vblank_trace(
+                    b"vblank cb alloc rollback: reservation not released (client, handle, add status, free status)\0",
+                    h_client,
+                    h_handle,
+                    st,
+                    released,
+                );
+            }
+        }
+        st
+    }
+}
+
+/// The constructor half of [`vblank_cb_alloc`]: registers the callback for `head` of `gpu_id` and turns on that head's
+/// VBLANK interrupt. Statuses as 615 `vblcbConstruct_IMPL`: no display on the GPU is `NV_ERR_NOT_SUPPORTED`, a head
+/// the display does not have is `NV_ERR_INVALID_ARGUMENT`, and a VBLANK setup that fails is reported and leaves no
+/// registration (`kdispSetupVBlank` status, then `kheadDeleteVblankCallback`). Here the display is the GA10x event
+/// path, the only one that dispatches VBLANK callbacks; a GPU without it (`ga10x_gsp=0`, other families) has none.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn vblank_cb_add(
+    h_client: u32,
+    h_handle: u32,
+    ancestors: [u32; VBLANK_CB_ANCESTORS],
+    gpu_id: u32,
+    head: u32,
+    p_proc: usize,
+    p_parm1: usize,
+    p_parm2: usize,
+) -> u32 {
+    unsafe {
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_handle, ancestors, gpu_id, p_proc, p_parm1, p_parm2);
+            vblank_trace(b"vblank cb add refused: no VBLANK provider (client, head)\0", h_client, head, 0, 0);
+            nv_rs_core::rmapi::status::NOT_SUPPORTED.0
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let Some(g) = crate::ga10x::get(gpu_id) else {
+                vblank_trace(b"vblank cb add refused: no VBLANK provider (client, GPU, head)\0", h_client, gpu_id, head, 0);
+                return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+            };
+            if p_proc == 0 || head >= crate::ga10x_events::MAX_DISP_HEADS {
+                vblank_trace(b"vblank cb add refused (client, head, proc set)\0", h_client, head, u32::from(p_proc != 0), 0);
+                return nv_rs_core::rmapi::status::INVALID_ARGUMENT.0;
+            }
+            // The GPU's vblank edge entry is claimed here and the head's count noted: without an entry the edges of
+            // the GPU are not counted, so the registration is refused rather than notified unfiltered.
+            let Some(seen_edge) = crate::ga10x_events::vblank_edges_arm(gpu_id, head) else {
+                vblank_trace(b"vblank cb add refused: no vblank edge entry (client, GPU, head)\0", h_client, gpu_id, head, 0);
+                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+            };
+            let cbs = vblank_cbs_mut();
+            let mut slot = None;
+            for (i, cb) in cbs.iter().enumerate() {
+                if !cb.active && vblank_inflight_count(NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire)) == 0 {
+                    slot = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = slot else {
+                crate::ga10x_events::vblank_edges_unhold(gpu_id);
+                vblank_trace(b"vblank cb add refused: no slot (client, head)\0", h_client, head, 0, 0);
+                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+            };
+            // A new registration: the count is 0 and only dispatch under the held `nv_rs_rm_api_lock` raises it.
+            let prev = NVOS61_VBLANK_INFLIGHT[idx].load(Ordering::Acquire);
+            NVOS61_VBLANK_INFLIGHT[idx]
+                .store(u64::from(vblank_inflight_gen(prev).wrapping_add(1)) << 32, Ordering::Release);
+            cbs[idx] = Nvos61VblankCb {
+                active: true,
+                h_client,
+                h_vblank: h_handle,
+                ancestors,
+                gpu_id,
+                head,
+                seen_edge,
+                p_proc,
+                p_parm1,
+                p_parm2,
+            };
+            let intr_on = crate::ga10x_events::set_vblank_intr(g, head, true);
+            if !intr_on || !crate::ga10x_events::arm(g) {
+                // No dispatch can have collected the slot: it runs under `nv_rs_rm_api_lock`, which is held.
+                cbs[idx].active = false;
+                cbs[idx].p_proc = 0;
+                if intr_on && !any_vblank_listener(gpu_id, head) {
+                    crate::ga10x_events::set_vblank_intr(g, head, false);
+                }
+                crate::ga10x_events::vblank_edges_unhold(gpu_id);
+                vblank_trace(
+                    b"vblank cb add refused: VBLANK setup failed (client, head, intr on, armed)\0",
+                    h_client,
+                    head,
+                    u32::from(intr_on),
+                    0,
+                );
+                return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+            }
+            vblank_trace(b"vblank cb add (client, handle, head, slot)\0", h_client, h_handle, head, idx as u32);
+            NV_OK
+        }
+    }
+}
+
+/// Retires the callback in slot `idx`: dispatch no longer collects it, and its head's VBLANK interrupt goes off when no
+/// listener is left (615 `vblcbDestruct_IMPL`). A dispatch that already copied it may still be running; see
+/// [`vblank_cb_drain_mask`]. Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
+#[inline(never)]
+unsafe fn vblank_cb_retire(idx: usize) {
+    unsafe {
+        let cb = &mut vblank_cbs_mut()[idx];
+        if !cb.active {
+            return;
+        }
+        cb.active = false;
+        cb.p_proc = 0;
+        let (h_client, h_vblank, gpu_id, head) = (cb.h_client, cb.h_vblank, cb.gpu_id, cb.head);
+        vblank_trace(
+            b"vblank cb remove (client, handle, head, dispatches)\0",
+            h_client,
+            h_vblank,
+            head,
+            VBLANK_DISPATCHES.load(Ordering::Relaxed),
+        );
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if !any_vblank_listener(gpu_id, head)
+                && let Some(g) = crate::ga10x::get(gpu_id)
+            {
+                crate::ga10x_events::set_vblank_intr(g, head, false);
+            }
+            // the registration's hold on its GPU's vblank edge entry (`vblank_edges_arm` in `vblank_cb_add`)
+            crate::ga10x_events::vblank_edges_unhold(gpu_id);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu_id, head);
+    }
+}
+
+/// The retired registrations a free of `(h_client, target)` acknowledges that still have a dispatch running their
+/// callback, each with its generation: those of the callback object `target`, and with `subtree` (a generic free) also
+/// those below `target` (by the ancestors recorded at allocation) or every one of the client when `target` is its
+/// root. A registration retired by an overlapping free of the same object or subtree is included; one retired for
+/// another object of the client is not, and handle 0 names none. Taken under `nv_rs_rm_api_lock`: dispatch only collects active slots under it, so after a slot is retired its
+/// registration's in-flight count only falls, and the slot is reused (new generation) only at count 0.
+unsafe fn vblank_cb_drain_mask(h_client: u32, target: u32, subtree: bool) -> VblankDrain {
+    unsafe {
+        let mut drain = VblankDrain {
+            mask: 0,
+            gens: [0; MAX_NVOS61_VBLANK_CBS],
+        };
+        for (i, cb) in vblank_cbs_mut().iter().enumerate() {
+            let v = NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire);
+            let acknowledged =
+                nv_rs_core::gpu::display::vblank_drain_selects(h_client, target, subtree, cb.h_vblank, &cb.ancestors);
+            if !cb.active && cb.h_client == h_client && acknowledged && vblank_inflight_count(v) != 0 {
+                drain.mask |= 1 << i;
+                drain.gens[i] = vblank_inflight_gen(v);
+            }
+        }
+        drain
+    }
+}
+
+/// Waits, without any RM lock, until the retired registrations in `drain` have no callback running. A slot whose
+/// generation moved on was reused, which needs the retired registration's count at 0, so a successor's invocations in
+/// that slot do not delay the wait. Stock frees a `VblankCallback` under the GPU lock its VBLANK handling holds, so a
+/// free that has returned has no callback of that object running and the caller may release the callback's arguments.
+fn vblank_cb_drain(drain: VblankDrain) {
+    for (i, inflight) in NVOS61_VBLANK_INFLIGHT.iter().enumerate() {
+        if drain.mask & (1 << i) != 0 {
+            loop {
+                let v = inflight.load(Ordering::Acquire);
+                if vblank_inflight_gen(v) != drain.gens[i] || vblank_inflight_count(v) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Free of a registered callback object (615 `vblcbDestruct_IMPL`, then the object is gone): retires the slot, removes
+/// the handle from the RM namespace, and returns only after the client's retired callbacks stopped running. Consumes
+/// `guard` to drain without `nv_rs_rm_api_lock`.
+#[inline(never)]
+unsafe fn vblank_cb_free(h_client: u32, h_handle: u32, guard: LockGuard) -> u32 {
+    unsafe {
+        if let Some(idx) =
+            vblank_cbs_mut().iter().position(|cb| cb.active && cb.h_client == h_client && cb.h_vblank == h_handle)
+        {
+            vblank_cb_retire(idx);
+        }
+        let st = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::release_modeset_object(h_client, h_handle)
+        };
+        let mask = vblank_cb_drain_mask(h_client, h_handle, false);
+        drop(guard);
+        vblank_cb_drain(mask);
+        st
+    }
+}
+
+/// After a generic free by `h_client`: retires each callback of the client whose object the free removed from the RM
+/// namespace (its parent device or subdevice, or the client root), and keeps those it left (a refused free leaves the
+/// object and its callback). Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
+#[inline(never)]
+unsafe fn vblank_cb_reconcile(h_client: u32) {
+    unsafe {
+        let mut gone = 0u32;
+        {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            for (i, cb) in vblank_cbs_mut().iter().enumerate() {
+                if cb.active && cb.h_client == h_client && !crate::rmapi_node::object_exists(h_client, cb.h_vblank) {
+                    gone |= 1 << i;
+                }
+            }
+        }
+        for i in 0..MAX_NVOS61_VBLANK_CBS {
+            if gone & (1 << i) != 0 {
+                vblank_cb_retire(i);
+            }
+        }
+    }
+}
+
+/// Handles `NVOS61_PARAMETERS` (`op = 0x3d`, `Nv04AddVblankCallbackKernel`, verified at `0x134ee0`). Stock 615 turns it
+/// into an allocation of `NV9010_VBLANK_CALLBACK` under `hDevice` or a free of `hVblank`
+/// (`RmDeprecatedAddVblankCallback`, `rmapi_deprecated_misc.c`). The allocation is the same here; the free is limited
+/// to callback objects (see the remove branch).
 ///
 /// Layout at `nvos61` (`ops_cmd + 8`):
 /// `+0x00 hClient`, `+0x04 hDevice`, `+0x08 hVblank`, `+0x10 pProc`, `+0x18 LogicalHead`,
 /// `+0x20 pParm1`, `+0x28 pParm2`, `+0x30 bAdd`, `+0x34 status`.
-/// Takes ownership of `LockGuard` so the removal path can release `nv_rs_rm_api_lock` and wait
-/// for any in-flight vblank callback on the removed slot before returning `NV_OK`.
 #[inline(never)]
 unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
     unsafe {
@@ -192,85 +513,59 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
         let p_parm2 = ptr::read_unaligned(nvos61.add(0x28) as *const u64) as usize;
         let b_add = ptr::read_unaligned(nvos61.add(0x30) as *const u32);
         let status_ptr = nvos61.add(0x34) as *mut u32;
-
-        let gpu_id_opt = {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::query_object_gpu_id(h_client, h_device)
-        };
-
-        if b_add != 0 {
-            let Some(gpu_id) = gpu_id_opt else {
-                ptr::write_unaligned(
-                    status_ptr,
-                    nv_rs_core::rmapi::status::INVALID_OBJECT_PARENT.0,
-                );
-                return;
-            };
-            if p_proc == 0 || head >= 8 {
-                ptr::write_unaligned(status_ptr, 0x1f); // NV_ERR_INVALID_ARGUMENT
-                return;
-            }
-            let cbs = vblank_cbs_mut();
-            let mut slot = None;
-            for (i, cb) in cbs.iter().enumerate() {
-                if !cb.active && NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire) == 0 {
-                    slot = Some(i);
-                    break;
-                }
-            }
-            let Some(idx) = slot else {
-                ptr::write_unaligned(status_ptr, 0x26); // NV_ERR_INSUFFICIENT_RESOURCES
-                return;
-            };
-            cbs[idx] = Nvos61VblankCb {
-                active: true,
-                h_client,
-                h_vblank,
-                gpu_id,
-                head,
-                p_proc,
-                p_parm1,
-                p_parm2,
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            {
-                let _node_guard = RmapiNodeLockGuard::acquire();
-                if let Some(g) = crate::ga10x::get(gpu_id) {
-                    crate::ga10x_events::set_vblank_intr(g, head, true);
-                    crate::ga10x_events::arm(g);
-                }
-            }
-            ptr::write_unaligned(status_ptr, NV_OK);
-        } else {
-            let cbs = vblank_cbs_mut();
-            let mut removed: Option<(usize, u32, u32)> = None;
-            for (i, cb) in cbs.iter_mut().enumerate() {
-                if cb.active && cb.h_client == h_client && cb.h_vblank == h_vblank {
-                    removed = Some((i, cb.gpu_id, cb.head));
-                    cb.active = false;
-                    cb.p_proc = 0;
-                    break;
-                }
-            }
-            #[cfg(not(nv_rs_edu_guest))]
-            if let Some((_, rem_gpu, rem_head)) = removed {
-                if !any_vblank_listener(rem_gpu, rem_head) {
-                    let _node_guard = RmapiNodeLockGuard::acquire();
-                    if let Some(g) = crate::ga10x::get(rem_gpu) {
-                        crate::ga10x_events::set_vblank_intr(g, rem_head, false);
-                    }
-                }
-            }
+        let status = if b_add != 0 {
+            let st = vblank_cb_alloc(h_client, h_device, h_vblank, head, p_proc, p_parm1, p_parm2);
             drop(guard);
-            if let Some((idx, _, _)) = removed {
-                let inflight = &NVOS61_VBLANK_INFLIGHT[idx];
-                while inflight.load(Ordering::Acquire) != 0 {
-                    core::hint::spin_loop();
-                }
-            }
-            ptr::write_unaligned(status_ptr, NV_OK);
-        }
+            st
+        } else if vblank_cb_registered(h_client, h_vblank) {
+            vblank_cb_free(h_client, h_vblank, guard)
+        } else {
+            // Stock frees `hVblank` whatever its class. Here a remove frees only a callback object: a repeated remove
+            // of a handle the client has since reused for another object must not free that object and its subtree.
+            // It changes nothing, as before, and returns once no retired registration of `hVblank` (an overlapping
+            // remove of the same callback) still runs.
+            let mask = vblank_cb_drain_mask(h_client, h_vblank, false);
+            drop(guard);
+            vblank_cb_drain(mask);
+            NV_OK
+        };
+        ptr::write_unaligned(status_ptr, status);
     }
+}
+
+/// `NV9010_VBLANK_CALLBACK` (`cl9010.h`): stock CPU-RM constructs the object itself and calls `pProc` from its VBLANK
+/// handling (615 `vblank_callback.c`); GSP-RM never calls a kernel function pointer, so the allocation is handled
+/// here for both GSP-RM and non-GSP GPUs. Stock `nvidia-modeset.ko` registers every VBLANK callback this way
+/// (`nvRmAddVBlankCallback`, `nvkms-rm.c`). Params (32 bytes): `pProc` +0x00, `LogicalHead` +0x08, `pParm1` +0x10,
+/// `pParm2` +0x18. `nvos64` is `NVOS64_PARAMETERS`: `hRoot` +0x00, `hObjectParent` +0x04, `hObjectNew` +0x08,
+/// `pAllocParms` +0x10. Its `paramsSize` is not read: stock takes the size from the class (`rmapiParamsCopyInit`,
+/// 615 `alloc_free.c:138`), and `nvRmApiAlloc` leaves it 0 (`nvkms-rmapi-dgpu.c:37-45`).
+#[inline(never)]
+unsafe fn alloc_vblank_callback(nvos64: *const u8) -> u32 {
+    unsafe {
+        let h_client = ptr::read_unaligned(nvos64 as *const u32);
+        let h_parent = ptr::read_unaligned(nvos64.add(0x04) as *const u32);
+        let h_object = ptr::read_unaligned(nvos64.add(0x08) as *const u32);
+        let params = ptr::read_unaligned(nvos64.add(0x10) as *const u64) as *const u8;
+        if params.is_null() {
+            vblank_trace(b"vblank cb alloc refused: no params (client, handle)\0", h_client, h_object, 0, 0);
+            return nv_rs_core::rmapi::status::INVALID_ARGUMENT.0;
+        }
+        vblank_cb_alloc(
+            h_client,
+            h_parent,
+            h_object,
+            ptr::read_unaligned(params.add(0x08) as *const u32),
+            ptr::read_unaligned(params as *const u64) as usize,
+            ptr::read_unaligned(params.add(0x10) as *const u64) as usize,
+            ptr::read_unaligned(params.add(0x18) as *const u64) as usize,
+        )
+    }
+}
+
+/// Whether `(h_client, h_handle)` names a registered VBLANK callback.
+unsafe fn vblank_cb_registered(h_client: u32, h_handle: u32) -> bool {
+    unsafe { vblank_cbs_mut().iter().any(|cb| cb.active && cb.h_client == h_client && cb.h_vblank == h_handle) }
 }
 
 #[inline(always)]
@@ -296,6 +591,7 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0,
         };
         let _ = reg_mut().register_gpu(info);
@@ -321,6 +617,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
                 function,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: os_device_ptr as usize,
         };
         let (ok, probe_fn) = {
@@ -342,24 +639,44 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
     }
 }
 
+/// First half of a GPU's removal, as stock 615 `nv_pci_remove` (`nv-pci.c:2791`, `nvidia_modeset_remove`): the GPU
+/// takes no new open, and NVKMS is told while the GPU is still registered, so the closes it makes in response release
+/// their RM API node opens. Returns whether the GPU was registered. The caller then waits until
+/// [`nv_rs_modeset_retire_gpu`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
     unsafe {
-        let (removed, remove_fn) = {
+        let (present, remove_fn) = {
             let _guard = LockGuard::acquire();
-            let removed = reg_mut().unregister_gpu(gpu_id);
-            let remove_fn = if removed {
+            let present = reg_mut().begin_remove(gpu_id);
+            let remove_fn = if present {
                 reg_mut().callbacks().map_or(0, |cb| cb.remove)
             } else {
                 0
             };
-            (removed, remove_fn)
+            (present, remove_fn)
         };
         if remove_fn != 0 {
             let cb: extern "C" fn(u32) = core::mem::transmute(remove_fn);
             cb(gpu_id);
         }
-        removed
+        present
+    }
+}
+
+/// Second half of a GPU's removal: unregisters the GPU once no open, and no close still releasing one, is left, and
+/// returns true; else returns false and the caller waits and asks again, as stock waits for the usage count to reach
+/// 0 (615 `nv-pci.c:2822-2858`). No successor at the same address can exist while an open of this one is held, so a
+/// close by GPU ID always finds the registration whose open it gives back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        if reg_mut().in_use(gpu_id) {
+            return false;
+        }
+        reg_mut().unregister_gpu(gpu_id);
+        true
     }
 }
 
@@ -397,7 +714,9 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
+/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
+/// null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -406,7 +725,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     rg_line_num: u32,
     callback_fn: usize,
     user_data: usize,
+    out_armed: *mut bool,
 ) -> i32 {
+    // SAFETY: the C callers pass null or a pointer to a `bool` that outlives the call; the registries are reached
+    // under `nv_rs_rm_api_lock` and the GPU context also under `nv_rs_rmapi_lock`.
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
             return -22;
@@ -423,16 +745,20 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Ok(slot) => slot as i32,
             Err(_) => return -22,
         };
+        #[cfg(nv_rs_edu_guest)]
+        let armed = false;
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        let armed = matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) && {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
-            if let Some(g) = crate::ga10x::get(gpu_id) {
-                if ev == DispIrqEventKind::Vblank {
-                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
-                }
-                crate::ga10x_events::arm(g);
-            }
+            crate::ga10x::get(gpu_id).is_some_and(|g| {
+                let intr_on = ev != DispIrqEventKind::Vblank
+                    || crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                crate::ga10x_events::arm(g) && intr_on
+            })
+        };
+        if !out_armed.is_null() {
+            out_armed.write(armed);
         }
         slot
     }
@@ -474,6 +800,22 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
     }
 }
 
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// acquires NO sleeping mutexes (`nv_rs_rm_api_lock`, `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_rearm_vblank_intr(gpu_id: u32, head: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::rearm_vblank_intr_irqsafe(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        -95 // -EOPNOTSUPP in EDU guest
+    }
+}
+
 /// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
 /// without holding `nv_rs_rm_api_lock` during callback invocation.
 /// Process/workqueue entry point. IRQ threads use `try_dispatch_irq`.
@@ -488,6 +830,18 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     let Some(ev) = DispIrqEventKind::from_u32(kind) else {
         return 0;
     };
+    dispatch_irq(ev, gpu_id, head_or_dpy, extra_unplug_mask, None)
+}
+
+/// [`nv_rs_modeset_dispatch_irq`] for a taken batch: `vblank_edges` is the head's edge count the batch carries
+/// (`ga10x_events::PendingModeset::vblank_edges`, 0: none counted); `None` reads the head's current count.
+pub(crate) fn dispatch_irq(
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
+) -> u32 {
     unsafe {
         dispatch_irq_locked(
             LockGuard::acquire(),
@@ -495,6 +849,7 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
+            vblank_edges,
         )
     }
 }
@@ -505,12 +860,13 @@ pub(crate) fn try_dispatch_irq(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
 ) -> bool {
     unsafe {
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask, vblank_edges);
         true
     }
 }
@@ -522,6 +878,7 @@ unsafe fn dispatch_irq_locked(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
 ) -> u32 {
     unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
@@ -537,12 +894,39 @@ unsafe fn dispatch_irq_locked(
                 }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
-                    for (slot, cb) in vblank_cbs_mut().iter().enumerate() {
+                    // Only the registrations with an edge of the head counted after the last one they were notified
+                    // for (or installed at): an edge counted before a registration existed is not delivered to it,
+                    // and each notification consumes the edges counted up to the count used here: the one the taken
+                    // batch carries (a later edge is its own batch's), or the current one without a batch. A GPU
+                    // without an edge entry has no registration (`vblank_edges_arm` refuses one), so nobody is
+                    // notified. One callback can stand for several edges (`vblank_edge_reaches`): the head's pending
+                    // bit coalesces them, and an older batch that a newer one overtook (the worker held it while the
+                    // IRQ thread dispatched the newer) notifies nobody, since the newer count already covered it.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let edges = match vblank_edges {
+                        Some(0) => None,
+                        Some(edges) => Some(edges),
+                        None => crate::ga10x_events::vblank_edges(gpu_id, head_or_dpy),
+                    };
+                    #[cfg(nv_rs_edu_guest)]
+                    let edges: Option<u64> = {
+                        let _ = vblank_edges;
+                        None
+                    };
+                    let mut listeners = 0u32;
+                    for (slot, cb) in vblank_cbs_mut().iter_mut().enumerate() {
+                        if cb.active {
+                            listeners += 1;
+                        }
                         if cb.active
                             && cb.gpu_id == gpu_id
                             && cb.head == head_or_dpy
+                            && nv_rs_core::gpu::display::vblank_dispatch_reaches(edges, cb.seen_edge)
                             && vb_count < vb_batch.len()
                         {
+                            if let Some(edges) = edges {
+                                cb.seen_edge = edges;
+                            }
                             NVOS61_VBLANK_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
                             vb_slots[vb_count] = slot as u8;
                             vb_batch[vb_count].write(VblankDispatchItem {
@@ -552,6 +936,16 @@ unsafe fn dispatch_irq_locked(
                             });
                             vb_count += 1;
                         }
+                    }
+                    let n = VBLANK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+                    if n < 8 || n % 1024 == 0 {
+                        vblank_trace(
+                            b"vblank dispatch (head, count, matched cbs, active cbs)\0",
+                            head_or_dpy,
+                            n,
+                            vb_count as u32,
+                            listeners,
+                        );
                     }
                 }
                 DispIrqEventKind::RgLine => {}
@@ -632,38 +1026,78 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
     }
 }
 
+/// `open_gpu` of the 615 form (`nvidia_dev_get(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5476-5496`):
+/// `reset_aware` nonzero keeps the open out of the external kernel client count (`gpuIsInUse`), which the RM API
+/// node keeps with the open (`nv_rs_rmapi_kernel_open_gpu`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu_reset_aware(
+    gpu_id: u32,
+    _sp: *mut core::ffi::c_void,
+    reset_aware: u8,
+) -> i32 {
     unsafe {
-        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id);
-        if rc != 0 {
-            return rc;
-        }
+        let external_client = reset_aware == 0;
+        // The registration is taken first: while it is held the GPU is not removed, so the RM API node opened by
+        // address below, and released on failure or at close, belongs to this registration.
         let open_res = {
             let _guard = LockGuard::acquire();
             reg_mut().open_gpu(gpu_id)
         };
-        match open_res {
-            Ok(_) => 0,
-            Err(errno) => {
-                nv_rs_rmapi_kernel_close_gpu(gpu_id);
-                errno
-            }
+        if let Err(errno) = open_res {
+            return errno;
         }
+        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, external_client);
+        if rc != 0 {
+            let _guard = LockGuard::acquire();
+            reg_mut().cancel_open(gpu_id);
+            return rc;
+        }
+        0
     }
 }
 
+/// `close_gpu` of the 615 form (`nvidia_dev_put(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5502-5519`).
+/// The RM API node is released, and the external client uncounted, only for an open this GPU registration holds
+/// (`ModesetRegistry::close_gpu`). The registration stays until the release is done (`close_done`), and a GPU is not
+/// removed while it has opens or closes in flight (`nv_rs_modeset_retire_gpu`), so the node released by address is
+/// this registration's.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) {
+pub unsafe extern "C" fn nv_rs_modeset_close_gpu_reset_aware(
+    gpu_id: u32,
+    _sp: *mut core::ffi::c_void,
+    reset_aware: u8,
+) {
     unsafe {
         let was_open = {
             let _guard = LockGuard::acquire();
             reg_mut().close_gpu(gpu_id).is_ok()
         };
         if was_open {
-            nv_rs_rmapi_kernel_close_gpu(gpu_id);
+            nv_rs_rmapi_kernel_close_gpu(gpu_id, reset_aware == 0);
+            let _guard = LockGuard::acquire();
+            reg_mut().close_done(gpu_id);
         }
     }
+}
+
+/// `open_gpu` of the 580 form: 580.178.04 `nvidia_dev_get` has no `reset_aware` and always counts the client
+/// ([OGKM 580] `nv.c:5191-5207`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, sp: *mut core::ffi::c_void) -> i32 {
+    unsafe { nv_rs_modeset_open_gpu_reset_aware(gpu_id, sp, 0) }
+}
+
+/// `close_gpu` of the 580 form ([OGKM 580] `nv.c:5215-5229`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, sp: *mut core::ffi::c_void) {
+    unsafe { nv_rs_modeset_close_gpu_reset_aware(gpu_id, sp, 0) }
+}
+
+/// The interface form (`ModesetInterface::id`: 580 or 615) of the RM API interface in effect, for the modeset
+/// bridge to refuse a build for the other form.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_modeset_interface() -> u32 {
+    ModesetInterface::current().id()
 }
 
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
@@ -853,10 +1287,18 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
     sp: *mut core::ffi::c_void,
     ops_cmd: *mut core::ffi::c_void,
 ) {
+    if ops_cmd.is_null() {
+        return;
+    }
     unsafe {
-        if ops_cmd.is_null() {
-            return;
-        }
+        modeset_op(sp, ops_cmd);
+        // After the locks: every path, including the display ops answered here, has its status.
+        crate::rmapi_node::note_kernel_op_status(ops_cmd);
+    }
+}
+
+unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
         // Lock-decoupled `0x00da` SemaphoreSurface fast path (stock OGKM 620.73.04
         // `RMCTRL_FLAGS_NO_API_LOCK | RMCTRL_FLAGS_NO_GPUS_LOCK`): handle
         // `REGISTER_WAITER` (`0x00da0003`), `SET_VALUE` (`0x00da0004`), and
@@ -904,6 +1346,39 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         if op_raw == RmKernelOp::Nvos61 as u32 {
             handle_nvos61_vblank_cb((ops_cmd as *mut u8).add(8), guard);
             return;
+        }
+        modeset_op_locked(ops_cmd, op_raw, guard);
+    }
+}
+
+/// [`nv_rs_modeset_op`] once `nv_rs_rm_api_lock` is held (`guard`), for every op but `NVOS61`.
+#[inline(never)]
+unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard: LockGuard) {
+    unsafe {
+        // The client and object of a generic free, to reconcile with its callbacks (`vblank_cb_reconcile`).
+        let mut free_client = None;
+        // `NV9010_VBLANK_CALLBACK` objects are implemented here, with their handle reserved in RM
+        // (`vblank_cb_alloc`); GSP-RM never sees them.
+        match RmKernelOp::from_u32(op_raw) {
+            Some(RmKernelOp::Alloc) => {
+                let nvos64 = (ops_cmd as *mut u8).add(8);
+                if ptr::read_unaligned(nvos64.add(0x0c) as *const u32) == NV9010_VBLANK_CALLBACK {
+                    ptr::write_unaligned(nvos64.add(0x28) as *mut u32, alloc_vblank_callback(nvos64));
+                    return;
+                }
+            }
+            Some(RmKernelOp::Free) => {
+                let nvos00 = (ops_cmd as *mut u8).add(8);
+                let h_client = ptr::read_unaligned(nvos00 as *const u32);
+                let h_object_old = ptr::read_unaligned(nvos00.add(0x08) as *const u32);
+                if h_object_old != h_client && vblank_cb_registered(h_client, h_object_old) {
+                    let st = vblank_cb_free(h_client, h_object_old, guard);
+                    ptr::write_unaligned(nvos00.add(0x0c) as *mut u32, st);
+                    return;
+                }
+                free_client = Some((h_client, h_object_old));
+            }
+            _ => {}
         }
         let _guard = guard;
         // Set when this op frees the RM client root; the client's local display
@@ -1013,6 +1488,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
         drop(_node_guard);
+        if let Some((h_client, _)) = free_client {
+            // As stock, a free that removed a callback's object (its parent, or the client) destroyed the
+            // callback with it, and one that was refused left both.
+            vblank_cb_reconcile(h_client);
+        }
         if retire_client != 0
             && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
         {
@@ -1033,6 +1513,13 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     i += 1;
                 }
             }
+        }
+        if let Some((h_client, h_object)) = free_client {
+            // Whatever the status, return only once no retired callback of the freed object or subtree still runs:
+            // this free's and those of an overlapping free of the same object or subtree that is still draining.
+            let mask = vblank_cb_drain_mask(h_client, h_object, true);
+            drop(_guard);
+            vblank_cb_drain(mask);
         }
     }
 }
@@ -1202,6 +1689,39 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     let _ = (gpu_id, cookie);
 }
 
+/// Imports a retained RM export `struct file *` into modeset client `h_client` without
+/// installing a temporary userspace descriptor. `h_object` is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: *mut u32,
+) -> i32 {
+    // SAFETY: C callers pass a live retained `struct file *` and a writable `h_object`,
+    // or we return -EINVAL; the RM API and node locks serialize the import.
+    unsafe {
+        if h_object.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::import_modeset_rm_file(h_client, filp, h_parent, &mut *h_object)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, filp, h_parent);
+            *h_object = 0;
+            -19
+        }
+    }
+}
+
 /// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
 /// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
 /// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
@@ -1239,18 +1759,22 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
+pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     h_client: u32,
     h_memory: u32,
     out_pages: *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
     out_size: *mut u64,
+    out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
+    // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
+    // and node locks serialize the acquire for the duration of this call.
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
             || out_size.is_null()
+            || out_cache.is_null()
             || out_pin_token.is_null()
         {
             return -22;
@@ -1265,6 +1789,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
                 out_pages,
                 out_page_count,
                 out_size,
+                out_cache,
                 out_pin_token,
             )
         }
@@ -1274,6 +1799,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             *out_pages = ptr::null_mut();
             *out_page_count = 0;
             *out_size = 0;
+            *out_cache = 0;
             *out_pin_token = 0;
             -19
         }
@@ -1282,6 +1808,9 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
 
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
 /// `h_client` directly from its retained RM backing.
+///
+/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
+/// either lock is held, so a timeout worker never waits on RM progress.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
@@ -1298,8 +1827,14 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
+            // SAFETY: trylock of `nv_rs_rm_api_lock`; None means another holder has it.
+            let Some(_guard) = LockGuard::try_acquire() else {
+                return -16;
+            };
+            // SAFETY: trylock of the node mutex after rm_api, matching the blocking order.
+            let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
+                return -16;
+            };
             crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1485,15 +2020,33 @@ unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
     }
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the exact
-/// in-kernel callback ABI implemented by this table (`NV_MODESET_VERSION_STRING`).
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the release whose
+/// in-kernel callback ABI this table implements (`ModesetInterface::expected_version`): the driver
+/// profile's release with the 615 form (`open_gpu`/`close_gpu` with `reset_aware`), else the
+/// 580.178.04 form.
 ///
 /// Permissive userspace RMAPI negotiation (`strict_version_check=0`) intentionally does NOT
-/// relax this kernel-to-kernel callback handshake: newer `nvidia-modeset.ko` releases (e.g.
-/// 610+/620+) declare incompatible `open_gpu`/`close_gpu` signatures (`reset_aware` arg) that
-/// this 580-ABI table does not implement.
+/// relax this kernel-to-kernel callback handshake: a `nvidia-modeset.ko` of another branch
+/// declares `open_gpu`/`close_gpu` signatures this table does not implement.
+///
+/// This entry point is the 580 form's (`nvidia_rs_modeset.ko`, and a modeset bridge built before the
+/// form was named): with a driver profile in effect it is refused like another release's version
+/// string, so such a caller cannot install two-argument `open_gpu`/`close_gpu` over the 615 table.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
+    unsafe { get_rm_ops(rm_ops, ModesetInterface::R580.id()) }
+}
+
+/// `nv_rs_modeset_get_rm_ops` for a caller that names the interface form it implements (`form`:
+/// `ModesetInterface::id`, the bridge's `NV_RS_MODESET_INTERFACE`). A form other than the one in effect
+/// is refused like another release's version string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops_form(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
+    unsafe { get_rm_ops(rm_ops, form) }
+}
+
+#[inline(never)]
+unsafe fn get_rm_ops(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
     unsafe {
         if rm_ops.is_null() {
             return NvStatus(0x1f).0; // NV_ERR_INVALID_ARGUMENT
@@ -1515,25 +2068,17 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             caller_len += 1;
         }
         let _guard = LockGuard::acquire();
-        // Honor the module-configured 580.x driver_version (e.g. `driver_version=580.196.07`
-        // for Ubuntu 580-open stock `nvidia-modeset.ko`), while strictly enforcing the 580.x
-        // ABI branch (`"580."` prefix) so incompatible 610+/620+ `open_gpu` ABIs remain rejected.
+        // On the 580 path honor the module-configured 580.x driver_version (e.g.
+        // `driver_version=580.196.07` for Ubuntu 580-open stock `nvidia-modeset.ko`); with a driver
+        // profile the profile's release (`ModesetInterface::expected_version`).
+        let interface = ModesetInterface::current();
         let mut cfg_ver = [0u8; 64];
         let cfg_len = {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut cfg_ver)
         };
-        let expected: &[u8] = if cfg_len >= 4
-            && cfg_ver[0] == b'5'
-            && cfg_ver[1] == b'8'
-            && cfg_ver[2] == b'0'
-            && cfg_ver[3] == b'.'
-        {
-            &cfg_ver[..cfg_len]
-        } else {
-            NV_MODESET_VERSION_STRING.as_bytes()
-        };
-        let mut matched = found_nul && caller_len == expected.len();
+        let expected = interface.expected_version(&cfg_ver[..cfg_len]);
+        let mut matched = form == interface.id() && found_nul && caller_len == expected.len();
         if matched {
             let mut i = 0usize;
             while i < caller_len {
@@ -1554,8 +2099,18 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         (*rm_ops).alloc_stack = nv_rs_modeset_alloc_stack as *const () as usize;
         (*rm_ops).free_stack = nv_rs_modeset_free_stack as *const () as usize;
         (*rm_ops).enumerate_gpus = nv_rs_modeset_enumerate_gpus as *const () as usize;
-        (*rm_ops).open_gpu = nv_rs_modeset_open_gpu as *const () as usize;
-        (*rm_ops).close_gpu = nv_rs_modeset_close_gpu as *const () as usize;
+        let (open_gpu, close_gpu) = match interface {
+            ModesetInterface::R580 => (
+                nv_rs_modeset_open_gpu as *const () as usize,
+                nv_rs_modeset_close_gpu as *const () as usize,
+            ),
+            ModesetInterface::R615 => (
+                nv_rs_modeset_open_gpu_reset_aware as *const () as usize,
+                nv_rs_modeset_close_gpu_reset_aware as *const () as usize,
+            ),
+        };
+        (*rm_ops).open_gpu = open_gpu;
+        (*rm_ops).close_gpu = close_gpu;
         (*rm_ops).op = nv_rs_modeset_op as *const () as usize;
         (*rm_ops).set_callbacks = nv_rs_modeset_set_callbacks as *const () as usize;
         0
@@ -1567,6 +2122,12 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 620 command, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_from_620(cmd: u32) -> i32 {
+    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(|e| e, |c| c as i32)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
@@ -1921,6 +2482,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -1928,6 +2490,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        abi_620,
         device_handle,
         disp_handle,
         dpy_id,
@@ -1939,11 +2502,12 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, abi_620, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2233,80 +2797,47 @@ pub extern "C" fn nv_rs_nvkms_validate_get_mux_state(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_set_fliplock_group(
+pub extern "C" fn nv_rs_nvkms_validate_vblank_sem_control(
     address: u64,
     size: u32,
+    cmd: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_set_fliplock_group(address, size, device_handle, disp_handle, head)
+    nv_rs_core::nvkms::validate_vblank_sem_control(address, size, cmd, device_handle, disp_handle)
         .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_enable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_enable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
-    )
-    .map_or_else(|e| e, |()| 0)
+pub extern "C" fn nv_rs_nvkms_vblank_sem_offset_ok(offset: u64, surface_size: u64) -> u8 {
+    u8::from(nv_rs_core::nvkms::vblank_sem_offset_ok(offset, surface_size))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_disable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_disable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
+pub extern "C" fn nv_rs_nvkms_vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    nv_rs_core::nvkms::vblank_sem_action(
+        request_counter,
+        previous_request_counter,
+        flags,
+        vblank_count,
+        previous_vblank_count,
     )
-    .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_accel_vblank_sem_controls(
+pub extern "C" fn nv_rs_nvkms_validate_vrr_semaphore_request(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_accel_vblank_sem_controls(address, size, device_handle, disp_handle)
+    nv_rs_core::nvkms::validate_vrr_semaphore_request(address, size, device_handle)
         .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_63(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_63(address, size, device_handle).map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_64(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_64(address, size, device_handle).map_or_else(|e| e, |()| 0)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
@@ -2825,6 +3356,36 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
     }
 }
 
+/// FFI entry point for `nvidia_rs_drm.ko`: validates
+/// `DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_export_to_syncobj_point(
+    modeset_enabled: u8,
+    ctx_type: u32,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_export_to_syncobj_point(
+        modeset_enabled != 0,
+        gem_type_from_u32(ctx_type),
+        syncobj_found != 0,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_syncobj_get_syncfd(
+    modeset_enabled: u8,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_syncobj_get_syncfd(modeset_enabled != 0, syncobj_found != 0) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
 // =========================================================================
 // Stage 2 Standalone NVKMS Stateful Backend FFI Exports
 // (All mutations serialized under `nv_rs_modeset_owner_lock` in C.)
@@ -2891,6 +3452,19 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+/// The backing token of a live owned or acquired surface, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_backing(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> u64 {
+    // SAFETY: NVKMS_SURFACES is the process-wide registry; ioctl dispatch serializes
+    // access for the duration of this lookup.
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    reg.backing(file_id, device_handle, surface_handle).unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
     file_id: u64,
@@ -2941,19 +3515,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     grant_file_id: u64,
     perm_type: u32,
     payload: *const u8,
+    from_sub_owner: u8,
 ) -> i32 {
     if payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    match tbl.grant_with_authority(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
+        from_sub_owner != 0,
     ) {
         Ok(()) => 0,
         Err(e) => e,
@@ -3014,9 +3590,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id, pending_token);
+    if tbl.commit_acquire(grant_file_id, pending_token) {
+        0
+    } else {
+        -2 /* -ENOENT */
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3075,6 +3655,32 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
 ) -> u8 {
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
     if tbl.has_permission(file_id, rm_device_id, perm_type) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
+    file_id: u64,
+    rm_device_id: u32,
+    disp_idx: u32,
+    head: u32,
+    head_dpy_mask: u32,
+    required_layers: u8,
+) -> u8 {
+    // SAFETY: Caller holds `nv_rs_modeset_owner_lock`, which serializes all
+    // accesses to `NVKMS_PERMS`.
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
+    if tbl.has_head_layer_permission(
+        file_id,
+        rm_device_id,
+        disp_idx,
+        head,
+        head_dpy_mask,
+        required_layers,
+    ) {
         1
     } else {
         0
@@ -3437,65 +4043,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sync_dis(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_en(
-    file_id: u64,
-    device_handle: u32,
-    rm_device_id: u32,
-    head: u32,
-    out_handle: *mut u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.enable_vblank_sem(file_id, device_handle, rm_device_id, head) {
-        Ok(h) => {
-            if !out_handle.is_null() {
-                unsafe { *out_handle = h };
-            }
-            0
-        }
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_dis(
-    file_id: u64,
-    device_handle: u32,
-    head: u32,
-    handle: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.disable_vblank_sem(file_id, device_handle, head, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_accel(
-    rm_device_id: u32,
-    head_mask: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.accel_vblank_sems(rm_device_id, head_mask) {
-        Ok(_) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_fliplock_set(
-    rm_device_id: u32,
-    head: u32,
-    group_id: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.set_fliplock_group(rm_device_id, head, group_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mux_switch(rm_device_id: u32, target_state: u32) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
     match st.switch_mux(rm_device_id, target_state) {
@@ -3518,15 +4065,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_mux_get(rm_device_id: u32, out_state: *mut 
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.mark_cmd64_slot(rm_device_id, index) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
 /// Decodes a 32-byte (8x u32) hardware NVDisplay CRC32 DMA notifier (`nvkms-dma.c:394-458`).
 /// Returns `0` when a valid CRC32 snapshot is decoded, `-EAGAIN` (`-11`) when pending/overflow,
 /// or `-EINVAL` (`-22`) on invalid arguments.
@@ -3545,7 +4083,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
     //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
     //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
+    //   ENTRY1's PRIMARY_OUTPUT is word 21 (0x15), so the entry stride is 8 words (`nvEvoQueryHeadCRC32_C3`).
+    // The status is always word 0, and a query reads one entry (`nvReadCRC32Evo` passes entry_count 1), also when
+    // a second vblank appended another before the capture stopped.
     let count_f = Crc32BitField {
         word_offset: 0,
         base_bit: 16,
@@ -3571,17 +4111,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         base_bit: 0,
         extent_bit: 31,
     };
-    let raw_count = (raw[0] >> 16) & 0xfff;
-    let entry_index: usize = if raw_count == 0 {
-        0
-    } else {
-        (raw_count - 1).min(31) as usize
-    };
     match decode_crc32_notifier(
         raw,
-        10,
-        32,
-        entry_index,
+        8,
+        1,
+        0,
         count_f,
         overflow_f,
         comp_f,
@@ -3602,6 +4136,34 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         }
         Ok((_, None)) => -11,
         Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod crc32_notifier_tests {
+    use super::nv_rs_nvkms_decode_crc32_notifier;
+
+    fn decode(words: &[u32; 336]) -> (i32, [u32; 3]) {
+        let [mut comp, mut rg, mut out] = [0u32; 3];
+        // SAFETY: `words` has the 336 words the decoder reads, and the outputs are live locals.
+        let rc = unsafe {
+            nv_rs_nvkms_decode_crc32_notifier(words.as_ptr(), &mut comp, &mut rg, &mut out)
+        };
+        (rc, [comp, rg, out])
+    }
+
+    #[test]
+    fn a_second_entry_does_not_move_the_status_word() {
+        let mut words = [0u32; 336];
+        assert_eq!(decode(&words).0, -11);
+        words[11..14].copy_from_slice(&[0x11, 0x22, 0x33]); // entry 0
+        words[19..22].copy_from_slice(&[0x44, 0x55, 0x66]); // entry 1, 8 words on
+        for count in 1..=3 {
+            words[0] = (count << 16) | 1;
+            assert_eq!(decode(&words), (0, [0x11, 0x22, 0x33]), "COUNT {count}");
+        }
+        words[0] |= 1 << 3; // COMPOSITOR_OVERFLOW
+        assert_eq!(decode(&words).0, -11);
     }
 }
 
@@ -3860,5 +4422,51 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn no_op(_: usize, _: u32) {}
+
+    #[test]
+    fn vblank_registration_reports_an_unarmed_interrupt() {
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let register = |gpu_id: u32, armed: *mut bool| {
+            // SAFETY: `armed` is null or points to a live `bool`; `no_op` has the callback's signature.
+            let slot = unsafe {
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
+            };
+            // SAFETY: `slot` was just registered here and nothing dispatches to it.
+            assert!(slot >= 0 && unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });
+        };
+        // The registration, and with it the device open, succeeds on a GPU without a context.
+        let mut armed = true;
+        register(0x7e00, &mut armed);
+        assert!(!armed);
+        register(0x7e00, ptr::null_mut());
+        // A GPU whose VBLANK enable is refused (no display vector, no register window) reports the same.
+        armed = true;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
+        });
+        assert!(!armed);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_ffi_returns_enodev_when_absent_and_einval_on_bad_head() {
+        assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e02, 0), -19);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e03, gsp, || {
+                // Active test GPU has null `ev.pci` -> -ENODEV (-19), invalid head -> -EINVAL (-22).
+                assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e03, 0), -19);
+                assert_eq!(
+                    nv_rs_modeset_rearm_vblank_intr(0x7e03, crate::ga10x_events::MAX_DISP_HEADS),
+                    -22
+                );
+            });
+        });
     }
 }

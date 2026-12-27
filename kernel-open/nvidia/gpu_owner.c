@@ -2,6 +2,7 @@
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -22,8 +23,11 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "nv_rs_trace_emit.h"
 #include "clock_store_adapter.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#include "nv_rs_wq.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
@@ -54,11 +58,13 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_pm_parked;
+    bool runtime_short_wait;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
-    spinlock_t runtime_gr_reset_spin;
+    spinlock_t runtime_gr_reset_spin; /* also held while either request is posted */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -66,7 +72,11 @@ struct nv_rs_gpu_owner {
     int runtime_hshub_rc;
     int runtime_error;
 };
+/* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
+#define NV_RS_RUNTIME_TICK_MS 200
+#define NV_RS_RUNTIME_FAST_TICK_MS 50
 static DEFINE_SPINLOCK(registry_lock);
+static DEFINE_SPINLOCK(gp102_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -210,10 +220,30 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool pascal_cold_post_unverified;
+module_param(pascal_cold_post_unverified, bool, 0400);
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
+static bool gp100_cold_post;
+module_param(gp100_cold_post, bool, 0400);
+MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded; default: 0)");
+bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
+static unsigned int gp100_cold_fb = 7;
+module_param(gp100_cold_fb, uint, 0400);
+MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right after gp100_cold_post POSTed the card in this load: set the memory-controller (FBPA) words NVIDIA's driver sets at every start and this driver otherwise never does (report 36). Bit mask: 1 = 0x9a0584 &= ~0x11000000 then 0x10ecc0 = ~0 (as nouveau gp100_ram_init), 2 = 0x9a0450 &= ~6, 4 = the 0x9a0388/0x9a0474..0x9a048c block, 0x80 = read and log only. No clock or voltage register. Every FBPA copy is read first and must hold a value NVIDIA's driver was seen to read; any doubt writes nothing. Measured on two cards: without group 2 a cold-started card runs its memory at 8/9 of the speed (477 against 537 GB/s). 0 = off (default: 7, all three groups, the state NVIDIA's driver sets)");
+unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
+static bool gp100_signed_gr;
+module_param(gp100_signed_gr, bool, 0400);
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to the signed graphics firmware of driver 580.178.04 on a Tesla P100 PCIe 16 GB (10de:15f8). This version only looks for the firmware files and checks them; it does not start FECS and GPCCS yet (default: 0)");
+bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static unsigned int gp102_events = 3;
+module_param(gp102_events, uint, 0444);
+MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool uvm_pma_window = false;
 module_param(uvm_pma_window, bool, 0444);
 MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
@@ -380,11 +410,18 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+/* One line per poll for DBE increases over known baselines, without addresses (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
-                           u32 active_ndiv)
+                           u32 active_ndiv, u32 risen_subps)
 {
-    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
-           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+    char where[32 * sizeof("15/1,")] = "unknown";
+    u32 i, pos = 0;
+
+    for (i = 0; i < 32; i++)
+        if (risen_subps & (1u << i))
+            pos += scnprintf(where + pos, sizeof(where) - pos, "%s%u/%u", pos ? "," : "", i / 2, i % 2);
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition/subpartition %s (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, where, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
            (unsigned long long)total_sbe, active_ndiv);
 }
 /*
@@ -461,7 +498,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
                requested_ndiv);
         break;
     case 7:
-        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n",
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier failure disabled HBM2 clock changes until the next bring-up\n",
                 requested_ndiv);
         break;
     case 8:
@@ -472,11 +509,55 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n",
                 requested_ndiv, fault, mhz, mhz_tenth);
         break;
+    case 10:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+                requested_ndiv);
+        break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
                 outcome, requested_ndiv);
         break;
     }
+}
+void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
+                                       u32 detail, u32 dbe_urgent, u32 streak)
+{
+    const char *why;
+
+    switch (reason) {
+    case 1:
+        why = "previous PFIFO scheduler hold still pending";
+        break;
+    case 2:
+        why = "instability tracking slot busy";
+        break;
+    case 3:
+        why = "RMAPI lock contended";
+        break;
+    case 4:
+        why = "NV_PFIFO_SCHED_DISABLE pause failed";
+        break;
+    case 5:
+        why = dbe_urgent ? "NV_PGRAPH_STATUS did not drain within 250 ms"
+                         : "NV_PGRAPH_STATUS did not drain within 50 ms";
+        break;
+    case 6:
+        why = "pre-write quiescence check busy (counters/activity/epoch changed)";
+        break;
+    case 7:
+        why = "NV_PGRAPH_STATUS read failed (MMIO error, PRI fault, or bus loss)";
+        break;
+    default:
+        why = "unknown abort reason";
+        break;
+    }
+
+    /* Per-GPU rate limiting (first abort, reason change, every 10th repeat) is enforced by
+     * HbmDeferredStep::record_quiesce_abort; avoid a shared call-site ratelimit that could
+     * suppress first-abort or reason-change warnings across multi-GPU nodes. */
+    pr_warn(
+        "nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n",
+        gpu_id, active_ndiv, dbe_urgent ? 1u : 0u, streak, detail, why);
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
@@ -500,7 +581,7 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV and rounded up to a multiple of 6250 uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
@@ -514,6 +595,25 @@ static bool v100_pmu_volt = true;
 module_param(v100_pmu_volt, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_volt, "GV100: enable automatic PMU VOLT dynamic V/F scaling from VBIOS tables (default 1; 0 disables automatic V/F selection, keeping boot rail & 1290 MHz cap unless explicit v100_p0_volt_uv override is set, #543/#853)");
 bool nv_rs_v100_pmu_volt(void) { return v100_pmu_volt; }
+static bool v100_fan_control = true;
+module_param(v100_fan_control, bool, 0444);
+MODULE_PARM_DESC(v100_fan_control, "GV100 with a fan: let the PMU drive the fan by the card's own VBIOS curve (default 1; 0 sends no fan command: the fan keeps the speed it had at the first open until the driver gives it back)");
+bool nv_rs_v100_fan_control(void) { return v100_fan_control; }
+/* One line for each start of a GV100 that is not known to be without a fan. */
+void nv_rs_fan_start_log(u32 gpu_id, u32 step, u32 status, bool open_fails)
+{
+    static const char *const steps[] = {
+        "v100_fan_control=0", "no VBIOS tables", "unknown fan tables",
+        "THERM groups", "cooler group", "policy group", "FAN_LOAD",
+    };
+
+    if (!status)
+        pr_info("nvidia_rs: GV100 fan gpu=0x%08x: on, driven by the PMU\n", gpu_id);
+    else
+        pr_warn("nvidia_rs: GV100 fan gpu=0x%08x: not controlled (%s, status 0x%x), %s\n",
+                gpu_id, step < ARRAY_SIZE(steps) ? steps[step] : "?", status,
+                open_fails ? "so the open fails" : "the open goes on");
+}
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
  * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
@@ -523,6 +623,11 @@ static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+
+static bool v100_power_balance = false;
+module_param(v100_power_balance, bool, 0444);
+MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups, CLK groups 1..5; default off)");
+bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
@@ -564,20 +669,22 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
         return 0;
     return lnkcap & PCI_EXP_LNKCAP_SLS;
 }
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
+int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device)
-        return 0;
+        return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+        return -ENODEV;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
+    return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
@@ -585,19 +692,22 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device || target_gen < 1 || target_gen > 5)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+        return -ENODEV;
+    rc = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
     if (max_gen == 0 || target_gen > max_gen)
         return -EINVAL;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
@@ -621,13 +731,17 @@ static unsigned int pascal_tlb_ack = 1;
 module_param(pascal_tlb_ack, uint, 0400);
 MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client address spaces (UVM channel registration and mappings, RM default mappings): 1 = wait for room in the MMU PRI FIFO before the invalidate and for PRI_FIFO_EMPTY set after it, as nouveau does, then the bus flush; 0 = the legacy wait for that bit clear, which an idle MMU never shows, so each invalidate waits out 10000 register reads and is reported failed (default: 1)");
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
+static bool ri_inforom = true;
+module_param(ri_inforom, bool, 0444);
+MODULE_PARM_DESC(ri_inforom, "Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
+bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
-static unsigned int v100_internal_vram_mb = 512;
+static unsigned int v100_internal_vram_mb = 0;
 module_param(v100_internal_vram_mb, uint, 0444);
-MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 0 = auto FB-scaled 212 MiB + FB/512: 276 MiB on 32 GiB, 244 MiB on 16 GiB; explicit values clamped to 192..1024 and rounded up to an even MiB; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
@@ -687,6 +801,17 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown)
+{
+    if (held)
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (%s)\n",
+                gpu_id, floor_khz / 1000,
+                input_limits_unknown ? "the driver could not read the power limits of this board" :
+                                       "the power inputs of this board have limits");
+    else
+        pr_info("nvidia_rs: GV100 gpu=0x%08x: the driver no longer limits the GPC clock to %u MHz for want of a power reading\n",
+                gpu_id, floor_khz / 1000);
+}
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
 {
@@ -702,6 +827,10 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool gsp_sleep_selftest;
+module_param(gsp_sleep_selftest, bool, 0444);
+MODULE_PARM_DESC(gsp_sleep_selftest, "Development only: after each boot GSP-RM saves itself as for a sleep and boots again from there (Turing and GB20x with 580, GA10x and AD10x with 615; default: 0)");
+bool nv_rs_gsp_sleep_selftest(void) { return gsp_sleep_selftest; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
@@ -721,14 +850,433 @@ static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);
 MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+#define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
+#define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+#define NV_RS_GSP_CLK_RETRY_MAX 5
+
 static int gpc_clk_offset_mhz;
-module_param(gpc_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
-int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
 static int mem_clk_offset_mhz;
-module_param(mem_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
-int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
+static unsigned int gpc_clk_max_mhz;
+static char gpc_clk_offset_map[256] = "";
+static char mem_clk_offset_map[256] = "";
+static char gpc_clk_max_map[256] = "";
+static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
+static atomic_t gsp_clk_any_override = ATOMIC_INIT(0);
+static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
+static atomic_t gsp_clk_retry_count = ATOMIC_INIT(0);
+
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern bool nv_rs_ga10x_sync_clock_overrides(void);
+#endif
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
+
+static void nv_rs_gsp_clk_queue_retry_locked(void)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&gsp_clk_exiting))
+        return;
+    if (delayed_work_pending(&gsp_clk_override_work))
+        return;
+    cur = atomic_read(&gsp_clk_retry_count);
+    if (cur < 0 || cur >= NV_RS_GSP_CLK_RETRY_MAX)
+        return;
+    atomic_set(&gsp_clk_retry_count, cur + 1);
+    delay_ms = 250u << (unsigned int)cur;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_gsp_clk_override_schedule_retry(void)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
+{
+    int gen_before;
+    bool ok = true;
+
+    (void)work;
+    if (atomic_read(&gsp_clk_exiting))
+        return;
+    gen_before = atomic_read(&gsp_clk_override_gen);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&gsp_clk_exiting))
+        ok = nv_rs_ga10x_sync_clock_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+    if (ok) {
+        atomic_set(&gsp_clk_retry_count, 0);
+        return;
+    }
+    /* Serialize retry scheduling with nv_rs_gsp_clk_override_exit() and sysfs bumps. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&gsp_clk_override_gen) == gen_before)
+        nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_bump(void)
+{
+    bool any = gpc_clk_offset_mhz != 0 ||
+               mem_clk_offset_mhz != 0 ||
+               gpc_clk_max_mhz != 0 ||
+               gpc_clk_offset_map[0] != '\0' ||
+               mem_clk_offset_map[0] != '\0' ||
+               gpc_clk_max_map[0] != '\0';
+
+    atomic_set(&gsp_clk_any_override, any ? 1 : 0);
+    smp_wmb();
+    atomic_inc(&gsp_clk_override_gen);
+    atomic_set(&gsp_clk_retry_count, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+}
+
+static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_int(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_int_ops = {
+    .set = gsp_clk_int_set,
+    .get = param_get_int,
+};
+
+static int gsp_clk_max_mhz_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed != 0 &&
+        (parsed < NV_RS_GSP_CLK_MAX_MIN_MHZ || parsed > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+
+static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
+    .set = gsp_clk_max_mhz_set,
+    .get = param_get_uint,
+};
+
+static bool gsp_clk_is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void gsp_clk_trim(const char **p, size_t *len)
+{
+    while (*len > 0 && gsp_clk_is_space((*p)[0])) {
+        (*p)++;
+        (*len)--;
+    }
+    while (*len > 0 && gsp_clk_is_space((*p)[*len - 1]))
+        (*len)--;
+}
+
+static bool gsp_clk_parse_hex_u16(const char *s, size_t len, u16 *out)
+{
+    u32 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        u32 d;
+        char c = s[i];
+        if (c >= '0' && c <= '9')
+            d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (u32)(c - 'A' + 10);
+        else
+            return false;
+        acc = (acc << 4) | d;
+        if (acc > 0xffffu)
+            return false;
+    }
+    *out = (u16)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_dec_u32(const char *s, size_t len, u32 *out)
+{
+    u64 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return false;
+        acc = acc * 10ULL + (u64)(c - '0');
+        if (acc > 0xffffffffULL)
+            return false;
+    }
+    *out = (u32)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_bdf_prefix(const char *s, size_t len)
+{
+    const char *dot = NULL;
+    const char *c1 = NULL;
+    const char *c2 = NULL;
+    size_t i;
+    size_t dev_len;
+    u16 dom = 0, bus = 0, dev = 0, func = 0;
+
+    for (i = len; i > 0; i--) {
+        if (s[i - 1] == '.') {
+            dot = s + (i - 1);
+            break;
+        }
+    }
+    if (!dot)
+        return false;
+    if (!gsp_clk_parse_hex_u16(dot + 1, (size_t)((s + len) - (dot + 1)), &func) || func > 0xffu)
+        return false;
+    dev_len = (size_t)(dot - s);
+    for (i = 0; i < dev_len; i++) {
+        if (s[i] == ':') {
+            if (!c1)
+                c1 = s + i;
+            else if (!c2)
+                c2 = s + i;
+            else
+                return false;
+        }
+    }
+    if (!c1)
+        return false;
+    if (c2) {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &dom))
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(c2 - (c1 + 1)), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c2 + 1, (size_t)(dot - (c2 + 1)), &dev) || dev > 0xffu)
+            return false;
+    } else {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(dot - (c1 + 1)), &dev) || dev > 0xffu)
+            return false;
+    }
+    return true;
+}
+
+static bool gsp_clk_parse_dec_i32(const char *s, size_t len)
+{
+    bool neg = false;
+    u32 mag = 0;
+
+    if (len == 0)
+        return false;
+    if (s[0] == '-') {
+        neg = true;
+        s++;
+        len--;
+    } else if (s[0] == '+') {
+        s++;
+        len--;
+    }
+    if (!gsp_clk_parse_dec_u32(s, len, &mag))
+        return false;
+    if (neg)
+        return mag <= 0x80000000u;
+    return mag <= 0x7fffffffu;
+}
+
+static bool gsp_clk_map_valid(const char *val, bool is_signed)
+{
+    const char *p;
+    const char *end;
+    size_t total_len;
+
+    if (!val)
+        return false;
+    p = val;
+    total_len = strlen(val);
+    gsp_clk_trim(&p, &total_len);
+    if (total_len == 0)
+        return true;
+    end = p + total_len;
+    while (p < end) {
+        const char *comma = p;
+        const char *entry = p;
+        const char *eq = NULL;
+        const char *bdf;
+        const char *v;
+        size_t entry_len, bdf_len, v_len, i;
+        u32 mhz = 0;
+
+        while (comma < end && *comma != ',')
+            comma++;
+        entry_len = (size_t)(comma - entry);
+        gsp_clk_trim(&entry, &entry_len);
+        if (entry_len == 0)
+            return false;
+        for (i = 0; i < entry_len; i++) {
+            if (entry[i] == '=') {
+                eq = entry + i;
+                break;
+            }
+        }
+        if (!eq)
+            return false;
+        bdf = entry;
+        bdf_len = (size_t)(eq - entry);
+        v = eq + 1;
+        v_len = (size_t)((entry + entry_len) - (eq + 1));
+        gsp_clk_trim(&bdf, &bdf_len);
+        gsp_clk_trim(&v, &v_len);
+        if (!gsp_clk_parse_bdf_prefix(bdf, bdf_len))
+            return false;
+        if (is_signed) {
+            if (!gsp_clk_parse_dec_i32(v, v_len))
+                return false;
+        } else {
+            if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
+                return false;
+            if (mhz != 0 &&
+                (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+                return false;
+        }
+        if (comma == end)
+            break;
+        p = comma + 1;
+        if (p == end)
+            return false;
+    }
+    return true;
+}
+
+static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static int gsp_clk_offset_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, true))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, false))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static const struct kernel_param_ops gsp_clk_offset_map_ops = {
+    .set = gsp_clk_offset_map_set,
+    .get = param_get_string,
+};
+
+static const struct kernel_param_ops gsp_clk_max_map_ops = {
+    .set = gsp_clk_max_map_set,
+    .get = param_get_string,
+};
+
+static struct kparam_string gpc_clk_offset_map_kps = {
+    .maxlen = sizeof(gpc_clk_offset_map),
+    .string = gpc_clk_offset_map,
+};
+static struct kparam_string mem_clk_offset_map_kps = {
+    .maxlen = sizeof(mem_clk_offset_map),
+    .string = mem_clk_offset_map,
+};
+static struct kparam_string gpc_clk_max_map_kps = {
+    .maxlen = sizeof(gpc_clk_max_map),
+    .string = gpc_clk_max_map,
+};
+
+module_param_cb(gpc_clk_offset_mhz, &gsp_clk_int_ops, &gpc_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+module_param_cb(gpc_clk_offset_map, &gsp_clk_offset_map_ops, &gpc_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
+module_param_cb(mem_clk_offset_map, &gsp_clk_offset_map_ops, &mem_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
+module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
+
+static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(src, src_cap);
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)src[i]);
+        barrier();
+    }
+    return n;
+}
+
+int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
+int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
+u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+bool nv_rs_gsp_clk_any_override_configured(void)
+{
+    return atomic_read(&gsp_clk_any_override) != 0;
+}
+void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&gsp_clk_override_gen);
+    out->gpc_offset_mhz = (s32)READ_ONCE(gpc_clk_offset_mhz);
+    out->mem_offset_mhz = (s32)READ_ONCE(mem_clk_offset_mhz);
+    out->gpc_max_mhz = (u32)READ_ONCE(gpc_clk_max_mhz);
+    out->gpc_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out->gpc_map, sizeof(out->gpc_map));
+    out->mem_map_len = (u16)nv_rs_copy_param_string_locked(
+        mem_clk_offset_map, sizeof(mem_clk_offset_map), out->mem_map, sizeof(out->mem_map));
+    out->max_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_max_map, sizeof(gpc_clk_max_map), out->max_map, sizeof(out->max_map));
+    out->_pad = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
+void nv_rs_gsp_clk_override_exit(void)
+{
+    /* Serialize with sysfs param setters and retry re-arming (which hold kernel_param_lock
+     * while checking gsp_clk_exiting and queuing work), then release the lock before
+     * cancel_delayed_work_sync so an in-flight worker calling nv_rs_gsp_clk_override_snapshot
+     * cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
+    atomic_set(&gsp_clk_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    cancel_delayed_work_sync(&gsp_clk_override_work);
+}
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
@@ -741,6 +1289,202 @@ static bool unpriv_profiling = true;
 module_param(unpriv_profiling, bool, 0444);
 MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
 bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
+#define NV_RS_LAPTOP_TGP_MAX_MW 1000000u
+#define NV_RS_LAPTOP_TGP_RETRY_MAX 5
+#define NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS 5000u
+#define NV_RS_LAPTOP_TGP_SYNC_OK 0u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY 1u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH 2u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_RESTORE 3u
+
+static bool allow_laptop_tgp_override;
+module_param(allow_laptop_tgp_override, bool, 0444);
+MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only VBIOS-clamped laptop TGP override via laptop_tgp_target_mw (default: 0)");
+
+static unsigned int laptop_tgp_target_mw;
+static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_request_seq = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_failclosed_epoch = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_budget_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_psr_err_active = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_exiting = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
+
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void);
+#endif
+
+static void nv_rs_laptop_tgp_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(laptop_tgp_override_work, nv_rs_laptop_tgp_work_fn);
+
+static void nv_rs_laptop_tgp_queue_retry_locked(bool reset_delay)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&laptop_tgp_exiting))
+        return;
+    if (reset_delay)
+        atomic_set(&laptop_tgp_retry_count, 0);
+    if (delayed_work_pending(&laptop_tgp_override_work))
+        return;
+    cur = atomic_read(&laptop_tgp_retry_count);
+    if (cur < 0)
+        cur = 0;
+    if (cur < NV_RS_LAPTOP_TGP_RETRY_MAX) {
+        atomic_set(&laptop_tgp_retry_count, cur + 1);
+        delay_ms = 250u << (unsigned int)cur;
+    } else {
+        /* Per-GPU apply caps bound apply attempts; remaining retries are capped at 5 s. */
+        delay_ms = NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS;
+    }
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_laptop_tgp_schedule_retry(bool reset_delay)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_laptop_tgp_queue_retry_locked(reset_delay);
+    kernel_param_unlock(THIS_MODULE);
+}
+
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback)
+{
+    if (!allow_laptop_tgp_override)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    if (force_rollback) {
+        bool first_err = atomic_xchg(&laptop_tgp_psr_err_active, 1) == 0;
+        /* Always advance failclosed_epoch on every failed _PSR read so an override reapplied
+         * during a brief healthy window between retries is still rolled back; only reset the
+         * apply retry budget on the first error of an episode or a fresh notification. */
+        atomic_inc(&laptop_tgp_failclosed_epoch);
+        if (first_err)
+            reset_budget = true;
+    } else {
+        atomic_set(&laptop_tgp_psr_err_active, 0);
+    }
+    if (reset_budget) {
+        atomic_inc(&laptop_tgp_budget_gen);
+        atomic_set(&laptop_tgp_retry_count, 0);
+    }
+    if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+        if (reset_budget) {
+            /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
+            atomic_inc(&laptop_tgp_request_seq);
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+        } else {
+            if (force_rollback)
+                atomic_inc(&laptop_tgp_request_seq);
+            nv_rs_laptop_tgp_queue_retry_locked(false);
+        }
+    }
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
+{
+    int req_before;
+    u32 res = NV_RS_LAPTOP_TGP_SYNC_OK;
+
+    (void)work;
+    if (atomic_read(&laptop_tgp_exiting))
+        return;
+    kernel_param_lock(THIS_MODULE);
+    req_before = atomic_read(&laptop_tgp_request_seq);
+    kernel_param_unlock(THIS_MODULE);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&laptop_tgp_exiting))
+        res = nv_rs_ga10x_sync_laptop_tgp_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+    /* Serialize retry scheduling with nv_rs_laptop_tgp_exit(), transitions, and sysfs writes. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&laptop_tgp_request_seq) == req_before) {
+        if (res == NV_RS_LAPTOP_TGP_SYNC_OK) {
+            atomic_set(&laptop_tgp_retry_count, 0);
+        } else {
+            nv_rs_laptop_tgp_queue_retry_locked(res == NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH);
+        }
+    }
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+
+    if (ret != 0)
+        return ret;
+    if (parsed > NV_RS_LAPTOP_TGP_MAX_MW)
+        return -EINVAL;
+    if (parsed != 0 && nv_rs_gpu_module_init_committed() && !allow_laptop_tgp_override)
+        return -EPERM;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    smp_wmb();
+    atomic_inc(&laptop_tgp_override_gen);
+    atomic_inc(&laptop_tgp_budget_gen);
+    atomic_inc(&laptop_tgp_request_seq);
+    atomic_set(&laptop_tgp_psr_err_active, 0);
+    atomic_set(&laptop_tgp_retry_count, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    return 0;
+}
+
+static int laptop_tgp_target_mw_get(char *buffer, const struct kernel_param *kp)
+{
+    unsigned int eff = allow_laptop_tgp_override ? READ_ONCE(*(unsigned int *)kp->arg) : 0u;
+    return sysfs_emit(buffer, "%u\n", eff);
+}
+
+static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
+    .set = laptop_tgp_target_mw_set,
+    .get = laptop_tgp_target_mw_get,
+};
+module_param_cb(laptop_tgp_target_mw, &laptop_tgp_target_mw_ops, &laptop_tgp_target_mw, 0644);
+MODULE_PARM_DESC(laptop_tgp_target_mw, "Opt-in laptop GPU TGP target in mW when allow_laptop_tgp_override=1 (AC-only, clamped to VBIOS [limitMin, limitMax], 0=restore OEM default; runtime-writable via sysfs)");
+
+u32 nv_rs_laptop_tgp_override_gen(void)
+{
+    return (u32)atomic_read(&laptop_tgp_override_gen);
+}
+
+void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&laptop_tgp_override_gen);
+    out->target_mw = allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
+    out->failclosed_epoch = (u32)atomic_read(&laptop_tgp_failclosed_epoch);
+    out->budget_gen = (u32)atomic_read(&laptop_tgp_budget_gen);
+    out->allow_override = allow_laptop_tgp_override ? 1u : 0u;
+    out->_pad[0] = 0;
+    out->_pad[1] = 0;
+    out->_pad[2] = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
+
+void nv_rs_laptop_tgp_exit(void)
+{
+    /* Serialize with sysfs param setters and retry re-arming under kernel_param_lock, then
+     * release before cancel_delayed_work_sync so an in-flight worker calling
+     * nv_rs_laptop_tgp_snapshot cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
+    atomic_set(&laptop_tgp_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    /* Every active or unconfirmed laptop TGP restore baseline holds a `THIS_MODULE` pin via
+     * `nv_rs_gpu_module_get`, so `module_exit` cannot enter while any restore obligation remains
+     * unresolved. */
+    cancel_delayed_work_sync(&laptop_tgp_override_work);
+}
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {
@@ -858,6 +1602,25 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* The worker leaves its loop for good, so nobody else will answer a request that it has not taken.
+ * The requester holds nv_rs_rmapi_lock, which the teardown needs next, and would wait out its 5 s.
+ * Requests are posted under runtime_gr_reset_spin after another look at runtime_stop_req: one that
+ * comes too late to be seen here sees the stop there. */
+static void nv_rs_runtime_refuse_requests(struct nv_rs_gpu_owner *owner)
+{
+    bool gr_reset, hshub;
+
+    spin_lock(&owner->runtime_gr_reset_spin);
+    gr_reset = atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1;
+    hshub = owner->runtime_hshub_req;
+    WRITE_ONCE(owner->runtime_hshub_req, false);
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    if (gr_reset)
+        nv_rs_runtime_gr_reset_complete(owner->pci, -ENODEV);
+    if (hshub)
+        nv_rs_runtime_hshub_complete(owner->pci, -ENODEV);
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -884,15 +1647,22 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
+        /* Release with_open_power()'s runtime-PM reference while parked so closing the last
+         * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        smp_store_release(&owner->runtime_pm_parked, true);
+        nv_rs_pci_power_put_autosuspend(pci);
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
+     * nv_rs_runtime_set_short_wait() makes it 50 ms. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+                            msecs_to_jiffies(owner->runtime_short_wait ?
+                                                 NV_RS_RUNTIME_FAST_TICK_MS :
+                                                 NV_RS_RUNTIME_TICK_MS));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -903,8 +1673,23 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    nv_rs_runtime_refuse_requests(owner);
+    if (owner->runtime_pm_parked) {
+        nv_rs_pci_power_get_noresume(pci);
+        smp_store_release(&owner->runtime_pm_parked, false);
+    }
     nv_rs_rm_api_lock();
     return 0;
+}
+
+/* Shortens the waits of nv_rs_runtime_park_wait() while the GV100 power governor steps the clock
+ * down (stock divergence SD-186). Only the runtime worker itself sets and reads the flag. */
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner && READ_ONCE(owner->runtime_task) == current)
+        owner->runtime_short_wait = fast;
 }
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -961,8 +1746,10 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
             continue;
         }
-        if (READ_ONCE(owner->runtime_stop_req))
+        if (READ_ONCE(owner->runtime_stop_req)) {
+            nv_rs_runtime_refuse_requests(owner);
             return;
+        }
     }
 }
 
@@ -992,6 +1779,11 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    if (READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        return -ENODEV;
+    }
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
@@ -999,9 +1791,10 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     owner->runtime_hshub_cfg[3] = cfg6;
     owner->runtime_hshub_rc = -EIO;
     WRITE_ONCE(owner->runtime_hshub_req, true);
+    spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left == 0)
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
         return -ETIMEDOUT;
     return owner->runtime_hshub_rc;
 }
@@ -1044,10 +1837,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
      * cannot claim an uninitialized request and a prior worker completion
      * cannot race with reinit_completion(). */
     spin_lock(&owner->runtime_gr_reset_spin);
-    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+    if (READ_ONCE(owner->runtime_stop_req))
+        rc = -ENODEV;
+    else
+        rc = atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0 ? -EBUSY : 0;
+    if (rc) {
         spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_gr_reset_lock);
-        return -EBUSY;
+        return rc;
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
@@ -1055,17 +1852,18 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0) {
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "GR reset by the runtime thread")) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
          * request (state == 2), drain it before returning. */
         if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -ETIMEDOUT; /* silent-ok: the enclosing NV_RS_WAIT_TIMEOUT reported it */
         }
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
-        if (left == 0) {
+        if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000,
+                               "end of the GR reset the runtime thread already started")) {
             /* The runtime worker already claimed this reset (`state == 2`) and
              * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
              * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
@@ -1110,6 +1908,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
+    if (smp_load_acquire(&owner->aer_recovering))
+        return -EAGAIN;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -1125,6 +1925,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EAGAIN;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1159,6 +1965,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
+    owner->runtime_short_wait = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
@@ -1234,6 +2041,11 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     return smp_load_acquire(&owner->runtime_started) ||
            atomic_read(&owner->runtime_starting) > 0 ||
            smp_load_acquire(&owner->runtime_stopping);
+}
+
+const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
+{
+    return &owner->runtime_pm_parked;
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
@@ -1357,6 +2169,21 @@ void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
     else
         pr_err("nvidia_rs: %s: %d\n", what, err);
 }
+/* `acr_state`: 0 = ACR halted and left `acr_mailbox`, positive = ACR did not run, negative = error. */
+void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr_state, u32 acr_mailbox)
+{
+    char acr[32] = "did not run";
+
+    if (!pci)
+        return;
+    if (acr_state < 0)
+        snprintf(acr, sizeof(acr), "failed (%d)", acr_state);
+    else if (!acr_state)
+        snprintf(acr, sizeof(acr), "mailbox 0x%08x", acr_mailbox);
+    dev_warn(nv_rs_pci_device(pci),
+             "CUDA does not run on this GPU yet: nvidia-smi can work, but creating a CUDA context fails or hangs, because the graphics controller FECS is not running and this driver does not start it (FECS CPUCTL 0x%08x, ACR %s)\n",
+             fecs_cpuctl, acr);
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))
@@ -1409,6 +2236,10 @@ unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
+unsigned long nv_rs_gp102_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
+void nv_rs_gp102_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&gp102_events_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
@@ -1553,9 +2384,11 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    if (!wait_event_timeout(owner->diagnostic_wait,
-                            nv_rs_gpu_owner_trylock_diagnostic_open(owner),
-                            msecs_to_jiffies(timeout_ms)))
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs",
+                           !wait_event_timeout(owner->diagnostic_wait,
+                                               nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                                               msecs_to_jiffies(timeout_ms)),
+                           timeout_ms, "release of the diagnostic open lock"))
         return false;
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return true;
@@ -1600,25 +2433,67 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_first_open(&owner->key);
 }
 
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
+};
+
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *pci;
+    struct nv_rs_gpu_open_file *open_file;
     int error;
 
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
+    if (!open_file) {
+        nv_rs_pci_put(pci);
+        return -ENOMEM;
+    }
+    error = nv_rs_pci_pm_hold_acquire(pci, &open_file->pm_hold);
+    nv_rs_pci_put(pci);
+    if (error) {
+        kfree(open_file);
+        return error;
+    }
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return -EBUSY;
+    }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-    return error;
+    if (error) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+        return error;
+    }
+    file->private_data = open_file;
+    return 0;
+}
+
+static int release_gpu(struct inode *inode, struct file *file)
+{
+    struct nv_rs_gpu_open_file *open_file = file->private_data;
+
+    if (open_file) {
+        file->private_data = NULL;
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+    }
+    return 0;
 }
 
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+    .release = release_gpu,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 

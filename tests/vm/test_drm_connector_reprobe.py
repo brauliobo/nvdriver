@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MOCK = r'''
@@ -34,6 +39,9 @@ static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, 
     return query_error;
 }
 static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
+struct nv_rs_kms_device;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 '''
 CASES = r'''
 int main(void) {
@@ -61,10 +69,15 @@ int main(void) {
 class ConnectorReprobeTests(unittest.TestCase):
     def test_detect_reflects_completed_snapshots(self):
         source = SOURCE.read_text()
-        start = source.index("static enum drm_connector_status nv_rs_conn_detect(")
-        callback = source[start:source.index("\n}", start) + 2]
+        start = source.index("static enum drm_connector_status nv_rs_conn_detect_kms(")
+        wrapper = source.index("static enum drm_connector_status nv_rs_conn_detect(", start)
+        callback = source[start:source.index("\n}", wrapper) + 2]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join((MOCK, callback, CASES)), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "drm_connector_reprobe", cwd=tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

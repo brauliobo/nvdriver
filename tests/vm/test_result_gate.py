@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import GP100_CHECKS, validate_gp100_result, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
@@ -91,16 +91,35 @@ class ResultGate(unittest.TestCase):
                     serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
                     serial.replace('"maps":8', '"maps":7', 1),
                     serial.replace('NV_RS_VM_RMAPI_PASS {"checks":462', 'NV_RS_VM_RMAPI_PASS {"checks":461', 1),
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":478', 'NV_RS_VM_RMAPI_PASS {"checks":471', 1),
                 ])
             else:
                 mutations.extend([
                     serial + "\nNV_RS_VM_BATCH_PARTIAL_FAIL\n",
                     serial.replace('NV_RS_VM_RMAPI_PASS {"checks":460', 'NV_RS_VM_RMAPI_PASS {"checks":459', 1),
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":476', 'NV_RS_VM_RMAPI_PASS {"checks":469', 1),
                 ])
             for modified_serial in mutations:
                 self.assertNotEqual(modified_serial, serial)
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))
+
+    def test_gp100_result_needs_every_assertion_and_a_clean_unload(self):
+        for iommu, domain in ((False, "false"), (True, "true")):
+            result = (f'NV_RS_VM_GP100_PASS {{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},'
+                      '"gpu_parity":false}\r\n')
+            serial = f"[    9.1] {result}[    9.2] NV_RS_VM_GP100_CLEAN_UNLOAD\r\n"
+            self.assertEqual(validate_gp100_result(serial, iommu), [])
+            for modified in (
+                "", serial + result, serial.replace(result, ""),
+                serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS - 1},"),
+                serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS}.0,"),
+                serial.replace('"gpu_parity":false', '"gpu_parity":true'),
+                serial.replace("GP100_CLEAN_UNLOAD", "GP100_LOAD_OR_UNLOAD_FAIL"),
+            ):
+                with self.subTest(iommu=iommu, serial=modified):
+                    self.assertTrue(validate_gp100_result(modified, iommu))
+            self.assertTrue(validate_gp100_result(serial, not iommu))
 
 
 if __name__ == "__main__":

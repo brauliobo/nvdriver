@@ -2,6 +2,7 @@
 """Offline unit tests for benchmark, parity, arch-gate, and register-sampling tools."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import subprocess
+import symtable
 import sys
 import tempfile
 import unittest
@@ -69,13 +71,63 @@ class TestArchGate(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertFalse(data["passed"])
 
+    def test_boot42_kepler_arch_decodes_to_kepler(self):
+        # PMC_BOOT_42 = 0x10800000: the GK208 word the 470 dispatcher
+        # `_nv026030rm` selects chip-table row 22 for.
+        res = self.mod.from_inventory({"000a00": "10800000"}, expect_arch=0x10)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["family"], "Kepler")
+        self.assertEqual(res["implementation"], 8)
+
+    def test_boot0_kepler_chipset_identifies_gk208(self):
+        # This host's card: nouveau logs `NVIDIA GK208 (108120a1)`; register word
+        # `000000` is PMC_BOOT_0 = 0x108120a1, whose bits 20-28 are chipset 0x108.
+        res = self.mod.from_boot0_inventory({"000000": "108120a1"}, expect_chip=0x108)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["family"], "Kepler")
+        self.assertEqual(res["chipset"], "GK208")
+        self.assertEqual(res["chip"], 0x108)
+        self.assertEqual(res["revision"], 0xa1)
+
+    def test_boot0_chipset_gate_rejects_other_chips_and_bad_words(self):
+        self.assertFalse(self.mod.from_boot0_inventory({"000000": "117120a1"}, 0x108)["passed"])
+        self.assertFalse(self.mod.from_boot0_inventory({"000000": "badf1234"}, 0x1ad)["passed"])
+        for bad in ({}, {"000000": "zzzz"}, {"000000": "00000000"}, {"000000": 123}):
+            self.assertFalse(self.mod.from_boot0_inventory(bad, 0x108)["passed"])
+
+    def test_boot0_cli_gates_a_gk208_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / "hardware-first-open-gk208.json"
+            report.write_text(json.dumps({"inventory": {"000000": "108120a1"}}))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
+                 "--expect-boot0-chip", "0x108"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["chipset"], "GK208")
+            for flag in ("--expect-arch", "--expect-impl", "--forbid-impl"):
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
+                     "--expect-boot0-chip", "0x108", flag, "0"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 2, flag)
+
 
 class TestLlamaAndPerfBench(unittest.TestCase):
+    @staticmethod
+    def launch_readbacks():
+        # Eager, then wall and event batches for 50-op and 1-op graphs.
+        return [[value] * 1024 for value in (2101., 12601., 22601., 22811., 23011.)]
+
     def perf_tool(self):
         torch = mock.MagicMock()
         torch.__version__ = "fixture"
         torch.cuda.device_count.return_value = 1
         torch.cuda.get_device_name.return_value = "fixture"
+        torch.ones.return_value.tolist.side_effect = self.launch_readbacks()
         with mock.patch.dict(sys.modules, {"torch": torch}):
             return _load_tool("perf_bench"), torch
 
@@ -103,6 +155,60 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     self.assertFalse(report["passed"])
                     self.assertEqual(report["error"], str(error))
                     self.assertEqual("copy" in report, stage is pytorch or stage is llama)
+
+    def test_perf_bench_requests_evidence_and_queued_copies_together(self):
+        mod, _ = self.perf_tool()
+        with (
+            mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}) as copy,
+            mock.patch.object(mod, "bench_pytorch", return_value={}),
+            mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(mod.main(["--queued-transfers", "--transfer-evidence"]), 0)
+            copy.assert_called_once_with(include_queued=True, include_evidence=True)
+
+    def test_graph_breakdown_separates_submit_wall_and_event_times(self):
+        mod, torch = self.perf_tool()
+        torch.cuda.Event.return_value.elapsed_time.side_effect = [16, 4]
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(mod.time, "perf_counter",
+                              side_effect=[0, .014, 1, 1.012, 1.018, 2, 2.003, 2.005]),
+        ):
+            result = mod._bench_launch_and_graph(torch, "cuda:0", graph_breakdown=True)
+        self.assertEqual(result, {
+            "eager_launch_us": 7,
+            "cuda_graph_50ops_submit_us": 60,
+            "cuda_graph_50ops_us": 90,
+            "cuda_graph_50ops_event_us": 80,
+            "cuda_graph_1op_submit_us": 15,
+            "cuda_graph_1op_us": 25,
+            "cuda_graph_1op_event_us": 20,
+        })
+        self.assertEqual(torch.ones.return_value.add_.call_count, 2100 + 50 + 1)
+        self.assertEqual(torch.cuda.CUDAGraph.return_value.replay.call_count, 2 * (10 + 200 + 200))
+
+    def test_perf_bench_rejects_incorrect_launch_results(self):
+        phases = ("eager_launch", "cuda_graph_50ops", "cuda_graph_50ops_event",
+                  "cuda_graph_1op", "cuda_graph_1op_event")
+        for index, phase in enumerate(phases):
+            mod, torch = self.perf_tool()
+            torch.cuda.Event.return_value.elapsed_time.return_value = 10
+            readbacks = self.launch_readbacks()
+            if index == 1:  # Every element missed a full replay.
+                readbacks[index] = [value - 50 for value in readbacks[index]]
+            else:
+                readbacks[index][513] -= 1
+            torch.ones.return_value.tolist.side_effect = readbacks
+            with (self.subTest(phase=phase), mock.patch.dict(sys.modules, {"torch": torch}),
+                  mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
+                  mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(mod.main(["--graph-breakdown"]), 1)
+                report = json.loads(output.getvalue())
+                self.assertFalse(report["passed"])
+                self.assertIn(phase, report["error"])
+                self.assertNotIn("eager_launch_us", report)
 
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
@@ -305,6 +411,219 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, f"py_compile failed for {rel}: {proc.stderr}")
+
+    @staticmethod
+    def _find_deleted_closure_vars(src: str, filename: str = "<fixture>") -> list[tuple[str, list[str]]]:
+        tree = ast.parse(src, filename=filename)
+        table = symtable.symtable(src, filename, "exec")
+
+        def _index_fn_scopes(st):
+            scopes = {}
+            for ch in st.get_children():
+                if isinstance(ch, symtable.Function):
+                    key = (ch.get_name(), ch.get_lineno())
+                    scopes.setdefault(key, []).append(ch)
+                for k, v in _index_fn_scopes(ch).items():
+                    scopes.setdefault(k, []).extend(v)
+            return scopes
+
+        def _child_free_vars(st):
+            frees = set()
+            for ch in st.get_children():
+                if isinstance(ch, symtable.Function):
+                    frees.update(ch.get_frees())
+                elif ch.get_type() == "class":
+                    frees.update(_child_free_vars(ch))
+            return frees
+
+        def _del_target_names(target):
+            if isinstance(target, ast.Name):
+                return {target.id}
+            if isinstance(target, (ast.Tuple, ast.List)):
+                names = set()
+                for elt in target.elts:
+                    names.update(_del_target_names(elt))
+                return names
+            return set()
+
+        def _collect_direct_dels(stmts):
+            dels = set()
+            for s in stmts:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(s, ast.Delete):
+                    for t in s.targets:
+                        dels.update(_del_target_names(t))
+                for ch in ast.iter_child_nodes(s):
+                    if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                        dels.update(_collect_direct_dels([ch]))
+            return dels
+
+        fn_scopes = _index_fn_scopes(table)
+        deleted_free = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            direct_dels = _collect_direct_dels(node.body)
+            if not direct_dels:
+                continue
+            matches = fn_scopes.get((node.name, node.lineno), [])
+            if len(matches) != 1:
+                raise AssertionError(
+                    f"expected unique symtable scope for {node.name} at line {node.lineno}, got {len(matches)}"
+                )
+            bad = sorted(direct_dels & _child_free_vars(matches[0]))
+            if bad:
+                deleted_free.append((node.name, bad))
+        return sorted(deleted_free)
+
+    def test_no_undefined_or_deleted_closure_vars_in_perf_bench_and_hbm_gate(self):
+        import builtins
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__",
+        }
+        for rel in ("tools/perf_bench.py", "tools/hbm_gate.py"):
+            path = REPO / rel
+            src = path.read_text(encoding="utf-8")
+            table = symtable.symtable(src, str(path), "exec")
+            mod_bound = {
+                s.get_name()
+                for s in table.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_namespace()
+            }
+
+            undef = []
+
+            def walk_sym(st, enc):
+                loc = set(enc)
+                for s in st.get_symbols():
+                    if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace():
+                        loc.add(s.get_name())
+                for s in st.get_symbols():
+                    if s.is_referenced() and s.get_name() not in loc and s.get_name() not in builtin_names:
+                        undef.append((st.get_name(), s.get_name()))
+                for ch in st.get_children():
+                    walk_sym(ch, loc if st.get_type() != "class" else enc)
+
+            walk_sym(table, mod_bound)
+            self.assertEqual(undef, [], f"{rel} has undefined names: {undef}")
+            deleted_free = self._find_deleted_closure_vars(src, str(path))
+            self.assertEqual(deleted_free, [], f"{rel} deletes closure-captured vars: {deleted_free}")
+
+    def test_deleted_closure_guard_handles_genexpr_shadowing_and_depth(self):
+        # Generator expression capture must be flagged.
+        genexpr_bad = (
+            "def f():\n"
+            "    x = 1\n"
+            "    g = (x for _ in range(2))\n"
+            "    del x\n"
+            "    return list(g)\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(genexpr_bad), [("f", ["x"])])
+
+        # Tuple del target capturing variable in deeper nested function and class method.
+        tuple_and_deep = (
+            "def f():\n"
+            "    a = 1\n"
+            "    b = 2\n"
+            "    def g():\n"
+            "        def h():\n"
+            "            return a\n"
+            "        return h\n"
+            "    class C:\n"
+            "        def m(self):\n"
+            "            return b\n"
+            "    del (a, b)\n"
+            "    return g, C\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(tuple_and_deep), [("f", ["a", "b"])])
+
+        # Nested local shadowing must NOT false-positive.
+        shadow_local = (
+            "def f():\n"
+            "    x = 1\n"
+            "    del x\n"
+            "    def g():\n"
+            "        x = 2\n"
+            "        return x\n"
+            "    return g\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(shadow_local), [])
+
+        # Intermediate shadowing shields the outer deleted variable.
+        intermediate_shadow = (
+            "def f():\n"
+            "    x = 1\n"
+            "    del x\n"
+            "    def g():\n"
+            "        x = 2\n"
+            "        def h():\n"
+            "            return x\n"
+            "        return h\n"
+            "    return g\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(intermediate_shadow), [])
+
+    def test_perf_bench_pytorch_returns_expected_keys(self):
+        mod, torch = self.perf_tool()
+        torch.float16 = "fp16"
+        torch.float32 = "fp32"
+        fake_event = mock.MagicMock()
+        fake_event.elapsed_time.side_effect = [500.0, 300.0, 400.0, 60.0, 200.0]
+        torch.cuda.Event.return_value = fake_event
+        fake_graph = mock.MagicMock()
+        torch.cuda.CUDAGraph.return_value = fake_graph
+        fake_cm = mock.MagicMock()
+        fake_cm.__enter__.return_value = None
+        fake_cm.__exit__.return_value = False
+        torch.cuda.graph.return_value = fake_cm
+        fake_tensor = torch.ones.return_value
+        fake_tensor.grad = None
+        torch.randn.return_value = fake_tensor
+        torch.full.return_value = fake_tensor
+        torch.empty_like.return_value = fake_tensor
+        torch.nn.TransformerEncoderLayer.return_value.return_value = fake_tensor
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(mod, "cuda_event_bench", wraps=mod.cuda_event_bench) as spy,
+        ):
+            res = mod.bench_pytorch()
+        self.assertEqual(
+            set(res.keys()),
+            {
+                "stream_triad_gbps",
+                "fp16_gemm_tflops",
+                "fp32_gemm_tflops",
+                "eager_launch_us",
+                "cuda_graph_50ops_us",
+                "membound_ln_gelu_ms",
+                "transformer_fwdbwd_ms",
+            },
+        )
+        self.assertEqual(res["stream_triad_gbps"], 80.53)
+        self.assertEqual(res["fp16_gemm_tflops"], 109.95)
+        self.assertEqual(res["fp32_gemm_tflops"], 54.98)
+        self.assertEqual(res["membound_ln_gelu_ms"], 2.0)
+        self.assertEqual(res["transformer_fwdbwd_ms"], 10.0)
+        self.assertEqual(
+            [(c.kwargs["warmup"], c.kwargs["iters"]) for c in spy.call_args_list],
+            [(10, 50), (10, 30), (5, 20), (10, 30), (5, 20)],
+        )
+        randn_shapes_dtypes = [
+            (c.args[0], c.kwargs.get("dtype")) for c in torch.randn.call_args_list
+        ]
+        self.assertEqual(
+            randn_shapes_dtypes[:4],
+            [
+                ((8192, 8192), "fp16"),
+                ((8192, 8192), "fp16"),
+                ((8192, 8192), "fp32"),
+                ((8192, 8192), "fp32"),
+            ],
+        )
+        torch.manual_seed.assert_called_once_with(42)
+        torch.cuda.empty_cache.assert_called_once_with()
 
 
 if __name__ == "__main__":

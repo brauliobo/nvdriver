@@ -1,5 +1,7 @@
 use super::*;
-use crate::rmapi::mem_mapper::{classify_mm_map_result, MemMapperNode, MemMapperQueue};
+use crate::rmapi::mem_mapper::{
+    classify_mm_map_result, MemMapperNode, MemMapperPoolState, MemMapperQueue,
+};
 use crate::rmapi::node::MemMapperMapPin;
 use nv_rs_abi::NvStatus;
 
@@ -196,6 +198,7 @@ fn round13_mem_mapper_unconfirmed_dma_map_pins_backing_until_drain() {
     let mut bound = Bound {
         classes: &mut f.node.classes,
         gpus: &mut f.node.gpus,
+        nice: &mut f.node.gpu_nice,
         os: &mut f.os,
         engine: &mut f.engine,
         nested: &mut [],
@@ -309,6 +312,49 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_rang
 }
 
 #[test]
+fn memory_that_the_mapper_has_mapped_is_not_evicted() {
+    const VIDEO: u32 = 0x3e02;
+    for (outcome, stays) in [(Ok(()), true), (Err((status::NO_MEMORY, 0, true)), false)] {
+        let mut f = MapperFixture::new();
+        let video = memory::Object {
+            handle: VIDEO,
+            backing: Backing::Video {
+                offset: 0x1000_0000,
+                bytes: 0x4000,
+                page: 0x1000,
+                pte_kind: 6,
+                scatter_id: 0,
+            },
+            ..f.phys(PHYS)
+        };
+        let memory = &mut f.node.classes.memory;
+        memory.insert(video).unwrap();
+        memory.enable_eviction_tracking();
+        memory.track_video(f.client, VIDEO, &[0; memory::PARAMS], true);
+        let victim = |f: &mut MapperFixture| {
+            let memory = &mut f.node.classes.memory;
+            memory
+                .select_eviction_victim(&NoEngine, GPU, |_| false)
+                .unwrap()
+        };
+        assert_eq!(victim(&mut f), Some(video));
+        let pin = f.admit(f.client, DMA, VA, VIDEO).unwrap();
+        assert_eq!(victim(&mut f), None, "pinned while the entries are written");
+        let _ = f
+            .node
+            .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, false, outcome);
+        assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+        assert_eq!(victim(&mut f), (!stays).then_some(video));
+        f.node.classes.memory.touch_object(f.client, VIDEO);
+        assert_eq!(
+            victim(&mut f),
+            (!stays).then_some(video),
+            "a later use does not make it movable again"
+        );
+    }
+}
+
+#[test]
 fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
     let mut f = MapperFixture::new();
     f.node
@@ -371,7 +417,7 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
         let mut queue = MemMapperQueue::with_max_size(2);
         let mut pool = [MemMapperNode::EMPTY; 2];
-        let mut pending = 0;
+        let mut pending = MemMapperPoolState::default();
         for op_type in [1, 4] {
             assert!(queue.push(&mut pool, &mut pending, MemMapperNode {
                 op_type,
@@ -394,7 +440,7 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         assert!(!queue.apply_op_outcome(&mut pool, &mut pending, result));
         assert_eq!(queue.failed_status, status::TIMEOUT.0);
         assert!(queue.peek(&pool).is_none());
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(f.node.classes.memory.export_pin_count(), usize::from(!rollback_confirmed));
         assert_eq!(f.os.freed_pages.contains(&pages), rollback_confirmed);
         assert!(f.engine.unmap_space_ids.is_empty());
@@ -577,8 +623,14 @@ fn round18_mem_mapper_map_rejects_reused_backing_and_context_dma_handles() {
         f.node.classes.stamp_mem_mapper_op(f.client, 0, op);
         assert_eq!(f.node.classes.verify_mem_mapper_op(f.client, 0, op), Ok(()));
     }
+    // Freeing the memory destroys the context DMA naming it (a dependant, as in
+    // `ctxdmaConstruct`); its handle stays invalidated until freed. Both handles allocated
+    // again are new objects.
     f.free(f.device, PHYS);
+    assert!(f.node.classes.find(f.client, ctx).is_none());
+    f.free(f.client, ctx);
     f.sysmem(PHYS);
+    f.alloc(f.client, ctx, 0x2, &mut ctx_params);
     for op in &mut ops {
         assert_eq!(
             f.node.classes.verify_mem_mapper_op(f.client, 0, op),

@@ -70,6 +70,10 @@ def extract_item(source: str, pattern: str) -> str:
     raise ValueError("unclosed declaration")
 
 
+def extract_le_get(source: str) -> str:
+    return extract_item(source, r"^pub(?:\(crate\))? mod get\b")
+
+
 FIXTURE = r'''
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr};
@@ -114,6 +118,14 @@ mod firmware_pack {
 }
 
 mod nv_rs_core {
+    pub mod profile {
+        pub struct DriverProfile;
+        pub fn current() -> DriverProfile { DriverProfile }
+        impl DriverProfile {
+            // every `BootId` here is a GA100, which no GMCAPI profile boots
+            pub fn boots(&self, _: &super::gpu::chip_arch::BootId) -> bool { false }
+        }
+    }
     pub mod rmapi {
         pub mod client {
             pub fn is_auto_driver_version() -> bool {
@@ -301,7 +313,9 @@ struct DeviceMapping { address: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 @DMA_BUF@
 impl DmaBuf {
+    @DMA_VALID_ALIGNMENT@
     @DMA_ALLOC@
+    @DMA_ALLOC_ALIGNED@
     @DMA_FREE@
     @DMA_WRITE@
 }
@@ -556,15 +570,17 @@ const P178: &str = "nvidia/580.178.04/gsp_ga10x.bin";
 const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
+    use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, GSP_PAGE};
+                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
 
-    fn gmc_active() -> bool { false }
+    thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
+    fn gmc_active() -> bool { GMC.with(Cell::get) }
 
     #[derive(Default)]
     struct Device {
@@ -624,6 +640,7 @@ mod attach {
     struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
+        pub fn boots_through_cot(_: super::GspFirmwareChipFamily) -> bool { false }
         pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
     }
     pub(crate) struct Ga10xGsp {
@@ -652,7 +669,21 @@ mod attach {
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
     @BOOT_FAILURE@
+    @GMC_FAMILY_CHECK@
     @BOOT_ENTRY@
+
+    #[test]
+    fn gmc_profile_refuses_a_non_ad10x_gpu_before_dma_and_bus_master() {
+        GMC.with(|g| g.set(true));
+        let mut dev = Device::default();
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        GMC.with(|g| g.set(false));
+        assert_eq!(failure.error, EOPNOTSUPP);
+        assert_eq!(dev.dma_opens, 0);
+        assert!(dev.bus_master.is_empty());
+        assert!(dev.flush_writes.is_empty());
+        assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+    }
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
@@ -996,11 +1027,14 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
+        "@GMC_FAMILY_CHECK@": extract_item(source, r"^fn gmc_family_check\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
-        "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
+        "@SETUP_SYSMEM_FLUSH@": "\n".join(
+            extract_item(source, rf"^[ \t]*fn {name}\(") for name in ("program_sysmem_flush", "setup_sysmem_flush")
+        ),
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
@@ -1014,7 +1048,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
-        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_le_get(le),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
         "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
         "@CONTAINER_DECLARATIONS@": "\n".join(containers),
@@ -1025,7 +1059,9 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
         "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
+        "@DMA_VALID_ALIGNMENT@": extract_item(source, r"^[ \t]*pub fn valid_dma_alignment\("),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
+        "@DMA_ALLOC_ALIGNED@": extract_item(source, r"^[ \t]*pub fn alloc_into_aligned\("),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
         "@DMA_WRITE@": extract_item(source, r"^[ \t]*pub fn write\(&self, dma:"),
         "@HS_STRUCT@": extract_item(source, r"^struct Hs\b"),

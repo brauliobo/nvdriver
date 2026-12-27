@@ -9,6 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 60
 
 
 class KernelMakeFlagsTests(unittest.TestCase):
@@ -37,12 +38,16 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.env = dict(os.environ, LC_ALL="C", RUSTC=str(self.compiler),
                         COMPILER_LOG=str(self.log), NV_RS_ARCH="x86_64",
                         KERNEL_OUTPUT=str(root / "headers"))
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
+        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET_STOCK_ABI",
+                     "NV_RS_TARGET_STOCK_ABI"):
             self.env.pop(name, None)
 
     def make(self, *args, check=True):
-        return subprocess.run(["make", "-C", str(self.root / "src/nvidia"), *map(str, args)],
-                              env=self.env, capture_output=True, text=True, check=check)
+        return subprocess.run(
+            ["make", "-C", str(self.root / "src/nvidia"), *map(str, args)],
+            env=self.env, capture_output=True, text=True, check=check,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
 
     def compile_count(self):
         return self.log.read_text().count("compile\n")
@@ -55,6 +60,33 @@ class KernelMakeFlagsTests(unittest.TestCase):
         before = self.compile_count()
         self.make(self.library, "NV_RS_KERNEL_IBT=1")
         self.assertEqual(self.compile_count(), before)
+
+    def test_target_stock_abi_selects_the_uvm_layouts(self):
+        shutil.copyfile(ROOT / "tools/stock_abi.py", self.root / "tools/stock_abi.py")
+        shutil.copytree(ROOT / "src/nvidia/src/profile", self.root / "src/nvidia/src/profile")
+        probe = self.root / "probe.mk"
+        probe.write_text(f"ROOT := {self.root}\ninclude $(ROOT)/utils.mk\n"
+                         "word:;@echo $(NV_RS_UVM_ABI_620)\n")
+
+        def word(target, name="TARGET_STOCK_ABI"):
+            return subprocess.run(
+                ["make", "-s", "-f", str(probe), "word"], cwd=self.root,
+                env=dict(self.env, **{name: target}), capture_output=True, text=True,
+                check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
+
+        # 615 and 621 are driver profiles only the modeset bridge serves: no UVM layouts, no parse error.
+        for target, expected in (("", "0"), ("580", "0"), ("620", "1"), ("620.73.04", "1"),
+                                 ("615", "none"), ("615.71.09", "none"), ("621.73.03", "none")):
+            for name in ("TARGET_STOCK_ABI", "NV_RS_TARGET_STOCK_ABI"):
+                with self.subTest(target=target, name=name):
+                    proc = word(target, name)
+                    self.assertEqual((proc.returncode, proc.stdout.strip()), (0, expected), proc.stderr)
+        for target in ("570", "620.x", "6200"):
+            with self.subTest(target=target):
+                proc = word(target)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unsupported target stock ABI", proc.stderr)
 
     def test_executable_path_with_spaces(self):
         self.make(self.library, f"RUSTC={self.compiler}")
@@ -127,14 +159,64 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertNotIn("(ignored)", proc.stderr)
         self.assertEqual(self.library.read_bytes(), original)
 
-    def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
+    def configure_arm64_scs(self):
+        self.env["NV_RS_ARCH"] = "arm64"
+        for name in ("NV_RS_KERNEL_SCS", "NV_RS_KERNEL_ARM64_PAC", "NV_RS_KERNEL_ARM64_BTI"):
+            self.env.pop(name, None)
+        for name in ("rust-toolchain.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / name, self.root / name)
+        cargo = self.root / "record-cargo"
+        cargo.write_text(
+            '#!/bin/sh\nset -eu\nfor out do :; done\nmkdir -p "$out"\n'
+            'printf "%s\\n" "$RUSTFLAGS" > "$out/libcore-test.rlib"\n'
+            'touch "$out/libcompiler_builtins-test.rlib"\n'
+        )
+        cargo.chmod(0o755)
+        self.env["CARGO"] = str(cargo)
         (self.root / "headers/.config").write_text(
             "CONFIG_ARM64_PTR_AUTH_KERNEL=y\nCONFIG_SHADOW_CALL_STACK=y\n"
         )
-        self.make(self.library, "NV_RS_ARCH=arm64")
+
+    def test_direct_codegen_prepares_arm64_sysroot_before_first_compile(self):
+        self.configure_arm64_scs()
+        # Stop at the first rustc invocation, before any host linker is needed.
+        self.compiler.write_text(
+            '#!/bin/sh\nset -eu\n[ "$1" != -vV ] || exit 0\n'
+            'for arg do case "$arg" in --sysroot=*) root=${arg#*=};; esac; done\n'
+            'lib="$root/lib/rustlib/aarch64-unknown-none/lib"\n'
+            'test -f "$lib/libcompiler_builtins.rlib"\n'
+            'grep -q -- "-Z fixed-x18" "$lib/libcore.rlib"\n'
+            'echo "sysroot ready" >&2\nexit 42\n'
+        )
+        for path, command, extra in (
+            ("tests/software-manager/codegen.mk", ["make", "-f"], ""),
+            ("tools/test_gpu_arch_codegen.sh", ["sh"], "-Cdebuginfo=0"),
+        ):
+            with self.subTest(path=path):
+                script = self.root / path
+                script.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / path, script)
+                result = subprocess.run(
+                    [*command, str(script)], cwd=self.root,
+                    env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra),
+                    capture_output=True, text=True,
+                    check=False, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("sysroot ready", result.stderr)
+
+    def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
+        self.configure_arm64_scs()
+        self.make(self.library)
         flags = self.library.read_text().splitlines()
         self.assertIn("branch-protection=pac-ret", flags)
         self.assertIn("fixed-x18", flags)
+        root = Path(next(f.split("=", 1)[1] for f in flags if f.startswith("--sysroot=")))
+        core = root / "lib/rustlib/aarch64-unknown-none/lib/libcore.rlib"
+        self.assertIn("-Z fixed-x18", core.read_text())
+        self.assertIn("-Cllvm-args=--max-store-memcpy=4096", flags)
+        self.assertIn("-Cllvm-args=--max-store-memset=4096", flags)
+        self.assertIn("-Cllvm-args=--max-store-memmove=32", flags)
         self.assertIn("unsafe-allow-abi-mismatch=branch-protection,fixed-x18", flags)
         self.assertNotIn("sanitizer=shadow-call-stack", flags)
         self.assertNotIn("target-feature=+reserve-x18", flags)

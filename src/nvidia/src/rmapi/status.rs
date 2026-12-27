@@ -2,6 +2,7 @@
 use nv_rs_abi::NvStatus;
 
 pub const OK: NvStatus = NvStatus(0);
+pub const GENERIC: NvStatus = NvStatus(0xffff);
 pub const BUFFER_TOO_SMALL: NvStatus = NvStatus(0x02);
 pub const BUSY_RETRY: NvStatus = NvStatus(0x03);
 pub const INSERT_DUPLICATE_NAME: NvStatus = NvStatus(0x19);
@@ -20,6 +21,7 @@ pub const INVALID_DEVICE: NvStatus = NvStatus(0x26);
 pub const INVALID_INDEX: NvStatus = NvStatus(0x2c);
 pub const INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
 pub const INVALID_OBJECT_PARENT: NvStatus = NvStatus(0x36);
+pub const INVALID_OFFSET: NvStatus = NvStatus(0x37);
 pub const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
 pub const INVALID_PARAMETER: NvStatus = NvStatus(0x3b);
 pub const INVALID_POINTER: NvStatus = NvStatus(0x3d);
@@ -37,6 +39,8 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const TIMEOUT_RETRY: NvStatus = NvStatus(0x66);
 /// A control on a resource that was invalidated because a resource it depends on went away.
 pub const RESOURCE_LOST: NvStatus = NvStatus(0x6e);
+/// A control exported with `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` while RM's test-only code is off.
+pub const TEST_ONLY_CODE_NOT_ENABLED: NvStatus = NvStatus(0x7e);
 /// What the FINN deserializer returns for a serialized request on these interfaces.
 pub const LIB_RM_VERSION_MISMATCH: NvStatus = NvStatus(0x6a);
 /// Return value of `_nv000800rm` for an escape number it does not know.

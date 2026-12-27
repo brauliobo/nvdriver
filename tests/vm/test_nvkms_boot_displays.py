@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -64,7 +69,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *data, u32 len) 
 
 def function(source, prefix):
     start = source.index(prefix)
-    return source[start:source.index("\n}", start) + 2]
+    return source[start:source.index("\n}\n", start) + 2]  # not the "\n} while (0)" of a macro in the body
 
 
 class BootDisplaysTests(unittest.TestCase):
@@ -72,6 +77,7 @@ class BootDisplaysTests(unittest.TestCase):
         source = SOURCE.read_text()
         init = function(source, "static void kms_init_rm_display_session(")
         selected = "\n".join(line for line in init.splitlines() if "kms_get_boot_displays(" in line)
+        self.assertIn("kms_get_boot_displays(", selected)
         prefix = "static u32 kms_get_boot_displays("
         helper = function(source, prefix) if prefix in source else ""
         define = "\n".join(line for line in source.splitlines() if line.startswith(
@@ -99,9 +105,9 @@ u32 num_probes(void) { return probes; }
 """
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "query.so"
-            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror",
+            subprocess.run([*cc_cmd(), "-shared", "-fPIC", "-Wall", "-Werror",
                             "-Wno-unused-but-set-variable", "-Wno-unused-function", "-x", "c",
-                            "-", "-o", lib], input="\n".join((MOCK, define, helper, query, wrapper)),
+                            "-", "-o", str(lib)], input="\n".join((MOCK, define, helper, query, wrapper)),
                            text=True, check=True)
             test = ctypes.CDLL(str(lib))
             for mask, status in [(0, 0), (2, 0), (5, 0), (5, 0x56)]:
@@ -109,3 +115,7 @@ u32 num_probes(void) { return probes; }
                     with self.subTest(mask=mask, status=status, connected=connected):
                         self.assertEqual(test.run(mask, status, connected), 0 if status else mask)
                         self.assertEqual(test.num_probes(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,11 @@ import os
 import subprocess
 import tempfile
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -15,11 +20,12 @@ def must(cond, msg):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
-                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True, timeout=60)
 
         def run(*a):
-            cp = subprocess.run([exe, "--dry-run", *a], capture_output=True, text=True, timeout=10)
+            cp = subprocess.run([exe, "--dry-run", *a], capture_output=True, text=True, check=False, timeout=10)
             return cp.returncode, cp.stdout.strip()
 
         # a bare run and a lone render node stay GBM GLES only (the merge-base behaviour)

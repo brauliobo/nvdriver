@@ -10,13 +10,21 @@ active device's compute capability (e.g. sm_86 on GA107M / RTX 3050 Mobile):
   5. UVM managed memory (cuMemAllocManaged) + kernel execution + host readback
   6. CUDA Graph stream capture, instantiation, and launch
   7. CUDA Virtual Memory Management (cuMemCreate / cuMemAddressReserve / cuMemMap)
-  8. Two-process concurrent compute execution
+  8. Two live CUDA contexts in separate processes across both kernel launches.
+     This checks concurrent clients, not simultaneous kernel execution on silicon.
+
+Set GA10X_SMOKE_TRACE=1 to log CUDA call entry/return and worker lifecycle to
+stderr with PID and monotonic timestamps. Capture outside the guest for hang
+diagnosis. Tracing changes timing and does not bound or recover a stuck driver.
 """
 import ctypes
 import math
 import multiprocessing as mp
+import os
 import struct
 import sys
+import time
+from threading import BrokenBarrierError
 
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
@@ -26,6 +34,32 @@ CU_MEM_ALLOCATION_TYPE_PINNED = 1
 CU_MEM_LOCATION_TYPE_DEVICE = 1
 CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0
+
+
+def _trace(event):
+    if os.environ.get("GA10X_SMOKE_TRACE") == "1":
+        # One write per marker, even when both workers share the serial console.
+        line = f"GA10X_TRACE ns={time.monotonic_ns()} pid={os.getpid()} {event}\n"
+        try:
+            os.write(2, line.encode("ascii"))
+        except OSError:
+            pass  # A closed trace sink must not prevent cleanup or change a CUDA result.
+
+
+class _TracedCuda:
+    def __init__(self, cuda):
+        self.cuda = cuda
+
+    def __getattr__(self, name):
+        fn = getattr(self.cuda, name)
+
+        def call(*args):
+            _trace(f"enter {name}")
+            result = fn(*args)
+            _trace(f"leave {name} rc={result}")
+            return result
+
+        return call
 
 
 def load_cuda():
@@ -64,7 +98,7 @@ def load_cuda():
     ]
     cuda.cuMemFreeHost.argtypes = [ctypes.c_void_p]
     cuda.cuDeviceTotalMem_v2.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
-    return cuda
+    return _TracedCuda(cuda) if os.environ.get("GA10X_SMOKE_TRACE") == "1" else cuda
 
 
 def ck(name, rc):
@@ -172,7 +206,18 @@ class CuMemAccessDesc(ctypes.Structure):
     _fields_ = [("location", CuMemLocation), ("flags", ctypes.c_int)]
 
 
-def _worker(worker_id, q):
+def _rendezvous(worker_id, gate, stage):
+    if gate is None:  # bar1_held_alloc_smoke runs one worker at a time
+        return
+    _trace(f"worker={worker_id} {stage}")
+    try:
+        gate.wait()
+    except BrokenBarrierError as exc:
+        raise RuntimeError(f"worker {worker_id}: peer failed or timed out at {stage}") from exc
+
+
+def _worker(worker_id, q, gate=None):
+    _trace(f"worker={worker_id} begin")
     try:
         cuda = load_cuda()
         ck("cuInit", cuda.cuInit(0))
@@ -193,7 +238,11 @@ def _worker(worker_id, q):
         ck("H2D", cuda.cuMemcpyHtoD_v2(d_out, ctypes.byref(zero), 4))
         n = ctypes.c_uint32(4096)
         params = (ctypes.c_void_p * 2)(ctypes.addressof(d_out), ctypes.addressof(n))
+        # A spawn or cold JIT can outlast the other child's whole run.
+        # Neither context may leave before both launches are submitted.
+        _rendezvous(worker_id, gate, "ready")
         ck("cuLaunchKernel", cuda.cuLaunchKernel(fn, 16, 1, 1, 256, 1, 1, 0, None, params, None))
+        _rendezvous(worker_id, gate, "submitted")
         ck("cuCtxSynchronize", cuda.cuCtxSynchronize())
         res = ctypes.c_uint32()
         ck("D2H", cuda.cuMemcpyDtoH_v2(ctypes.byref(res), d_out, 4))
@@ -201,8 +250,12 @@ def _worker(worker_id, q):
         ck("cuCtxDestroy_v2", cuda.cuCtxDestroy_v2(ctx))
         if res.value != 4096:
             raise RuntimeError(f"worker {worker_id} expected 4096 got {res.value}")
+        _trace(f"worker={worker_id} verified")
         q.put((worker_id, "OK"))
     except Exception as exc:
+        if gate is not None:
+            gate.abort()
+        _trace(f"worker={worker_id} error")
         q.put((worker_id, f"ERR:{exc}"))
 
 
@@ -370,6 +423,7 @@ def main():
         raise RuntimeError("VMM roundtrip mismatch")
     print(f"CUDA_VMM: OK gran_kib={gran.value >> 10}", flush=True)
 
+    _trace("parent cleanup")
     for d in (d_a, d_b, d_c, d_d, d_sum):
         ck("free", cuda.cuMemFree_v2(d))
     ck("ev0_destroy", cuda.cuEventDestroy_v2(ev0))
@@ -377,19 +431,24 @@ def main():
     ck("stream_destroy", cuda.cuStreamDestroy_v2(stream))
     ck("ctx_destroy", cuda.cuCtxDestroy_v2(ctx))
 
-    # 7. Concurrent 2-process CUDA compute
+    # 8. Concurrent 2-process CUDA compute
+    _trace("parent cleanup complete")
     ctx_mp = mp.get_context("spawn")
     q = ctx_mp.Queue()
-    procs = [ctx_mp.Process(target=_worker, args=(i, q)) for i in (1, 2)]
+    gate = ctx_mp.Barrier(2, timeout=15)
+    procs = [ctx_mp.Process(target=_worker, args=(i, q, gate)) for i in (1, 2)]
     results = []
     try:
-        for p in procs:
+        for worker_id, p in enumerate(procs, 1):
+            _trace(f"spawn worker={worker_id}")
             p.start()
+            _trace(f"spawned worker={worker_id} child={p.pid}")
         results = sorted(q.get(timeout=30) for _ in procs)
     finally:
         for p in procs:
             if p.pid is None:
                 continue
+            _trace(f"join child={p.pid}")
             p.join(timeout=15)
             if p.is_alive():
                 p.terminate()
@@ -397,6 +456,7 @@ def main():
             if p.is_alive():
                 p.kill()
                 p.join(timeout=5)
+            _trace(f"child={p.pid} exitcode={p.exitcode}")
         q.close()
         q.cancel_join_thread()
     bad_exits = [(i + 1, p.exitcode) for i, p in enumerate(procs) if p.exitcode != 0]

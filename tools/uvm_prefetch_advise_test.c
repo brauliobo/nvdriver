@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -38,7 +39,7 @@ typedef uint64_t CUdeviceptr;
 /* 64 blocks x 256 threads touching 64 distinct 4 KiB pages (256 KiB total):
  * Each thread reads word, XORs with salt, adds block_id, writes back, and
  * thread 0 of each block atomically adds block_id+1 into sum_ptr[0]. */
-static const char PTX_MULTIPAGE_RW[] =
+static char PTX_MULTIPAGE_RW[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -114,6 +115,9 @@ int main(int argc, char **argv) {
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             return 2;
+        } else if (argv[i][0] == '\0') {
+            fprintf(stderr, "empty PCI BDF argument\n");
+            return 2;
         } else if (bdf[0] != '\0') {
             fprintf(stderr, "unexpected extra positional argument: %s\n", argv[i]);
             return 2;
@@ -157,11 +161,11 @@ int main(int argc, char **argv) {
     CHECK(cuInit(0));
     CUdevice dev = 0;
     if (bdf[0] != '\0') {
-        if (cuDeviceGetByPCIBusId(&dev, bdf) != 0)
-            CHECK(cuDeviceGet(&dev, 0));
+        CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }
+    ptx_retarget_for_device(PTX_MULTIPAGE_RW, dev);
 
     CUcontext ctx = NULL;
     CHECK(cuCtxCreate(&ctx, 0, dev));

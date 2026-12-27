@@ -4,19 +4,32 @@
  * Keeping these in the nv_rs_* namespace avoids colliding with stock nvidia.ko's
  * nvidia_get_rm_ops export during host Dual-GPU Parity runs, while allowing the
  * standalone nvidia_rs_modeset_bridge.ko module to expose nvidia_get_rm_ops with
- * the exact 580.178.04 C prototype and CONFIG_MODVERSIONS CRC to stock
+ * the exact C prototype and CONFIG_MODVERSIONS CRC of the release it is built for
+ * (580.178.04 or a driver profile's, NV_RS_MODESET_RELEASE) to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "modeset_iface_exports.h"
+
+#ifdef __KERNEL__
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs);
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count);
+#endif
 
 struct nv_rs_retained_dma;
 
@@ -35,11 +48,15 @@ struct nv_rs_modeset_dma_handle {
 };
 
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
+extern u32 nv_rs_modeset_get_rm_ops_form(void *rm_ops, u32 form);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+extern int nv_rs_modeset_open_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_aware);
+extern void nv_rs_modeset_close_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_aware);
+extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -47,8 +64,10 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
                                                u32 rg_line_num,
                                                unsigned long callback_fn,
-                                               unsigned long user_data);
+                                               unsigned long user_data,
+                                               bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
+extern int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
 extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
                                       u32 extra_unplug_mask);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
@@ -61,11 +80,14 @@ extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
-extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
-                                                 struct page ***out_pages,
-                                                 u32 *out_page_count,
-                                                 u64 *out_size,
-                                                 u64 *out_pin_token);
+extern int nv_rs_modeset_import_rm_file(u32 h_client, void *filp, u32 h_parent,
+                                        u32 *h_object);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
+                                                    struct page ***out_pages,
+                                                    u32 *out_page_count,
+                                                    u64 *out_size,
+                                                    u32 *out_cache,
+                                                    u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
                                       u64 index, u64 *out_value);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
@@ -89,6 +111,7 @@ extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_cap
                                                u32 *out_tu_size, u32 *out_watermark,
                                                u32 *out_hblank_sym, u32 *out_vblank_sym);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
+extern int nv_rs_nvkms_cmd_from_620(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
@@ -162,9 +185,11 @@ extern int nv_rs_nvkms_validate_query_connector_dynamic_data(u64 address, u32 si
                                                              u32 disp_handle, u32 connector_handle);
 extern int nv_rs_nvkms_validate_query_dpy_static_data(u64 address, u32 size, u32 device_handle,
                                                       u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, bool abi_620,
+                                                       u32 device_handle,
                                                        u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, bool abi_620,
+                                           u32 device_handle,
                                            u32 disp_handle, u32 dpy_id);
 extern int nv_rs_nvkms_validate_mode(u64 address, u32 size, u32 device_handle,
                                      u32 disp_handle, u32 dpy_id);
@@ -205,30 +230,28 @@ extern int nv_rs_nvkms_validate_release_swap_group(u64 address, u32 size, u32 de
                                                    u32 swap_group_handle);
 extern int nv_rs_nvkms_validate_switch_mux(u64 address, u32 size, u32 device_handle, u32 disp_handle);
 extern int nv_rs_nvkms_validate_get_mux_state(u64 address, u32 size, u32 device_handle, u32 disp_handle);
-extern int nv_rs_nvkms_validate_set_fliplock_group(u64 address, u32 size, u32 device_handle,
-                                                   u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_enable_vblank_sem_control(u64 address, u32 size, u32 device_handle,
-                                                          u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_disable_vblank_sem_control(u64 address, u32 size, u32 device_handle,
-                                                           u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_accel_vblank_sem_controls(u64 address, u32 size, u32 device_handle,
-                                                          u32 disp_handle);
-extern int nv_rs_nvkms_validate_580_cmd_63(u64 address, u32 size, u32 device_handle);
-extern int nv_rs_nvkms_validate_580_cmd_64(u64 address, u32 size, u32 device_handle);
+extern int nv_rs_nvkms_validate_vblank_sem_control(u64 address, u32 size, u32 cmd,
+                                                   u32 device_handle, u32 disp_handle);
+extern u8 nv_rs_nvkms_vblank_sem_offset_ok(u64 offset, u64 surface_size);
+extern u32 nv_rs_nvkms_vblank_sem_action(u32 request_counter, u32 previous_request_counter,
+                                         u32 flags, u64 vblank_count, u64 previous_vblank_count);
+extern int nv_rs_nvkms_validate_vrr_semaphore_request(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index, void *out_timing);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
+extern u64 nv_rs_nvkms_surface_backing(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
                                          u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
-                                  u64 grant_file_id, u32 perm_type, const u8 *payload);
+                                  u64 grant_file_id, u32 perm_type, const u8 *payload,
+                                  u8 from_sub_owner);
 extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                     u32 acquirer_rm_device_id, u64 grant_file_id,
                                     u32 *out_perm_type, u8 *out_payload, u64 *out_pending_token);
-extern void nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
+extern int nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
 extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
                                       u64 grant_file_id, u64 pending_token);
 extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32 perm_type,
@@ -236,6 +259,8 @@ extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32
 extern int nv_rs_nvkms_perm_revoke(u64 owner_file_id, u32 rm_device_id,
                                    u32 type_mask, u32 dpy_mask);
 extern u8 nv_rs_nvkms_perm_has(u64 file_id, u32 rm_device_id, u32 perm_type);
+extern u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_device_id, u32 disp_idx, u32 head,
+                                    u32 head_dpy_mask, u8 required_layers);
 extern int nv_rs_nvkms_fifo_register(u64 file_id, u32 device_handle, u32 surface_handle,
                                      u32 *out_fifo_handle);
 extern int nv_rs_nvkms_fifo_unregister(u64 file_id, u32 device_handle, u32 fifo_handle);
@@ -265,14 +290,8 @@ extern int nv_rs_nvkms_disp_attr_valid(u32 attr, void *out_valid);
 extern int nv_rs_nvkms_vblank_sync_en(u64 file_id, u32 device_handle, u32 rm_device_id,
                                       u32 head, u32 *out_handle);
 extern int nv_rs_nvkms_vblank_sync_dis(u64 file_id, u32 device_handle, u32 head, u32 handle);
-extern int nv_rs_nvkms_vblank_sem_en(u64 file_id, u32 device_handle, u32 rm_device_id,
-                                     u32 head, u32 *out_handle);
-extern int nv_rs_nvkms_vblank_sem_dis(u64 file_id, u32 device_handle, u32 head, u32 handle);
-extern int nv_rs_nvkms_vblank_sem_accel(u32 rm_device_id, u32 head_mask);
-extern int nv_rs_nvkms_fliplock_set(u32 rm_device_id, u32 head, u32 group_id);
 extern int nv_rs_nvkms_mux_switch(u32 rm_device_id, u32 target_state);
 extern int nv_rs_nvkms_mux_get(u32 rm_device_id, u32 *out_state);
-extern int nv_rs_nvkms_cmd64_mark(u32 rm_device_id, u32 index);
 extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out, u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
@@ -301,6 +320,9 @@ extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 ind
                                                      u64 event_ptr, u64 event_size);
 extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
                                                      u8 target_present, u32 ctx_type);
+extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
+                                                              u8 syncobj_found);
+extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
@@ -357,7 +379,8 @@ struct nv_rs_dma_gpu_verdict {
 static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
 static DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
-void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
+/* False if the table is full: the verdict is then not recorded, which reads as "may still write". */
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 {
 	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED :
 						    NV_RS_DMA_GPU_MAY_WRITE;
@@ -371,7 +394,7 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
 			v->state = state;
 			mutex_unlock(&nv_rs_dma_gpu_lock);
-			return;
+			return true;
 		}
 		if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot)
 			free_slot = v;
@@ -381,6 +404,7 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 		free_slot->state = state;
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return free_slot;
 }
 
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
@@ -632,6 +656,64 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
+void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
+
+/* Scanout backings a retained session still held when the modeset module unloaded.  The
+ * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
+ * buffers' rule exactly: released on a confirmed free of their client or on the stop verdict of
+ * their GPU, never otherwise.  Under `nv_rs_retained_dma_lock`. */
+static LIST_HEAD(nv_rs_retained_sysmem_list);
+
+void nv_rs_rmapi_os_release_kms_pages(u64 token);
+
+/* The release the modeset module would have run (kms_release_retained_mem_list), in its order: the
+ * video memory and the DMA mapping first, then the page references, then the RM page pin.
+ * `release_pin` is false only at nvidia_rs exit, where the RM node is already down and has destroyed
+ * every allocation, the one the pin held included, so neither token names anything any more. */
+static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)
+{
+	u32 i;
+
+	if (release_pin && p->vram_token)
+		nv_rs_modeset_vram_free(p->gpu_id, p->vram_token);
+	if (p->sgt) {
+		dma_unmap_sgtable(p->dma_dev, p->sgt, DMA_TO_DEVICE, 0);
+		sg_free_table(p->sgt);
+		kfree(p->sgt);
+		p->sgt = NULL;
+	}
+	if (p->dma_dev) {
+		put_device(p->dma_dev);
+		p->dma_dev = NULL;
+	}
+	if (p->pages) {
+		for (i = 0; i < p->page_count; i++) {
+			if (p->pages[i])
+				put_page(p->pages[i]);
+		}
+		kvfree(p->pages);
+		p->pages = NULL;
+	}
+	if (release_pin && p->pin_token)
+		nv_rs_rmapi_os_release_kms_pages(p->pin_token);
+	p->pin_token = 0;
+	/* The record is embedded in `owner`, so nothing of it may be touched after this. */
+	kfree(p->owner);
+}
+
+/* Takes over a backing from a modeset unload.  The record is embedded in the entry it describes, so
+ * this cannot fail; the modeset module has already let go of the entry and never touches it again. */
+void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)
+{
+	if (!p)
+		return;
+	p->gpu_id = gpu_id;
+	p->h_client = h_client;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_add_tail(&p->link, &nv_rs_retained_sysmem_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: scanout backing parked for client 0x%x\n", h_client);
+}
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
@@ -667,7 +749,9 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -676,6 +760,12 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
+	}
+	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
+		if (p->gpu_id != gpu_id)
+			continue;
+		list_del(&p->link);
+		list_add_tail(&p->link, &todo_sys);
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
@@ -699,6 +789,13 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+			list_del(&p->link);
+			pr_info("nvidia_rs: released the parked scanout backing of client 0x%x, its GPU was confirmed stopped\n",
+				p->h_client);
+			nv_rs_sysmem_park_release(p, true);
+			released++;
+		}
 		return released;
 	}
 
@@ -707,13 +804,17 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	 * parked for it.  A client whose free is refused goes back on the parked list, but this
 	 * pass has already moved on to the next handle, so a client that keeps failing cannot keep
 	 * another one from being retried. */
-	while (!list_empty(&todo)) {
+	while (!list_empty(&todo) || !list_empty(&todo_sys)) {
 		struct nv_rs_rm_free_cmd cmd;
 		u32 h_client;
 		bool freed;
 
-		r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
-		h_client = r->h_client;
+		/* A client can have parked backings and no parked buffer, so either list names it. */
+		if (!list_empty(&todo))
+			h_client = list_first_entry(&todo, struct nv_rs_retained_dma, link)->h_client;
+		else
+			h_client = list_first_entry(&todo_sys, struct nv_rs_modeset_sysmem_park,
+						    link)->h_client;
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.op = NV_RS_RM_OP_FREE;
 		cmd.h_root = h_client;
@@ -744,6 +845,20 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+			if (p->h_client != h_client)
+				continue;
+			list_del(&p->link);
+			if (!freed) {
+				mutex_lock(&nv_rs_retained_dma_lock);
+				list_add_tail(&p->link, &nv_rs_retained_sysmem_list);
+				mutex_unlock(&nv_rs_retained_dma_lock);
+				continue;
+			}
+			pr_info("nvidia_rs: released the parked scanout backing of client 0x%x\n", h_client);
+			nv_rs_sysmem_park_release(p, true);
+			released++;
+		}
 	}
 
 	return released;
@@ -757,7 +872,9 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	unsigned int released = 0;
 
 	if (h_client == 0U)
@@ -769,12 +886,23 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
+	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
+		if (p->gpu_id != gpu_id || p->h_client != h_client)
+			continue;
+		list_del(&p->link);
+		list_add_tail(&p->link, &todo_sys);
+	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);
+		released++;
+	}
+	list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+		list_del(&p->link);
+		nv_rs_sysmem_park_release(p, true);
 		released++;
 	}
 	if (released)
@@ -785,11 +913,14 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	unsigned int drained = 0, kept = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	list_splice_init(&nv_rs_retained_sysmem_list, &todo_sys);
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
@@ -811,28 +942,123 @@ void nv_rs_modeset_dma_drain(void)
 		kfree(r);
 		drained++;
 	}
+	/* The same verdict settles the parked scanout backings. */
+	list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+		list_del(&p->link);
+		if (!nv_rs_dma_gpu_quiesced(p->gpu_id)) {
+			kept++;
+			continue;
+		}
+		pr_warn("nvidia_rs: releasing the parked scanout backing of client 0x%x, the GPU is gone\n",
+			p->h_client);
+		nv_rs_sysmem_park_release(p, false);
+		drained++;
+	}
 	if (kept)
-		pr_err("nvidia_rs: leaving %u parked buffer(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
+		pr_err("nvidia_rs: leaving %u parked buffer(s) and backing(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
 		       kept);
 	if (drained)
-		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
+		pr_warn("nvidia_rs: drained %u parked buffer(s) and backing(s), the GPU is gone\n", drained);
 }
+
+struct nv_rs_hda_wake_ctx {
+	struct device **devs;
+	unsigned int max_devs;
+	unsigned int count;
+};
+
+static int nv_rs_wake_hda_child(struct device *child, void *data)
+{
+	struct nv_rs_hda_wake_ctx *ctx = data;
+
+	if (!child->bus || !child->bus->name ||
+	    strcmp(child->bus->name, "hdaudio") != 0)
+		return 0;
+	if (ctx->count >= ctx->max_devs)
+		return 1;
+	get_device(child);
+	if (pm_runtime_resume_and_get(child) == 0)
+		ctx->devs[ctx->count++] = child;
+	else
+		put_device(child);
+	return 0;
+}
+
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs)
+{
+	struct nv_rs_hda_wake_ctx ctx = {
+		.devs = devs,
+		.max_devs = max_devs,
+		.count = 0U,
+	};
+	bool hda_ready = false;
+
+	if (!hda_pdev || !devs || max_devs == 0U)
+		return 0U;
+	if ((hda_pdev->class >> 8) != PCI_CLASS_MULTIMEDIA_HD_AUDIO)
+		return 0U;
+
+	device_lock(&hda_pdev->dev);
+	if (hda_pdev->dev.driver && hda_pdev->dev.driver->name &&
+	    strcmp(hda_pdev->dev.driver->name, "snd_hda_intel") == 0) {
+#ifdef CONFIG_PM_SLEEP
+		if (!hda_pdev->dev.power.is_suspended)
+			hda_ready = true;
+#else
+		hda_ready = true;
+#endif
+	}
+	device_unlock(&hda_pdev->dev);
+
+	if (hda_ready)
+		(void)device_for_each_child(&hda_pdev->dev, &ctx,
+					    nv_rs_wake_hda_child);
+
+	return ctx.count;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count)
+{
+	unsigned int i;
+
+	if (!devs)
+		return;
+	for (i = 0U; i < count; i++) {
+		if (devs[i] != NULL) {
+			pm_runtime_put_autosuspend(devs[i]);
+			put_device(devs[i]);
+			devs[i] = NULL;
+		}
+	}
+}
+
+EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_get);
+EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_put);
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
+EXPORT_SYMBOL(nv_rs_modeset_sysmem_park);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
+EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
 EXPORT_SYMBOL(nv_rs_modeset_free_stack);
 EXPORT_SYMBOL(nv_rs_modeset_enumerate_gpus);
 EXPORT_SYMBOL(nv_rs_modeset_open_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
+EXPORT_SYMBOL(nv_rs_modeset_open_gpu_reset_aware);
+EXPORT_SYMBOL(nv_rs_modeset_close_gpu_reset_aware);
+EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
+EXPORT_SYMBOL(nv_rs_modeset_rearm_vblank_intr);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_vram_free);
@@ -840,7 +1066,8 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
-EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
+EXPORT_SYMBOL(nv_rs_modeset_import_rm_file);
+EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages_v2);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
@@ -851,6 +1078,7 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
+EXPORT_SYMBOL(nv_rs_nvkms_cmd_from_620);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);
@@ -918,16 +1146,15 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_acquire_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_release_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_switch_mux);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_mux_state);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_set_fliplock_group);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_enable_vblank_sem_control);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_disable_vblank_sem_control);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_accel_vblank_sem_controls);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_63);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_64);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_vblank_sem_control);
+EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_offset_ok);
+EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_action);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_vrr_semaphore_request);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_backing);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_580);
 EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant);
@@ -938,6 +1165,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_perm_rollback);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke_expl);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_has);
+EXPORT_SYMBOL(nv_rs_nvkms_perm_has_head);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_register);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_unregister);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_alloc);
@@ -959,13 +1187,8 @@ EXPORT_SYMBOL(nv_rs_nvkms_disp_attr_get);
 EXPORT_SYMBOL(nv_rs_nvkms_disp_attr_valid);
 EXPORT_SYMBOL(nv_rs_nvkms_vblank_sync_en);
 EXPORT_SYMBOL(nv_rs_nvkms_vblank_sync_dis);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_en);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_dis);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_accel);
-EXPORT_SYMBOL(nv_rs_nvkms_fliplock_set);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_switch);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_get);
-EXPORT_SYMBOL(nv_rs_nvkms_cmd64_mark);
 EXPORT_SYMBOL(nv_rs_nvkms_decode_crc32_notifier);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_dev);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_file);
@@ -980,3 +1203,5 @@ EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
 EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_export_to_syncobj_point);
+EXPORT_SYMBOL(nv_rs_drm_validate_syncobj_get_syncfd);

@@ -90,6 +90,9 @@ impl<R> LinuxFaultRing<R> {
         dma: LinuxDma,
         entries: u32,
     ) -> Result<(), Error> {
+        // SAFETY: caller upholds `prepare_in_place`'s safety contract (`slot` is aligned,
+        // writable, exclusive storage for `Self`); every field is initialized via raw writes
+        // before creating `&mut Self` in `(*slot).allocate()`.
         unsafe {
             core::ptr::addr_of_mut!((*slot).dma).write(dma);
             core::ptr::addr_of_mut!((*slot).backing).write(None);
@@ -112,8 +115,11 @@ impl<R> LinuxFaultRing<R> {
     #[allow(clippy::result_large_err)] // no allocator; ownership must survive errors
     pub fn prepare(dma: LinuxDma, entries: u32) -> Result<Self, (Error, Self)> {
         let mut slot = core::mem::MaybeUninit::<Self>::uninit();
-        // The in-place entry initializes every field even on failure.
+        // SAFETY: `slot` provides aligned, writable, exclusive storage for `Self` and `dma`'s
+        // module/GPU owner is retained by the caller.
         let result = unsafe { Self::prepare_in_place(slot.as_mut_ptr(), dma, entries) };
+        // SAFETY: `prepare_in_place` initializes every field of `Self` unconditionally,
+        // including on error paths.
         let owner = unsafe { slot.assume_init() };
         match result {
             Ok(()) => Ok(owner),
@@ -231,8 +237,9 @@ impl<R> LinuxFaultRing<R> {
             .as_ref()
             .zip(self.mapping.as_ref())
             .ok_or(INVALID_STATE)?;
-        // The activation contract retains the coherent mapping and guarantees
-        // producer ownership until valid, then consumer ownership until GET.
+        // SAFETY: `offset` is bounds-checked within `entries * 32` while `self.active && !self.closed`,
+        // `(b, m)` is a live coherent DMA mapping, and `activate`'s safety contract guarantees
+        // producer ownership until the valid bit is set and consumer ownership until GET advances.
         unsafe { self.dma.read_shared_word(b, m, offset) }
             .map(u32::from_le)
             .map_err(|_| INVALID_STATE)
@@ -260,17 +267,18 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
         }
         Ok(h)
     }
-    fn acquire_payload(&mut self) -> Result<(), NvStatus> {
-        if self.readable.is_none() {
+    fn acquire_payload(&mut self, index: u32) -> Result<(), NvStatus> {
+        if self.readable != Some(index) {
             return Err(INVALID_STATE);
         }
+        let offset = self.offset(index, 0)?;
         let (b, m) = self
             .backing
             .as_ref()
             .zip(self.mapping.as_ref())
             .ok_or(INVALID_STATE)?;
         self.dma
-            .sync_for_cpu(b, m, 0, b.bytes)
+            .sync_for_cpu(b, m, offset, 32)
             .map_err(|_| INVALID_STATE)?;
         self.acquired = true;
         Ok(())
@@ -291,7 +299,7 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
         if self.header(index)? & 0x8000_0000 == 0 {
             return Err(INVALID_STATE);
         }
-        self.acquire_payload()?;
+        self.acquire_payload(index)?;
         for word in 0..8 {
             let offset = self.offset(index, word)?;
             let (b, m) = self
@@ -299,6 +307,9 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
                 .as_ref()
                 .zip(self.mapping.as_ref())
                 .ok_or(INVALID_STATE)?;
+            // SAFETY: `header` observed the valid bit and `acquire_payload` synced the 32-byte
+            // entry for CPU ownership; `offset` is bounds-checked within the live coherent mapping
+            // `(b, m)` and the producer does not touch this slot until GET advances.
             unsafe { self.dma.write_shared_word(b, m, offset, 0) }.map_err(|_| INVALID_STATE)?;
         }
         self.readable = None;

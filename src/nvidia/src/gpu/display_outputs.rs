@@ -14,6 +14,7 @@ use super::rom;
 use super::rom_bit;
 use super::rom_dcb::{
     self, Dcb4xDeviceEntry, DcbConnectorEntry, DcbDeviceType, DcbGpioEntry, DcbI2cEntry,
+    DCB_SIGNATURE,
 };
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -21,17 +22,14 @@ use nv_rs_abi::NvStatus;
 /// Maximum outputs tracked per display head group (matches `NVKMS_MAX_CONNECTORS_PER_DISP`).
 pub const MAX_BOARD_OUTPUTS: usize = 16;
 
-/// `NV_ERR_BUFFER_TOO_SMALL` (0x03) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
-pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = NvStatus(0x03);
+/// `NV_ERR_BUFFER_TOO_SMALL` (0x02) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
+pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = crate::rmapi::status::BUFFER_TOO_SMALL;
 /// `NV_ERR_INVALID_DATA` (0x25) — malformed DCB header, signature, or entry size.
 pub const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 /// `NV_ERR_INVALID_OFFSET` (0x37) — DCB offset or table extends past the VBIOS image.
 pub const NV_ERR_INVALID_OFFSET: NvStatus = NvStatus(0x37);
 /// `NV_ERR_INVALID_STATE` (0x40) — DCB claims a display head beyond the silicon profile.
 pub const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
-
-/// DCB 4.x signature (`"DCBN"` / `0x4edcbdcb`).
-const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
 
 /// One enumerated physical display output on a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1869,5 +1867,15 @@ mod tests {
             board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell1)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn buffer_too_small_matches_stock_nv_status_0x02() {
+        assert_eq!(NV_ERR_BUFFER_TOO_SMALL, NvStatus(0x02));
+        assert_eq!(
+            NV_ERR_BUFFER_TOO_SMALL,
+            crate::rmapi::status::BUFFER_TOO_SMALL
+        );
+        assert_ne!(NV_ERR_BUFFER_TOO_SMALL, crate::rmapi::status::BUSY_RETRY);
     }
 }

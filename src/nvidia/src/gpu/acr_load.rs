@@ -61,6 +61,7 @@ use super::{
     firmware_signature,
     firmware_unpack::Workspace,
     nvdec_hs_run::{self as flcn, Falcon, GpuFlags},
+    registers::RegisterIo,
     wpr_blob::{self, Composed, Gv100Inputs},
 };
 use nv_rs_abi::NvStatus;
@@ -682,12 +683,7 @@ fn prepare_image<'a, S: Services>(
 }
 
 pub(super) fn put(target: &mut [u8], offset: usize, value: u32) {
-    for (destination, source) in target[offset..offset + 4]
-        .iter_mut()
-        .zip(value.to_le_bytes())
-    {
-        *destination = core::hint::black_box(source);
-    }
+    crate::le::idx::put_u32_opaque(target, offset, value);
 }
 
 /// OBJACR+110, _nv016753rm on its CPU branch, for the one region: fills
@@ -881,12 +877,17 @@ pub(super) fn dmem<S: Services>(
     }
     flcn::wr(io, falcon, flcn::DMEMC, control)?;
     for word in source.as_chunks::<4>().0 {
-        flcn::wr(io, falcon, flcn::DMEMD, u32::from_le_bytes(*word))?;
+        flcn::wr(io, falcon, flcn::DMEMD, crate::le::idx::u32(word, 0))?;
         if checked && flcn::rd(io, falcon, flcn::DMEMC)? & 0xe000_0000 != 0 {
             return Ok(DMEM_FAULT);
         }
     }
     Ok(NvStatus::OK)
+}
+
+pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {
+    put(target, offset, value as u32);
+    put(target, offset + 4, (value >> 32) as u32);
 }
 
 /// OBJMC+198, _nv043581rm. Compared by execution only for a 0x80 value whose
@@ -1006,17 +1007,9 @@ fn launch<S: Services>(
         Ok(address) => address,
         Err(status) => return Ok(status),
     };
-    for (offset, value) in address.to_le_bytes().into_iter().enumerate() {
-        descriptor[0x24 + offset] = core::hint::black_box(value);
-    }
-    let mut data = [0u8; 8];
-    for (destination, source) in data.iter_mut().zip(&descriptor[0x40..0x48]) {
-        *destination = core::hint::black_box(*source);
-    }
-    let data = u64::from_le_bytes(data).wrapping_add(address);
-    for (offset, value) in data.to_le_bytes().into_iter().enumerate() {
-        descriptor[0x40 + offset] = core::hint::black_box(value);
-    }
+    put_u64(descriptor, 0x24, address);
+    let data = crate::le::idx::u64(descriptor, 0x40).wrapping_add(address);
+    put_u64(descriptor, 0x40, data);
     if space {
         bind(
             io,
@@ -1394,14 +1387,24 @@ pub const PMU_STATE_RUNNING: u32 = 1;
 /// Scratch register 1 and the bit PMU+2f0 sets in it.
 pub const SCRATCH_PMU_REQUEST: u32 = 1;
 pub const PMU_STOP_REQUEST: u32 = 0x200;
+/// GV100 `_nv028552rm` reads PMU Falcon `+0x548` (`0x10a000`) plus `0x100`.
+pub const PMU_HALT_STATUS_REGISTER: u32 = 0x10a100;
+/// `_nv028552rm` accepts the PMU halt status only when bit 4 is set.
+pub const PMU_HALT_STATUS_BIT: u32 = 1 << 4;
 /// Interval _nv052403rm passes to the wait, in microseconds.
 pub const PMU_STOP_WAIT_US: u32 = 10_000;
 /// Line _nv052260rm passes to _nv059505rm.
 pub const PMU_WAIT_CHECK_LINE: u32 = 0x101;
 
+/// `_nv028552rm(gpu, PMU Falcon)`: test the configured GV100 halt register.
+/// As in stock, only bit 4 counts: an all-ones word ends the PREOS wait. The release of the Devinit
+/// DMA uses `flcn::cpuctl_is_halted`, which refuses error words.
+pub fn pmu_falcon_halted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
+    Ok(io.read32(PMU_HALT_STATUS_REGISTER)? & PMU_HALT_STATUS_BIT != 0)
+}
+
 fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
-    // _nv028552rm on the PMU Falcon.
-    Ok(io.read32(PMU_BASE + flcn::CPUCTL)? & flcn::CPUCTL_HALTED != 0)
+    Ok(pmu_falcon_halted(io)?)
 }
 
 /// PMU+2f0, _nv052403rm(gpu, pmu): bit 9 of scratch register 1 is set
@@ -1410,6 +1413,7 @@ fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
 /// halted. A wait that ends by time calls the PMU class function at vtable
 /// +508 and returns 0x65; a time check that returns another status does not
 /// end the wait, and that status is returned once the PMU reads as halted.
+/// `_nv052403rm` sets scratch 1 before the wait without a CPUCTL precondition.
 pub fn pmu_slot_2f0<S: Services>(io: &mut S) -> Result<NvStatus, Error> {
     let word = io.vbios_slot_238(SCRATCH_PMU_REQUEST)?;
     io.vbios_slot_240(SCRATCH_PMU_REQUEST, word | PMU_STOP_REQUEST)?;

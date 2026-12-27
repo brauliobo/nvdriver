@@ -28,8 +28,8 @@ macro_rules! forward_memory {
         }
     };
     (@method flush_gpu_cache) => {
-        fn flush_gpu_cache(&mut self, g: u32) {
-            self.inner.flush_gpu_cache(g);
+        fn flush_gpu_cache(&mut self, g: u32) -> Result<(), NvStatus> {
+            self.inner.flush_gpu_cache(g)
         }
     };
     (@method free_pages) => {
@@ -4487,8 +4487,8 @@ fn sem_surf_round5_seqlock_interleaving_rejects_provisional_rollback() {
         fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> NvStatus {
             self.inner.borrow_mut().reserve_page_tables(g, a, s)
         }
-        fn flush_gpu_cache(&mut self, g: u32) {
-            self.inner.borrow_mut().flush_gpu_cache(g);
+        fn flush_gpu_cache(&mut self, g: u32) -> Result<(), NvStatus> {
+            self.inner.borrow_mut().flush_gpu_cache(g)
         }
         fn map_video(&mut self, g: u32, o: u64, l: u64, f: i32) -> Result<u64, NvStatus> {
             self.inner.borrow_mut().map_video(g, o, l, f)
@@ -9768,8 +9768,8 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     );
     let nested_entry = node.classes.find(cl, nested).unwrap();
     assert_eq!((nested_entry.parent, nested_entry.gpu_id), (alias, gpu_b));
-    // `sub_a` is depth 2 and `nested` depth 4: the chain fills depths 5 and 6.
-    let chain = 0x4d00u32..0x4d02;
+    // `sub_a` is depth 2 and `nested` depth 4: the chain fills depths 5 through `MAX_RESOURCE_DEPTH`.
+    let chain = 0x4d00u32..(0x4d00 + u32::from(super::server::MAX_RESOURCE_DEPTH) - 4);
     for handle in chain.clone() {
         let parent = if handle == chain.start {
             nested
@@ -9810,7 +9810,7 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
         &mut dup,
         &mut [],
     );
-    assert_eq!(st, status::ILLEGAL_ACTION.0);
+    assert_eq!(st, status::INVALID_OBJECT_PARENT.0);
     assert!(node.classes.find(cl, too_deep).is_none());
     assert!(node.server.resource_meta(cl, too_deep).is_none());
     let mut top = [0u8; 32];
@@ -11923,20 +11923,23 @@ fn resources_stop_at_stock_max_depth_and_gpu_teardown_frees_the_deepest_from_bot
             let mut params = std::vec![0u8; size];
             alloc_with(node, os, eng, who, client, parent, handle, 0x2, &mut params)
         };
-    // The client is depth 0, the device 1 and the subdevice 2: context DMAs fill depths 3 to 6.
+    // The client is depth 0, the device 1 and the subdevice 2: context DMAs fill depths 3 through `MAX_RESOURCE_DEPTH`.
+    let max_handle = 0x0200 + u32::from(super::server::MAX_RESOURCE_DEPTH);
     let mut deepest = subdevice;
-    for handle in 0x0203..=0x0206u32 {
+    for handle in 0x0203..=max_handle {
         assert_eq!(ctxdma(&mut node, &mut os, &mut eng, deepest, handle), 0);
         deepest = handle;
     }
+    let overflow_alloc = max_handle + 1;
+    let overflow_dup = max_handle + 2;
     assert_eq!(
-        ctxdma(&mut node, &mut os, &mut eng, deepest, 0x0207),
-        status::ILLEGAL_ACTION.0
+        ctxdma(&mut node, &mut os, &mut eng, deepest, overflow_alloc),
+        status::INVALID_OBJECT_PARENT.0
     );
-    assert!(node.classes.find(client, 0x0207).is_none());
-    assert!(node.server.resource_meta(client, 0x0207).is_none());
+    assert!(node.classes.find(client, overflow_alloc).is_none());
+    assert!(node.server.resource_meta(client, overflow_alloc).is_none());
     let mut dup = [0u8; 28];
-    for (i, value) in [client, deepest, 0x0208, client, 0x0203]
+    for (i, value) in [client, deepest, overflow_dup, client, 0x0203]
         .into_iter()
         .enumerate()
     {
@@ -11951,9 +11954,9 @@ fn resources_stop_at_stock_max_depth_and_gpu_teardown_frees_the_deepest_from_bot
         &mut dup,
         &mut [],
     );
-    assert_eq!(st, status::ILLEGAL_ACTION.0);
-    assert!(node.classes.find(client, 0x0208).is_none());
-    assert!(node.server.resource_meta(client, 0x0208).is_none());
+    assert_eq!(st, status::INVALID_OBJECT_PARENT.0);
+    assert!(node.classes.find(client, overflow_dup).is_none());
+    assert!(node.server.resource_meta(client, overflow_dup).is_none());
 
     let detached = crate::rmapi::slab::without_growth(|| node.detach_full(&mut os, &mut eng, gpu));
     assert_eq!(detached, 1);

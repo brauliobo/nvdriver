@@ -646,38 +646,14 @@ fn disp_0290(params: &mut [u8]) -> NvStatus {
     params[11] = 0x00;
     let mut i = 0usize;
     while i < 256 {
-        let v = ((i as u16) << 8).to_le_bytes();
+        let v = (i as u16) << 8;
         let off = 12 + i * 2;
-        params[off] = v[0];
-        params[off + 1] = v[1];
-        params[off + 512] = v[0];
-        params[off + 513] = v[1];
-        params[off + 1024] = v[0];
-        params[off + 1025] = v[1];
+        le::idx::put_u16(params, off, v);
+        le::idx::put_u16(params, off + 512, v);
+        le::idx::put_u16(params, off + 1024, v);
         i += 1;
     }
     status::OK
-}
-
-/// `0x007302a8` (`_nv025539rm`): `op = params[0]`: `1..=6` -> `OK` (`3` clears `params[0x74]`,
-/// `6` clears `params[0x80]`), else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn disp_02a8(params: &mut [u8]) -> NvStatus {
-    if params.len() < 132 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    match params[0] {
-        1 | 2 | 4 | 5 => status::OK,
-        3 => {
-            params[0x74] = 0;
-            status::OK
-        }
-        6 => {
-            params[0x80] = 0;
-            status::OK
-        }
-        _ => status::INVALID_ARGUMENT,
-    }
 }
 
 /// `0x0073013c` / `0x00730285` (`_nv025447rm` / `_nv025475rm`): validates `u32@4` is a single
@@ -776,7 +752,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DISP73_0281 => disp_0281(params),
         CMD_DISP73_0290 => disp_0290(params),
         CMD_DISP73_02A7 | CMD_DISP73_02AE => disp_zero4_ok(params),
-        CMD_DISP73_02A8 => disp_02a8(params),
+        CMD_DISP73_02A8 => super::hdmi_frl::capacity(params),
         CMD_DISP73_114A => disp_114a(params),
         CMD_DISP73_1153 => disp_1153(params),
         CMD_DISP73_1367 | CMD_DISP73_136C | CMD_DISP73_137E | CMD_DISP73_137F => {

@@ -5,6 +5,11 @@ import os
 import subprocess
 import tempfile
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NO = "/nonexistent"
 
@@ -12,11 +17,12 @@ NO = "/nonexistent"
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "smoke")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
-                        os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
+                        os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True, timeout=60)
 
         def run(*args):
-            return subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+            return subprocess.run([exe, *args], capture_output=True, text=True, check=False, timeout=10)
 
         # a positional path before --card would be replaced by the card, or replace it: refused at parsing
         for args in ([f"{NO}/modeset", "--card", f"{NO}/card1"], [f"{NO}/modeset", f"--card={NO}/card1"],

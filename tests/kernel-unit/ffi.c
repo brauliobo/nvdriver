@@ -6,12 +6,137 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <string.h>
 #include "linux/types.h"
+#include <string.h>
 
-struct nv_rs_irq_ops;
+/* Minimal no-op adapters for the first-open stage fixture. */
+u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
+int nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    return pci ? 0 : -EINVAL;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
+{
+    if (!pci || gen < 1 || gen > 5)
+        return -EINVAL;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
+}
+u32 nv_rs_force_pcie_gen(void) { return 0; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+bool nv_rs_bringup_bar1(void) { return false; }
+bool nv_rs_runtime_engines(void) { return false; }
+bool nv_rs_nvlink_enabled(void) { return false; }
+bool nv_rs_disable_ecc(void) { return false; }
+void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
+{ (void)pci; (void)off; (void)value; }
+void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
+{ (void)pci; (void)error; (void)records; (void)bytes; }
+void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
+{ *seconds = 7; *microseconds = 8; }
+int nv_rs_software_manager_lock(void) { return 0; }
+void nv_rs_software_manager_unlock(void) {}
+static const uint8_t *fixture_firmware_data;
+static size_t fixture_firmware_size;
+void fixture_firmware_set(const uint8_t *data, size_t size)
+{ fixture_firmware_data = data; fixture_firmware_size = size; }
+/* Files by name come before the one blob that stands for every name. */
+#define NV_RS_TEST_FILES 3u
+static struct { const char *name; const uint8_t *data; size_t size; } fixture_firmware_files[NV_RS_TEST_FILES];
+static u32 fixture_firmware_open;
+void fixture_firmware_file_set(u32 slot, const char *name, const uint8_t *data, size_t size)
+{
+    if (slot >= NV_RS_TEST_FILES)
+        abort();
+    fixture_firmware_files[slot].name = name;
+    fixture_firmware_files[slot].data = data;
+    fixture_firmware_files[slot].size = size;
+}
+/* Requests that were not released yet. */
+u32 fixture_firmware_held(void) { return fixture_firmware_open; }
+int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{
+    const uint8_t *found = fixture_firmware_data;
+    size_t bytes = fixture_firmware_size;
+
+    (void)pci;
+    for (u32 i = 0; i < NV_RS_TEST_FILES; ++i) {
+        if (fixture_firmware_files[i].name && !strcmp(fixture_firmware_files[i].name, (const char *)name)) {
+            found = fixture_firmware_files[i].data;
+            bytes = fixture_firmware_files[i].size;
+        }
+    }
+    if (!found)
+        return -2;
+    ++fixture_firmware_open;
+    *data = found;
+    *size = bytes;
+    *handle = (void *)found;
+    return 0;
+}
+void nv_rs_firmware_release(void *handle) { (void)handle; --fixture_firmware_open; }
+int nv_rs_registry_close(void *context) { (void)context; return 0; }
+bool nv_rs_hardware_inventory(void) { return false; }
+void fixture_gpu_owner_destroy(void *owner) { (void)owner; }
+void fixture_gpu_owner_retry(void *owner) { (void)owner; }
+int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
+void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
+
+struct nv_rs_irq_ops {
+    int (*mask)(void *context);
+    int (*unmask)(void *context);
+    unsigned int (*top)(void *context, unsigned int vector);
+    void (*thread)(void *context, unsigned int vector);
+};
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t disp_irq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vbios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+unsigned long nv_rs_pci_disp_irq_lock(void *pci)
+{
+    (void)pci;
+    if (pthread_mutex_lock(&disp_irq_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_pci_disp_irq_unlock(void *pci, unsigned long flags)
+{
+    (void)pci;
+    if (flags || pthread_mutex_unlock(&disp_irq_lock))
+        abort();
+}
+
+void nv_rs_vbios_pool_lock(void)
+{
+    if (pthread_mutex_lock(&vbios_pool_lock))
+        abort();
+}
+
+void nv_rs_vbios_pool_unlock(void)
+{
+    if (pthread_mutex_unlock(&vbios_pool_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&live_fan_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_release(void)
+{
+    if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -26,13 +151,54 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
-u64 nv_rs_clock_monotonic_ns(void)
+static pthread_mutex_t gp102_events_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t nv_rs_gp102_events_lock(void)
+{
+    if (pthread_mutex_lock(&gp102_events_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_gp102_events_unlock(size_t flags)
+{
+    if (flags || pthread_mutex_unlock(&gp102_events_lock))
+        abort();
+}
+
+static u32 fixture_gp102_events_mask;
+void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
+u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
+
+/* The waits of the code under test do not sleep; the clock counts them as if they had. */
+static u64 fixture_waited_ns;
+void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
+static u64 fixture_host_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
+/* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
+static u64 fixture_host_stopped_at;
+void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+/* A DMA revocation due at a time of this clock (TestDmaRevoked::from in ga10x_gsp.rs): it takes effect when the clock
+ * is read at or past that time. A host thread that revokes after some host time cannot stand in for it, as the waits
+ * above make this clock run far ahead of the host's: a 20 ms host sleep came to seconds of a polling wait. */
+void fixture_suspend_dma_revoke(bool revoked); /* tests/dma-mock/ffi.c */
+static u64 fixture_dma_revoke_at;
+void fixture_clock_revoke_dma_at(u64 at) { fixture_dma_revoke_at = at; }
+u64 nv_rs_clock_monotonic_ns(void)
+{
+    u64 now = (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
+    if (fixture_dma_revoke_at && now >= fixture_dma_revoke_at) {
+        fixture_dma_revoke_at = 0;
+        fixture_suspend_dma_revoke(true);
+    }
+    return now;
+}
+/* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
+u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -47,7 +213,29 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *
     *coherent = false;
     return nv_rs_uvm_alloc_pt_page(dma, cpu);
 }
-void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+/* The pages freed since nv_rs_test_uvm_mmap_reset(), as far as they fit. */
+static void *test_uvm_freed_pages[64];
+static u32 test_uvm_freed_count;
+
+void nv_rs_uvm_free_pt_page(void *cpu)
+{
+    if (test_uvm_freed_count < 64)
+        test_uvm_freed_pages[test_uvm_freed_count] = cpu;
+    test_uvm_freed_count++;
+    free(cpu);
+}
+
+/* How often `cpu` was freed. Aborts when the log overflowed. */
+u32 nv_rs_test_uvm_frees_of(const void *cpu)
+{
+    u32 found = 0;
+
+    if (test_uvm_freed_count > 64)
+        abort();
+    for (u32 i = 0; i < test_uvm_freed_count; ++i)
+        found += test_uvm_freed_pages[i] == cpu;
+    return found;
+}
 bool nv_rs_uvm_pt_location_vid(void) { return true; }
 void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
 {
@@ -90,13 +278,86 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
 }
-void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
+/* While set, every allocation of the RM tables fails, as kvzalloc does without memory. */
+static bool rmapi_alloc_fails;
+void nv_rs_test_rmapi_alloc_fails(bool fails) { rmapi_alloc_fails = fails; }
+void *nv_rs_rmapi_kvzalloc(size_t bytes) { return rmapi_alloc_fails ? NULL : calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
-void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
-bool nv_rs_ga10x_events_enabled(void) { return false; }
+bool nv_rs_gsp_sleep_selftest(void) { return false; }
+void *nv_rs_uvm_dev_get(u32) { return NULL; }
+void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value)
+{
+    if (cpu) {
+        u32 *p = (u32 *)((uint8_t *)cpu + offset);
+        *p = value;
+    }
+}
+/* Errors reported through nv_rs_ga10x_error, counted for the release tests. */
+static unsigned long ga10x_errors;
+static u64 ga10x_error_code;
+void nv_rs_ga10x_error(void *pci, const uint8_t *what, u64 a, u64 b, u64 c, u64 d)
+{
+    (void)pci;
+    (void)what;
+    (void)b;
+    (void)c;
+    (void)d;
+    ga10x_errors++;
+    ga10x_error_code = a;
+}
+unsigned long fixture_ga10x_errors(void);
+unsigned long fixture_ga10x_errors(void)
+{
+    return ga10x_errors;
+}
+u64 fixture_ga10x_error_code(void);
+u64 fixture_ga10x_error_code(void)
+{
+    return ga10x_error_code;
+}
+bool nv_rs_ga10x_gsp_enabled(void) { return true; }
+/* While set, GA10x events are on and the hard interrupt's register accesses go to this model of a test. */
+typedef int (*fixture_irq_regs_fn)(void *pci, u64 offset, u32 *value, bool write);
+static fixture_irq_regs_fn irq_regs;
+void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
+bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
+bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static const char *ga10x_nvlink = "off";
+const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
+void fixture_set_ga10x_nvlink(const char *value);
+void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
+static pthread_mutex_t uvm_kchan_lock[8] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
+bool nv_rs_uvm_kchan_lock(u32 port)
+{
+    if (port >= 8)
+        return false;
+    if (pthread_mutex_lock(&uvm_kchan_lock[port]))
+        abort();
+    return true;
+}
+void nv_rs_uvm_kchan_unlock(u32 port)
+{
+    if (port < 8 && pthread_mutex_unlock(&uvm_kchan_lock[port]))
+        abort();
+}
+u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
+static pthread_mutex_t uvm_r620_fault_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_r620_fault_lock))
+        abort();
+}
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_r620_fault_lock))
+        abort();
+}
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
@@ -134,17 +395,245 @@ u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
 {
     return take_line(last_xid_line, &last_xid_len, out, len);
 }
-u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
+/* An error-notifier write answers what the test set. */
+static u32 kernel_write_status;
+void nv_rs_test_kernel_write_status(u32 status) { kernel_write_status = status; }
+/* While the log is on, the writes into the memory of client allocations: `token << 32 | offset` and the bytes. */
+static bool kernel_write_log_on;
+static u32 kernel_write_count;
+static u64 kernel_write_at[16];
+static uint8_t kernel_write_bytes[16][16];
+void fixture_kernel_write_log(bool on)
+{
+    kernel_write_log_on = on;
+    kernel_write_count = 0;
+    memset(kernel_write_bytes, 0, sizeof(kernel_write_bytes));
+}
+u32 fixture_kernel_write_take(u32 i, u64 *at, uint8_t *bytes)
+{
+    if (i < kernel_write_count) {
+        *at = kernel_write_at[i];
+        memcpy(bytes, kernel_write_bytes[i], 16);
+    }
+    return kernel_write_count;
+}
+/* Semaphore memory of the deferred event pass: one value for every read on this thread, writes accepted. */
+static _Thread_local bool fake_sem_on;
+static _Thread_local u64 fake_sem_value;
+void nv_rs_test_fake_sem_memory(bool on, u64 value)
+{
+    fake_sem_on = on;
+    fake_sem_value = value;
+}
+static void need_fake_sem(const char *name)
+{
+    if (!fake_sem_on) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
+    *value = (u32)fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
+    *value = fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
+{
+    if (kernel_write_log_on) {
+        if (kernel_write_count == 16 || length > 16) {
+            fputs("kernel write log: too many or too long writes\n", stderr);
+            abort();
+        }
+        kernel_write_at[kernel_write_count] = token << 32 | offset;
+        memcpy(kernel_write_bytes[kernel_write_count++], bytes, length);
+    }
+    return kernel_write_status;
+}
+static _Thread_local u32 test_pci_gpu_id = UINT32_MAX;
+void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
+u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
+void nv_rs_rmapi_revoke_runtime_userd(u32, bool) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
-void nv_rs_os_sleep_us(u32) {}
+void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
-int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
-void nv_rs_rmapi_engine_events_later(void) {}
+static int nv_rs_test_tgid_sentinel;
+void *nv_rs_rmapi_current_tgid(bool retain)
+{
+    (void)retain;
+    return &nv_rs_test_tgid_sentinel;
+}
+static int fixture_gp102_ee_rc;
+static u32 fixture_gp102_ee_posts;
+static u32 fixture_gp102_ee_last_mask;
+static u32 fixture_gp102_ee_later;
+void fixture_gp102_engine_events_set(int rc)
+{
+    fixture_gp102_ee_rc = rc;
+    fixture_gp102_ee_posts = 0;
+    fixture_gp102_ee_last_mask = 0;
+    fixture_gp102_ee_later = 0;
+}
+void fixture_gp102_engine_events_counts(u32 *posts, u32 *last_mask, u32 *later)
+{
+    *posts = fixture_gp102_ee_posts;
+    *last_mask = fixture_gp102_ee_last_mask;
+    *later = fixture_gp102_ee_later;
+}
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    (void)gpu;
+    fixture_gp102_ee_posts++;
+    fixture_gp102_ee_last_mask = mask;
+    return fixture_gp102_ee_rc;
+}
+void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
+void nv_rs_channel_sample_schedule(void) {}
+bool nv_rs_pci_is_suspended(void *) { return false; }
+static _Thread_local struct {
+    int rc;
+    u32 status;
+    uint8_t fill;
+    const uint8_t *image;
+    size_t image_len;
+    u32 calls;
+    u32 last_offset;
+    u32 last_bytes;
+    void *last_pci;
+    u32 fail_once; /* the next read at this offset fails; 0: none */
+    u32 fail_call; /* the read with this number fails, the first is 1; 0: none */
+} test_rom_acpi = {
+    .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
+};
+
+void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
+{
+    test_rom_acpi.rc = rc;
+    test_rom_acpi.status = status;
+    test_rom_acpi.fill = fill;
+    test_rom_acpi.image = NULL;
+    test_rom_acpi.image_len = 0;
+    test_rom_acpi.calls = 0;
+    test_rom_acpi.last_offset = 0;
+    test_rom_acpi.last_bytes = 0;
+    test_rom_acpi.last_pci = NULL;
+    test_rom_acpi.fail_once = 0;
+    test_rom_acpi.fail_call = 0;
+}
+
+void nv_rs_test_rom_acpi_fail_once(u32 offset)
+{
+    test_rom_acpi.fail_once = offset;
+}
+
+void nv_rs_test_rom_acpi_fail_call(u32 call)
+{
+    test_rom_acpi.fail_call = call;
+}
+
+void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
+{
+    nv_rs_test_rom_acpi_set(0, 0, 0);
+    test_rom_acpi.image = image;
+    test_rom_acpi.image_len = image_len;
+}
+
+void nv_rs_test_rom_acpi_reset(void)
+{
+    nv_rs_test_rom_acpi_set(0, 0x56, 0);
+}
+
+/* Campaign shim: one full-page `_ROM` image, or none (unsupported status). */
+void nv_rs_test_rom_acpi_image_set(const uint8_t *img)
+{
+    if (img)
+        nv_rs_test_rom_acpi_set_image(img, 4096);
+    else
+        nv_rs_test_rom_acpi_reset();
+}
+
+void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, void **last_pci)
+{
+    if (calls)
+        *calls = test_rom_acpi.calls;
+    if (last_offset)
+        *last_offset = test_rom_acpi.last_offset;
+    if (last_bytes)
+        *last_bytes = test_rom_acpi.last_bytes;
+    if (last_pci)
+        *last_pci = test_rom_acpi.last_pci;
+}
+
+int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32 *nv_status)
+{
+    test_rom_acpi.calls++;
+    test_rom_acpi.last_pci = pci;
+    test_rom_acpi.last_offset = offset;
+    test_rom_acpi.last_bytes = bytes;
+    if (!nv_status)
+        return -EINVAL;
+    *nv_status = test_rom_acpi.status;
+    if (test_rom_acpi.rc != 0)
+        return test_rom_acpi.rc;
+    if (offset && offset == test_rom_acpi.fail_once) {
+        test_rom_acpi.fail_once = 0;
+        *nv_status = 0xffff; /* NV_ERR_GENERIC */
+        return 0;
+    }
+    if (test_rom_acpi.calls == test_rom_acpi.fail_call) {
+        *nv_status = 0xffff; /* NV_ERR_GENERIC */
+        return 0;
+    }
+    if (test_rom_acpi.status == 0 && destination) {
+        unsigned char *out = (unsigned char *)destination;
+        if (test_rom_acpi.image) {
+            if ((size_t)offset > test_rom_acpi.image_len ||
+                (size_t)bytes > test_rom_acpi.image_len - (size_t)offset) {
+                *nv_status = 0xffff; /* NV_ERR_GENERIC */
+                return 0;
+            }
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = test_rom_acpi.image[(size_t)offset + i];
+        } else {
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = (unsigned char)(test_rom_acpi.fill + (i & 0xff));
+        }
+    }
+    return 0;
+}
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+static u32 last_power_cap_mw;
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
+{
+    (void)gpu_id;
+    last_power_cap_mw = power_cap_mw;
+}
+u32 nv_rs_test_last_power_cap_mw(void) { return last_power_cap_mw; }
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
+{
+    (void)gpu_id; (void)gc6; (void)gcoff;
+}
 
 struct nv_rs_fast_nonstall_entry {
     u32 gpu_id;
@@ -383,11 +872,111 @@ u32 nv_rs_test_fast_nonstall_total_posts(void)
 }
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
+u64 nv_rs_rmapi_os_file_owner(void *filp) { (void)filp; return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
+static _Thread_local bool test_outside_init_pid_ns;
+bool nv_rs_rmapi_os_in_init_pid_ns(void) { return !test_outside_init_pid_ns; }
+void nv_rs_test_set_outside_init_pid_ns(bool outside) { test_outside_init_pid_ns = outside; }
+/* A process reference is its number plus a tag; the live ones are counted, so a test sees each taken
+ * reference dropped. The caller's namespace sees a process by its own number. */
+#define NV_RS_TEST_PID_TAG 0x7e5700000000ull
+static _Thread_local long test_pid_refs;
+u64 nv_rs_rmapi_os_get_pid(u32 pid)
+{
+    if (pid == 0)
+        return 0;
+    test_pid_refs++;
+    return NV_RS_TEST_PID_TAG | pid;
+}
+void nv_rs_rmapi_os_put_pid(u64 handle)
+{
+    if (handle == 0)
+        return;
+    if ((handle & ~0xffffffffull) != NV_RS_TEST_PID_TAG || --test_pid_refs < 0)
+        abort();
+}
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
+long nv_rs_test_pid_refs(void) { return test_pid_refs; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
-void nv_rs_uvm_fault_poll_start(void) {}
-void nv_rs_uvm_schedule_deferred_drain(void) {}
+void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
+static _Thread_local bool fail_next_uvm_procfs_add;
+static _Thread_local bool skip_uvm_procfs_add;
+static _Thread_local u32 uvm_procfs_add_calls;
+static _Thread_local u32 uvm_procfs_remove_calls;
+static _Thread_local u32 uvm_procfs_last_gpu_id;
+static _Thread_local u64 uvm_procfs_added_retained[32];
+
+void nv_rs_test_fail_next_uvm_procfs_add(void)
+{
+    fail_next_uvm_procfs_add = true;
+}
+
+/* A foreign tree owns the path: add_gpu publishes nothing and returns nonzero. */
+void nv_rs_test_skip_uvm_procfs_add(bool skip)
+{
+    skip_uvm_procfs_add = skip;
+}
+
+void nv_rs_test_uvm_procfs_calls(u32 *add, u32 *remove)
+{
+    *add = uvm_procfs_add_calls;
+    *remove = uvm_procfs_remove_calls;
+}
+
+/* The gpu_id the last add_gpu was asked to resolve the device of. */
+u32 nv_rs_test_uvm_procfs_last_gpu_id(void)
+{
+    return uvm_procfs_last_gpu_id;
+}
+
+/* The retained_count the last add_gpu of `slot` was given. */
+u64 nv_rs_test_uvm_procfs_added_retained(u32 slot)
+{
+    return slot < 32 ? uvm_procfs_added_retained[slot] : 0;
+}
+
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32, u32 gpu_id, const uint8_t *, u64 retained, const void *)
+{
+    uvm_procfs_add_calls++;
+    uvm_procfs_last_gpu_id = gpu_id;
+    if (slot < 32)
+        uvm_procfs_added_retained[slot] = retained;
+    if (fail_next_uvm_procfs_add) {
+        fail_next_uvm_procfs_add = false;
+        return -ENOMEM;
+    }
+    return skip_uvm_procfs_add ? 1 : 0;
+}
+
+void nv_rs_uvm_procfs_set_retained(u32, u64) {}
+void nv_rs_uvm_procfs_remove_gpu(u32)
+{
+    uvm_procfs_remove_calls++;
+}
+void nv_rs_uvm_fault_poll_r620_abandon(void) { }
+void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+static _Thread_local bool fail_uvm_hmm_range_taken;
+static _Thread_local u32 uvm_hmm_ranges_taken;
+/* While set, no retirement of the pageable pages under a new range is confirmed. */
+void nv_rs_test_fail_uvm_hmm_range_taken(bool fail) { fail_uvm_hmm_range_taken = fail; }
+u32 nv_rs_test_uvm_hmm_ranges_taken(void) { return uvm_hmm_ranges_taken; }
+bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
+{
+    (void)gpu_id;
+    (void)va_space;
+    (void)start;
+    (void)end;
+    uvm_hmm_ranges_taken++;
+    return !fail_uvm_hmm_range_taken;
+}
+void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
+static u32 uvm_drains_scheduled;
+void nv_rs_uvm_schedule_deferred_drain(void) { uvm_drains_scheduled++; }
+u32 nv_rs_test_uvm_drains_scheduled(void) { return uvm_drains_scheduled; }
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \
     result name(__VA_ARGS__) \
@@ -396,16 +985,74 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
         abort(); \
     }
 
+static _Thread_local struct {
+    bool active;
+    u32 tgid;
+    u64 start_time;
+    u32 uid;
+    int nice;
+    bool has_desktop_cap;
+} test_current_task;
+
+void nv_rs_test_set_current_task(
+    bool active, u32 tgid, u64 start_time, u32 uid, int nice, bool has_desktop_cap)
+{
+    test_current_task.active = active;
+    test_current_task.tgid = tgid;
+    test_current_task.start_time = start_time;
+    test_current_task.uid = uid;
+    test_current_task.nice = nice;
+    test_current_task.has_desktop_cap = has_desktop_cap;
+}
+
+#define CURRENT_TASK_STUB(result, name, field) \
+    result name(void) \
+    { \
+        if (test_current_task.active) \
+            return test_current_task.field; \
+        fputs("unexpected kernel call: " #name "\n", stderr); \
+        abort(); \
+    }
+
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
+CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
+CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
+CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
+/* no task set up: a client gets no OS security token (NO_EUID) */
+u32 nv_rs_current_euid(void) { return test_current_task.active ? test_current_task.uid : (u32)-1; }
+CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
+CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
+void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
+/* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
+int nv_rs_sleep_buffer_alloc(void *pci, u64 bytes, void **out)
+{
+    u64 *size = malloc(sizeof(*size));
+
+    (void)pci;
+    if (!size)
+        return -ENOMEM;
+    *size = bytes;
+    *out = size;
+    return 0;
+}
+void nv_rs_sleep_buffer_free(void *handle) { free(handle); }
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
+void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
+u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
+{
+    *dma = 0x100000000 + ((u64)index << 21);
+    return index < *(const u64 *)handle >> 21 ? 1u << 21 : 0;
+}
+void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu) { (void)handle; (void)for_cpu; }
+UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_fill, void *, u64)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_mismatches, const void *, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_queue_alloc, void *, u32, u32, u64 *, uint8_t **, size_t *, u32 *, void **)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_write, void *)
@@ -418,40 +1065,414 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+static bool test_gr_reset_armed = false;
+static int test_gr_reset_rc = 0;
+static u32 test_gr_reset_calls = 0;
+static bool test_gr_reset_in_flight = false;
+void nv_rs_test_gr_reset_arm(bool armed, int rc)
+{
+    test_gr_reset_armed = armed;
+    test_gr_reset_rc = rc;
+    test_gr_reset_calls = 0;
+}
+void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
+{
+    test_gr_reset_in_flight = in_flight;
+}
+u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
+int nv_rs_runtime_request_gr_reset(void *pci)
+{
+    (void)pci;
+    if (!test_gr_reset_armed) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_runtime_request_gr_reset\n");
+        abort();
+    }
+    test_gr_reset_calls++;
+    return test_gr_reset_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
+/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
+static bool test_link_caps_armed = false;
+void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
+void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
+{
+    (void)pci;
+    if (!test_link_caps_armed) {
+        fputs("unexpected kernel call: nv_rs_ga10x_link_caps\n", stderr);
+        abort();
+    }
+    if (gpu)
+        *gpu = 0;
+    if (root)
+        *root = 0;
+    if (gpu_ctrl_status)
+        *gpu_ctrl_status = 0;
+    if (root_ctrl_status)
+        *root_ctrl_status = 0;
+    if (irq)
+        *irq = 0;
+}
+static bool fixture_gp102_irq_on;
+static int fixture_gp102_irq_prepare_rc;
+static int fixture_gp102_irq_arm_rc;
+static int fixture_gp102_irq_close_rc;
+static u32 fixture_gp102_irq_prepares;
+static u32 fixture_gp102_irq_arms;
+static u32 fixture_gp102_irq_closes;
+static u32 fixture_gp102_irq_closes_lost;
+static u32 fixture_gp102_irq_unmasks;
+static u32 fixture_gp102_irq_masks;
+static u32 fixture_gp102_irq_allowed;
+static u32 fixture_gp102_irq_max_vectors;
+static const struct nv_rs_irq_ops *fixture_gp102_irq_ops;
+static void *fixture_gp102_irq_ctx;
+static int fixture_gp102_irq_sentinel;
+
+void fixture_gp102_irq_mock(bool enable, int prepare_rc, int arm_rc, int close_rc)
+{
+    fixture_gp102_irq_on = enable;
+    fixture_gp102_irq_prepare_rc = prepare_rc;
+    fixture_gp102_irq_arm_rc = arm_rc;
+    fixture_gp102_irq_close_rc = close_rc;
+    fixture_gp102_irq_prepares = 0;
+    fixture_gp102_irq_arms = 0;
+    fixture_gp102_irq_closes = 0;
+    fixture_gp102_irq_closes_lost = 0;
+    fixture_gp102_irq_unmasks = 0;
+    fixture_gp102_irq_masks = 0;
+    fixture_gp102_irq_allowed = 0;
+    fixture_gp102_irq_max_vectors = 0;
+    fixture_gp102_irq_ops = NULL;
+    fixture_gp102_irq_ctx = NULL;
+}
+void fixture_gp102_irq_close_rc_set(int close_rc)
+{
+    fixture_gp102_irq_close_rc = close_rc;
+}
+void fixture_gp102_irq_counts(u32 *prepares, u32 *arms, u32 *closes)
+{
+    *prepares = fixture_gp102_irq_prepares;
+    *arms = fixture_gp102_irq_arms;
+    *closes = fixture_gp102_irq_closes;
+}
+void fixture_gp102_irq_callback_counts(u32 *unmasks, u32 *masks)
+{
+    *unmasks = fixture_gp102_irq_unmasks;
+    *masks = fixture_gp102_irq_masks;
+}
+void fixture_gp102_irq_prepare_params(u32 *allowed, u32 *max_vectors)
+{
+    *allowed = fixture_gp102_irq_allowed;
+    *max_vectors = fixture_gp102_irq_max_vectors;
+}
+u32 fixture_gp102_irq_close_lost_count(void) { return fixture_gp102_irq_closes_lost; }
+void *fixture_gp102_irq_last_ctx(void) { return fixture_gp102_irq_ctx; }
+
+int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_rs_irq_ops *ops,
+                      void *ctx, void **out)
+{
+    (void)pci;
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_prepare\n", stderr);
+        abort();
+    }
+    if (!ops || !ops->mask || !ops->unmask || !ops->top || !ops->thread || !ctx || !out)
+        return -EINVAL;
+    fixture_gp102_irq_prepares++;
+    fixture_gp102_irq_allowed = allowed;
+    fixture_gp102_irq_max_vectors = max_vectors;
+    fixture_gp102_irq_ops = ops;
+    fixture_gp102_irq_ctx = ctx;
+    if (fixture_gp102_irq_prepare_rc == 0)
+        *out = &fixture_gp102_irq_sentinel;
+    return fixture_gp102_irq_prepare_rc;
+}
+/* The interrupt as a test with a model (`irq_regs`) binds and arms it; the test is the interrupt. */
+struct fixture_irq_ops { int (*mask)(void *); int (*unmask)(void *); u32 (*top)(void *, u32); void (*thread)(void *, u32); };
+static const struct fixture_irq_ops *irq_ops;
+static void *irq_ctx;
+int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *ctx)
+{ (void)irq; if (!irq_regs) abort(); irq_ops = (const void *)ops; irq_ctx = ctx; return 0; }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; if (!irq_regs) abort(); return irq_ops->mask(irq_ctx); }
+u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
+void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
+int nv_rs_irq_arm_with(void *irq, int (*bound)(void *), int (*unmask)(void *))
+{
+    if (irq_regs)
+        return (unmask && bound == irq_ops->unmask ? unmask : irq_ops->unmask)(irq_ctx);
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_arms++;
+    if (fixture_gp102_irq_arm_rc != 0)
+        return fixture_gp102_irq_arm_rc;
+    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
+        fixture_gp102_irq_unmasks++;
+        return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
+    }
+    return 0;
+}
+int nv_rs_irq_arm(void *irq) { return nv_rs_irq_arm_with(irq, NULL, NULL); }
+int nv_rs_irq_close(void *irq)
+{
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_close\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_closes++;
+    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->mask) {
+        fixture_gp102_irq_masks++;
+        (void)fixture_gp102_irq_ops->mask(fixture_gp102_irq_ctx);
+    }
+    return fixture_gp102_irq_close_rc;
+}
+int nv_rs_irq_close_lost(void *irq)
+{
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_close_lost\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_closes_lost++;
+    return fixture_gp102_irq_close_rc;
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
+/* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
+static int bar1_read_rc;
+void fixture_bar1_read_fails(int rc)
+{
+    bar1_read_rc = rc;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
-#define NV_RS_TEST_GSP_REGS 8u
+#define NV_RS_TEST_GSP_REGS 256u
 static bool gsp_regs_on;
+/* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
+static void *gsp_regs_pci;
+/* One failing register read (`fixture_gsp_read_fails_once`): the next read of that offset returns the code. */
+static u64 gsp_read_fail_offset;
+static int gsp_read_fail_rc;
+void fixture_gsp_read_fails_once(u64 offset, int rc)
+{
+    gsp_read_fail_offset = offset;
+    gsp_read_fail_rc = rc;
+}
+/* The GPU's DMA is revoked right after the next read of this register (`fixture_gsp_read_loses_gpu`). */
+static u64 gsp_read_loss_offset;
+void fixture_gsp_read_loses_gpu(u64 offset) { gsp_read_loss_offset = offset; }
+static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+/* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
+ * at its window offset), in order, since the fixture was last switched on, and the token of each
+ * nv_rs_rmapi_os_free_pages ('f'). Past the end only the count goes on. */
+#define NV_RS_TEST_ACCESS_LOG 64u
+struct fixture_access {
+    u32 kind;
+    u64 offset;
+    u32 value;
+};
+static unsigned access_count;
+static struct fixture_access access_log[NV_RS_TEST_ACCESS_LOG];
+static void log_access(u32 kind, u64 offset, u32 value)
+{
+    if (access_count < NV_RS_TEST_ACCESS_LOG)
+        access_log[access_count] = (struct fixture_access){ kind, offset, value };
+    access_count++;
+}
+unsigned fixture_access_count(void);
+unsigned fixture_access_count(void)
+{
+    return access_count;
+}
+/* The `i`th access of the log; false past its end. */
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value);
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value)
+{
+    if (i >= access_count || i >= NV_RS_TEST_ACCESS_LOG)
+        return false;
+    *kind = access_log[i].kind;
+    *offset = access_log[i].offset;
+    *value = access_log[i].value;
+    return true;
+}
+/*
+ * The register fixture's BAR1 window holds what is written to it while `fixture_bar1_store(true)` (zeroed when switched
+ * on; off again with the register window). Off, it stores nothing and reads 0. Each call is one entry of the log, as it
+ * is one sequence of bus transactions ending in a fence: 'R' a 64-bit read (offset, low word read), 'B' a block read (offset, word count), 'Q' one 64-bit store (offset, low word), 'Z' zeroed
+ * 64-bit entries (offset, count), 'F' a 32-bit fill (offset, word count), 'P' video memory PTEs (offset, count); a
+ * write of words logs each word ('W', offset, word).
+ */
+#define NV_RS_TEST_BAR1_STORE (1u << 20)
+static bool bar1_store_on;
+static uint8_t bar1_store[NV_RS_TEST_BAR1_STORE];
+void fixture_bar1_store(bool on);
+void fixture_bar1_store(bool on)
+{
+    bar1_store_on = on;
+    if (on)
+        memset(bar1_store, 0, sizeof bar1_store);
+}
+static void bar1_check(const char *name, void *pci, u64 rel_off, u64 bytes)
+{
+    if (pci || !gsp_regs_on || (bar1_store_on && (rel_off > NV_RS_TEST_BAR1_STORE || bytes > NV_RS_TEST_BAR1_STORE - rel_off))) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+static void bar1_put(u64 rel_off, const void *src, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(bar1_store + rel_off, src, bytes);
+}
+static void bar1_get(u64 rel_off, void *dst, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(dst, bar1_store + rel_off, bytes);
+    else
+        memset(dst, 0, bytes);
+}
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    tlb_inv_stuck = false;
     gsp_reg_count = 0;
+    access_count = 0;
+    if (!on)
+        bar1_store_on = false;
+    gsp_regs_pci = NULL;
+}
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 rel_off, u64 *value)
+{
+    if (bar1_read_rc)
+        return bar1_read_rc;
+    bar1_check("nv_rs_pci_bar1_wc_read64", pci, rel_off, 8);
+    bar1_get(rel_off, value, 8);
+    log_access('R', rel_off, (u32)*value);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_words(void *pci, u64 rel_off, const u32 *words, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write_words", pci, rel_off, 4ull * count);
+    bar1_put(rel_off, words, 4ull * count);
+    for (u32 i = 0; i < count; i++)
+        log_access('W', rel_off + 4u * i, words[i]);
+    return 0;
+}
+/* Off the store, a window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the
+ * offset, the count and the order of the words it gets. */
+int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
+{
+    if (!bar1_store_on) {
+        (void)pci;
+        for (u32 i = 0; i < count; i++)
+            vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
+        return 0;
+    }
+    bar1_check("nv_rs_pci_bar1_wc_read_block", pci, rel_off, 8ull * count);
+    bar1_get(rel_off, vals, 8ull * count);
+    log_access('B', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(void *pci, u64 rel_off, u64 value)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64", pci, rel_off, 8);
+    bar1_put(rel_off, &value, 8);
+    log_access('Q', rel_off, (u32)value);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64_batch(void *pci, u64 rel_off, const u64 *vals, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        bar1_put(rel_off + 8ull * i, &vals[i], 8);
+        log_access('Q', rel_off + 8ull * i, (u32)vals[i]);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_zero64_batch(void *pci, u64 rel_off, u32 count)
+{
+    static const u64 zero;
+    bar1_check("nv_rs_pci_bar1_wc_zero64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 8ull * i, &zero, 8);
+    log_access('Z', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_fill32", pci, rel_off, 4ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 4ull * i, &value, 4);
+    log_access('F', rel_off, count);
+    return 0;
+}
+/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). From the call after
+ * `fixture_bar1_zero_fails_after(n)` on, n calls work and later ones cannot map the window. */
+static u32 bar1_zeroes_left = UINT32_MAX;
+void fixture_bar1_zero_fails_after(u32 calls) { bar1_zeroes_left = calls; }
+int nv_rs_pci_bar1_zero(void *pci, u64 offset, u64 bytes)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_zero\n", stderr);
+        abort();
+    }
+    if (bar1_zeroes_left == 0)
+        return -ENOMEM;
+    if (bar1_zeroes_left != UINT32_MAX)
+        bar1_zeroes_left--;
+    log_access('C', offset, (u32)bytes);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write_vram_ptes", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        u64 pte = ((phys_start + (u64)i * step_bytes) >> 4) | flags;
+        bar1_put(rel_off + 8ull * i, &pte, 8);
+    }
+    log_access('P', rel_off, count);
+    return 0;
+}
+void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
+static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
+struct nv_rs_pci;
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+/* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
+static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
+void fixture_tlb_invalidate_stuck(bool stuck)
+{
+    tlb_inv_stuck = stuck;
+    if (!stuck && gsp_regs_on) {
+        for (unsigned i = 0; i < gsp_reg_count; i++) {
+            if (gsp_reg_offsets[i] == 0x00b830b0u)
+                gsp_reg_values[i] &= ~(1u << 31);
+        }
+    }
+}
+/* Whether the register at `offset` was read or written since the window was last switched on. */
+bool fixture_gsp_reg_touched(u64 offset);
+bool fixture_gsp_reg_touched(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return true;
+    return false;
 }
 static u32 *gsp_reg(u64 offset)
 {
@@ -464,20 +1485,64 @@ static u32 *gsp_reg(u64 offset)
     gsp_reg_values[gsp_reg_count] = 0;
     return &gsp_reg_values[gsp_reg_count++];
 }
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    (void)offset;
+    (void)value;
+    (void)count;
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
+        abort();
+    }
+    return 0;
+}
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || !gsp_regs_on) {
+    if (irq_regs)
+        return irq_regs(pci, offset, value, false);
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
+    if (gsp_read_fail_rc && offset == gsp_read_fail_offset) {
+        int rc = gsp_read_fail_rc;
+        gsp_read_fail_rc = 0;
+        return rc;
+    }
     *value = *gsp_reg(offset);
+    log_access('r', offset, *value);
+    if (gsp_read_loss_offset && offset == gsp_read_loss_offset) {
+        gsp_read_loss_offset = 0;
+        fixture_suspend_dma_revoke(true);
+    }
     return 0;
+}
+/* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
+void nv_rs_pci_mmu_invalidate_lock(void *pci)
+{
+    (void)pci;
+}
+void nv_rs_pci_mmu_invalidate_unlock(void *pci)
+{
+    (void)pci;
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci)
+    if (irq_regs)
+        return irq_regs(pci, offset, &value, true);
+    if (gsp_regs_refuse(pci))
         abort();
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
     if (gsp_regs_on) {
+        log_access('w', offset, value);
+        /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
+        if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
+            value = 0;
+        else if (offset == 0x00b830b0u && !tlb_inv_stuck)
+            value &= ~(1u << 31);
         *gsp_reg(offset) = value;
         return 0;
     }
@@ -488,11 +1553,30 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
+static _Thread_local bool gtt_evict;
+void fixture_gtt_evict(bool on);
+void fixture_gtt_evict(bool on) { gtt_evict = on; }
+bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
+bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+bool nv_rs_uvm_trylock(void) { return true; }
+void nv_rs_uvm_unlock(void) {}
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_flush_gpu_cache, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_free_pages, u64)
+/* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
+static unsigned long freed_page_calls;
+void nv_rs_rmapi_os_free_pages(u64 pages)
+{
+    log_access('f', pages, 0);
+    freed_page_calls++;
+}
+unsigned long fixture_freed_pages(void);
+unsigned long fixture_freed_pages(void)
+{
+    return freed_page_calls;
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u64, u32, u64, u64, u64, u64, u64 *)
@@ -501,14 +1585,11 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u32_status, u32, u64, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64_status, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_video, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_video_phys, u32, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_write, u32, u64, u64, const uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_lock_user_pages, u64, u64, bool, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
@@ -517,11 +1598,33 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *,
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_note_kernel_status, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
+static _Thread_local bool test_page_dma_batch;
+void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
+u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
+{
+    if (!test_page_dma_batch) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_page_dma_batch\n", stderr);
+        abort();
+    }
+    for (u64 i = 0; i < count; i++)
+        out[i] = token + (start + i) * 0x1000;
+    return 0;
+}
+/* The same contiguous addresses as the batch above, in one answer. */
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+{
+    (void)count;
+    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_structs, u64, void **, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_check_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)
@@ -534,5 +1637,203 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
-bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
+/* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
+u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+static _Thread_local u32 test_uvm_cached_dma_prefix_cap;
+void nv_rs_test_uvm_cached_dma_prefix_cap(u32 cap) { test_uvm_cached_dma_prefix_cap = cap; }
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    if (!cpu_pages || !count || count > 32 || !first_dma)
+        return -1;
+    u32 limit = (test_uvm_cached_dma_prefix_cap && test_uvm_cached_dma_prefix_cap < count)
+                    ? test_uvm_cached_dma_prefix_cap
+                    : count;
+    for (u32 i = 0; i < limit; i++) {
+        if (!cpu_pages[i])
+            return -1;
+        u64 off = (u64)i * 4096ULL;
+        if (first_dma > (~(u64)0) - off)
+            return -1;
+        if (nv_rs_uvm_cpu_to_dma(gpu_id, cpu_pages[i]) != first_dma + off)
+            return -1;
+    }
+    return (int)limit;
+}
+static u32 test_uvm_inserted_pages;
+static int test_uvm_insert_page_rc;
+static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;
+u32 test_uvm_insert_calls;
+u32 test_uvm_insert_fail_call; /* 1-based, 0 never */
+
+void nv_rs_test_uvm_mmap_reset(int insert_rc, u64 budget_bytes)
+{
+    test_uvm_inserted_pages = 0;
+    test_uvm_insert_page_rc = insert_rc;
+    test_uvm_eager_budget = budget_bytes;
+    test_uvm_freed_count = 0;
+}
+
+u32 nv_rs_test_uvm_inserted_pages(void)
+{
+    return test_uvm_inserted_pages;
+}
+
+int nv_rs_uvm_alloc_insert_pages(void *vma, u64 addr, void **cpu_out, u32 count)
+{
+    bool fail = ++test_uvm_insert_calls == test_uvm_insert_fail_call;
+    u32 i, n = fail ? count / 2 : count;
+
+    if (!vma || (addr & 0xfffULL) || !count || count > 64)
+        abort();
+    for (i = 0; i < n; i++) {
+        if (cpu_out[i] || !(cpu_out[i] = aligned_alloc(4096, 4096)))
+            abort();
+        memset(cpu_out[i], 0, 4096);
+    }
+    if (fail)
+        return -ENOMEM;
+    test_uvm_inserted_pages += count;
+    return 0;
+}
+
+int nv_rs_uvm_insert_page(void *vma, u64 va, void *cpu)
+{
+    if (!vma || !cpu || (va & 0xfffULL))
+        return -22;
+    test_uvm_inserted_pages++;
+    return test_uvm_insert_page_rc;
+}
+
+void nv_rs_uvm_cond_resched(void) {}
+
+u64 nv_rs_uvm_eager_budget_bytes(void)
+{
+    return test_uvm_eager_budget;
+}
+
+static u32 test_os_pages_uc_calls;
+static u32 test_os_pages_wc_calls;
+static u32 test_os_pages_wb_calls;
+static bool test_os_pages_uc_ok = true;
+static bool test_os_pages_wc_ok = true;
+static bool test_os_pages_wb_ok = true;
+
+void nv_rs_test_os_pages_reset(bool uc_ok, bool wc_ok, bool wb_ok)
+{
+    test_os_pages_uc_calls = 0;
+    test_os_pages_wc_calls = 0;
+    test_os_pages_wb_calls = 0;
+    test_os_pages_uc_ok = uc_ok;
+    test_os_pages_wc_ok = wc_ok;
+    test_os_pages_wb_ok = wb_ok;
+}
+
+void nv_rs_test_os_pages_counts(u32 *uc, u32 *wc, u32 *wb)
+{
+    if (uc)
+        *uc = test_os_pages_uc_calls;
+    if (wc)
+        *wc = test_os_pages_wc_calls;
+    if (wb)
+        *wb = test_os_pages_wb_calls;
+}
+
+bool nv_rs_rmapi_os_pages_uc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_uc_calls++;
+    return test_os_pages_uc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wc_calls++;
+    return test_os_pages_wc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wb_calls++;
+    return test_os_pages_wb_ok;
+}
+bool nv_rs_acpi_nvpcf_present(void) { return false; }
+
+int nv_rs_acpi_eval_nvpcf_dsm(u32 subfunc,
+                              const uint8_t *in_buf,
+                              uint16_t in_len,
+                              uint8_t *out_buf,
+                              uint16_t *inout_len)
+{
+    (void)subfunc;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)inout_len;
+    return -95;
+}
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return 0;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(void *pci)
+{
+    (void)pci;
+    return false;
+}
+
+void nv_rs_hmm_lock(void) {}
+void nv_rs_hmm_unlock(void) {}
+
+/* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
+bool nv_rs_ri_inforom(void) { return false; }
+bool nv_rs_pascal_cold_post_unverified(void) { return false; }
+static bool fixture_gp100_cold_post;
+void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
+bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
+u32 nv_rs_gp100_cold_fb(void) { return 0; }
+static bool fixture_gp100_signed_gr;
+void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
+bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+bool nv_rs_uvm_pma_window_enabled(void) { return false; }
+int nv_rs_open_trace_enabled(void) { return 0; }
+u32 nv_rs_vram_limit_mb(void) { return 0; }
+size_t nv_rs_vram_limit_mb_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
+size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
+size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
+void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
+void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+static char fixture_legacy_fw_log[512];
+/* The log lines since the last call, one after the other, cut at the end. */
+const char *fixture_legacy_fw_log_take(void)
+{
+    static char taken[sizeof(fixture_legacy_fw_log)];
+
+    memcpy(taken, fixture_legacy_fw_log, sizeof(taken));
+    fixture_legacy_fw_log[0] = 0;
+    return taken;
+}
+void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
+{
+    size_t used = strlen(fixture_legacy_fw_log);
+
+    snprintf(fixture_legacy_fw_log + used, sizeof(fixture_legacy_fw_log) - used, "%s: %d\n",
+             (const char *)what, err);
+}
+void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
+/* Only a start that activates its engines gets to these, and no kernel-unit test does. */
+void *nv_rs_pci_pdev(void *) { abort(); }
+int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
+u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
+void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
+int nv_rs_runtime_park_wait(void *) { abort(); }
+void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
+void nv_rs_runtime_hshub_complete(void *, int) { abort(); }

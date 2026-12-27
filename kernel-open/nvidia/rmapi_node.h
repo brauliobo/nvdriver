@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
+struct cdev;
+struct class;
 struct device;
+struct file;
+struct file_operations;
 struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
@@ -34,6 +38,8 @@ struct nv_rs_rmapi_gpu_desc {
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
+    /* The GPU's owner, published before the first open can find the node; NULL for a platform GPU. */
+    struct nv_rs_gpu_owner *owner;
 };
 /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
@@ -49,10 +55,19 @@ void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
+/* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
+u16 nv_rs_device_file_initial_mode(void);
+/* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with that initial mode. */
+struct class *nv_rs_devnode_class(void);
+/* Takes a new major `name` with `minors` minors, from *devno on, and serves the first `served` of them. */
+int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
+                     unsigned int minors, const char *name);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
 int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
+/* The same for a GPU with an owner, which the first open starts and every open keeps powered. */
+int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner);
 /* Register access for the listed GPU: `read32(cookie, offset, &value)` reads one BAR0
  * register. It is called under the node lock, only at the first open of the GPU's device
  * node, for the read-only registers the Rust side names (the Jtag word 0x1373a0 and the
@@ -68,6 +83,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
@@ -76,6 +92,9 @@ bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
+bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
+void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
@@ -89,7 +108,7 @@ void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 
 void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch);
+                                          u64 restarts, u64 reservation_epoch);
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr);
 #else
@@ -98,14 +117,34 @@ static inline void nv_rs_rmapi_engine_events_later(void) {}
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
+void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status,
+                                       u32 gen, u32 target_mw, u32 failclosed_epoch,
+                                       bool rollback_owned);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
+void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+void nv_rs_rmapi_os_put_pid(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+/* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
+void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
+int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
+
+/* gtt_evict is in effect: video memory may move to system memory. */
+bool nv_rs_rmapi_gtt_evict_enabled(void);
+/* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
+bool nv_rs_rmapi_evict_mapped_enabled(void);
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
+
 #endif

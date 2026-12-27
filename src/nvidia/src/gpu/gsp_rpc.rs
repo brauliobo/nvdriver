@@ -206,7 +206,9 @@ pub mod func {
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
-/// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
+/// `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`): 580.178.04 up to `RECOVERY_ACTION`, then the 6xx numbering
+/// (`TRIGGER_BUGCHECK` is 0x1023 from 615.71.09; 580.178.04 gives 0x1023 to `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
+/// Each release's numbering: `gpu::gsp_event`.
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -221,8 +223,9 @@ pub mod event {
     pub const FECS_ERROR: u32 = 0x1021;
     pub const RECOVERY_ACTION: u32 = 0x1022;
     pub const TRIGGER_BUGCHECK: u32 = 0x1023;
+    /// 580.178.04's count (its 0x1023 is `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
     pub const NUM_EVENTS: u32 = 0x1024;
-    // 620.70.06 additions (`rpc_global_enums.h`):
+    // 615.71.09 / 620.70.06 additions (`rpc_global_enums.h`):
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
@@ -333,14 +336,14 @@ impl RpcHeader {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&self.header_version.to_le_bytes());
-        out[4..8].copy_from_slice(&self.signature.to_le_bytes());
-        out[8..12].copy_from_slice(&self.length.to_le_bytes());
-        out[12..16].copy_from_slice(&self.function.to_le_bytes());
-        out[16..20].copy_from_slice(&self.rpc_result.to_le_bytes());
-        out[20..24].copy_from_slice(&self.rpc_result_private.to_le_bytes());
-        out[24..28].copy_from_slice(&self.sequence.to_le_bytes());
-        out[28..32].copy_from_slice(&self.cpu_rm_gfid.to_le_bytes());
+        idx::put_u32(out, 0, self.header_version);
+        idx::put_u32(out, 4, self.signature);
+        idx::put_u32(out, 8, self.length);
+        idx::put_u32(out, 12, self.function);
+        idx::put_u32(out, 16, self.rpc_result);
+        idx::put_u32(out, 20, self.rpc_result_private);
+        idx::put_u32(out, 24, self.sequence);
+        idx::put_u32(out, 28, self.cpu_rm_gfid);
         Ok(())
     }
 
@@ -348,18 +351,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -370,6 +362,22 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// The header's fields as stored, without [`Self::decode`]'s checks; panics when `bytes` is shorter
+    /// than [`RPC_HEADER_BYTES`]. Stock's status queue (`GspMsgQueueReceiveStatus`, `_nv000342rm`) and
+    /// `_kgspRpcDrainOneEvent` never look at `header_version` or `signature` of a received message.
+    pub fn read(bytes: &[u8]) -> Self {
+        Self {
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
@@ -415,29 +423,23 @@ pub fn pack_message(
     if frame.len() < total || rpc_len != RPC_HEADER_BYTES + payload.len() {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..MSG_ELEM_HEADER_BYTES] {
-        *b = core::hint::black_box(0);
-    }
+    idx::zero(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
     // Offset +0x24 = seq_num, +0x28 = elem_count; +0x20 = checksum (filled after RPC+payload).
-    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
-    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    idx::put_u32(frame, 0x24, seq_num);
+    idx::put_u32(frame, 0x28, elem_count);
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(
+        &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+        payload,
+    );
     // `_nv000343rm` zero-pads any trailing non-8-byte tail and XOR-folds from +0x00..total.
     let aligned_total = (total + 7) & !7;
     if frame.len() >= aligned_total {
-        for b in &mut frame[total..aligned_total] {
-            *b = core::hint::black_box(0);
-        }
+        idx::zero(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
-    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    idx::put_u32(frame, 0x20, csum);
     Ok((total, elem_count))
 }
 
@@ -513,10 +515,10 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.command.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
         for b in &mut out[0x14..GMCAPI_HEADER_BYTES] {
             *b = core::hint::black_box(0);
         }
@@ -576,32 +578,23 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..hdr_bytes] {
-        *b = core::hint::black_box(0);
-    }
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    idx::zero(&mut frame[..hdr_bytes]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, mctp_payload_size as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(nvdm_type));
     if encrypted {
         if let Some(tag) = auth_tag {
-            for (dst, &src) in frame[0x10..0x20].iter_mut().zip(tag.iter()) {
-                *dst = core::hint::black_box(src);
-            }
+            idx::copy(&mut frame[0x10..0x20], tag);
         }
-        frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x20, rpc_len as u32);
+        idx::put_u32(frame, 0x24, 0);
     } else {
-        frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x10, rpc_len as u32);
+        idx::put_u32(frame, 0x14, 0);
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[hdr_bytes + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -720,8 +713,7 @@ pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 pub const DUP_OBJECT_PAYLOAD_BYTES: usize = 0x1c;
 
 /// Encodes a fixed header of little-endian `u32` fields followed by `params`.
-/// The last field is the header's `params_size`. Byte loops keep the kernel
-/// object free of `memcpy`/`memset`.
+/// The last field is the header's `params_size`.
 fn encode_header(
     fields: &[u32],
     params: &[u8],
@@ -866,10 +858,10 @@ impl FreePayload {
         if out.len() < FREE_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.status);
         Ok(FREE_PAYLOAD_BYTES)
     }
 }
@@ -891,13 +883,13 @@ impl DupObjectPayload {
         if out.len() < DUP_OBJECT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.client_src.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.object_src.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.flags.to_le_bytes());
-        out[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.client_src);
+        idx::put_u32(out, 0x10, self.object_src);
+        idx::put_u32(out, 0x14, self.flags);
+        idx::put_u32(out, 0x18, self.status);
         Ok(DUP_OBJECT_PAYLOAD_BYTES)
     }
 
@@ -923,6 +915,9 @@ impl DupObjectPayload {
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
 /// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
+/// Fixed header byte size of `ALLOC_MEMORY` for the `rpc_alloc_memory_v30_0A` layout used by
+/// the 620+ GSP-RM (pageArrayGranularity, numaNode, pteDesc at +0x38).
+pub const ALLOC_MEMORY_HEADER_BYTES_V30: usize = 0x40;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
 pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
 /// Extended payload byte size of `UNLOADING_GUEST_DRIVER` (`func::UNLOADING_GUEST_DRIVER = 0x2f`, `_nv054924rm`).
@@ -997,20 +992,29 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
+    /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
+    /// 580 `v13_01` layout.
+    pub fn wire_header_bytes() -> usize {
+        match crate::profile::active() {
+            Some(p) if p.major() >= 620 => ALLOC_MEMORY_HEADER_BYTES_V30,
+            _ => ALLOC_MEMORY_HEADER_BYTES,
+        }
+    }
+
     /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
     /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
     pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
         if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
             return Err(Error::BadLength);
         }
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
         let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
+        let total = hdr_bytes.checked_add(pte_bytes).ok_or(Error::BadLength)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        idx::zero(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
+        idx::zero(&mut out[..hdr_bytes]);
         idx::put_u32(out, 0x00, self.client);
         idx::put_u32(out, 0x04, self.device);
         idx::put_u32(out, 0x08, self.memory);
@@ -1020,18 +1024,29 @@ impl AllocMemoryHeader {
         idx::put_u32(out, 0x18, self.format);
         idx::put_u64(out, 0x20, self.length);
         idx::put_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
+        let pte_desc = if v30 {
+            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
+            // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
+            idx::put_u32(out, 0x2c, 0x1000);
+            idx::put_u32(out, 0x30, u32::MAX);
+            0x38
+        } else {
+            0x30
+        };
+        // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
         let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
+        out[pte_desc + 2] = num_ptes[0];
+        out[pte_desc + 3] = num_ptes[1];
         for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
+            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
         Ok(total)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
-        if bytes.len() < ALLOC_MEMORY_HEADER_BYTES {
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
+        if bytes.len() < hdr_bytes {
             return Err(Error::BufferTooSmall);
         }
         let hdr = Self {
@@ -1045,8 +1060,9 @@ impl AllocMemoryHeader {
             length: idx::u64(bytes, 0x20),
             page_count: idx::u32(bytes, 0x28),
         };
-        let num_ptes = u16::from_le_bytes([bytes[0x32], bytes[0x33]]) as usize;
-        let total = ALLOC_MEMORY_HEADER_BYTES
+        let pte_desc = if v30 { 0x38 } else { 0x30 };
+        let num_ptes = u16::from_le_bytes([bytes[pte_desc + 2], bytes[pte_desc + 3]]) as usize;
+        let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
         if total > bytes.len() {
@@ -1336,7 +1352,10 @@ pub fn encode_packed_registry(
 /// - `EnableResizableBar = 1`
 /// - `RMDynBar1P2PEnable = 1` (dynamic BAR1 P2P even when VRAM > BAR1 aperture)
 /// - `RMDisableFeatureDisablement = 1`
-/// - `RMForceP2PType = 2` (BAR1 P2P)
+/// - `RMForceP2PType = 2`: `NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK`, not a BAR1 type (`nvrm_registry.h:1063-1068`
+///   (580.178.04): 0 default, 1 PCIe P2P, 2 NVLink, 3 C2C). Stock reads the key on CPU-RM only
+///   (`kernel_bif.c:770`), where 2 keeps NVLink P2P (`p2p_caps.c:138/190`) and refuses C2C and PCIe P2P
+///   (`:285/:720`); what GSP-RM does with it is not known.
 /// - `RMRestrictProfilingToAdminUsers = 0` (unprivileged CUPTI / `ncu` / `nsys`)
 /// - `RMEnableEcc = 0` (when `disable_ecc = true`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1524,6 +1543,7 @@ pub struct ContinuationAssembler {
     received_bytes: usize,
     received_primary: bool,
     primary_status: u32,
+    has_gap: bool,
 }
 
 impl ContinuationAssembler {
@@ -1535,11 +1555,12 @@ impl ContinuationAssembler {
             received_bytes: 0,
             received_primary: false,
             primary_status: RPC_RESULT_SENTINEL,
+            has_gap: false,
         }
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.received_primary && self.received_bytes >= self.expected_payload_len
+        self.received_primary && !self.has_gap && self.received_bytes >= self.expected_payload_len
     }
 
     pub const fn received_bytes(&self) -> usize {
@@ -1558,25 +1579,34 @@ impl ContinuationAssembler {
         self.received_primary
     }
 
+    /// Whether `hdr` is the packet this reassembly waits for: `expected_func` at the start sequence, then
+    /// `CONTINUATION_RECORD` at each next one. Stock `_kgspRpcDrainOneEvent` (`_nv013982rm`) completes a
+    /// wait only on such a match of `function` and `sequence` (`0x6885af5`, `0x6885afe`).
+    pub const fn expects(&self, hdr: &RpcHeader) -> bool {
+        let function = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        hdr.function == function && hdr.sequence == self.expected_seq
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
-    /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
+    /// progression ([`Self::expects`]) and preserving the payload span declared by `hdr.length`.
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
-        if hdr.sequence != self.expected_seq {
-            return Err(Error::BadLength);
+        let declared_span = hdr.length.saturating_sub(RPC_HEADER_BYTES as u32) as usize;
+        if !self.expects(hdr) {
+            return Err(Error::BadSignature);
         }
+        let had_gap = self.has_gap;
         if !self.received_primary {
-            if hdr.function != self.expected_func {
-                return Err(Error::BadSignature);
-            }
             self.received_primary = true;
             self.primary_status = hdr.rpc_result;
-        } else if hdr.function != func::CONTINUATION_RECORD {
-            return Err(Error::BadSignature);
         }
         let rem = self
             .expected_payload_len
             .saturating_sub(self.received_bytes);
-        let take = payload.len().min(rem);
+        let take = if had_gap { 0 } else { payload.len().min(rem) };
         if self.received_bytes + take > out.len() {
             return Err(Error::BufferTooSmall);
         }
@@ -1585,6 +1615,7 @@ impl ContinuationAssembler {
             &payload[..take],
         );
         self.received_bytes += take;
+        self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
     }
@@ -1904,6 +1935,56 @@ mod tests {
     }
 
     #[test]
+    fn continuation_assembler_never_fills_a_short_declared_span_from_later_bytes() {
+        let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 4, 7, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let continuation = RpcHeader::continuation(2, 8);
+        assert!(
+            !asm.push(&continuation, b"CD", &mut out).unwrap(),
+            "assembler completed with shifted bytes {:?}",
+            out
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 2);
+        assert_eq!(&out[..2], b"AB");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_a_short_continuation_gap() {
+        let mut asm = ContinuationAssembler::new(0x1234, 20, 6);
+        let mut out = [0xEE; 6];
+        let primary = RpcHeader::request(0x1234, 2, 20, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let short_cont = RpcHeader::continuation(4, 21);
+        assert!(!asm.push(&short_cont, b"CD", &mut out).unwrap());
+        let later_cont = RpcHeader::continuation(2, 22);
+        assert!(!asm.push(&later_cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD\xee\xee");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_over_declared_bytes_incomplete() {
+        let mut asm = ContinuationAssembler::new(0x1234, 30, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 6, 30, 0);
+        assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        let continuation = RpcHeader::continuation(2, 31);
+        assert!(
+            !asm.push(&continuation, b"EF", &mut out).unwrap(),
+            "a later continuation must not clear the over-declaration gap"
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
     fn continuation_header_matches_stock_rpc_c() {
         let hdr = RpcHeader::continuation(0x1234, 99);
         let mut raw = [0xffu8; RPC_HEADER_BYTES];
@@ -2119,5 +2200,32 @@ mod tests {
         let mut short_body = [0u8; RM_ALLOC_HEADER_BYTES];
         idx::put_u32(&mut short_body, 0x14, 16);
         assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
+    }
+    #[test]
+    fn alloc_memory_v30_layout_matches_live_620_capture() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let pages = [0x0000_0000_1234_5000u64];
+        let hdr = AllocMemoryHeader {
+            client: 0xc1e0_000a,
+            device: 0xcaf0_0000,
+            memory: 0xcaf0_0002,
+            class: 0x81,
+            flags: 0x4c00_0000,
+            pte_adjust: 0,
+            format: 6,
+            length: 0x1000,
+            page_count: 1,
+        };
+        let mut buf = [0u8; 0x48];
+        let n = hdr.encode(&pages, &mut buf).unwrap();
+        assert_eq!(n, 0x48);
+        assert_eq!(idx::u32(&buf, 0x2c), 0x1000);
+        assert_eq!(idx::u32(&buf, 0x30), u32::MAX);
+        assert_eq!(u16::from_le_bytes([buf[0x3a], buf[0x3b]]), 1);
+        assert_eq!(idx::u64(&buf, 0x40), 0x12345);
+        let (dec, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(dec, hdr);
+        assert_eq!(num_ptes, 1);
+        crate::profile::set_thread_override(None);
     }
 }
