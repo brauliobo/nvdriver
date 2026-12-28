@@ -49,6 +49,8 @@ int nv_rs_irq_arm(struct nv_rs_irq *irq);
 /* The matching one-shot unmask runs with the top-half lock held and must not sleep. */
 int nv_rs_irq_arm_with(struct nv_rs_irq *irq, int (*bound)(void *), int (*unmask)(void *));
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
+/* Hard-IRQ-only quiesce for a lost GPU before D3hot (does not join IRQ threads). */
+int nv_rs_irq_quiesce_hardirq_lost(struct nv_rs_irq *irq);
 /* Fail-closed disarm after a caller-side PMC mask failure (inhibits INTx and latches mask_required). */
 int nv_rs_irq_fail_closed(struct nv_rs_irq *irq);
 /* Clears caller-side all-bank PMC fail-closed latch once all PMC banks are confirmed masked. */
