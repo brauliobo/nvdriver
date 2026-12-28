@@ -357,12 +357,12 @@ impl CotChannel {
             && io.read32(self.msgq_head)? == io.read32(self.msgq_tail)?)
     }
 
-    /// Writes one packet into channel 0 EMEM and rings `QUEUE_TAIL` then `QUEUE_HEAD`.
-    pub fn send(
+    /// Stages the EMEM writes of one packet on channel 0 before publishing the queue cursors.
+    pub fn stage_send(
         &self,
         io: &mut impl RegisterIo,
         packet: &[u8],
-    ) -> core::result::Result<(), NvStatus> {
+    ) -> core::result::Result<StagedSend, NvStatus> {
         if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
@@ -373,9 +373,39 @@ impl CotChannel {
             io.write32(self.ememd, word)?;
             off += 4;
         }
-        // TAIL is the last word written; HEAD goes last because it interrupts the peer
-        io.write32(self.queue_tail, packet.len() as u32 - 4)?;
-        io.write32(self.queue_head, 0)
+        Ok(StagedSend {
+            queue_tail: self.queue_tail,
+            queue_head: self.queue_head,
+            last_word: packet.len() as u32 - 4,
+        })
+    }
+
+    /// Writes one packet into channel 0 EMEM and rings `QUEUE_TAIL` then `QUEUE_HEAD`.
+    pub fn send(
+        &self,
+        io: &mut impl RegisterIo,
+        packet: &[u8],
+    ) -> core::result::Result<(), NvStatus> {
+        self.stage_send(io, packet)?
+            .publish(|(tail, last_word), (head, zero)| {
+                // TAIL is the last word written; HEAD goes last because it interrupts the peer
+                io.write32(tail, last_word)?;
+                io.write32(head, zero)
+            })
+    }
+
+    /// Polls channel 0's message queue; returns `None` while no reply is pending.
+    pub fn poll_reply(
+        &self,
+        io: &mut impl RegisterIo,
+    ) -> core::result::Result<Option<PendingReply>, NvStatus> {
+        let head = io.read32(self.msgq_head)?;
+        let tail = io.read32(self.msgq_tail)?;
+        Ok((head != tail).then_some(PendingReply {
+            channel: *self,
+            head,
+            tail,
+        }))
     }
 
     /// Takes the reply out of channel 0's message queue; `None` while there is none.
@@ -383,32 +413,95 @@ impl CotChannel {
         &self,
         io: &mut impl RegisterIo,
     ) -> core::result::Result<Option<Reply>, NvStatus> {
-        let head = io.read32(self.msgq_head)?;
-        let tail = io.read32(self.msgq_tail)?;
-        if head == tail {
-            return Ok(None);
-        }
+        self.poll_reply(io)?.map(|reply| reply.take(io)).transpose()
+    }
+}
+
+/// EMEM payload staged by [`CotChannel::stage_send`] / [`stage_send`], awaiting cursor publish.
+pub struct StagedSend {
+    queue_tail: u32,
+    queue_head: u32,
+    last_word: u32,
+}
+
+impl StagedSend {
+    /// Publishes `(QUEUE_TAIL, last_word)` then `(QUEUE_HEAD, 0)` through the caller's checked writer.
+    pub fn publish(
+        self,
+        write_tail_then_head: impl FnOnce((u32, u32), (u32, u32)) -> core::result::Result<(), NvStatus>,
+    ) -> core::result::Result<(), NvStatus> {
+        write_tail_then_head((self.queue_tail, self.last_word), (self.queue_head, 0))
+    }
+}
+
+/// Non-empty message queue observed by [`CotChannel::poll_reply`] / [`poll_reply`].
+pub struct PendingReply {
+    channel: CotChannel,
+    head: u32,
+    tail: u32,
+}
+
+impl PendingReply {
+    /// Reads the pending reply from EMEM and acknowledges `MSGQ_TAIL` then `MSGQ_HEAD`.
+    pub fn take(self, io: &mut impl RegisterIo) -> core::result::Result<Reply, NvStatus> {
+        let reply = self.read(io)?;
+        reply.take(|tail, head, cursor| {
+            // TAIL = HEAD: the packet was received (TAIL strictly before HEAD)
+            io.write32(tail, cursor)?;
+            io.write32(head, cursor)
+        })
+    }
+
+    /// Reads the pending reply words from EMEM without acknowledging the queue cursors yet.
+    pub fn read(self, io: &mut impl RegisterIo) -> core::result::Result<ReadReply, NvStatus> {
+        let Self {
+            channel,
+            head,
+            tail,
+        } = self;
         let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
         let mut w = [0u32; 5];
         if (20..=CHANNEL_BYTES).contains(&bytes) {
-            io.write32(self.ememc, EMEMC_AINCR)?;
+            io.write32(channel.ememc, EMEMC_AINCR)?;
             for v in w.iter_mut() {
-                *v = io.read32(self.ememd)?;
+                *v = io.read32(channel.ememd)?;
             }
         }
-        // TAIL = HEAD: the packet was received (TAIL strictly before HEAD)
-        io.write32(self.msgq_tail, head)?;
-        io.write32(self.msgq_head, head)?;
+        Ok(ReadReply {
+            msgq_tail: channel.msgq_tail,
+            msgq_head: channel.msgq_head,
+            head,
+            words: w,
+        })
+    }
+}
+
+/// Reply words read from EMEM by [`PendingReply::read`], awaiting queue acknowledgment.
+pub struct ReadReply {
+    msgq_tail: u32,
+    msgq_head: u32,
+    head: u32,
+    words: [u32; 5],
+}
+
+impl ReadReply {
+    /// Acknowledges `(MSGQ_TAIL, MSGQ_HEAD, cursor)` through the caller's writer and validates the reply.
+    pub fn take(
+        self,
+        acknowledge: impl FnOnce(u32, u32, u32) -> core::result::Result<(), NvStatus>,
+    ) -> core::result::Result<Reply, NvStatus> {
+        acknowledge(self.msgq_tail, self.msgq_head, self.head)?;
+        let w = self.words;
         if w[0] & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
             || w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE)
         {
             return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
         }
-        Ok(Some(Reply {
+        Ok(Reply {
             task_id: w[2],
             command: w[3],
             error: w[4],
-        }))
+        })
     }
 }
 
@@ -420,6 +513,14 @@ pub fn boot_complete(io: &mut impl RegisterIo) -> core::result::Result<bool, NvS
 /// `kfspCanSendPacket_GH100`: both queues are empty (and the GPU still answers).
 pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus> {
     FSP_CHANNEL.can_send(io)
+}
+
+/// Stages the EMEM writes of `kfspSendPacket_GH100` before publishing the queue cursors.
+pub fn stage_send(
+    io: &mut impl RegisterIo,
+    packet: &[u8],
+) -> core::result::Result<StagedSend, NvStatus> {
+    FSP_CHANNEL.stage_send(io, packet)
 }
 
 /// `kfspSendPacket_GH100`: writes one packet into the FSP's EMEM and rings the queue.
@@ -434,6 +535,13 @@ pub struct Reply {
     pub command: u32,
     /// `FSP_OK` / `SEC2_OK` is 0.
     pub error: u32,
+}
+
+/// Polls the FSP's message queue; `None` while there is no pending reply.
+pub fn poll_reply(
+    io: &mut impl RegisterIo,
+) -> core::result::Result<Option<PendingReply>, NvStatus> {
+    FSP_CHANNEL.poll_reply(io)
 }
 
 /// Takes the FSP's reply out of the message queue; `None` while there is none.
@@ -652,25 +760,41 @@ mod tests {
         assert_eq!(can_send(&mut io), Ok(true));
         assert_eq!(take_reply(&mut io), Ok(None));
         let packet: Vec<u8> = (0..COT_PACKET_BYTES as u32).map(|b| b as u8).collect();
-        send(&mut io, &packet).unwrap();
+        let staged = stage_send(&mut io, &packet).unwrap();
         assert_eq!(io.emem.len(), COT_PACKET_BYTES / 4);
         assert_eq!(io.emem[0], 0x0302_0100);
+        // Cursors are not published until StagedSend::publish runs.
+        assert!(!io.regs.contains_key(&QUEUE_TAIL));
+        assert!(!io.regs.contains_key(&QUEUE_HEAD));
+        staged
+            .publish(|(tail, last_word), (head, zero)| {
+                io.write32(tail, last_word)?;
+                io.write32(head, zero)
+            })
+            .unwrap();
         assert_eq!(io.regs[&QUEUE_TAIL], COT_PACKET_BYTES as u32 - 4);
         assert_eq!(io.order[io.order.len() - 2..], [QUEUE_TAIL, QUEUE_HEAD]);
         assert_eq!(can_send(&mut io), Ok(false));
-        assert!(send(&mut io, &[0u8; 1028]).is_err());
-        assert!(send(&mut io, &[0u8; 6]).is_err());
+        assert!(stage_send(&mut io, &[0u8; 1028]).is_err());
+        assert!(stage_send(&mut io, &[0u8; 6]).is_err());
 
         // a refusal (0xa1, invalid data) is returned, and TAIL = HEAD empties the queue
         io.emem = vec![0xc000_0000, 0x1510_de7e, 2, 0x14, 0xa1];
         io.regs.insert(MSGQ_TAIL, 16);
+        let pending = poll_reply(&mut io).unwrap().expect("pending reply");
+        let read = pending.read(&mut io).unwrap();
+        // Queue stays unacknowledged until ReadReply::take runs.
+        assert_eq!(io.regs[&MSGQ_TAIL], 16);
         assert_eq!(
-            take_reply(&mut io),
-            Ok(Some(Reply {
+            read.take(|tail, head, cursor| {
+                io.write32(tail, cursor)?;
+                io.write32(head, cursor)
+            }),
+            Ok(Reply {
                 task_id: 2,
                 command: 0x14,
                 error: 0xa1
-            }))
+            })
         );
         assert_eq!(take_reply(&mut io), Ok(None));
 
@@ -679,6 +803,19 @@ mod tests {
         io.regs.insert(MSGQ_TAIL, 16);
         assert!(take_reply(&mut io).is_err());
         assert_eq!(take_reply(&mut io), Ok(None));
+
+        // Acknowledge failure propagates instead of returning a reply.
+        io.emem = vec![0xc000_0000, 0x1510_de7e, 3, 0x14, 0];
+        io.regs.insert(MSGQ_TAIL, 16);
+        let read = poll_reply(&mut io)
+            .unwrap()
+            .expect("pending reply")
+            .read(&mut io)
+            .unwrap();
+        assert_eq!(
+            read.take(|_, _, _| Err(NvStatus(0x65))),
+            Err(NvStatus(0x65))
+        );
     }
 
     #[test]
