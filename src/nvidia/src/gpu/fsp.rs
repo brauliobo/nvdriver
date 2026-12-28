@@ -500,7 +500,7 @@ impl ReadReply {
     /// Verifies that the live `(MSGQ_HEAD, MSGQ_TAIL)` cursors still match this token under
     /// the caller's receive serialization lock, then acknowledges `(MSGQ_TAIL, MSGQ_HEAD, cursor)`
     /// through `acknowledge` and validates the reply. Rejects a stale token with
-    /// `NV_ERR_INVALID_STATE` (`0x28`) without writing the queue cursors.
+    /// `NV_ERR_INVALID_STATE` (`0x40`) without writing the queue cursors.
     pub fn take<I: RegisterIo>(
         self,
         io: &mut I,
@@ -509,7 +509,7 @@ impl ReadReply {
         let live_head = io.read32(self.msgq_head)?;
         let live_tail = io.read32(self.msgq_tail)?;
         if live_head != self.head || live_tail != self.tail {
-            return Err(NvStatus(0x28)); // NV_ERR_INVALID_STATE
+            return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
         }
         acknowledge(io, self.msgq_tail, self.msgq_head, self.head)?;
         let w = self.words;
@@ -875,7 +875,7 @@ mod tests {
                 ack_called = true;
                 Ok(())
             }),
-            Err(NvStatus(0x28))
+            Err(NvStatus(0x40))
         );
         assert!(!ack_called);
         assert_eq!(
