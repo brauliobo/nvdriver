@@ -6267,22 +6267,15 @@ impl Ga10xGsp {
                 value: u32,
                 before_write: impl FnOnce(),
             ) -> Result<(), i32> {
-                let mut cb = Some(before_write);
-                match msgq_gmc::Regs::write_checked(&mut self.0, reg, value, || {
-                    if let Some(f) = cb.take() {
-                        f();
-                    }
-                }) {
-                    Ok(()) => Ok(()),
-                    // A removed or suspend-revoked GPU cannot accept RX tail updates; still retire
-                    // already-buffered sysmem records locally so `drain_gmc` delivers queued replies.
-                    Err(ENODEV | EIO) => {
-                        if let Some(f) = cb.take() {
-                            f();
-                        }
-                        Ok(())
-                    }
-                    Err(rc) => Err(rc),
+                // Run the RX seen-mark callback BEFORE acquiring the PCI access mutex:
+                // `ShmMem::write_status_u32` takes the sleepable DMA context mutex, which
+                // must not nest inside the non-sleeping PCI callback, and RX draining
+                // always retires already-buffered sysmem records even when BAR0 is removed
+                // or suspend-revoked (`ENODEV` / `EIO`).
+                before_write();
+                match PciRegIo::write(&self.0, reg, value) {
+                    0 | ENODEV | EIO => Ok(()),
+                    rc => Err(rc),
                 }
             }
         }

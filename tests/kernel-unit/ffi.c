@@ -1978,10 +1978,12 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
                                 void (*before_write)(void *), void *ctx)
 {
     if (irq_regs) {
-        int rc = irq_regs(pci, offset, &value, true);
-        if (rc == 0 && before_write)
-            before_write(ctx);
-        return rc;
+        /* fixture_irq_regs models register writes without a separate authorization step;
+         * callers with a before_write callback must use gsp_regs_on so callback ordering
+         * (after authorization, before write) matches production. */
+        if (before_write)
+            abort();
+        return irq_regs(pci, offset, &value, true);
     }
     if (gsp_regs_refuse(pci))
         abort();
