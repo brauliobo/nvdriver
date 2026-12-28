@@ -2536,6 +2536,14 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
+int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *p, u64 offset)
+{
+    if (!p || (offset & 3))
+        return -EINVAL;
+    if (p->length < 4 || offset > p->length - 4)
+        return -ERANGE;
+    return 0;
+}
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
                                                    void (*before_write)(void *), void *ctx)
 {

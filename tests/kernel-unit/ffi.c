@@ -1974,6 +1974,15 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
 }
+int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
+{
+    (void)pci;
+    if (offset & 3)
+        return -EINVAL;
+    if (offset > 0x0fffffffu)
+        return -ERANGE;
+    return 0;
+}
 int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
                                 void (*before_write)(void *), void *ctx)
 {

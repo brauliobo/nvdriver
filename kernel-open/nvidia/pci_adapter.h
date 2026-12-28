@@ -33,6 +33,7 @@ bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
  * Refuses missing mappings or current geometry that differs from the geometry
  * retained at mapping creation. Error paths leave the outputs unchanged. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
+int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *pci, u64 offset);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);

@@ -149,6 +149,10 @@ int main(void){
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, false) == NV_RS_PM_DISABLED_EAGAIN);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(false, false, true) == NV_RS_PM_DISABLED_ENODEV);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, true) == NV_RS_PM_DISABLED_EAGAIN);
+ CHECK(nv_rs_pci_check_bar0_write32(NULL, 4) == -EINVAL);
+ CHECK(nv_rs_pci_check_bar0_write32(lease, 1) == -EINVAL);
+ CHECK(nv_rs_pci_check_bar0_write32(lease, sizeof mmio) == -ERANGE);
+ CHECK(!nv_rs_pci_check_bar0_write32(lease, 4));
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
  CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef, record_before_mmio_write, before_write_state) == -ERANGE && before_write_state[0] == 0);
  CHECK(!nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 0x55aa1234, record_before_mmio_write, before_write_state) && before_write_state[0] == 1);

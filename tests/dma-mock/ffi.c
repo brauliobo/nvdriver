@@ -390,6 +390,12 @@ int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p,u64 offse
  if(!p || (offset & 3))return -EINVAL;
  if(p->removed)return -ENODEV;
  if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ if(!fixture_mmio_enabled && !fixture_gp104_enabled && !fixture_vram_enabled &&
+    !(fixture_fault_size_enabled && offset==0x100e34) &&
+    !(fixture_bind_enabled && offset==0x1714) &&
+    !(fixture_tlb_enabled && (offset==0x100cb8 || offset==0x100cec || offset==0x100cbc || offset==0x70000)) &&
+    offset!=0x50)
+  return -EINVAL;
  if(before_write)before_write(ctx);
  return nv_rs_pci_write32(p,offset,value);
 }
