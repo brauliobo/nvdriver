@@ -2536,7 +2536,8 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
-int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
+                                                   void (*before_write)(void *), void *ctx)
 {
     int error = 0;
     if (!p || (offset & 3)) return -EINVAL;
@@ -2547,10 +2548,17 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
         error = -EIO;
     else if (p->length < 4 || offset > p->length - 4)
         error = -ERANGE;
-    else
+    else {
+        if (before_write)
+            before_write(ctx);
         writel(value, p->bar0 + offset);
+    }
     mutex_unlock(&p->access);
     return error;
+}
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL);
 }
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
                                           void (*fn)(void *),
@@ -2751,6 +2759,17 @@ int nv_rs_pci_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)
 { return nv_rs_pci_irq_access(p, offset, value, false); }
 int nv_rs_pci_write32_irq(struct nv_rs_pci *p, u64 offset, u32 value)
 { return nv_rs_pci_irq_access(p, offset, &value, true); }
+int nv_rs_pci_write32_irq_after(struct nv_rs_pci *p, u64 offset, u32 value,
+                                void (*before_write)(void *), void *ctx)
+{
+    if (!p || (offset & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (p->length < 4 || offset > p->length - 4) return -ERANGE;
+    if (before_write)
+        before_write(ctx);
+    writel(value, p->bar0 + offset);
+    return 0;
+}
 
 unsigned long nv_rs_pci_timer_irq_lock(struct nv_rs_pci *p)
 {

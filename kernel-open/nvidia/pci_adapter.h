@@ -121,6 +121,9 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* Same as above, running a non-sleeping callback after authorization and before writel. */
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value,
+                                                   void (*before_write)(void *), void *ctx);
 /* Execute a non-sleeping callback under p->access iff the PCI lease is neither
  * removed (-ENODEV) nor suspend-DMA-revoked (-EIO). */
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
@@ -147,6 +150,8 @@ int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *pci, u64 offset, const u6
  * No sleeping or register-RMW serialization is provided by these primitives. */
 int nv_rs_pci_read32_irq(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32_irq(struct nv_rs_pci *pci, u64 offset, u32 value);
+int nv_rs_pci_write32_irq_after(struct nv_rs_pci *pci, u64 offset, u32 value,
+                                void (*before_write)(void *), void *ctx);
 unsigned long nv_rs_pci_timer_irq_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_timer_irq_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *pci);

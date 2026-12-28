@@ -36,7 +36,21 @@ unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_irq_after(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_after_unless_suspend_revoked(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -127,6 +141,34 @@ impl PciRegIo<'_> {
             rc
         } else {
             unsafe { nv_rs_pci_write32_irq(self.0, offset, value) }
+        }
+    }
+
+    fn write_after<F: FnOnce()>(&self, offset: u32, value: u32, before_write: F) -> i32 {
+        unsafe extern "C" fn invoke<F: FnOnce()>(ctx: *mut c_void) {
+            if let Some(cb) = unsafe { (*(ctx as *mut Option<F>)).take() } {
+                cb();
+            }
+        }
+        let mut cb = Some(before_write);
+        let ctx = (&mut cb as *mut Option<F>).cast::<c_void>();
+        let offset = u64::from(offset);
+        if let Some(failed) = self.1 {
+            let rc = unsafe {
+                nv_rs_pci_write32_after_unless_suspend_revoked(
+                    self.0,
+                    offset,
+                    value,
+                    Some(invoke::<F>),
+                    ctx,
+                )
+            };
+            if rc != 0 {
+                failed.set(true);
+            }
+            rc
+        } else {
+            unsafe { nv_rs_pci_write32_irq_after(self.0, offset, value, Some(invoke::<F>), ctx) }
         }
     }
 }
@@ -791,9 +833,10 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
         value: u32,
         before_write: impl FnOnce(),
     ) -> Result<(), i32> {
-        before_write();
-        let _ = PciRegIo::write(self, reg, value);
-        Ok(())
+        match PciRegIo::write_after(self, reg, value, before_write) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
     }
 }
 
@@ -6100,11 +6143,7 @@ impl Ga10xGsp {
                     self.expired = true;
                     return Err(ETIMEDOUT);
                 }
-                before_write();
-                match PciRegIo::write(&self.inner, reg, value) {
-                    0 => Ok(()),
-                    rc => Err(rc),
-                }
+                msgq_gmc::Regs::write_checked(&mut self.inner, reg, value, before_write)
             }
         }
         if deadline.is_some_and(|d| now_ns() > d) {
@@ -6217,14 +6256,44 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
+        struct DrainRegs<'a>(PciRegIo<'a>);
+        impl msgq_gmc::Regs for DrainRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.0, reg)
+            }
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
+                let mut cb = Some(before_write);
+                match msgq_gmc::Regs::write_checked(&mut self.0, reg, value, || {
+                    if let Some(f) = cb.take() {
+                        f();
+                    }
+                }) {
+                    Ok(()) => Ok(()),
+                    // A removed or suspend-revoked GPU cannot accept RX tail updates; still retire
+                    // already-buffered sysmem records locally so `drain_gmc` delivers queued replies.
+                    Err(ENODEV | EIO) => {
+                        if let Some(f) = cb.take() {
+                            f();
+                        }
+                        Ok(())
+                    }
+                    Err(rc) => Err(rc),
+                }
+            }
+        }
         let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
         let r = loop {
             match msgq_gmc::receive_status_whole(
                 &mut self.mq,
-                &mut PciRegIo(
+                &mut DrainRegs(PciRegIo(
                     self.pci,
                     self.tearing_down.then_some(&self.teardown_write_failed),
-                ),
+                )),
                 &mut mem,
                 elem,
             ) {
@@ -6273,7 +6342,10 @@ impl Ga10xGsp {
             }
             Err(e) => {
                 // a failed retirement may leave the head record queued: it counts against the deferred passes
-                if e == msgq_gmc::QueueError::Generic {
+                if matches!(
+                    e,
+                    msgq_gmc::QueueError::Generic | msgq_gmc::QueueError::Register(_)
+                ) {
                     self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
                 }
                 self.error(
@@ -7846,6 +7918,51 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
         test_pci_remove(gsp.pci);
         assert_eq!(wait(gsp, 2), Ok(16));
         assert_eq!(wait(gsp, 3), Err(ENODEV));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pci_reg_io_write_checked_skips_before_write_when_refused() {
+    with_test_gmc_pci(&[], |gsp| {
+        let failed = Cell::new(false);
+        {
+            let _lost = TestDmaRevoked::now();
+            let mut regs = PciRegIo(gsp.pci, Some(&failed));
+            let mut called = false;
+            assert_eq!(
+                msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                    called = true;
+                }),
+                Err(EIO)
+            );
+            assert!(!called);
+            assert!(failed.get());
+            let mut mq = msgq_gmc::Msgq::new();
+            let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+            assert_eq!(
+                tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+                Err(EIO)
+            );
+            assert!(!mq.tx_linked());
+        }
+        test_pci_remove(gsp.pci);
+        let mut regs = PciRegIo(gsp.pci, None);
+        let mut called = false;
+        assert_eq!(
+            msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                called = true;
+            }),
+            Err(ENODEV)
+        );
+        assert!(!called);
+        let mut mq = msgq_gmc::Msgq::new();
+        let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+        assert_eq!(
+            tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+            Err(ENODEV)
+        );
+        assert!(!mq.tx_linked());
     });
 }
 

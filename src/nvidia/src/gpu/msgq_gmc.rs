@@ -516,7 +516,7 @@ pub fn send_command(
     q.tx_submit(regs, elements)
 }
 
-pub fn stage_command(
+fn stage_command(
     q: &mut Msgq,
     regs: &mut impl Regs,
     mem: &mut impl QueueMem,
