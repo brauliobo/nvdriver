@@ -785,11 +785,15 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
     fn read(&mut self, reg: u32) -> u32 {
         Regs(self.0).rd(reg)
     }
-    fn write(&mut self, reg: u32, value: u32) {
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        before_write();
         let _ = PciRegIo::write(self, reg, value);
-    }
-    fn try_write(&mut self, reg: u32, value: u32) -> bool {
-        PciRegIo::write(self, reg, value) == 0
+        Ok(())
     }
 }
 
@@ -6086,15 +6090,21 @@ impl Ga10xGsp {
             fn read(&mut self, reg: u32) -> u32 {
                 msgq_gmc::Regs::read(&mut self.inner, reg)
             }
-            fn write(&mut self, reg: u32, value: u32) {
-                msgq_gmc::Regs::write(&mut self.inner, reg, value);
-            }
-            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
                 if self.deadline.is_some_and(|d| now_ns() > d) {
                     self.expired = true;
-                    return false;
+                    return Err(ETIMEDOUT);
                 }
-                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+                before_write();
+                match PciRegIo::write(&self.inner, reg, value) {
+                    0 => Ok(()),
+                    rc => Err(rc),
+                }
             }
         }
         if deadline.is_some_and(|d| now_ns() > d) {
@@ -6147,7 +6157,7 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
-            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+            if matches!(e, msgq_gmc::QueueError::Register(_)) && regs.expired {
                 self.error(
                     b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6165,7 +6175,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-            } else if e == msgq_gmc::QueueError::RegWrite {
+            } else if matches!(e, msgq_gmc::QueueError::Register(_)) {
                 self.error(
                     b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6187,7 +6197,7 @@ impl Ga10xGsp {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
-                msgq_gmc::QueueError::RegWrite => ENODEV,
+                msgq_gmc::QueueError::Register(_) => ENODEV,
                 _ => EIO,
             });
         }
@@ -6207,8 +6217,24 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
+        let r = loop {
+            match msgq_gmc::receive_status_whole(
+                &mut self.mq,
+                &mut PciRegIo(
+                    self.pci,
+                    self.tearing_down.then_some(&self.teardown_write_failed),
+                ),
+                &mut mem,
+                elem,
+            ) {
+                Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => seen_ignores -= 1,
+                Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
+                result => break result,
+            }
+        };
         match r {
+            Ok(msgq_gmc::Received::Stale) => unreachable!(),
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Record(t))
