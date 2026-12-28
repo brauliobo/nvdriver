@@ -110,16 +110,33 @@ class TestSymbolConformance(unittest.TestCase):
 
     def test_stock_module_fails_closed_when_no_module_is_found(self) -> None:
         for check in (uvm_check, ms_check):
-            for name, expected in (("nvidia", 2), ("unrelated", 1)):
+            for name, expected in (("nvidia", 2), ("nvidia-uvm", 2), ("unrelated", 1)):
                 with self.subTest(check=check.__name__, name=name), \
                         mock.patch.dict("os.environ", {}, clear=True), \
                         mock.patch.object(check, "find_tool", return_value="modinfo"), \
                         mock.patch.object(check, "run", side_effect=subprocess.CalledProcessError(
                             1, ("modinfo", "-n", name)
                         )) as command:
-                    with self.assertRaises(subprocess.CalledProcessError):
+                    with self.assertRaises(SystemExit) as caught:
                         check.stock_module(None, "TEST_STOCK_KO", name)
                     self.assertEqual(command.call_count, expected)
+                    msg = str(caught.exception)
+                    self.assertIn(name, msg)
+                    self.assertIn("TEST_STOCK_KO", msg)
+                    if expected == 2:
+                        self.assertIn(name.replace("nvidia", "nvidia-current", 1), msg)
+                        self.assertIn("--no-kernel-module", msg)
+
+    def test_stock_module_rejects_empty_modinfo_output(self) -> None:
+        for check in (uvm_check, ms_check):
+            with self.subTest(check=check.__name__), \
+                    mock.patch.dict("os.environ", {}, clear=True), \
+                    mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                    mock.patch.object(check, "run", return_value="   \n") as command:
+                with self.assertRaises(SystemExit) as caught:
+                    check.stock_module(None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm")
+                self.assertEqual(command.call_count, 2)
+                self.assertIn("NV_RS_STOCK_UVM_KO", str(caught.exception))
 
     def test_target_abi_parsing(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):

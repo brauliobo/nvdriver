@@ -100,6 +100,7 @@ pub mod gp100_cold_fb;
 pub mod gp100_cold_post;
 pub mod gp100_gr_init;
 pub mod gp100_inforom;
+pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 #[cfg(test)]

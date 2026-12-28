@@ -124,6 +124,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_drm_connector_reprobe.py
 	cd $(ROOT) && python3 tests/vm/test_drm_hotplug_list_lock.py
 	cd $(ROOT) && python3 tests/vm/test_drm_imported_framebuffer.py
+	cd $(ROOT) && python3 tests/vm/test_drm_prime_after_removal.py
 	cd $(ROOT) && python3 tests/vm/test_drm_wayland_syncobj.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_cuda_smoke.py
@@ -230,6 +231,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_fbq_binary.py
 	cd $(ROOT) && NV_RS_PMU_FBQ_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-fbq.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_fbq -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_sample_rings_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_vf_curve_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_service_binary.py
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored

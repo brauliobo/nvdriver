@@ -1941,6 +1941,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         let mut userd_block = None;
+        // The backing a user BAR1 map pins: the mapped object's own, or for a channel's USERD the client
+        // memory object that holds it (the map's window is no backing of its own); driver-owned USERD none.
+        let mut userd_backing = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -1979,13 +1982,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 gpu,
                                 size,
                                 backing:
-                                    Backing::Video {
+                                    backing @ Backing::Video {
                                         offset: base,
                                         scatter_id: 0,
                                         ..
                                     },
                                 ..
                             }) if channel.userd_memory != 0 && gpu == channel.gpu => {
+                                userd_backing = Some(backing);
                                 memory::userd_map_bytes(channel.userd & !0x1ff, base, size)
                             }
                             _ => 0,
@@ -2168,7 +2172,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
-                let pin = if is_kernel || userd_block.is_some() {
+                let pin_backing = if target.kind == Kind::Channel {
+                    userd_backing
+                } else {
+                    Some(object.backing)
+                };
+                let pin = if is_kernel || userd_block.is_some() || pin_backing.is_none() {
                     None
                 } else {
                     match self.classes.memory.reserve_cpu_map_pin() {
@@ -2176,7 +2185,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         None => return status::INSUFFICIENT_RESOURCES,
                     }
                 };
-                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
+                // `map_owner`: the device file a user BAR1 map was made for (0: none), which holds the pin.
+                let (address, userd_cookie, bar1_cookie, runtime_bar1, map_owner) = if seg_avail
+                    < length
+                {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -2191,17 +2203,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match os
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes.memory.commit_cpu_map_pin(
-                                    slot,
-                                    owner,
-                                    object.gpu,
-                                    object.backing,
-                                );
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -2213,36 +2215,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0, false),
+                        Ok((address, cookie)) => (address, cookie, 0, false, 0),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else {
-                    let Some(window) = memory::cpu_map_window(phys, length) else {
+                    if memory::cpu_map_window(phys, length).is_none() {
                         return status::INVALID_LIMIT;
-                    };
+                    }
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes
-                                    .memory
-                                    .commit_cpu_map_pin(slot, owner, object.gpu, window);
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 };
+                // The pin holds the whole backing, on the scatter path as on the contiguous one: a
+                // pin of the mapped pages alone is not the object's backing, so the last free or
+                // unpin of the object would scrub under the map and free the rest before the
+                // record ends.
+                if let (Some(slot), Some(backing), true) = (pin, pin_backing, map_owner != 0) {
+                    self.classes
+                        .memory
+                        .commit_cpu_map_pin(slot, map_owner, object.gpu, backing);
+                }
                 crate::le::idx::put_u64(top, 32, address);
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);
@@ -3258,6 +3262,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: false,
             mem_mapper_cleanup: true,
             dma_sparse: false,
+            made: None,
         };
         let slot = self
             .classes
@@ -3403,6 +3408,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::UserPages {
                 pages,
                 gpu_cacheable,
+                pte_kind,
                 ..
             } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -3411,7 +3417,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     plan.kind_override,
                     true,
                     gpu_cacheable,
-                    0,
+                    pte_kind,
                     plan.virt_kind,
                 ) {
                     engine.map_space_sysmem_with_flags(
@@ -3817,6 +3823,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
+            made: None,
         }
     }
 
@@ -3897,6 +3904,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_mapped: engine.has_engine(),
                     mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
+                    made: crate::rmapi::gpu::DmaMapMade::new(plan.mem_off_aligned, plan.flags),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -5860,11 +5868,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .is_some_and(|obj| obj.class == class)
                         }
                         pi::PidQuery::MpsCompute => {
-                            entry.kind == Kind::Subdevice
-                                && self
-                                    .classes
-                                    .entries()
-                                    .any(|e| e.client == entry.client && e.kind == Kind::MpsCompute)
+                            entry.kind == Kind::Device
+                                && self.classes.client_has_mps_compute(entry.client)
                         }
                         pi::PidQuery::Nothing => false,
                     };
@@ -6610,6 +6615,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pages: token,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         self.register_external(
             client,
@@ -7373,7 +7379,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         self.exports.purge_owner(owner);
         // The file's mmap record and its last VMA are gone: its BAR1 map frames are free.
-        self.classes.memory.release_cpu_map_pins(owner);
+        self.classes.memory.release_cpu_map_pins(owner, engine);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
@@ -7633,6 +7639,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 fuse: values[1],
             });
         }
+        facts.attach_regs_attempted = true;
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
             facts.vgx_fuse_read = true;
@@ -9791,7 +9798,15 @@ mod version_negotiation_tests {
     }
 
     fn descriptor_allocation(node: &mut ControlNode<0, 0>, owner: u64) -> (Call, [u8; 0x38]) {
-        node.gpus.add(ga102_gpu()).unwrap();
+        descriptor_allocation_on(node, owner, ga102_gpu())
+    }
+
+    fn descriptor_allocation_on(
+        node: &mut ControlNode<0, 0>,
+        owner: u64,
+        gpu: system::Gpu,
+    ) -> (Call, [u8; 0x38]) {
+        node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
         let client = 0xc1d0_0001;
         let memory = 0x5c00_0071;
@@ -9889,6 +9904,7 @@ mod version_negotiation_tests {
                     pages: DESCRIPTOR_TOKEN,
                     writable: true,
                     gpu_cacheable: false,
+                    pte_kind: 0,
                 })
             )
         );
@@ -9972,70 +9988,102 @@ mod version_negotiation_tests {
         assert_eq!(os.pin_calls, 0);
     }
 
+    fn check_host_va_import(
+        gpu: system::Gpu,
+        alloc_type: u32,
+        layout: u32,
+        expected: u8,
+        fail: bool,
+    ) {
+        let mut node = ControlNode::<0, 0>::new();
+        let (mut call, orig) = descriptor_allocation_on(&mut node, 0x1001, gpu);
+        call.escape = escape::RM_VID_HEAP_CONTROL;
+        call.control_node = true;
+        let mut top = [0u8; 0xb8];
+        top[..8].copy_from_slice(&orig[..8]);
+        set_word(&mut top, 8, 27);
+        set_word(&mut top, 0x28, word(&orig, 8));
+        set_word(&mut top, 0x2c, alloc_type);
+        set_word(&mut top, 0x30, 0x400d);
+        set_word(&mut top, 0x34, 0xaa80_0000 | layout);
+        set_word(&mut top, 0x38, 4);
+        set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
+        set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
+        let mut slot = pre_pin();
+        let mut os = TrackOs::default();
+        let mut bad = top;
+        set_word(&mut bad, 0x50, 1);
+        assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+        set_quad(&mut bad, 0x48, u64::MAX);
+        set_word(&mut bad, 0x50, 0);
+        assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
+        let mut oversized = [0u8; 0xb9];
+        oversized[..top.len()].copy_from_slice(&top);
+        assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top).is_some());
+        if fail {
+            set_word(&mut top, 4, 0xdead);
+        }
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut slot),
+            ),
+            0
+        );
+        assert!(slot.taken);
+        assert_eq!(word(&top, 0x14) != 0, fail);
+        assert_eq!(os.unlocked_len, usize::from(fail));
+        assert_eq!(slot.created_id == 0, fail);
+        if !fail {
+            let client = word(&top, 0);
+            let handle = word(&top, 0x28);
+            node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
+            let backing = node.classes.memory.find(client, handle).unwrap().backing;
+            assert!(matches!(backing, Backing::UserPages { pte_kind, .. } if pte_kind == expected));
+            assert_eq!(os.unlocked_len, 0);
+            for _ in 0..2 {
+                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
+            }
+            assert!(node.classes.memory.find(client, handle).is_none());
+            assert!(node.server.resource_meta(client, handle).is_none());
+            assert_eq!(os.unlocked_len, 1);
+        }
+    }
+
     #[test]
     fn nvos32_import_host_va() {
         for fail in [false, true] {
-            let mut node = ControlNode::<0, 0>::new();
-            let (mut call, orig) = descriptor_allocation(&mut node, 0x1001);
-            call.escape = escape::RM_VID_HEAP_CONTROL;
-            call.control_node = true;
-            let mut top = [0u8; 0xb8];
-            top[..8].copy_from_slice(&orig[..8]);
-            set_word(&mut top, 8, 27);
-            set_word(&mut top, 0x28, word(&orig, 8));
-            set_word(&mut top, 0x30, 0x400d);
-            set_word(&mut top, 0x34, 0xaa80_0000);
-            set_word(&mut top, 0x38, 4);
-            set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
-            set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
-            let mut slot = pre_pin();
-            let mut os = TrackOs::default();
-            let mut bad = top;
-            set_word(&mut bad, 0x50, 1);
-            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
-            set_quad(&mut bad, 0x48, u64::MAX);
-            set_word(&mut bad, 0x50, 0);
-            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
-            let mut oversized = [0u8; 0xb9];
-            oversized[..top.len()].copy_from_slice(&top);
-            assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top).is_some());
-            if fail {
-                set_word(&mut top, 4, 0xdead);
-            }
-            assert_eq!(
-                node.execute_full_with_file_owner(
-                    &mut os,
-                    &mut NoEngine,
-                    &call,
-                    call.caller.owner,
-                    &mut top,
-                    &mut [],
-                    &mut [],
-                    &mut UserWrites::default(),
-                    Some(&mut slot),
-                ),
-                0
-            );
-            assert!(slot.taken);
-            assert_eq!(word(&top, 0x14) != 0, fail);
-            assert_eq!(os.unlocked_len, usize::from(fail));
-            assert_eq!(slot.created_id == 0, fail);
-            if !fail {
-                let client = word(&top, 0);
-                let handle = word(&top, 0x28);
-                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
-                assert!(node.classes.memory.find(client, handle).is_some());
-                assert_eq!(os.unlocked_len, 0);
-                for _ in 0..2 {
-                    node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
-                }
-                assert!(node.classes.memory.find(client, handle).is_none());
-                assert!(node.server.resource_meta(client, handle).is_none());
-                assert_eq!(os.unlocked_len, 1);
-            }
+            check_host_va_import(ga102_gpu(), 0, 0, 0, fail);
+        }
+    }
+
+    #[test]
+    fn nvos32_import_host_va_retains_depth_and_stencil_layouts() {
+        const BLOCK_LINEAR: u32 = 2 << 16;
+        for (boot, pci) in [
+            (0x1620_00a1, 0x1e30_10de),
+            (0x1720_00a1, 0x2204_10de),
+            (0x1920_00a1, 0x2684_10de),
+        ] {
+            let gpu = || {
+                let mut gpu = ga102_gpu();
+                gpu.card.pci_info.device_id = (pci >> 16) as u16;
+                gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(boot, pci, 0, 0xa1));
+                gpu
+            };
+            check_host_va_import(gpu(), 16, BLOCK_LINEAR | 1, 2, false); // S8
+            check_host_va_import(gpu(), 1, BLOCK_LINEAR | 2 | (7 << 19), 1, false); // Z16
+            check_host_va_import(gpu(), 0, 0, 0, false);
         }
     }
 

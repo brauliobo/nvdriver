@@ -507,7 +507,10 @@ impl InternalVramPlan {
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
 ///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
-///   (clamped the same way), so that the area is what the stock CPU-RM withholds (heuristic sizing
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds. A desktop keeps the 128-slot
+///   formula even then: the area also holds every client's page tables, instance blocks and USERD, which stock places
+///   anywhere in the heap and which cannot use a lent client-heap chunk (SD-102), and a desktop's many graphics
+///   clients fill stock's reserve with them (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -594,7 +597,10 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
-    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool. A desktop
+    // keeps it even with a model of stock's reserved heap: lent client-heap chunks take only context buffers (SD-102),
+    // and its graphics clients' page tables, instance blocks and USERD alone outgrow stock's reserve (48 `vkcube` on an
+    // 8 GiB AD107 laptop: the 102 MiB reserve filled, page-table pages were refused and the compositor faulted).
     let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
         GR_CTX_DESKTOP_SLOTS
     } else {
@@ -9645,7 +9651,8 @@ mod tests {
         );
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
         let tail = &body[at[4]..];
-        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+        assert!(tail.contains("scrubber_off(gpu_id, g)"));
+        assert!(glue_fn(src, "fn scrubber_off(").contains("ga10x_disarm_scrub(gpu_id)"));
     }
 
     /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.

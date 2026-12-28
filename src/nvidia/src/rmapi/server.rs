@@ -1184,6 +1184,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
     }
 
+    /// Whether libcuda has created a context with `client` ([`Self::context_ready`]).
+    pub fn has_cuda_context(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0)
+    }
+
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_slot(handle)
