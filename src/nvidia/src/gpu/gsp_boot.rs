@@ -2808,7 +2808,8 @@ mod ada_class_tests {
                     }
                     let mut script = steps;
                     script[index].2 = fault;
-                    if !gh100 && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index)) {
+                    if !gh100 && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index))
+                    {
                         run(&script[..=dma], Ok(()));
                     } else {
                         run(&script[..=index], Err(NV_ERR_TIMEOUT));
