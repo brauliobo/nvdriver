@@ -401,6 +401,10 @@ impl CotChannel {
     }
 
     /// Polls channel 0's message queue; returns `None` while no reply is pending.
+    ///
+    /// Callers using the staged receive path must serialize receives on this hardware
+    /// channel from `poll_reply` through [`PendingReply::read`] and [`ReadReply::take`]
+    /// (or token drop), including across I/O handles.
     pub fn poll_reply(
         &self,
         io: &mut impl RegisterIo,
@@ -451,7 +455,7 @@ impl PendingReply {
     /// Reads the pending reply from EMEM and acknowledges `MSGQ_TAIL` then `MSGQ_HEAD`.
     pub fn take(self, io: &mut impl RegisterIo) -> core::result::Result<Reply, NvStatus> {
         let reply = self.read(io)?;
-        reply.take(|tail, head, cursor| {
+        reply.take(io, |io, tail, head, cursor| {
             // TAIL = HEAD: the packet was received (TAIL strictly before HEAD)
             io.write32(tail, cursor)?;
             io.write32(head, cursor)
@@ -477,6 +481,7 @@ impl PendingReply {
             msgq_tail: channel.msgq_tail,
             msgq_head: channel.msgq_head,
             head,
+            tail,
             words: w,
         })
     }
@@ -487,16 +492,26 @@ pub struct ReadReply {
     msgq_tail: u32,
     msgq_head: u32,
     head: u32,
+    tail: u32,
     words: [u32; 5],
 }
 
 impl ReadReply {
-    /// Acknowledges `(MSGQ_TAIL, MSGQ_HEAD, cursor)` through the caller's writer and validates the reply.
-    pub fn take(
+    /// Verifies that the live `(MSGQ_HEAD, MSGQ_TAIL)` cursors still match this token under
+    /// the caller's receive serialization lock, then acknowledges `(MSGQ_TAIL, MSGQ_HEAD, cursor)`
+    /// through `acknowledge` and validates the reply. Rejects a stale token with
+    /// `NV_ERR_INVALID_STATE` (`0x28`) without writing the queue cursors.
+    pub fn take<I: RegisterIo>(
         self,
-        acknowledge: impl FnOnce(u32, u32, u32) -> core::result::Result<(), NvStatus>,
+        io: &mut I,
+        acknowledge: impl FnOnce(&mut I, u32, u32, u32) -> core::result::Result<(), NvStatus>,
     ) -> core::result::Result<Reply, NvStatus> {
-        acknowledge(self.msgq_tail, self.msgq_head, self.head)?;
+        let live_head = io.read32(self.msgq_head)?;
+        let live_tail = io.read32(self.msgq_tail)?;
+        if live_head != self.head || live_tail != self.tail {
+            return Err(NvStatus(0x28)); // NV_ERR_INVALID_STATE
+        }
+        acknowledge(io, self.msgq_tail, self.msgq_head, self.head)?;
         let w = self.words;
         if w[0] & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
             || w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE)
@@ -550,6 +565,10 @@ pub struct Reply {
 }
 
 /// Polls the FSP's message queue; `None` while there is no pending reply.
+///
+/// Callers using the staged receive path must serialize receives on this hardware
+/// channel from `poll_reply` through [`PendingReply::read`] and [`ReadReply::take`]
+/// (or token drop), including across I/O handles.
 pub fn poll_reply(
     io: &mut impl RegisterIo,
 ) -> core::result::Result<Option<PendingReply>, NvStatus> {
@@ -798,7 +817,7 @@ mod tests {
         // Queue stays unacknowledged until ReadReply::take runs.
         assert_eq!(io.regs[&MSGQ_TAIL], 16);
         assert_eq!(
-            read.take(|tail, head, cursor| {
+            read.take(&mut io, |io, tail, head, cursor| {
                 io.write32(tail, cursor)?;
                 io.write32(head, cursor)
             }),
@@ -825,8 +844,47 @@ mod tests {
             .read(&mut io)
             .unwrap();
         assert_eq!(
-            read.take(|_, _, _| Err(NvStatus(0x65))),
+            read.take(&mut io, |_, _, _, _| Err(NvStatus(0x65))),
             Err(NvStatus(0x65))
+        );
+
+        // Stale reply token must not acknowledge or discard a newer reply.
+        io.emem = vec![0xc000_0000, 0x1510_de7e, 4, 0x14, 0];
+        io.regs.insert(MSGQ_HEAD, 0);
+        io.regs.insert(MSGQ_TAIL, 16);
+        let stale = poll_reply(&mut io)
+            .unwrap()
+            .expect("reply A")
+            .read(&mut io)
+            .unwrap();
+        // Reply A is drained separately and reply B arrives at updated cursors.
+        assert_eq!(
+            take_reply(&mut io),
+            Ok(Some(Reply {
+                task_id: 4,
+                command: 0x14,
+                error: 0
+            }))
+        );
+        io.emem = vec![0xc000_0000, 0x1510_de7e, 5, 0x15, 0];
+        io.regs.insert(MSGQ_HEAD, 4);
+        io.regs.insert(MSGQ_TAIL, 20);
+        let mut ack_called = false;
+        assert_eq!(
+            stale.take(&mut io, |_, _, _, _| {
+                ack_called = true;
+                Ok(())
+            }),
+            Err(NvStatus(0x28))
+        );
+        assert!(!ack_called);
+        assert_eq!(
+            take_reply(&mut io),
+            Ok(Some(Reply {
+                task_id: 5,
+                command: 0x15,
+                error: 0
+            }))
         );
     }
 
