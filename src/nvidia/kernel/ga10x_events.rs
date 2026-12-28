@@ -1141,6 +1141,31 @@ impl<const N: usize> KcbQueue<N> {
     #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn cancel_queued(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.cancel_matching(client, h_event, |_| true)
+    }
+
+    fn executing_elsewhere(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.exec_active.load(Ordering::Acquire)
+            && self.exec_client.load(Ordering::Relaxed) == client
+            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
+            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+            && {
+                let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+                exec_thread == 0 || exec_thread != current_thread_token()
+            }
+    }
+
+    fn cancel_matching(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
         let _guard = self.lock_kcb();
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Relaxed);
@@ -1148,24 +1173,18 @@ impl<const N: usize> KcbQueue<N> {
         while idx != tail {
             // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
             let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
-            if entry.client == client && (h_event == 0 || entry.h_event == h_event) {
+            if entry.client == client
+                && (h_event == 0 || entry.h_event == h_event)
+                && gpu_matches(entry.gpu)
+            {
                 entry.callback_fn = 0;
             }
             idx = idx.wrapping_add(1);
         }
-        let active = self.exec_active.load(Ordering::Acquire)
-            && self.exec_client.load(Ordering::Relaxed) == client
-            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event);
-        let same_thread = active && {
-            let exec_thread = self.exec_thread.load(Ordering::Relaxed);
-            exec_thread != 0 && exec_thread == current_thread_token()
-        };
-        if active && !same_thread {
-            Some(self.exec_seq.load(Ordering::Acquire))
-        } else {
-            None
-        }
+        let wait = self.executing_elsewhere(client, h_event, gpu_matches);
+        wait.then(|| self.exec_seq.load(Ordering::Acquire))
     }
+
 
     /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued`]
     /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock` (a running callback may
@@ -1196,42 +1215,12 @@ impl<const N: usize> KcbQueue<N> {
                 Some(list) => list.iter().any(|&g| g == gpu),
             }
         };
-        let guard = self.lock_kcb();
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Relaxed);
-        let mut idx = head;
-        while idx != tail {
-            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
-            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
-            if entry.client == client
-                && (h_event == 0 || entry.h_event == h_event)
-                && gpu_matches(entry.gpu)
-            {
-                entry.callback_fn = 0;
-            }
-            idx = idx.wrapping_add(1);
-        }
-        let mut wait = self.exec_active.load(Ordering::Acquire)
-            && self.exec_client.load(Ordering::Relaxed) == client
-            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
-            && {
-                let exec_thread = self.exec_thread.load(Ordering::Relaxed);
-                exec_thread == 0 || exec_thread != current_thread_token()
-            };
-        drop(guard);
+        let mut wait = self.cancel_matching(client, h_event, gpu_matches).is_some();
         let mut spins = 0u32;
         while wait {
             spin_then_sleep_pause(&mut spins);
             let guard = self.lock_kcb();
-            wait = self.exec_active.load(Ordering::Acquire)
-                && self.exec_client.load(Ordering::Relaxed) == client
-                && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
-                && {
-                    let exec_thread = self.exec_thread.load(Ordering::Relaxed);
-                    exec_thread == 0 || exec_thread != current_thread_token()
-                };
+            wait = self.executing_elsewhere(client, h_event, gpu_matches);
             drop(guard);
         }
     }
@@ -1244,11 +1233,8 @@ impl<const N: usize> KcbQueue<N> {
     /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
     #[allow(dead_code)]
     pub(crate) fn cancel_pending(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let _guard = self.lock_kcb();
-        let tail = self.tail.load(Ordering::Relaxed);
-        self.head.store(tail, Ordering::Release);
-        self.reserved.store(0, Ordering::Relaxed);
+        self.stop_begin();
+        self.discard_queued();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -1340,12 +1326,15 @@ impl<const N: usize> KcbQueue<N> {
         self.stopped.store(true, Ordering::Release);
     }
 
-    pub(crate) fn stop_drain(&self) {
-        let guard = self.lock_kcb();
+    fn discard_queued(&self) {
+        let _guard = self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         self.head.store(tail, Ordering::Release);
         self.reserved.store(0, Ordering::Relaxed);
-        drop(guard);
+    }
+
+    pub(crate) fn stop_drain(&self) {
+        self.discard_queued();
         let mut spins = 0u32;
         while self.draining.load(Ordering::Acquire) || self.exec_active.load(Ordering::Acquire) {
             spin_then_sleep_pause(&mut spins);
@@ -3406,45 +3395,56 @@ mod kcb_cancel_tests {
 
     #[test]
     fn cancel_queued_kernel_cb_serializes_completion_seq_with_active_state() {
-        extern "C" fn noop_kcb(_arg: *mut c_void) {}
+        struct Handshake {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        extern "C" fn synchronized_kcb(arg: *mut c_void) {
+            // SAFETY: the dispatcher owns the handshake throughout synchronous dispatch.
+            let ctx = unsafe { &*arg.cast::<Handshake>() };
+            if ctx.entered.send(()).is_ok() {
+                let _ = ctx.release.recv();
+            }
+        }
 
         let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
         let client = 0xc1d0_0001u32;
         let h_event = 0xe000_0001u32;
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let completed = std::sync::Arc::new(AtomicU32::new(0));
-
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let (advance_tx, advance_rx) = std::sync::mpsc::channel();
         let ev_disp = std::sync::Arc::clone(&ev);
-        let stop_disp = std::sync::Arc::clone(&stop);
-        let completed_disp = std::sync::Arc::clone(&completed);
         let dispatcher = std::thread::spawn(move || {
+            let ctx = Handshake { entered, release };
+            let arg = &ctx as *const Handshake as usize;
             for _ in 0..2_000 {
-                assert!(ev_disp.0.queue_kernel_cb(make_cb(client, h_event, noop_kcb, 0)));
+                let cb = make_cb(client, h_event, synchronized_kcb, arg);
+                assert!(ev_disp.0.queue_kernel_cb(cb));
                 ev_disp.0.dispatch_kernel_cbs();
-                completed_disp.fetch_add(1, Ordering::Release);
+                advance_rx.recv().unwrap();
             }
-            stop_disp.store(true, Ordering::Release);
         });
 
-        let ev_cancel = std::sync::Arc::clone(&ev);
-        let stop_cancel = std::sync::Arc::clone(&stop);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let canceller = std::thread::spawn(move || {
-            while !stop_cancel.load(Ordering::Acquire) {
-                if let Some(seq) = ev_cancel.0.cancel_queued_kernel_cb(client, h_event) {
-                    ev_cancel.0.wait_kernel_cb_exec(seq);
-                }
+            for seq in 0..2_000 {
+                entered_rx.recv().unwrap();
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), Some(seq));
+                release_tx.send(()).unwrap();
+                ev.0.wait_kernel_cb_exec(seq);
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), None);
+                advance_tx.send(()).unwrap();
+                done_tx.send(()).unwrap();
             }
-            // Final check after all callbacks finished must never return a stale sequence.
-            assert_eq!(ev_cancel.0.cancel_queued_kernel_cb(client, h_event), None);
-            let _ = done_tx.send(());
         });
 
+        for _ in 0..2_000 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("canceller did not join callback completion");
+        }
         dispatcher.join().unwrap();
-        assert_eq!(completed.load(Ordering::Acquire), 2_000);
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("canceller hung waiting on a post-completion kcb_exec_seq");
         canceller.join().unwrap();
     }
 
@@ -3499,7 +3499,7 @@ mod kcb_cancel_tests {
         }
 
         extern "C" fn blocking_kcb(arg: *mut c_void) {
-            // SAFETY: `arg` points to the `Arc<BarrierCtx>` kept alive until `dispatcher.join()`.
+            // SAFETY: the dispatcher owns an Arc to this BarrierCtx throughout dispatch.
             let ctx = unsafe { &*(arg.cast::<BarrierCtx>()) };
             if let Some(tx) = ctx.entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
@@ -3524,8 +3524,10 @@ mod kcb_cancel_tests {
         assert!(ev.0.queue_kernel_cb(make_cb(client, h_event, blocking_kcb, arg)));
 
         let ev_disp = std::sync::Arc::clone(&ev);
+        let ctx_disp = std::sync::Arc::clone(&ctx);
         let dispatcher = std::thread::spawn(move || {
             ev_disp.0.dispatch_kernel_cbs();
+            drop(ctx_disp);
         });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -3577,6 +3579,8 @@ mod kcb_cancel_tests {
         assert!(ev.kcb_is_stopped());
         assert!(!ev.has_pending_kcb());
         assert!(!ev.queue_kernel_cb(make_cb(0x10, 0x20, count_kcb, arg)));
+        ev.kcb.start();
+        assert!(!ev.has_pending_kcb());
         ev.dispatch_kernel_cbs();
         assert_eq!(calls.load(Ordering::Acquire), 0);
     }
