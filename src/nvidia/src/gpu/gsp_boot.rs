@@ -2228,15 +2228,17 @@ pub fn reset_gsp_falcon(
         }
     }
 
+    // Propagation reads provide timing only. Check PRI words on the separate
+    // readbacks used to update ENGINE so a transient delay word cannot strand reset.
     let v = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
     let v2 = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
 
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
@@ -2752,49 +2754,67 @@ mod ada_class_tests {
     }
 
     #[test]
-    fn reset_gsp_falcon_rejects_pri_fault_and_accepts_scrub_complete() {
-        struct MockIo {
-            dmactl: u32,
-            writes: [(u32, u32); 4],
-            count: usize,
-        }
-        impl crate::gpu::registers::RegisterIo for MockIo {
+    fn reset_gsp_falcon_checks_pri_readbacks_in_order() {
+        use riscv_reg::{
+            NV_PGSP_FALCON_DMACTL as DMA, NV_PGSP_FALCON_ENGINE as ENGINE,
+            NV_PGSP_FALCON_HWCFG2 as HWCFG2,
+        };
+
+        // Each operation specifies direction, register and value. Any extra access fails.
+        struct Script<'a>(&'a [(bool, u32, u32)]);
+        impl crate::gpu::registers::RegisterIo for Script<'_> {
             fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-                Ok(match offset {
-                    riscv_reg::NV_PGSP_FALCON_HWCFG2 => riscv_reg::FALCON_HWCFG2_RESET_READY,
-                    riscv_reg::NV_PGSP_FALCON_ENGINE => 0,
-                    riscv_reg::NV_PGSP_FALCON_DMACTL => self.dmactl,
-                    _ => 0,
-                })
+                let (&(write, reg, value), rest) = self.0.split_first().unwrap();
+                assert_eq!((write, reg), (false, offset));
+                self.0 = rest;
+                Ok(value)
             }
+
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-                self.writes[self.count] = (offset, value);
-                self.count += 1;
+                let (&expected, rest) = self.0.split_first().unwrap();
+                assert_eq!(expected, (true, offset, value));
+                self.0 = rest;
                 Ok(())
             }
         }
 
-        // PRI fault with scrub bits clear (bits 1 & 2 == 0) must be rejected, not treated as scrub complete.
-        let mut pri_fault = MockIo {
-            dmactl: 0xbadf_1100,
-            writes: [(0, 0); 4],
-            count: 0,
-        };
-        assert_eq!(reset_gsp_falcon(&mut pri_fault), Err(NV_ERR_TIMEOUT));
+        for gh100 in [false, true] {
+            let delay = if gh100 { 1 } else { 10 };
+            let mut steps = [(false, ENGINE, 1); 26];
+            steps[0] = (false, HWCFG2, riscv_reg::FALCON_HWCFG2_RESET_READY);
+            steps[1] = (false, ENGINE, 0);
+            steps[2] = (true, ENGINE, 1);
+            let clear = 3 + delay;
+            steps[clear + 1] = (true, ENGINE, 0);
+            let dma = clear + 2 + delay;
+            steps[clear + 2..dma].fill((false, ENGINE, 2 << 8));
+            steps[dma] = (false, DMA, 0);
 
-        // Valid scrub-complete readback must still succeed.
-        let mut ok_io = MockIo {
-            dmactl: 0,
-            writes: [(0, 0); 4],
-            count: 0,
-        };
-        assert_eq!(reset_gsp_falcon(&mut ok_io), Ok(()));
-        assert_eq!(
-            &ok_io.writes[..ok_io.count],
-            &[
-                (riscv_reg::NV_PGSP_FALCON_ENGINE, 1),
-                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0),
-            ]
-        );
+            let run = |operations: &[(bool, u32, u32)], expected| {
+                let mut io = Script(operations);
+                let result = if gh100 {
+                    reset_gsp_falcon_gh100(&mut io)
+                } else {
+                    reset_gsp_falcon(&mut io)
+                };
+                assert_eq!(result, expected);
+                assert!(io.0.is_empty());
+            };
+            run(&steps[..=dma], Ok(()));
+            for fault in [0xbadf_1100, u32::MAX] {
+                for index in 0..=dma {
+                    if steps[index].0 {
+                        continue;
+                    }
+                    let mut script = steps;
+                    script[index].2 = fault;
+                    if !gh100 && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index)) {
+                        run(&script[..=dma], Ok(()));
+                    } else {
+                        run(&script[..=index], Err(NV_ERR_TIMEOUT));
+                    }
+                }
+            }
+        }
     }
 }

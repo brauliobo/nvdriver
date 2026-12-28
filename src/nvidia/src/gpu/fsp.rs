@@ -358,6 +358,10 @@ impl CotChannel {
     }
 
     /// Stages the EMEM writes of one packet on channel 0 before publishing the queue cursors.
+    ///
+    /// Callers must serialize sends on this hardware channel from staging until
+    /// publication finishes or the token is dropped, including across I/O handles.
+    /// `can_send` only checks hardware cursors. Another send can overwrite staged EMEM.
     pub fn stage_send(
         &self,
         io: &mut impl RegisterIo,
@@ -516,6 +520,10 @@ pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus
 }
 
 /// Stages the EMEM writes of `kfspSendPacket_GH100` before publishing the queue cursors.
+///
+/// Callers must serialize sends on this hardware channel from staging until
+/// publication finishes or the token is dropped, including across I/O handles.
+/// `can_send` only checks hardware cursors. Another send can overwrite staged EMEM.
 pub fn stage_send(
     io: &mut impl RegisterIo,
     packet: &[u8],
