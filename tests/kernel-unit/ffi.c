@@ -551,6 +551,11 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+u64 nv_rs_current_thread_token(void)
+{
+    static _Thread_local unsigned char token;
+    return (u64)(uintptr_t)&token;
+}
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
 {
