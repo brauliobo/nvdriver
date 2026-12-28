@@ -2110,6 +2110,25 @@ fn read_pri_checked(
     Ok(value)
 }
 
+/// Reads a register inside a bounded polling loop: `u32::MAX` (PCI bus loss) aborts
+/// immediately with `NV_ERR_TIMEOUT`, while a transient `0xbadfxxxx` PRI fault word
+/// returns `Ok(None)` so the caller treats that sample as not-ready and retries within
+/// its poll budget (never falsely matching ready/scrub-complete and never stranding
+/// a reset mid-sequence).
+fn read_pri_poll(
+    io: &mut impl super::registers::RegisterIo,
+    reg: u32,
+) -> Result<Option<u32>, nv_rs_abi::NvStatus> {
+    let value = io.read32(reg)?;
+    if value == u32::MAX {
+        return Err(NV_ERR_TIMEOUT);
+    }
+    if super::bar0_poll::is_pri_fault_word(value) {
+        return Ok(None);
+    }
+    Ok(Some(value))
+}
+
 /// `kgspResetHw_GH100` / `kgspResetHw_GB100` (`_nv041419rm` / `_nv041418rm` `[A]`):
 /// asserts `NV_PGSP_FALCON_ENGINE[0]`, polls `RESET_STATUS[10:8] == 0` (ASSERTED),
 /// deasserts bit 0, polls `RESET_STATUS[10:8] == 2` (DEASSERTED), then drains DMACTL scrubbers.
@@ -2117,8 +2136,9 @@ pub fn reset_gsp_falcon_gh100(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
     for _ in 0..GSP_PRE_RESET_POLL_ITERS {
-        let hwcfg2 = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        if (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0 {
+        if let Some(hwcfg2) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)?
+            && (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0
+        {
             break;
         }
     }
@@ -2126,8 +2146,9 @@ pub fn reset_gsp_falcon_gh100(
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
     let mut asserted = false;
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let cur = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-        if ((cur >> 8) & 7) == 0 {
+        if let Some(cur) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?
+            && ((cur >> 8) & 7) == 0
+        {
             asserted = true;
             break;
         }
@@ -2139,8 +2160,9 @@ pub fn reset_gsp_falcon_gh100(
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
     let mut deasserted = false;
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let cur = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-        if ((cur >> 8) & 7) == 2 {
+        if let Some(cur) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?
+            && ((cur >> 8) & 7) == 2
+        {
             deasserted = true;
             break;
         }
@@ -2149,7 +2171,9 @@ pub fn reset_gsp_falcon_gh100(
         return Err(NV_ERR_TIMEOUT);
     }
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let dmactl = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_DMACTL)?;
+        let Some(dmactl) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_DMACTL)? else {
+            continue;
+        };
         let scrubbing =
             riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
         if dmactl & scrubbing == 0 {
@@ -2220,9 +2244,8 @@ pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
     for _ in 0..GSP_PRE_RESET_POLL_ITERS {
-        if read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)?
-            & riscv_reg::FALCON_HWCFG2_RESET_READY
-            != 0
+        if let Some(hwcfg2) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)?
+            && (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0
         {
             break;
         }
@@ -2242,7 +2265,9 @@ pub fn reset_gsp_falcon(
     }
 
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let dmactl = read_pri_checked(io, riscv_reg::NV_PGSP_FALCON_DMACTL)?;
+        let Some(dmactl) = read_pri_poll(io, riscv_reg::NV_PGSP_FALCON_DMACTL)? else {
+            continue;
+        };
         let scrubbing =
             riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
         if dmactl & scrubbing == 0 {
@@ -2801,21 +2826,85 @@ mod ada_class_tests {
                 assert!(io.0.is_empty());
             };
             run(&steps[..=dma], Ok(()));
-            for fault in [0xbadf_1100, u32::MAX] {
-                for index in 0..=dma {
-                    if steps[index].0 {
-                        continue;
-                    }
-                    let mut script = steps;
-                    script[index].2 = fault;
-                    if !gh100 && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index))
-                    {
-                        run(&script[..=dma], Ok(()));
-                    } else {
-                        run(&script[..=index], Err(NV_ERR_TIMEOUT));
-                    }
+            // 1) PCI bus loss (u32::MAX) aborts immediately on every checked/polled read,
+            //    while TU102 propagation delay reads remain unchecked timing reads.
+            for index in 0..=dma {
+                if steps[index].0 {
+                    continue;
+                }
+                let mut script = steps;
+                script[index].2 = u32::MAX;
+                if !gh100 && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index)) {
+                    run(&script[..=dma], Ok(()));
+                } else {
+                    run(&script[..=index], Err(NV_ERR_TIMEOUT));
                 }
             }
+            // 2) Transient PRI fault word (0xbadf_1100):
+            //    - RMW ENGINE reads (index 1 and clear) abort immediately so a fault word
+            //      is never written back.
+            //    - Bounded poll reads (HWCFG2, GH100 ENGINE status polls, DMACTL scrub poll)
+            //      treat a single transient 0xbadfxxxx as not-ready and succeed on the next
+            //      valid read without stranding the falcon in reset.
+            for index in 0..=dma {
+                if steps[index].0 {
+                    continue;
+                }
+                if index == 1 || index == clear {
+                    let mut script = steps;
+                    script[index].2 = 0xbadf_1100;
+                    run(&script[..=index], Err(NV_ERR_TIMEOUT));
+                } else if !gh100
+                    && ((3..clear).contains(&index) || (clear + 2..dma).contains(&index))
+                {
+                    let mut script = steps;
+                    script[index].2 = 0xbadf_1100;
+                    run(&script[..=dma], Ok(()));
+                } else {
+                    let mut transient = [(false, 0u32, 0u32); 27];
+                    transient[..index].copy_from_slice(&steps[..index]);
+                    transient[index] = (false, steps[index].1, 0xbadf_1100);
+                    transient[index + 1..=dma + 1].copy_from_slice(&steps[index..=dma]);
+                    run(&transient[..=dma + 1], Ok(()));
+                }
+            }
+            // 3) Persistent PRI fault word on DMACTL scrub poll (bits 1 & 2 clear) must
+            //    exhaust the poll budget and return NV_ERR_TIMEOUT, never Ok(()).
+            struct StuckDma<'a> {
+                prefix: &'a [(bool, u32, u32)],
+                dma_polls: u32,
+            }
+            impl crate::gpu::registers::RegisterIo for StuckDma<'_> {
+                fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                    if let Some((&(write, reg, value), rest)) = self.prefix.split_first() {
+                        assert_eq!((write, reg), (false, offset));
+                        self.prefix = rest;
+                        Ok(value)
+                    } else {
+                        assert_eq!(offset, DMA);
+                        self.dma_polls += 1;
+                        Ok(0xbadf_1100)
+                    }
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                    let (&expected, rest) = self.prefix.split_first().unwrap();
+                    assert_eq!(expected, (true, offset, value));
+                    self.prefix = rest;
+                    Ok(())
+                }
+            }
+            let mut stuck = StuckDma {
+                prefix: &steps[..dma],
+                dma_polls: 0,
+            };
+            let result = if gh100 {
+                reset_gsp_falcon_gh100(&mut stuck)
+            } else {
+                reset_gsp_falcon(&mut stuck)
+            };
+            assert_eq!(result, Err(NV_ERR_TIMEOUT));
+            assert!(stuck.prefix.is_empty());
+            assert_eq!(stuck.dma_polls, GSP_RESET_SCRUB_POLL_ITERS);
         }
     }
 }

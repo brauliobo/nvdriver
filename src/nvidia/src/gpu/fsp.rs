@@ -478,8 +478,7 @@ impl PendingReply {
             }
         }
         Ok(ReadReply {
-            msgq_tail: channel.msgq_tail,
-            msgq_head: channel.msgq_head,
+            channel,
             head,
             tail,
             words: w,
@@ -489,29 +488,45 @@ impl PendingReply {
 
 /// Reply words read from EMEM by [`PendingReply::read`], awaiting queue acknowledgment.
 pub struct ReadReply {
-    msgq_tail: u32,
-    msgq_head: u32,
+    channel: CotChannel,
     head: u32,
     tail: u32,
     words: [u32; 5],
 }
 
 impl ReadReply {
-    /// Verifies that the live `(MSGQ_HEAD, MSGQ_TAIL)` cursors still match this token under
-    /// the caller's receive serialization lock, then acknowledges `(MSGQ_TAIL, MSGQ_HEAD, cursor)`
-    /// through `acknowledge` and validates the reply. Rejects a stale token with
-    /// `NV_ERR_INVALID_STATE` (`0x40`) without writing the queue cursors.
+    /// Verifies that the live `(MSGQ_HEAD, MSGQ_TAIL)` cursors and EMEM payload words still
+    /// match this token under the caller's receive serialization lock, then acknowledges
+    /// `(MSGQ_TAIL, MSGQ_HEAD, cursor)` through `acknowledge` and validates the reply.
+    /// Rejects a stale token with `NV_ERR_INVALID_STATE` (`0x40`) without writing the queue
+    /// cursors. Callers must still serialize receives from `poll_reply` through `take` (an
+    /// unsynchronized ack+refill with identical cursors and identical payload bytes cannot be
+    /// distinguished by hardware registers alone).
     pub fn take<I: RegisterIo>(
         self,
         io: &mut I,
         acknowledge: impl FnOnce(&mut I, u32, u32, u32) -> core::result::Result<(), NvStatus>,
     ) -> core::result::Result<Reply, NvStatus> {
-        let live_head = io.read32(self.msgq_head)?;
-        let live_tail = io.read32(self.msgq_tail)?;
+        let live_head = io.read32(self.channel.msgq_head)?;
+        let live_tail = io.read32(self.channel.msgq_tail)?;
         if live_head != self.head || live_tail != self.tail {
             return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
         }
-        acknowledge(io, self.msgq_tail, self.msgq_head, self.head)?;
+        let bytes = live_tail.wrapping_sub(live_head).wrapping_add(4) as usize;
+        if (20..=CHANNEL_BYTES).contains(&bytes) {
+            io.write32(self.channel.ememc, EMEMC_AINCR)?;
+            for &expected in &self.words {
+                if io.read32(self.channel.ememd)? != expected {
+                    return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
+                }
+            }
+        }
+        acknowledge(
+            io,
+            self.channel.msgq_tail,
+            self.channel.msgq_head,
+            self.head,
+        )?;
         let w = self.words;
         if w[0] & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
             || w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE)
@@ -848,7 +863,8 @@ mod tests {
             Err(NvStatus(0x65))
         );
 
-        // Stale reply token must not acknowledge or discard a newer reply.
+        // Stale reply token must not acknowledge or discard a newer reply, even when
+        // reply B refills the exact same steady-state (0, 16) cursor pair (ABA case).
         io.emem = vec![0xc000_0000, 0x1510_de7e, 4, 0x14, 0];
         io.regs.insert(MSGQ_HEAD, 0);
         io.regs.insert(MSGQ_TAIL, 16);
@@ -857,7 +873,7 @@ mod tests {
             .expect("reply A")
             .read(&mut io)
             .unwrap();
-        // Reply A is drained separately and reply B arrives at updated cursors.
+        // Reply A is drained separately and reply B arrives at the same (0, 16) cursors.
         assert_eq!(
             take_reply(&mut io),
             Ok(Some(Reply {
@@ -867,8 +883,8 @@ mod tests {
             }))
         );
         io.emem = vec![0xc000_0000, 0x1510_de7e, 5, 0x15, 0];
-        io.regs.insert(MSGQ_HEAD, 4);
-        io.regs.insert(MSGQ_TAIL, 20);
+        io.regs.insert(MSGQ_HEAD, 0);
+        io.regs.insert(MSGQ_TAIL, 16);
         let mut ack_called = false;
         assert_eq!(
             stale.take(&mut io, |_, _, _, _| {
