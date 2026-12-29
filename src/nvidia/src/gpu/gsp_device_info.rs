@@ -145,7 +145,8 @@ pub fn for_each_runlist_pri_base(
     {
         return;
     }
-    for i in 0..consumed as usize {
+    let max_entries = bytes.len().saturating_sub(layout.entries_offset) / layout.stride;
+    for i in 0..(consumed as usize).min(max_entries) {
         let Some(entry) = layout
             .stride
             .checked_mul(i)
@@ -156,7 +157,7 @@ pub fn for_each_runlist_pri_base(
                     .and_then(|end| bytes.get(start..end))
             })
         else {
-            continue;
+            break;
         };
         let engine_data = &entry[..engine_data_bytes];
         if let (Some(rl), Some(pri), Some(chram)) = (
@@ -422,5 +423,47 @@ mod tests {
             });
             assert!(out.is_empty(), "stride {bad_stride} should not decode");
         }
+
+        // `runlist_offset` crossing into the 36-byte tail or overflowing usize yields nothing.
+        let valid_bytes = vec![0xaa; 12 + 2 * 100];
+        for bad_runlist_offset in [62usize, 64, usize::MAX] {
+            let layout = PageLayout {
+                stride: 100,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: bad_runlist_offset,
+            };
+            let mut out = std::vec::Vec::new();
+            for_each_runlist_pri_base(&valid_bytes, layout, 2, |rl, pri, chram| {
+                out.push((rl, pri, chram));
+            });
+            assert!(
+                out.is_empty(),
+                "runlist_offset {bad_runlist_offset} should not decode"
+            );
+        }
+
+        // `consumed = u32::MAX` on empty/short buffers must stay bounded by available entries.
+        let layout = PageLayout {
+            stride: 100,
+            entries_offset: 12,
+            engine_offset: 8,
+            runlist_offset: 12,
+        };
+        let mut empty_out = std::vec::Vec::new();
+        for_each_runlist_pri_base(&[], layout, u32::MAX, |rl, pri, chram| {
+            empty_out.push((rl, pri, chram));
+        });
+        assert!(empty_out.is_empty());
+
+        let mut short = vec![0u8; 12 + 100 + 20];
+        fw::wr32(&mut short, 12 + 12, 9).unwrap();
+        fw::wr32(&mut short, 12 + 44, 0x0044_9000).unwrap();
+        fw::wr32(&mut short, 12 + 56, 0x0059_9000).unwrap();
+        let mut short_out = std::vec::Vec::new();
+        for_each_runlist_pri_base(&short, layout, u32::MAX, |rl, pri, chram| {
+            short_out.push((rl, pri, chram));
+        });
+        assert_eq!(short_out, vec![(9, 0x0044_9000, 0x0059_9000)]);
     }
 }

@@ -2805,6 +2805,12 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         )
     }
 
+    fn retained_channel_index(&self, retained_channel: u64) -> Option<usize> {
+        self.retained_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|c| c.handle == retained_channel))
+    }
+
     /// Records the resolved `(gpu_id, instance_id)` identity for a retained user channel.
     pub fn set_retained_channel_identity(
         &mut self,
@@ -2812,11 +2818,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         gpu_id: Option<u32>,
         instance_id: u64,
     ) {
-        if let Some(slot) = self
-            .retained_channels
-            .iter_mut()
-            .flatten()
-            .find(|c| c.handle == retained_channel)
+        if let Some(idx) = self.retained_channel_index(retained_channel)
+            && let Some(slot) = self.retained_channels[idx].as_mut()
         {
             slot.gpu_id = gpu_id;
             slot.instance_id = instance_id;
@@ -2828,11 +2831,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         &self,
         retained_channel: u64,
     ) -> Option<(u32, u32, Option<u32>, u64)> {
-        self.retained_channels
-            .iter()
-            .flatten()
-            .find(|c| c.handle == retained_channel)
-            .map(|c| (c.user_client, c.user_channel, c.gpu_id, c.instance_id))
+        let idx = self.retained_channel_index(retained_channel)?;
+        let c = self.retained_channels[idx]?;
+        Some((c.user_client, c.user_channel, c.gpu_id, c.instance_id))
     }
 
     /// Returns the 16-byte GPU UUID for a UVM device handle.
