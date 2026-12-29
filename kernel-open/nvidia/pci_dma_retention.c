@@ -201,6 +201,11 @@ static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim, enum nv_r
         return 0;
     if (event != NV_RS_CLAIM_REOPEN && !(event == NV_RS_CLAIM_UNBOUND && claim->direct_dma))
         return -EBUSY;
+    /* A bus-master drain or config/boot0 FLR check alone does not prove GSP firmware
+     * has halted; keep the claim pinned whenever DMA allocations are still retained
+     * until explicit firmware-halt proof is established (or the device disconnects). */
+    if (claim->dma)
+        return -EBUSY;
     error = nvdriver_pci_drain_dma(pdev);
     if (error && event == NV_RS_CLAIM_REOPEN && nv_rs_pci_flr_requested(pdev))
         error = nv_rs_pci_verify_flr(claim);
