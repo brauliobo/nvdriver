@@ -4676,8 +4676,9 @@ fn reset_vbios_thermal_channel_slot_locked(gpu_id: u32) {
 /// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`).
 ///
 /// When `fail_closed_on_none` is true (non-GP100 legacy Maxwell/Pascal activation), a `None`
-/// decode or exhausted pool publishes `VbiosTableRef::Static(&VbiosThermalChannel::EMPTY)` so
-/// `0x2080853a`/`0x2080853b` fail closed instead of falling back to the GV100 static table.
+/// decode or exhausted pool publishes `VbiosTableRef::Unavailable` so `0x2080853a`/`0x2080853b`
+/// fail closed instead of falling back to the GV100 static table while `0x2080853c` distinguishes
+/// unavailability from a valid decoded empty channel table.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn publish_vbios_thermal_channel(
     node: *mut Node,
@@ -4695,11 +4696,7 @@ unsafe fn publish_vbios_thermal_channel(
         // GPU was removed concurrently: never claim a slot for a departed GPU.
         return;
     };
-    let fallback = fail_closed_on_none.then_some(
-        nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Static(
-            &nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
-        ),
-    );
+    let fallback = fail_closed_on_none.then_some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Unavailable);
     facts.vbios_thermal_channel = fallback;
     match decoded {
         Some(src) => {
@@ -6425,6 +6422,14 @@ mod recovery_tests {
         assert!(unsafe { (*raw).gpus.facts(extra) }
             .and_then(|f| f.vbios_thermal_channel)
             .is_none());
+        // Pool exhaustion with `fail_closed_on_none = true` publishes `Unavailable`.
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, extra, Some(decoded), true) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert_eq!(
+            unsafe { (*raw).gpus.facts(extra) }.and_then(|f| f.vbios_thermal_channel),
+            Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Unavailable)
+        );
 
         reset_vbios_thermal_channel_slot_locked(1u32 << 8);
         // Live table lookup must never re-acquire `nv_rs_rmapi_node_lock` (RM ioctl already holds it).
@@ -6462,9 +6467,9 @@ mod recovery_tests {
             .and_then(|f| f.vbios_thermal_channel)
             .is_none());
 
-        // Failed decode on non-GP100 legacy GPU (`fail_closed_on_none = true`) publishes EMPTY
-        // instead of `None`, so GET_INFO does not advertise GV100 memory channel 28 and
-        // GET_STATUS reports zero sampled temperatures.
+        // Failed decode on non-GP100 legacy GPU (`fail_closed_on_none = true`) publishes
+        // `Unavailable` instead of `None`, so GET_INFO/GET_STATUS fail closed without GV100
+        // fallback while GET_CONTROL (`0x2080853c`) returns INVALID_STATE untouched.
         // SAFETY: `raw` is a valid test `Node` pointer.
         unsafe { publish_vbios_thermal_channel(raw, extra2, None, true) };
         // SAFETY: `raw` is a valid test `Node` pointer.
@@ -6489,6 +6494,38 @@ mod recovery_tests {
             nv_rs_core::rmapi::status::OK
         );
         assert_eq!(nv_rs_core::le::idx::u32(&status_buf, 4), 0);
+        let mut ctrl_buf = [0x5au8; 424];
+        nv_rs_core::le::idx::zero(&mut ctrl_buf[4..36]);
+        let ctrl_before = ctrl_buf;
+        assert_eq!(
+            nv_rs_core::rmapi::nvml_ctrl::thermal_channel_control_for_gpu(
+                fail_closed_facts,
+                &mut ctrl_buf
+            ),
+            nv_rs_core::rmapi::status::INVALID_STATE
+        );
+        assert_eq!(ctrl_buf, ctrl_before);
+
+        // A valid decoded empty table published with `Some(&EMPTY)` succeeds on `0x2080853c`.
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe {
+            publish_vbios_thermal_channel(
+                raw,
+                extra2,
+                Some(&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY),
+                true,
+            )
+        };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        let valid_empty_facts = unsafe { (*raw).gpus.facts(extra2) }.unwrap();
+        assert_eq!(
+            nv_rs_core::rmapi::nvml_ctrl::thermal_channel_control_for_gpu(
+                valid_empty_facts,
+                &mut ctrl_buf
+            ),
+            nv_rs_core::rmapi::status::OK
+        );
+        assert_eq!(ctrl_buf[0], 0x01);
 
         for bus in 3..=n + 2 {
             // SAFETY: `raw` is a valid test `Node` pointer.

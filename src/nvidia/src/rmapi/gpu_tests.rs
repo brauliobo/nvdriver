@@ -22339,6 +22339,165 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
 }
 
 #[test]
+fn vbios_thermal_channel_control_0x2080853c_matches_stock() {
+    static P4_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0, 1, 0xff, 0xff, 0xff];
+        ch.entries[0].ch_type = 0x01;
+        ch.entries[1].ch_type = 0x02;
+        ch
+    };
+    fn retired_lookup(
+        _gpu_id: u32,
+        _generation: u64,
+        f: &mut dyn FnMut(Option<&crate::rmapi::nvml_ctrl::VbiosThermalChannel>),
+    ) {
+        f(None);
+    }
+
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    // Without a decoded VBIOS thermal channel table, falls back to ctrl_ext2 INVALID_STATE (0x40).
+    let mut untouched = std::vec![0xaau8; 424];
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut untouched),
+        status::INVALID_STATE.0
+    );
+    assert!(untouched.iter().all(|&b| b == 0xaa));
+
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_CHANNEL));
+
+    // Short buffer fails untouched at RM dispatch (INVALID_ARGUMENT) and handler (INVALID_PARAM_STRUCT).
+    let mut short = std::vec![0xaau8; 423];
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(short.iter().all(|&b| b == 0xaa));
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::thermal_channel_control_with_table(Some(&P4_CHANNEL), &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0xaa));
+
+    // Full P4 mask (0x3) sets params[0]=1 and (type=1, bIsTempSimEnabled=0) at 0x28 + ch*12 only.
+    let mut params = std::vec![0xaau8; 424];
+    params[4..36].fill(0);
+    params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(gp104.control(0x2080_853c, &mut params), status::OK.0);
+    assert_eq!(params[0], 0x01);
+    assert_eq!(&params[4..8], &0x3u32.to_le_bytes());
+    for ch in 0..2usize {
+        let base = 0x28 + ch * 12;
+        assert_eq!(params[base], 0x01);
+        assert_eq!(params[base + 1], 0x00);
+        assert!(params[base + 2..base + 12].iter().all(|&b| b == 0xaa));
+    }
+    assert!(params[0x28 + 2 * 12..].iter().all(|&b| b == 0xaa));
+
+    // Subset mask (0x1) writes only channel 0; channel 1 stays untouched.
+    let mut subset = std::vec![0xaau8; 424];
+    subset[4..36].fill(0);
+    subset[4..8].copy_from_slice(&0x1u32.to_le_bytes());
+    assert_eq!(gp104.control(0x2080_853c, &mut subset), status::OK.0);
+    assert_eq!(subset[0], 0x01);
+    assert_eq!(&subset[0x28..0x2a], &[0x01, 0x00]);
+    assert!(subset[0x34..0x40].iter().all(|&b| b == 0xaa));
+
+    // Empty mask and bit-255-only mask (`_nv018047rm` masks word 7 by 0x7fff_ffff) succeed cleanly.
+    for w7 in [0u32, 0x8000_0000] {
+        let mut empty = std::vec![0xaau8; 424];
+        empty[4..36].fill(0);
+        empty[32..36].copy_from_slice(&w7.to_le_bytes());
+        assert_eq!(gp104.control(0x2080_853c, &mut empty), status::OK.0);
+        assert_eq!(empty[0], 0x01);
+        assert!(empty[0x28..].iter().all(|&b| b == 0xaa));
+    }
+
+    // Out-of-group bits (including mixed valid+invalid 0x5, words 1..=6, or bit 254) return INVALID_DATA (0x25).
+    for (word_off, val) in [
+        (4usize, 0x4u32),
+        (4, 0x5),
+        (8, 1),
+        (28, 1),
+        (32, 0x4000_0000),
+    ] {
+        let mut bad = std::vec![0xaau8; 424];
+        bad[4..36].fill(0);
+        bad[word_off..word_off + 4].copy_from_slice(&val.to_le_bytes());
+        assert_eq!(gp104.control(0x2080_853c, &mut bad), status::INVALID_DATA.0);
+        assert_eq!(bad[0], 0x01);
+        assert!(bad[0x28..].iter().all(|&b| b == 0xaa));
+    }
+
+    // Valid empty table (`slot 0x48 == 0`) accepts empty mask and rejects bit 0 with 0x25.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+        &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
+    ));
+    let mut empty_tbl = std::vec![0u8; 424];
+    assert_eq!(gp104.control(0x2080_853c, &mut empty_tbl), status::OK.0);
+    assert_eq!(empty_tbl[0], 0x01);
+    empty_tbl[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut empty_tbl),
+        status::INVALID_DATA.0
+    );
+
+    // Explicit `VbiosTableRef::Unavailable` sentinel (non-GP100 decode failure / pool exhaustion)
+    // keeps 0x2080853a fail-closed (mask 0) while 0x2080853c returns INVALID_STATE (0x40) untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Unavailable);
+    let mut unavail_ctrl = std::vec![0xaau8; 424];
+    unavail_ctrl[4..36].fill(0);
+    let unavail_before = unavail_ctrl.clone();
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut unavail_ctrl),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(unavail_ctrl, unavail_before);
+    let mut unavail_info = std::vec![0u8; 1456];
+    assert_eq!(
+        gp104.control(CMD_THERMAL_CHANNEL_GET_INFO, &mut unavail_info),
+        status::OK.0
+    );
+    assert_eq!(word(&unavail_info, 4), 0);
+
+    // Retired `VbiosTableRef::Live` handle fails closed with INVALID_STATE (0x40) untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Live {
+        gpu_id: Gp100Subdevice::GPU_ID,
+        generation: 1,
+        with_table: retired_lookup,
+    });
+    let mut retired = std::vec![0xaau8; 424];
+    retired[4..36].fill(0);
+    let retired_before = retired.clone();
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut retired),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(retired, retired_before);
+}
+
+#[test]
 fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unchanged() {
     static P4_TP: crate::rmapi::nvml_ctrl::VbiosThermalPolicy = {
         let mut entries = [crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry::ZERO;
