@@ -834,7 +834,7 @@ pub trait Engine {
     /// True when `register_semsurf_notify(gpu, notify_index)` can route `notify_index` on `gpu`
     /// without arming hardware interrupts yet.
     fn supports_semsurf_notify(&self, _gpu: u32, _notify_index: u32) -> bool {
-        true
+        false
     }
 
     /// Called when the first surface binding references this GPU and notification index.
