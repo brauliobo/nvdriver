@@ -16347,7 +16347,7 @@ mod tests {
                         if cmd == pmgr {
                             wr(&mut params, 4, mask);
                             let rails = p12::parse_pwr_monitor_rail_channels(&info);
-                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(rails);
+                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(mask, rails);
                         }
                         crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
                         let mode = ga10x::TEST_HWMON_PINS_MODE.replace(1);

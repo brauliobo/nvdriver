@@ -3873,13 +3873,22 @@ pub fn thermal_policy_info_for_gpu(
     // stands for it (stock divergence SD-218). On GV100, `no_thermal_pwr_policy` records byte 0x20.
     let non_gv100_has_pwr = gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
-        Some(handle) => handle.with_table(|tp| {
-            let has_pwr = if gpu.is_gv100() {
-                tp.is_some_and(|t| !t.no_thermal_pwr_policy)
-            } else {
-                non_gv100_has_pwr
-            };
-            thermal_policy_info_with_vbios(tp, has_pwr, params)
+        Some(handle) => handle.with_table(|tp| match tp {
+            Some(t) => {
+                let has_pwr = if gpu.is_gv100() {
+                    !t.no_thermal_pwr_policy
+                } else {
+                    non_gv100_has_pwr
+                };
+                thermal_policy_info_with_vbios(Some(t), has_pwr, params)
+            }
+            None => {
+                if params.len() < 1784 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::INVALID_STATE
+                }
+            }
         }),
         None => thermal_policy_info_with_vbios(None, false, params),
     }
@@ -3991,7 +4000,25 @@ pub fn thermal_policy_control_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_thermal_policy {
-        Some(handle) => handle.with_table(|tp| thermal_policy_control_with_vbios(tp, params)),
+        Some(handle) => handle.with_table(|tp| match tp {
+            Some(t) => thermal_policy_control_with_vbios(Some(t), params),
+            None => {
+                if params.len() < 1440 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                // Stock 580.178.04 `_nv059229rm` checks `(req_mask & policyMask)` -> `0x1f`
+                // (`INVALID_ARGUMENT`) before checking `thermPolicies` (`0x71b8 == NULL`) -> `0x40`
+                // (`INVALID_STATE`).
+                let req4 = get(params, 0x04);
+                let req8 = get(params, 0x08);
+                let req_mask = if req4 != 0 { req4 } else { req8 };
+                if req_mask != 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    status::INVALID_STATE
+                }
+            }
+        }),
         None => thermal_policy_control_with_vbios(None, params),
     }
 }
@@ -4887,6 +4914,135 @@ pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     zero_slice(params);
     put(params, 0, events.unwrap_or(0x00cc_3404));
     status::OK
+}
+
+const THERM_CLK_TIMING_0: u64 = 0x2_0128;
+const THERM_CLK_SLOWDOWN_0_BASE: u64 = 0x2_0160;
+const THERM_CLK_SLOWDOWN_2_BASE: u64 = 0x2_0180;
+const THERM_EVENT_BASE: u64 = 0x2_0700;
+const THERM_EVENT_TRIGGER: u64 = 0x2_0780;
+
+/// Maps `NV2080_CTRL_CLK_DOMAIN_*` to `NV_THERM_CLK_*` index (`_nv059066rm` + `_nv059450rm`).
+fn therm_slowdown_clk_index(clocks_1x: bool, clk_domain: u32) -> Option<u32> {
+    match (clocks_1x, clk_domain) {
+        (false, 0 | 0x1000) | (true, 0 | 0x0001) => Some(0),
+        (false, 0x8000) | (true, 0x0004) => Some(1),
+        (_, 0x2000) => Some(3),
+        _ => None,
+    }
+}
+
+/// Architectures routed to the legacy non-GSP `0x20808545` slowdown handler (`GM10x..GV100`).
+#[inline]
+pub const fn therm_slowdown_factor_supported_arch(arch: u32) -> bool {
+    matches!(arch, 0x110 | 0x120 | 0x130 | 0x140)
+}
+
+/// Reads active `NV_THERM` slowdown factor (`_nv059066rm`, `_nv059330rm`/`_nv059331rm`).
+/// Returns `Err(None)` on any PRI fault so callers consistently fall back to idle factor `0`.
+fn read_therm_slowdown_factor(
+    arch: u32,
+    clk_idx: u32,
+    rd32: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Result<u32, Option<NvStatus>> {
+    let mut rd = |off: u64| {
+        rd32(off)
+            .filter(|&w| !crate::gpu::bar0_poll::is_pri_fault_word(w))
+            .ok_or(None)
+    };
+    let cfg = rd(THERM_CLK_TIMING_0)?;
+    let idx = u64::from(clk_idx);
+    let mut factor = if (cfg & 0x4) == 0 {
+        rd(THERM_CLK_SLOWDOWN_2_BASE + 4 * idx)? & 0x3f
+    } else {
+        0
+    };
+    if (cfg & 0x1) == 0 {
+        let mut active = rd(THERM_EVENT_TRIGGER)? & rd(EVENT_USE)?;
+        if arch == 0x110 {
+            active &= !0x200; // GM10x pPmu+0x99f (_nv052499rm)
+        }
+        if active != 0 {
+            let sd0 = rd(THERM_CLK_SLOWDOWN_0_BASE + 4 * idx)?;
+            if (sd0 & 0x80) != 0 {
+                factor = factor.max(sd0 & 0x3f);
+            } else {
+                // pTherm+0x384 valid event mask & shift (_nv058844rm.._nv058847rm).
+                let (valid_mask, shift) = match arch {
+                    0x110 => (0x00f0_03ffu32, 8u32),
+                    0x120 => (0x03f0_03ffu32, 8u32),
+                    0x130 => (0x03f0_7fffu32, 24u32),
+                    0x140 => (0x13f0_7fffu32, 24u32),
+                    _ => return Err(Some(status::NOT_SUPPORTED)),
+                };
+                for evt in 0..32u32 {
+                    if (active >> evt) & 1 == 0 {
+                        continue;
+                    }
+                    if (valid_mask >> evt) & 1 == 0 {
+                        return Err(Some(status::INVALID_INDEX));
+                    }
+                    let w = rd(THERM_EVENT_BASE + 4 * u64::from(evt))?;
+                    factor = factor.max((w >> shift) & 0x3f);
+                }
+            }
+        }
+    }
+    Ok(factor)
+}
+
+/// 0x20808545 `_nv058651rm` -> `_nv059066rm` -> `_nv059450rm` / `_nv059081rm`
+/// (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`, 12 bytes) for Maxwell, Pascal, and GV100.
+///
+/// Reads `NV_THERM` slowdown registers via `rd32` when available (falling back to idle factor `0`,
+/// `0x100 / 0x100`, when `rd32` is absent or any register read returns a PRI fault); unmapped
+/// domains return `1 / 1`.
+#[inline(never)]
+pub fn therm_slowdown_factor_with_regs(
+    arch: u32,
+    rd32: Option<&mut dyn FnMut(u64) -> Option<u32>>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !therm_slowdown_factor_supported_arch(arch) {
+        return status::NOT_SUPPORTED;
+    }
+    let Some(clk_idx) = therm_slowdown_clk_index(arch == 0x140, get(params, 0)) else {
+        put(params, 4, 1);
+        put(params, 8, 1);
+        return status::OK;
+    };
+    let factor = match rd32 {
+        Some(rd32) => match read_therm_slowdown_factor(arch, clk_idx, rd32) {
+            Ok(f) => f,
+            Err(None) => 0,
+            Err(Some(rc)) => return rc,
+        },
+        None => 0,
+    };
+    let divisor = factor + 2;
+    put(params, 4, (0x200 + (divisor >> 1)) / divisor);
+    put(params, 8, 1 << 8);
+    status::OK
+}
+
+/// 0x20808545 (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`) dispatch wrapper for `GpuFacts`.
+/// Issues live `NV_THERM` BAR0 reads on physical GPUs; virtual/simulated GPUs skip BAR0 and report
+/// idle factor `0` (`0x100 / 0x100`).
+#[inline(never)]
+pub fn therm_slowdown_factor_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if gpu.is_physical() {
+        let mut rd32 = |off: u64| u32::try_from(off).ok().and_then(|reg| read_bar0(reg).ok());
+        therm_slowdown_factor_with_regs(gpu.arch()[0], Some(&mut rd32), params)
+    } else {
+        therm_slowdown_factor_with_regs(gpu.arch()[0], None, params)
+    }
 }
 
 /// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
@@ -16854,6 +17010,75 @@ mod tests {
         assert_ne!(static_ref, live_b);
         assert_ne!(live_a, live_b);
         assert_eq!(live_a, live_a);
+    }
+
+    #[test]
+    fn thermal_policy_info_and_control_fail_closed_on_unavailable_or_retired_handle() {
+        fn retired_live(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+            cb(None);
+        }
+        let mut gpu = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        // `None` retains the legacy GV100 baseline for callers without a published handle.
+        let mut info = [0xa5u8; 1784];
+        assert_eq!(thermal_policy_info_for_gpu(&gpu, &mut info), status::OK);
+        assert_eq!(get(&info, 0x04), 0x3);
+        let mut ctrl = [0x5au8; 1440];
+        assert_eq!(thermal_policy_control_for_gpu(&gpu, &mut ctrl), status::OK);
+        assert_eq!(get(&ctrl, 0x04), 0x3);
+
+        let handles = [
+            VbiosTableRef::Unavailable,
+            VbiosTableRef::Live {
+                gpu_id: 1,
+                generation: 99,
+                with_table: retired_live,
+            },
+        ];
+        for handle in handles {
+            gpu.vbios_thermal_policy = Some(handle);
+            let mut short_info = [0x77u8; 1783];
+            assert_eq!(
+                thermal_policy_info_for_gpu(&gpu, &mut short_info),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short_info.iter().all(|&b| b == 0x77));
+
+            let mut info_buf = [0x33u8; 1784];
+            assert_eq!(
+                thermal_policy_info_for_gpu(&gpu, &mut info_buf),
+                status::INVALID_STATE
+            );
+            assert!(info_buf.iter().all(|&b| b == 0x33));
+
+            let mut short_ctrl = [0x66u8; 1439];
+            assert_eq!(
+                thermal_policy_control_for_gpu(&gpu, &mut short_ctrl),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short_ctrl.iter().all(|&b| b == 0x66));
+
+            let mut ctrl_zero = [0x44u8; 1440];
+            put(&mut ctrl_zero, 0x04, 0);
+            put(&mut ctrl_zero, 0x08, 0);
+            let snap_zero = ctrl_zero;
+            assert_eq!(
+                thermal_policy_control_for_gpu(&gpu, &mut ctrl_zero),
+                status::INVALID_STATE
+            );
+            assert_eq!(ctrl_zero, snap_zero);
+
+            for (r4, r8) in [(1u32, 0u32), (0u32, 2u32)] {
+                let mut ctrl_req = [0x22u8; 1440];
+                put(&mut ctrl_req, 0x04, r4);
+                put(&mut ctrl_req, 0x08, r8);
+                let snap_req = ctrl_req;
+                assert_eq!(
+                    thermal_policy_control_for_gpu(&gpu, &mut ctrl_req),
+                    status::INVALID_ARGUMENT
+                );
+                assert_eq!(ctrl_req, snap_req);
+            }
+        }
     }
 
     #[test]

@@ -1857,8 +1857,12 @@ def parse_args(argv):
         if args.module_cycle and (args.llm or "llm" in args.only):
             capture.error("--module-cycle runs as root, so it cannot be combined with the LLM test. "
                           "Run them in separate invocations")
-        if args.cache_dir is None:
-            cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        if args.cache_dir is None and selection_reason(args, "llm") is None:
+            try:
+                cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+            except RuntimeError:
+                capture.error("cannot determine home directory for the LLM cache. "
+                              "Set XDG_CACHE_HOME or use --cache-dir DIR")
             args.cache_dir = Path(cache) / "nvdriver-bench"
         for name in ("libcuda", "llama_bin", "llm_model", "cache_dir"):
             if (path := getattr(args, name)) is not None:
