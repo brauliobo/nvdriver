@@ -34,20 +34,6 @@ static inline int nv_rs_pci_read_disabled_command(struct pci_dev *pdev, u16 *com
     return 0;
 }
 
-static inline int nv_rs_pci_save_disabled_state(struct pci_dev *pdev)
-{
-    u16 command;
-    int error = nv_rs_pci_read_disabled_command(pdev, &command);
-
-    if (!error)
-        error = pci_save_state(pdev);
-    if (!error && (pdev->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER))
-        error = -EIO;
-    if (error)
-        pdev->state_saved = false;
-    return error;
-}
-
 static inline void nv_rs_pci_capture_claim_dma(struct nv_rs_pci_claim *claim)
 {
     struct device *dev = &claim->pdev->dev;
