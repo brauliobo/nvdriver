@@ -8281,8 +8281,12 @@ pub const fn semsurf_uses_64bit_slot(
 }
 
 /// Reconstructs the 64-bit counter value from a split 32-bit payload (`lo`) and its
-/// corresponding 64-bit `maxSubmitted` upper bound (`max_val`), matching 580.178.04
-/// `_semsurfGetValue` (`0x269700`).
+/// corresponding 64-bit `maxSubmitted` upper bound (`max_val`).
+///
+/// Intentional divergence from 580.178.04 `_semsurfGetValue` (`0x269700`): stock subtracts
+/// `1ULL << 32` using wrapping `NvU64` arithmetic; we use `saturating_sub(0x1_0000_0000)` so a
+/// stale/uninitialized `max_val < 2^32` with `lo > max_val` saturates to `lo` instead of
+/// underflowing to `0xffff_ffff_0000_0000 | lo` and spuriously waking waiters.
 #[inline]
 pub fn reconstruct_split_64(max_val: u64, lo: u32) -> u64 {
     let mut adj = max_val;
