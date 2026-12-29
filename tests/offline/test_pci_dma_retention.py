@@ -136,6 +136,12 @@ int main(void)
         assert(fixture_pci_claim_refs == 0 && !retained_claims && nvdriver_pci_dma_reserved_count() == 0);
     }
     assert(dma_free_calls == 3 && pdev.puts == 4 && kfree_calls > 0);
+
+    /* 7. Already-disconnected release reaps & frees immediately without pinning. */
+    pdev.disconnected = true;
+    nvdriver_pci_release_claim(make_claim(&pdev, true));
+    assert(fixture_pci_claim_refs == 0 && !retained_claims && dma_free_calls == 4 &&
+           nvdriver_pci_dma_reserved_count() == 0 && pdev.puts == 5);
     return 0;
 }
 """

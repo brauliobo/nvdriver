@@ -111,23 +111,6 @@ static void nv_rs_pci_unpin_claim(void)
 #endif
 }
 
-void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim)
-{
-    if (!claim->dma) {
-        nv_rs_pci_free_claim(claim);
-        return;
-    }
-    mutex_lock(&claim_lock);
-    nv_rs_pci_pin_claim();
-    if (claim->direct_dma)
-        dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim retained pending drain or disconnect\n");
-    else
-        dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim quarantined; original binding DMA configuration required\n");
-    claim->next = retained_claims;
-    retained_claims = claim;
-    mutex_unlock(&claim_lock);
-}
-
 static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim)
 {
     struct pci_dev *pdev = claim->pdev;
@@ -145,6 +128,30 @@ static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim)
      * has halted; keep the claim pinned whenever DMA allocations are still retained
      * until explicit firmware-halt proof is established (or the device disconnects). */
     return -EBUSY;
+}
+
+void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim)
+{
+    if (!claim->dma) {
+        nv_rs_pci_free_claim(claim);
+        return;
+    }
+    mutex_lock(&claim_lock);
+    if (!nv_rs_pci_confirm_claim_idle(claim)) {
+        nvdriver_pci_reap_claim_dma(claim);
+        dev_info(&claim->pdev->dev, "Retained DMA cleanup complete; releasing BAR0\n");
+        nv_rs_pci_free_claim(claim);
+        mutex_unlock(&claim_lock);
+        return;
+    }
+    nv_rs_pci_pin_claim();
+    if (claim->direct_dma)
+        dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim retained pending disconnect\n");
+    else
+        dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim quarantined; original binding DMA configuration required\n");
+    claim->next = retained_claims;
+    retained_claims = claim;
+    mutex_unlock(&claim_lock);
 }
 
 int nvdriver_pci_recover_claim(struct pci_dev *pdev)
