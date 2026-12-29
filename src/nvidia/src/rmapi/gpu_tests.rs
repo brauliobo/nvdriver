@@ -45581,13 +45581,14 @@ fn semsurf_waiter_mask_pop_order_and_pending_thresholds() {
     for slot in [70, 5, 129, 64, 99] {
         waiter_mask_insert(&mut mask, slot);
     }
-    // Slot 99 is None and skipped; order is (wait_val, order, slot_idx).
+    // Slot 99 is None and cleared; order is (wait_val, order, slot_idx).
     for want in [Some(64), Some(129), Some(5), Some(70), None] {
         assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), want);
         if let Some(s) = want {
             assert!(!waiter_mask_contains(&mask, s));
         }
     }
+    assert!(!waiter_mask_contains(&mask, 99));
 
     let mut q: PendingSemSurfThresholds = PendingSemSurfThresholds::default();
     assert!(q.is_empty() && q.front().is_none());

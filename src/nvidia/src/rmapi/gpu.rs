@@ -8280,13 +8280,8 @@ pub const fn semsurf_uses_64bit_slot(
     is_64bit || (!same_as_sem && !has_separate_max)
 }
 
-/// Reconstructs the 64-bit counter value from a split 32-bit payload (`lo`) and its
-/// corresponding 64-bit `maxSubmitted` upper bound (`max_val`).
-///
-/// Intentional divergence from 580.178.04 `_semsurfGetValue` (`0x269700`): stock subtracts
-/// `1ULL << 32` using wrapping `NvU64` arithmetic; we use `saturating_sub(0x1_0000_0000)` so a
-/// stale/uninitialized `max_val < 2^32` with `lo > max_val` saturates to `lo` instead of
-/// underflowing to `0xffff_ffff_0000_0000 | lo` and spuriously waking waiters.
+/// Reconstructs the 64-bit counter value from split 32-bit `lo` and 64-bit `max_val`
+/// (stock divergence SD-4961: uses `saturating_sub` instead of stock `_semsurfGetValue` wrapping).
 #[inline]
 pub fn reconstruct_split_64(max_val: u64, lo: u32) -> u64 {
     let mut adj = max_val;
@@ -8296,8 +8291,7 @@ pub fn reconstruct_split_64(max_val: u64, lo: u32) -> u64 {
     (adj & 0xffff_ffff_0000_0000) | u64::from(lo)
 }
 
-/// Returns `true` for transient semaphore-surface read/mapping/CAS statuses (pending DMA unmap,
-/// lazy `vmap` memory pressure, or CAS contention exhaustion) that may succeed on retry.
+/// Transient statuses (`BUSY_RETRY`, `NO_MEMORY`) that may succeed on retry.
 #[inline]
 pub fn is_transient_semsurf_status(st: NvStatus) -> bool {
     st == status::BUSY_RETRY || st == status::NO_MEMORY
@@ -8318,7 +8312,8 @@ pub fn write_semsurf_threshold(
     offset: u64,
     value: u64,
 ) -> NvStatus {
-    let bytes = value.to_le_bytes();
+    let mut bytes = [0u8; 8];
+    crate::le::idx::put_u64(&mut bytes, 0, value);
     let attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
     let mut st = status::BUSY_RETRY;
     for _ in 0..attempts {
@@ -8359,8 +8354,8 @@ pub fn pop_next_ready_semsurf_waiter(
     ready_mask: &mut SemSurfWaiterMask,
 ) -> Option<usize> {
     let mut best: Option<(u64, u64, usize)> = None;
-    for (word_idx, &word) in ready_mask.iter().enumerate() {
-        let mut bits = word;
+    for (word_idx, word) in ready_mask.iter_mut().enumerate() {
+        let mut bits = *word;
         while bits != 0 {
             let bit = bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -8370,6 +8365,8 @@ pub fn pop_next_ready_semsurf_waiter(
                 if best.is_none_or(|cur| key < cur) {
                     best = Some(key);
                 }
+            } else {
+                *word &= !(1u64 << bit);
             }
         }
     }
@@ -8378,19 +8375,20 @@ pub fn pop_next_ready_semsurf_waiter(
     Some(slot_idx)
 }
 
-/// Returns `true` only for confirmed permanent semaphore-surface read/raise failures where a
-/// waiter must be retired with an error completion. Transient errors
-/// (`BUSY_RETRY`, `NO_MEMORY`, CAS retry exhaustion) return `false` so waiters stay queued.
+/// Confirmed permanent semaphore-surface errors that retire a waiter; transient errors return `false`.
 #[inline]
 pub fn is_permanent_semsurf_waiter_error(st: NvStatus) -> bool {
-    st == status::INVALID_STATE
-        || st == status::NOT_SUPPORTED
-        || st == status::INSUFFICIENT_RESOURCES
-        || st == status::OBJECT_NOT_FOUND
-        || st == status::INVALID_OBJECT_HANDLE
-        || st == status::INVALID_ARGUMENT
-        || st == status::OUT_OF_RANGE
-        || st == status::INVALID_INDEX
+    matches!(
+        st,
+        status::INVALID_STATE
+            | status::NOT_SUPPORTED
+            | status::INSUFFICIENT_RESOURCES
+            | status::OBJECT_NOT_FOUND
+            | status::INVALID_OBJECT_HANDLE
+            | status::INVALID_ARGUMENT
+            | status::OUT_OF_RANGE
+            | status::INVALID_INDEX
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8485,29 +8483,23 @@ impl<A: RmAlloc> PendingSemSurfThresholds<A> {
             len: 0,
         }
     }
-
     pub const fn len(&self) -> usize {
         self.len
     }
-
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     pub fn reserve_extra(&mut self, extra: usize) -> bool {
         self.slots.reserve_extra(extra)
     }
-
     fn front_index(&self) -> Option<usize> {
         self.tail
             .map(|tail| self.slots[tail].as_ref().unwrap().next)
     }
-
     pub fn front(&self) -> Option<PendingSemSurfThreshold> {
         self.front_index()
             .map(|idx| self.slots[idx].as_ref().unwrap().threshold)
     }
-
     pub fn contains(&self, threshold: PendingSemSurfThreshold) -> bool {
         core::iter::successors(self.front_index(), |&idx| {
             Some(self.slots[idx].as_ref().unwrap().next)
@@ -8515,7 +8507,6 @@ impl<A: RmAlloc> PendingSemSurfThresholds<A> {
         .take(self.len)
         .any(|idx| self.slots[idx].as_ref().unwrap().threshold == threshold)
     }
-
     pub fn push(&mut self, threshold: PendingSemSurfThreshold) -> bool {
         let Some(idx) = self.slots.alloc_slot() else {
             return false;
