@@ -9444,6 +9444,47 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
+    /// True when `region` on `gpu` is completely free for VF admission:
+    /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
+    /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned
+    /// scrub spans, or queued/parked CE scrub spans overlap `region`.
+    /// Settles any scrub fault and collects scrub spans reached by the current
+    /// scrub fence before checking for overlap.
+    #[inline(never)]
+    pub fn video_region_free_for_vf(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        region: Extent,
+    ) -> bool {
+        if region.base > region.last {
+            return false;
+        }
+        if !self
+            .video_heap_stats_with_base_and_engine(engine, gpu, region)
+            .is_ok_and(|(used, _, _)| used == 0)
+        {
+            return false;
+        }
+        // Settle before collect, matching `scrub_freed_video`: a faulted or held
+        // scrubber must not drop spans via a stale semaphore sample. Keep the hold
+        // check afterwards because `scrub_hold_overflow` survives `clear_video_hold`.
+        if matches!(
+            super::channel::settle_scrub_fault(self, engine, gpu),
+            super::channel::ScrubSettle::Held
+        ) || self.video_held(gpu)
+        {
+            return false;
+        }
+        if let Some(done) = engine.video_scrub_sample(gpu) {
+            self.collect_scrubbed(gpu, done);
+        }
+        !self
+            .scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.base <= region.last && region.base <= span.last)
+    }
     /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the
