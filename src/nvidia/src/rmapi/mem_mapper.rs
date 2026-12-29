@@ -122,8 +122,9 @@ pub struct MemMapperQueue {
     pub q_tail: u16,
     /// Number of consecutive `Ok(false)` deferrals observed for the current head `MAP` op.
     pub head_retries: u16,
-    /// Set when the head `MAP` op returned `Ok(false)` (`BUSY_RETRY`); skipped during rapid burst
-    /// drain passes so another mapper's progress cannot exhaust this mapper's retry budget.
+    /// Set when the head `MAP` op returned `Ok(false)` (`BUSY_RETRY`); intended for follow-up
+    /// scheduler wiring so rapid burst drain passes can skip already-deferred mappers without
+    /// exhausting this mapper's retry budget (not yet read by `gsp_route` in this slice).
     pub retry_deferred: bool,
 }
 
@@ -232,9 +233,10 @@ impl MemMapperQueue {
     }
 
     /// Applies one `exec_mm_op` outcome to this queue. When `consume_retry_budget` is `false`
-    /// (probe triggered by a node-wide DMA-unmap wake before the scheduled retry deadline), a
-    /// `MAP` op that still returns `Ok(false)` (`BUSY_RETRY`) re-defers without spending one of
+    /// (for follow-up DMA-unmap wake probes before a scheduled retry deadline), a `MAP` op that
+    /// still returns `Ok(false)` (`BUSY_RETRY`) sets `retry_deferred` without spending one of
     /// its [`MAX_BLOCKED_MAP_RETRIES`] scheduled attempts. Returns `true` to continue pumping.
+    /// Scheduler integration in `gsp_route` is deferred to the follow-up slice.
     #[inline]
     pub fn apply_op_outcome_with_budget(
         &mut self,
