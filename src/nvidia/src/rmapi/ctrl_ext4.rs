@@ -473,18 +473,6 @@ fn hshub_4101(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20808545` (`_nv058651rm`): reads thermal policy index `u32@0`, writes `u32@4` and `u32@8`, `OK`.
-#[inline(never)]
-fn therm_8545(params: &mut [u8]) -> NvStatus {
-    if params.len() < 12 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let val = if get_u32(params, 0) == 0 { 0x100 } else { 1 };
-    put_u32(params, 4, val);
-    put_u32(params, 8, val);
-    status::OK
-}
-
 /// `0x2080a638` (`_nv058573rm`): zeroes all 1,296 B (`0x510`), sets `params[0] = 0xff`, returns `OK`.
 #[inline(never)]
 fn pmgr_a638(params: &mut [u8]) -> NvStatus {

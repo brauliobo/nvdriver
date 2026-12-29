@@ -113,6 +113,14 @@ static uint32_t expected_vram_word(uint32_t buf_id, uint32_t idx) {
     return (buf_id << 28) ^ (idx * 2654435761u) ^ 0xA5A55A5Au;
 }
 
+static size_t gemm_a_index(size_t i) {
+    return (i * 7 + (i >> 11)) & 7;
+}
+
+static size_t gemm_b_index(size_t i) {
+    return (i * 5 + (i >> 9) + 3) & 7;
+}
+
 /* SM70 PTX kernels:
  * 1) fill_vram_u32(uint32_t *dst, uint64_t count, uint32_t buf_id):
  *    grid-stride loop writing expected_vram_word(buf_id, (uint32_t)idx)
@@ -405,8 +413,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     for (size_t i = 0; i < G_ELEMS; i++) {
-        hGA[i] = f16_lut[(i * 7 + (i >> 11)) & 7];
-        hGB[i] = f16_lut[(i * 5 + (i >> 9) + 3) & 7];
+        hGA[i] = f16_lut[gemm_a_index(i)];
+        hGB[i] = f16_lut[gemm_b_index(i)];
     }
 
     CUdeviceptr dGA = 0, dGB = 0, dGC = 0;
@@ -427,32 +435,30 @@ int main(int argc, char **argv) {
                            CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     CHECK_CU(cuMemcpyDtoH(hGC, dGC, G_F32_BYTES));
 
-    int gemm2048_ok = 1;
-    /* Spot-check 8 elements (row, col) against exact CPU reference (column-major) */
-    const int check_coords[8][2] = {
-        {0, 0}, {0, 2047}, {2047, 0}, {2047, 2047},
-        {513, 1029}, {1024, 512}, {1777, 333}, {999, 1999}
-    };
-    for (int c = 0; c < 8; c++) {
-        int r = check_coords[c][0];
-        int col = check_coords[c][1];
-        double ref = 0.0;
-        for (int k = 0; k < GM; k++) {
-            size_t ia = (size_t)k * GM + (size_t)r;
-            size_t ib = (size_t)col * GM + (size_t)k;
-            float va = f32_lut[(ia * 7 + (ia >> 11)) & 7];
-            float vb = f32_lut[(ib * 5 + (ib >> 9) + 3) & 7];
-            ref += (double)va * (double)vb;
-        }
-        float got = hGC[(size_t)col * GM + (size_t)r];
-        if (got != (float)ref) {
-            fprintf(stderr, "GEMM mismatch at (%d,%d): got=%f ref=%f\n", r, col, got, (float)ref);
-            gemm2048_ok = 0;
+    /* With leading dimension 2048, the LUT indices modulo 8 reduce to
+     * 7*row + k for A and 5*k + (k >> 9) + 4*col + 3 for B. Thus one
+     * 8-row by 2-column tile covers every output of this column-major GEMM. */
+    enum { ROW_PERIOD = 8, COL_PERIOD = 2 };
+    float tile[COL_PERIOD][ROW_PERIOD] = {{0}};
+    for (int col = 0; col < COL_PERIOD; col++) {
+        for (int row = 0; row < ROW_PERIOD; row++) {
+            for (int k = 0; k < GM; k++) {
+                float a = f32_lut[gemm_a_index((size_t)k * GM + row)];
+                float b = f32_lut[gemm_b_index((size_t)col * GM + k)];
+                tile[col][row] += a * b;
+            }
         }
     }
 
+    int gemm2048_ok = 1;
     uint32_t gemm2048_digest = 2166136261u;
     for (size_t i = 0; i < G_ELEMS; i++) {
+        size_t row = i % GM, col = i / GM;
+        float ref = tile[col % COL_PERIOD][row % ROW_PERIOD];
+        if (gemm2048_ok && hGC[i] != ref) {
+            fprintf(stderr, "GEMM mismatch at (%zu,%zu): got=%f ref=%f\n", row, col, hGC[i], ref);
+            gemm2048_ok = 0;
+        }
         uint32_t bits = 0;
         memcpy(&bits, &hGC[i], 4);
         gemm2048_digest = fnv1a_update_u32(gemm2048_digest, bits);

@@ -19,8 +19,9 @@ BOOTER_LABELS = (
 
 class ExtractGspBindataTest(unittest.TestCase):
     def setUp(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.source = directory / "synthetic.c"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name) / "synthetic.c"
 
     def write_labels(self, labels):
         self.source.write_text("".join(
