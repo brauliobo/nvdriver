@@ -45306,3 +45306,232 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
 }
+
+#[test]
+fn semsurf_slot_mode_reconstruct_and_status_helpers() {
+    use super::gpu::*;
+    use super::memory::{MappingContext, OsMemory, OsToken};
+    use nv_rs_abi::NvStatus;
+
+    assert_eq!(
+        (
+            SEMSURF_WAITERS_PER_CLIENT,
+            MAX_SEMSURF_WAITERS,
+            SEMSURF_KERNEL_WAITER_RESERVE,
+            MAX_BUFFERED_RESCAN_SLOTS,
+            MAX_UNBUFFERED_RESCAN_SLOTS,
+            MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE,
+            MAX_SPLIT_ROLLBACK_SCAN_SLOTS,
+        ),
+        (128, 512, 128, 128, 64, 8, 16)
+    );
+    assert_ne!(
+        ThresholdRescanResult::Complete,
+        ThresholdRescanResult::Paused(0)
+    );
+
+    for is_64bit in [false, true] {
+        for same_as_sem in [false, true] {
+            for has_separate_max in [false, true] {
+                assert_eq!(
+                    semsurf_uses_64bit_slot(is_64bit, same_as_sem, has_separate_max),
+                    is_64bit || (!same_as_sem && !has_separate_max)
+                );
+            }
+        }
+    }
+
+    for (max_val, lo, want) in [
+        (0x0000_0002_0000_0050, 0x20, 0x0000_0002_0000_0020),
+        (0x0000_0002_0000_0010, 0xffff_fffe, 0x0000_0001_ffff_fffe),
+        (0x0000_0000_0000_0005, 0x0000_0010, 0x0000_0000_0000_0010),
+        (u64::MAX, u32::MAX, u64::MAX),
+    ] {
+        assert_eq!(reconstruct_split_64(max_val, lo), want);
+    }
+
+    for st in [status::BUSY_RETRY, status::NO_MEMORY] {
+        assert!(is_transient_semsurf_status(st) && !is_permanent_semsurf_waiter_error(st));
+        assert!(semsurf_threshold_needs_retry(st, u64::MAX));
+    }
+    assert!(
+        !is_transient_semsurf_status(status::OK)
+            && !is_permanent_semsurf_waiter_error(status::OK)
+            && !semsurf_threshold_needs_retry(status::OK, 0)
+    );
+    for perm in [
+        status::INVALID_STATE,
+        status::NOT_SUPPORTED,
+        status::INSUFFICIENT_RESOURCES,
+        status::OBJECT_NOT_FOUND,
+        status::INVALID_OBJECT_HANDLE,
+        status::INVALID_ARGUMENT,
+        status::OUT_OF_RANGE,
+        status::INVALID_INDEX,
+    ] {
+        assert!(!is_transient_semsurf_status(perm) && is_permanent_semsurf_waiter_error(perm));
+        assert!(semsurf_threshold_needs_retry(perm, 42));
+        assert!(!semsurf_threshold_needs_retry(perm, u64::MAX));
+    }
+
+    type R<T> = Result<T, NvStatus>;
+    struct RetryOs(bool, usize, NvStatus, usize, Option<u64>);
+    impl OsMemory for RetryOs {
+        fn alloc_pages(&mut self, _: u32, _: u64, _: u64, _: bool, _: u32, _: i32) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> R<()> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(&mut self, _: OsToken, _: u64, _: u32, _: u64, _: u32) -> R<u64> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) -> R<()> {
+            Ok(())
+        }
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> R<u64> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_write_retries_busy(&self) -> bool {
+            self.0
+        }
+        fn kernel_write(&mut self, _: u32, _: OsToken, _: u64, src: &[u8]) -> NvStatus {
+            self.3 += 1;
+            if self.1 > 0 {
+                self.1 -= 1;
+                return status::BUSY_RETRY;
+            }
+            if self.2 == status::OK {
+                self.4 = Some(u64::from_le_bytes(src.try_into().unwrap()));
+            }
+            self.2
+        }
+    }
+
+    let mut os = RetryOs(false, 3, status::OK, 0, None);
+    assert_eq!(
+        write_semsurf_threshold(&mut os, 0, 1, 0x10, 0xdead_beef),
+        status::OK
+    );
+    assert_eq!((os.3, os.4), (4, Some(0xdead_beef)));
+
+    let mut os = RetryOs(true, 1, status::OK, 0, None);
+    assert_eq!(
+        write_semsurf_threshold(&mut os, 0, 1, 0x10, 9),
+        status::BUSY_RETRY
+    );
+    assert_eq!((os.3, os.4), (1, None));
+
+    let mut os = RetryOs(false, 0, status::INVALID_STATE, 0, None);
+    assert_eq!(
+        write_semsurf_threshold(&mut os, 0, 1, 0x10, 9),
+        status::INVALID_STATE
+    );
+    assert_eq!(os.3, 1);
+}
+
+#[test]
+fn semsurf_waiter_mask_pop_order_and_pending_thresholds() {
+    use super::gpu::{
+        pop_next_ready_semsurf_waiter, waiter_mask_contains, waiter_mask_insert,
+        waiter_mask_remove, PendingSemSurfThreshold, PendingSemSurfThresholds, SemSurfWaiter,
+        SemSurfWaiterMask, MAX_SEMSURF_WAITERS,
+    };
+
+    let mut mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+    for slot in [0, 63, 64, 127, MAX_SEMSURF_WAITERS - 1] {
+        assert!(!waiter_mask_contains(&mask, slot));
+        waiter_mask_insert(&mut mask, slot);
+        assert!(waiter_mask_contains(&mask, slot));
+        waiter_mask_remove(&mut mask, slot);
+        assert!(!waiter_mask_contains(&mask, slot));
+    }
+    // Out-of-range slots are safely ignored.
+    waiter_mask_insert(&mut mask, MAX_SEMSURF_WAITERS);
+    assert!(!waiter_mask_contains(&mask, MAX_SEMSURF_WAITERS));
+    waiter_mask_remove(&mut mask, MAX_SEMSURF_WAITERS);
+
+    let mk = |wait_val, order| SemSurfWaiter {
+        semsurf_id: 1,
+        gpu: 0,
+        client: 1,
+        handle: 1,
+        index: 0,
+        wait_val,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: 0,
+        order,
+        threshold_pending: false,
+    };
+    let mut waiters = [None; 130];
+    waiters[70] = Some(mk(20, 1));
+    waiters[5] = Some(mk(10, 3));
+    waiters[129] = Some(mk(10, 2));
+    waiters[64] = Some(mk(10, 2));
+    for slot in [70, 5, 129, 64, 99] {
+        waiter_mask_insert(&mut mask, slot);
+    }
+    // Slot 99 is None and skipped; order is (wait_val, order, slot_idx).
+    assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), Some(64));
+    assert!(!waiter_mask_contains(&mask, 64));
+    assert_eq!(
+        pop_next_ready_semsurf_waiter(&waiters, &mut mask),
+        Some(129)
+    );
+    assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), Some(5));
+    assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), Some(70));
+    assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), None);
+
+    // PendingSemSurfThresholds FIFO, retry rotation, backing removal, and OOM under without_growth.
+    let mut q: PendingSemSurfThresholds = PendingSemSurfThresholds::default();
+    assert!(q.is_empty() && q.front().is_none());
+    q.finish_front(false);
+    let t = |pages, slot_index| PendingSemSurfThreshold { pages, slot_index };
+    assert!(q.reserve_extra(4));
+    crate::rmapi::slab::without_growth(|| {
+        assert!(q.push(t(1, 0)));
+        assert!(q.push(t(2, 1)));
+        assert!(q.push(t(1, 2)));
+        assert!(q.push(t(3, 3)));
+        assert!(!q.push(t(4, 4)));
+    });
+    assert_eq!(q.len(), 4);
+    assert!(q.contains(t(2, 1)) && !q.contains(t(4, 4)));
+    assert_eq!(q.front(), Some(t(1, 0)));
+    q.finish_front(true);
+    assert_eq!(q.front(), Some(t(2, 1)));
+    q.remove_backing(1);
+    assert_eq!(q.len(), 2);
+    assert_eq!(q.front(), Some(t(2, 1)));
+    q.finish_front(false);
+    assert_eq!(q.front(), Some(t(3, 3)));
+    q.remove_backing(3);
+    assert!(q.is_empty() && q.front().is_none());
+}
