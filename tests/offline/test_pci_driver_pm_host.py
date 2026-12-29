@@ -387,6 +387,7 @@ int device_trylock(struct device *dev);
 void device_unlock(struct device *dev);
 struct device *bus_find_device_by_name(const struct bus_type *bus, struct device *start, const char *name);
 void put_device(struct device *dev);
+__attribute__((warn_unused_result))
 int driver_for_each_device(struct device_driver *drv, struct device *start, void *data,
                            int (*fn)(struct device *dev, void *data));
 

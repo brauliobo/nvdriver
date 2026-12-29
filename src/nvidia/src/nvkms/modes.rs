@@ -948,14 +948,21 @@ fn hdmi_deep_color_30(edid: &[u8]) -> bool {
     let Some((base, extensions)) = blocks.split_first() else {
         return false;
     };
-    extensions
-        .iter()
-        .take(usize::from(base[126]))
-        .filter(|blk| blk[0] == 0x02 && edid_block_intact(blk))
-        .flat_map(cta_data_blocks)
-        .filter(|block| block.len <= block.data.len() + 1)
-        .find(|block| block.tag == 3 && matches!(block.data, [0x03, 0x0c, 0x00, ..]))
-        .is_some_and(|block| block.data.get(5).is_some_and(|caps| caps & 0x10 != 0))
+    let count = usize::from(base[126]).min(extensions.len());
+    for blk in &extensions[..count] {
+        if blk[0] != 0x02 || !edid_block_intact(blk) {
+            continue;
+        }
+        for block in cta_data_blocks(blk) {
+            if block.len <= block.data.len() + 1
+                && block.tag == 3
+                && matches!(block.data, [0x03, 0x0c, 0x00, ..])
+            {
+                return block.data.get(5).is_some_and(|caps| caps & 0x10 != 0);
+            }
+        }
+    }
+    false
 }
 
 /// The most bits per component of an RGB output that the display takes, of the depths 6, 8 and 10 (`rgb444.maxBpc` of

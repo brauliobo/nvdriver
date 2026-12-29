@@ -377,6 +377,20 @@ fn gmc_family_check(pci: *mut c_void, gmc: bool, boot: &BootId, boot0: u32) -> R
     Err(EOPNOTSUPP)
 }
 
+/// Notice logged when `gsp_abi` is ignored on the `ga10x_gsp=1` R580 path; skipped for driver-profile (`ga10x_gsp_rm`) boots.
+fn gsp_abi_override_note(
+    gmc: bool,
+    abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion,
+) -> Option<&'static [u8]> {
+    if !gmc && abi != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
+        Some(
+            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
+        )
+    } else {
+        None
+    }
+}
+
 /// Log label for the GSP-RM `.fwimage` copy, named for the container the family loads.
 pub(crate) fn gsprm_image_note(
     family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -8909,6 +8923,16 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
 
 #[cfg(test)]
 #[test]
+fn gsp_abi_override_note_skips_driver_profile_boots() {
+    use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+    assert_eq!(gsp_abi_override_note(true, GspAbiVersion::R620), None);
+    assert_eq!(gsp_abi_override_note(true, GspAbiVersion::R580), None);
+    assert_eq!(gsp_abi_override_note(false, GspAbiVersion::R580), None);
+    assert!(gsp_abi_override_note(false, GspAbiVersion::R620).is_some());
+}
+
+#[cfg(test)]
+#[test]
 fn fini_prints_the_xids_a_failed_boot_queued() {
     let mut state = alloc_state().unwrap();
     let gsp = state.get();
@@ -9119,16 +9143,10 @@ pub(crate) fn boot(
     }
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
     // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
-    // checked) or, with ga10x_gsp_rm=615, GSP-RM 615.71.09, and speaks that ABI whatever `gsp_abi` says
-    if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
-        note(
-            pci,
-            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
-            0,
-            0,
-            0,
-            0,
-        );
+    // checked) or, with a driver profile (`ga10x_gsp_rm`), that profile's GSP-RM, and speaks that ABI whatever
+    // `gsp_abi` says.
+    if let Some(msg) = gsp_abi_override_note(g.gmc, crate::gsp_bringup::gsp_abi()) {
+        note(pci, msg, 0, 0, 0, 0);
     }
     // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));

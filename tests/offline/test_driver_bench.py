@@ -346,6 +346,24 @@ class DriverBenchTest(unittest.TestCase):
         for case in ("llm_cuda", "llm_vulkan"):
             self.assertEqual(bench.selection_reason(args, case), "disabled by --skip")
 
+    def test_run_without_a_home_directory(self):
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(Path, "home", side_effect=RuntimeError("no home"))):
+            for options in ([], ["--only", "smi"], ["--llm", "--skip", "llm"],
+                            ["--llm", "--only", "cold"]):
+                with self.subTest(options=options):
+                    bench.parse_args(["run", *options])
+            args = bench.parse_args(["run", "--only", "llm", "--cache-dir", "cache"])
+            self.assertEqual(args.cache_dir, Path("cache").absolute())
+            xdg = Path("xdg").absolute()
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg)}):
+                args = bench.parse_args(["run", "--llm"])
+                self.assertEqual(args.cache_dir, xdg / "nvdriver-bench")
+            with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as exc:
+                bench.parse_args(["run", "--llm"])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("use --cache-dir", stderr.getvalue())
+
     def test_json_test_catalogue(self):
         keys = {"name", "group", "description", "default", "needs_root", "unloads_driver",
                 "downloads_bytes", "typical_seconds", "ask_user"}

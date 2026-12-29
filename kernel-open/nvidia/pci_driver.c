@@ -1196,9 +1196,13 @@ static int nv_rs_pm_drain_modeset_resume(struct device *dev, void *data)
 
 static void nv_rs_pm_resume_work_fn(struct work_struct *work)
 {
+    int ret;
+
     (void)work;
-    (void)driver_for_each_device(&nv_rs_driver.driver, NULL, NULL,
+    ret = driver_for_each_device(&nv_rs_driver.driver, NULL, NULL,
                                  nv_rs_pm_drain_modeset_resume);
+    /* The drain callback always returns zero, and this worker cannot propagate errors. */
+    (void)ret;
 }
 
 static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner)
