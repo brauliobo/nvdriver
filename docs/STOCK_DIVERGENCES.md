@@ -2762,6 +2762,23 @@ Existing entries keep their original numbers.
   (`nv_rs_modeset_output_color_valid`), comment `stock divergence SD-3536`.
 - **Status:** open.
 
+### SD-3857 — DisplayID formula timings in short payloads and after incomplete blocks
+
+- **Stock** 580.178.04 added no 2560×1440 at 240 Hz timing for a single Type IX or X record in a 9- or
+  120-byte DisplayID 2.0 payload. It added that timing at 121 bytes. In a 121-byte payload, a block with five data bytes
+  hid the following valid block of the same type. These are offline instruction emulation results from
+  `_nv000681kms` with synthetic EDIDs (Type IX `_nv003328kms`, Type X `_nv003322kms`).
+- **nvdriver** accepts complete records in shorter checksummed payloads and skips blocks with no complete
+  record. A block over its record limit ends the scan in a 121-byte payload. In a shorter payload only that
+  block is skipped.
+- **Why** — A complete timing can fit in nine bytes with its block header. The declared block length also
+  locates the next timing even when the first block contains no complete record.
+- **Stock's likely reason** — The parser may expect full sections and treat an empty record list as the end.
+- **Suspect it when** a mode appears only on nvdriver and its DisplayID payload is short or has an incomplete
+  formula block before the mode.
+- **Code** — `src/nvidia/src/nvkms/modes.rs` (`offer_displayid_modes`, comment `stock divergence SD-3857`).
+- **Status** — Open.
+
 ### SD-99: the surface of a vblank semaphore control is imported when the control is enabled
 - **Stock:** `REGISTER_SURFACE` with `useFd` imports the RM object at registration (580.178.04 `nvkms-surface.c:506-526`); enabling a control only maps that surface for the CPU (`nvkms-vblank-sem-control.c:266-277`).
 - **nvdriver:** registration keeps the exported `struct file`; `ENABLE_VBLANK_SEM_CONTROL` imports the object from it, without a temporary user fd, and maps it. Video memory is used only when a BAR1 mapping of it already exists.
@@ -2816,12 +2833,31 @@ Existing entries keep their original numbers.
 - **nvdriver:** `kms_hw_detach_head_core` returns `-ETIMEDOUT` after 3 s. The head stays marked as pending and
   the disable or the new mode fails in nvidia-modeset. nvidia-drm only logs it: the program's commit still succeeds.
   After a lost notification the next update uses another notifier slot.
+  The notification comes without an interrupt (`MODE_WRITE`; stock sends `MODE_WRITE_AWAKEN`), as the driver polls for it.
+  This goes for every display core. On C9+ (Blackwell) the wait has not run on hardware yet; #3914 asks
+  for a test.
 - **Why:** freeing the channels of a head that is still on stalls GSP-RM. A late completion in a shared slot would pass
   for the next update's.
 - **Stock's likely reason:** guess: a desktop that goes on after a lost notification is better than one that stops.
 - **Suspect it when:** dmesg has `disable commit failed (-110)`, or `flip commit failed (-110)` for a new mode (a window
   channel that does not drain gives the same number). The monitor may already be off while the head counts as on.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
+- **Status:** open.
+
+### SD-2334: a head that is set again is turned off first on every output
+- **Stock:** a changed head is turned off in an update of its own only if it is incompatible with the new state
+  (`IsProposedModeSetStateOneApiHeadIncompatible` and its caller, 620.85.02 `nvkms-modeset.c`): always on DisplayPort,
+  and for HDMI FRL, two heads on one output, a changed head or output mapping, DDC partners or too few SORs. A plain
+  HDMI or DVI head that only changes its mode gets the shutdown and the new mode in the same update.
+- **nvdriver:** every head is turned off first, whatever its output, and the driver waits for it. For a mode change that
+  DRM knows about, its commit helper calls the disable path. For one that only nvidia-modeset sees (a framebuffer that
+  goes from 8 to 10 bit or back), `kms_hw_quiesce_heads_for_enable` does it.
+- **Why:** one path for all outputs, the same one that a disable uses.
+- **Stock's likely reason:** guess: one dark step less on outputs without link training.
+- **Suspect it when:** an HDMI or DVI monitor stays dark longer at a mode change than with stock, or goes dark when a
+  program switches between 8 and 10 bit.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_quiesce_heads_for_enable`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_atomic_commit_tail`).
 - **Status:** open.
 
 ## DRM
