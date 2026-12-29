@@ -5483,18 +5483,7 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_pwr_topology {
-        Some(VbiosTableRef::Static(t)) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
-        Some(VbiosTableRef::Live {
-            gpu_id,
-            generation,
-            with_table,
-        }) => {
-            let mut out = status::INVALID_PARAM_STRUCT;
-            with_table(gpu_id, generation, &mut |t| {
-                out = pmgr_pwr_monitor_info_with_topology(t, params);
-            });
-            out
-        }
+        Some(tref) => tref.with_table(|t| pmgr_pwr_monitor_info_with_topology(t, params)),
         None => pmgr_pwr_monitor_info(params),
     }
 }
@@ -17464,5 +17453,36 @@ mod tests {
             pwr_limits_for_board([0x140, 0, 0xa1], (0x1db5 << 16) | 0x10de),
             GV100_PWR_LIMITS
         );
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_info_for_gpu_handles_unavailable_and_live_refs() {
+        fn retired_provider(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosPowerTopology>)) {
+            cb(None);
+        }
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info(&mut expected), status::OK);
+
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        for tref in [
+            None,
+            Some(VbiosTableRef::Unavailable),
+            Some(VbiosTableRef::Live {
+                gpu_id: 0,
+                generation: 1,
+                with_table: retired_provider,
+            }),
+        ] {
+            facts.vbios_pwr_topology = tref;
+            let mut out = std::vec![0x5au8; 11680];
+            assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
+            assert_eq!(out, expected);
+            let mut short = std::vec![0x5au8; 11679];
+            assert_eq!(
+                pmgr_pwr_monitor_info_for_gpu(&facts, &mut short),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short.iter().all(|&b| b == 0x5a));
+        }
     }
 }
