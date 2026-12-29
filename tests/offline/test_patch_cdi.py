@@ -4,6 +4,7 @@ from contextlib import contextmanager, redirect_stderr
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -59,7 +60,12 @@ class CdiPatchTests(unittest.TestCase):
             for ensure_ascii in (True, False):
                 with self.subTest(ensure_ascii=ensure_ascii):
                     path.write_text(json.dumps(document, ensure_ascii=ensure_ascii), encoding="utf-8")
-                    self.assertEqual(invoke(), invoke())
+                    first = invoke()
+                    # Backdate the file so even an immediate rewrite changes its mtime.
+                    os.utime(path, (1_000_000_000, 1_000_000_000))
+                    mtime = path.stat().st_mtime_ns
+                    self.assertEqual(invoke(), first)
+                    self.assertEqual(path.stat().st_mtime_ns, mtime)
 
     def test_duplicate_json_keys_leave_the_spec_in_place(self):
         with tempfile.TemporaryDirectory() as tmp:
