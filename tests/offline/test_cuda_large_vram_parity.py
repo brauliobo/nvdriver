@@ -365,26 +365,33 @@ int cublasGemmEx(cublasHandle_t h, int ta, int tb, int m, int n, int k,
                  const void *alpha, const void *A, int Atype, int lda,
                  const void *B, int Btype, int ldb, const void *beta,
                  void *C, int Ctype, int ldc, int computeType, int algo) {
-    (void)h; (void)ta; (void)tb; (void)n; (void)alpha; (void)Atype;
+    (void)h; (void)ta; (void)tb; (void)alpha; (void)Atype;
     (void)Btype; (void)beta; (void)Ctype; (void)computeType; (void)algo;
     const uint16_t *a = (const uint16_t *)A;
     const uint16_t *b = (const uint16_t *)B;
     float *c = (float *)C;
-    const int coords[8][2] = {
-        {0, 0}, {0, 2047}, {2047, 0}, {2047, 2047},
-        {513, 1029}, {1024, 512}, {1777, 333}, {999, 1999}
-    };
-    for (int idx = 0; idx < 8; idx++) {
-        int r = coords[idx][0], col = coords[idx][1];
-        double acc = 0.0;
-        for (int kk = 0; kk < k; kk++) {
-            float va = f16_to_f32_simple(a[(size_t)kk * (size_t)lda + (size_t)r]);
-            float vb = f16_to_f32_simple(b[(size_t)col * (size_t)ldb + (size_t)kk]);
-            acc += (double)va * (double)vb;
+    if (m != 2048 || n != 2048 || k != 2048 || lda != m || ldb != k || ldc != m) return 1;
+    /* Compute two full columns from the supplied matrices. Reuse a result
+     * only after checking that the corresponding column of B repeats. */
+    for (int col = 0; col < n; col++) {
+        if (col >= 2) {
+            if (memcmp(b + col * ldb, b + (col % 2) * ldb, k * sizeof(*b))) return 1;
+            memcpy(c + col * ldc, c + (col % 2) * ldc, m * sizeof(*c));
+            continue;
         }
-        c[(size_t)col * (size_t)ldc + (size_t)r] = (float)acc;
+        for (int r = 0; r < m; r++) {
+            double acc = 0.0;
+            for (int kk = 0; kk < k; kk++) {
+                float va = f16_to_f32_simple(a[kk * lda + r]);
+                float vb = f16_to_f32_simple(b[col * ldb + kk]);
+                acc += (double)va * (double)vb;
+            }
+            c[col * ldc + r] = (float)acc;
+        }
     }
-    (void)m;
+    if (env_int("INJECT_GEMM_ZERO")) c[1] = 0;
+    if (env_int("INJECT_GEMM_NAN")) c[1024 * ldc + 513] = NAN;
+    if (env_int("INJECT_GEMM_INF")) c[(n - 1) * ldc + m - 2] = INFINITY;
     return 0;
 }
 
@@ -527,10 +534,28 @@ class CudaLargeVramParityTests(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertTrue(report["vram_4g_skipped"])
         self.assertTrue(report["gemm2048_ok"])
+        # Valid digest recorded in docs/FIELD-REPORT-tesla-p100-stock-baseline.md.
+        self.assertEqual(report["gemm2048_digest"], "0x0a1c9dc5")
         self.assertTrue(report["cufft3d_ok"])
         self.assertTrue(report["graph512_ok"])
         self.assertEqual(report["rc_teardown"], 0)
         self._assert_all_freed(res.stderr)
+
+    def test_gemm_rejects_errors_outside_the_old_sample(self) -> None:
+        for key, coord in (
+            ("INJECT_GEMM_ZERO", "(1,0)"),
+            ("INJECT_GEMM_NAN", "(513,1024)"),
+            ("INJECT_GEMM_INF", "(2046,2047)"),
+        ):
+            with self.subTest(key=key):
+                res, report = self._run_probe({key: "1"})
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertFalse(report["gemm2048_ok"])
+                self.assertFalse(report["passed"])
+                self.assertNotEqual(report["gemm2048_digest"], "0x0a1c9dc5")
+                self.assertIn(f"GEMM mismatch at {coord}", res.stderr)
+                self.assertEqual(report["rc_teardown"], 0)
+                self._assert_all_freed(res.stderr)
 
     def test_cufft_nan_fails_cufft3d_ok_and_passed(self) -> None:
         res, report = self._run_probe({"INJECT_FFT_NAN": "1"})

@@ -17551,7 +17551,50 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
                 assert_eq!(st, 0, "idx={idx} slot={slot} pci={pci_id:#x}");
                 assert_eq!(&req[0..4], &[idx, 0x11, 0x22, 0x33]);
                 let base = 0x58 + (slot as usize) * 0xe4;
-                assert_eq!(&req[4..LEN], &a618[base..base + 0xe4]);
+                let expected = &a618[base..base + 0xe4];
+                // Zero-filled request matches the `0x2080a618` entry byte-for-byte.
+                let mut zreq = std::vec![0u8; LEN];
+                zreq[0] = idx;
+                assert_eq!(sub.control(CMD, &mut zreq), 0);
+                assert_eq!(&zreq[4..LEN], expected);
+                // Sentinel-filled request preserves stock-untouched padding/union bytes.
+                let untouched: &[std::ops::Range<usize>] = match expected[4] {
+                    0x00 => &[
+                        1..4,
+                        7..8,
+                        0x26..0x2c,
+                        0x64..0x65,
+                        0x6e..0x70,
+                        0xac..0xad,
+                        0xaf..0xb0,
+                        0xd5..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    0x03 => &[1..4, 7..8, 0x26..0x28, 0x2b..0xd8, 0xdb..0xdc, 0xe2..0xe4],
+                    0x0b => &[
+                        1..4,
+                        7..8,
+                        0x26..0x28,
+                        0x29..0x2c,
+                        0x33..0x34,
+                        0x35..0x36,
+                        0x3d..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    other => panic!("unexpected policy type {other:#x}"),
+                };
+                for off in 0..0xe4 {
+                    let keep = untouched.iter().any(|r| r.contains(&off));
+                    let want = if keep { 0xa5 } else { expected[off] };
+                    assert_eq!(
+                        req[4 + off],
+                        want,
+                        "idx={idx} slot={slot} type={:#x} off={off:#x} pci={pci_id:#x}",
+                        expected[4]
+                    );
+                }
             }
         }
         assert_eq!(ok_count, exp_ok, "pci={pci_id:#x}");
@@ -17570,6 +17613,49 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
             assert_eq!(buf, orig);
         }
     }
+    // Version 0x20 TOTAL_GPU (e.g. Maxwell) omits +0xd8..+0xe3, leaving the exact 30 bytes
+    // observed untouched on stock (`[1..3],[7],[26..2b],[64],[6e..6f],[ac],[af],[d5..e3]`).
+    let mut dst = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst, 0x20, 0x00, 0);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst, 0x00, 0x20, 0x20, 0x00, 0);
+    let kept: Vec<usize> = dst
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0xac, 0xaf, 0xd5,
+            0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(dst[0], 0x20);
+    // When `_nv053583rm` sees `bUseChannelIdxForStatic != 0` (`static_flag != 0`), it writes
+    // a single byte at `+0x84`, leaving `+0x85..+0x87` untouched while writing `+0x70..+0x84`
+    // and `+0x88..+0xac`.
+    let mut dst_static = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst_static, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x70, 0x11, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x84, 0x9988_7722, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x88, 0x33, 0x20, 0x00, 1);
+    let kept_static: Vec<usize> = dst_static
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept_static.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0x85, 0x86, 0x87,
+            0xac, 0xaf, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0,
+            0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(
+        (dst_static[0x70], dst_static[0x84], dst_static[0x88]),
+        (0x11, 0x22, 0x33)
+    );
     let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 3] = [
         (|b| pmgr_pwr_policy_idx_info_for_limits(P4, b), status::OK),
         (|b| gp100_pcie_pwr_policy_idx_info(P100, b), status::OK),
@@ -45534,4 +45620,147 @@ fn semsurf_waiter_mask_pop_order_and_pending_thresholds() {
     assert_eq!(q.front(), Some(t(3, 3)));
     q.remove_backing(3);
     assert!(q.is_empty() && q.front().is_none());
+}
+
+#[test]
+fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;
+    use crate::rmapi::nvml_ctrl::therm_slowdown_factor_with_regs as eval;
+    use nv_rs_abi::NvStatus;
+
+    let call = |sub: &mut Gp100Subdevice, dom: u32| -> (u32, u32, u32) {
+        let mut p = std::vec![0u8; 12];
+        put_u32(&mut p, 0, dom);
+        (sub.control(CMD, &mut p), word(&p, 4), word(&p, 8))
+    };
+    let (mut p4, mut gv100) = (
+        Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de),
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+    );
+    let cases = [
+        (
+            &mut p4,
+            [0, 0x1000, 0x8000, 0x2000],
+            [1, 4, 0x10, 0x4000, !0],
+        ),
+        (
+            &mut gv100,
+            [0, 1, 4, 0x2000],
+            [0x1000, 0x8000, 0x10, 0x4000, !0],
+        ),
+    ];
+    for (sub, ok_doms, skip_doms) in cases {
+        for dom in ok_doms {
+            assert_eq!(call(sub, dom), (0, 0x100, 0x100));
+        }
+        for dom in skip_doms {
+            assert_eq!(call(sub, dom), (0, 1, 1));
+        }
+    }
+    let mut ga102 = Gp100Subdevice::with_chip(0x1720_00a1, 0x2206_10de);
+    assert_eq!(call(&mut ga102, 0x1000), (0, 0x100, 0x100)); // GSP-RM keeps ctrl_ext4 fallback
+    assert_eq!(
+        eval(0x130, None, &mut [0u8; 8]),
+        status::INVALID_PARAM_STRUCT
+    );
+    for arch in [0x150, 0x160] {
+        assert_eq!(eval(arch, None, &mut [0u8; 12]), status::NOT_SUPPORTED);
+    }
+
+    // SW slowdown (0x20180 + 4*clk_idx) & HW override (0x20160 bit 7) + _nv059081rm rounding.
+    let run = |arch: u32, dom: u32, regs: &[(u64, u32)]| -> (NvStatus, u32, u32) {
+        let mut p = [0u8; 12];
+        put_u32(&mut p, 0, dom);
+        put_u32(&mut p, 4, 0xcafe_babe);
+        put_u32(&mut p, 8, 0xdead_beef);
+        let mut rd = |off: u64| regs.iter().find(|&&(a, _)| a == off).map(|&(_, v)| v);
+        (eval(arch, Some(&mut rd), &mut p), word(&p, 4), word(&p, 8))
+    };
+    let ev_regs = |c, sw, p, u, ov, r, f| {
+        [
+            (0x2_0128, c),
+            (0x2_0180, sw),
+            (0x2_0780, p),
+            (0x2_0798, u),
+            (0x2_0160, ov),
+            (r, f),
+        ]
+    };
+    let hw_ov = ev_regs(0, 2, 4, 4, 0x86, 0x2_0700, 0);
+    let hi_f = [
+        (0x2_0128, 4),
+        (0x2_0780, 33),
+        (0x2_0798, 33),
+        (0x2_0160, 0),
+        (0x2_0714, 6 << 24),
+        (0x2_0700, 2 << 24),
+    ];
+    let sw_hw: &[(u32, &[(u64, u32)], u32)] = &[
+        (0x1000, &[(0x2_0128, 1), (0x2_0180, 2)], 0x80),
+        (0x8000, &[(0x2_0128, 1), (0x2_0184, 1)], 0xab),
+        (0x2000, &[(0x2_0128, 5), (0x2_018c, 63)], 0x100),
+        (0x1000, &hw_ov[..5], 0x40),
+        (0x1000, &hi_f, 0x40),
+    ];
+    for &(dom, regs, exp) in sw_hw {
+        assert_eq!(run(0x130, dom, regs), (status::OK, exp, 0x100));
+    }
+    let bad = (status::INVALID_INDEX, 0xcafe_babe, 0xdead_beef);
+    let bit28 = ev_regs(4, 0, 1 << 28, 1 << 28, 0, 0x2_0770, 6 << 24);
+    assert_eq!(run(0x130, 0x1000, &bit28), bad);
+    assert_eq!(run(0x140, 0x1, &bit28), (status::OK, 0x40, 0x100));
+    for m in [1u32 << 15, 1u32 << 29] {
+        let regs = [(0x2_0128, 4), (0x2_0780, m), (0x2_0798, m), (0x2_0160, 0)];
+        for (arch, dom) in [(0x130, 0x1000), (0x140, 0x1)] {
+            assert_eq!(run(arch, dom, &regs), bad);
+        }
+    }
+    // GM10x ignores bit 9 (pPmu+0x99f) and decodes >>8; GM20x keeps bit 9 (_nv059330rm).
+    let gm = ev_regs(4, 0, 1 << 9, 1 << 9, 0, 0x2_0724, 6 << 8);
+    assert_eq!(run(0x110, 0x1000, &gm), (status::OK, 0x100, 0x100));
+    assert_eq!(run(0x120, 0x1000, &gm), (status::OK, 0x40, 0x100));
+    // Initial or mid-sequence PRI fault (missing reg or nonzero-payload marker) falls back to 0.
+    let ev = ev_regs(0, 6, 1, 1, 0, 0x2_0700, 0);
+    for regs in [
+        &[(0x2_0128, 0xbadf_1200)][..],
+        &[(0x2_0128, 1)],
+        &[(0x2_0128, 1), (0x2_0180, 0xbadf_1245)],
+        &ev[..2],
+        &ev[..3],
+        &ev[..4],
+        &ev[..5],
+        &ev_regs(0, 0, 0xbadf_1201, 1, 0, 0x2_0700, 6 << 24),
+        &ev_regs(0, 0, 1, 1, 0, 0x2_0700, 0xbadf_1245),
+    ] {
+        assert_eq!(run(0x130, 0x1000, regs), (status::OK, 0x100, 0x100));
+    }
+    // Live Bound::control BAR0 wiring: physical GP104 reads NV_THERM; virtual GP104 skips BAR0.
+    let mut eng = super::channel_tests::RecordingEngine::default();
+    eng.bar0 = [(0x2_0128, 1), (0x2_0180, 6)].into();
+    let ctx = Call {
+        caller: p4.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (is_virt, exp, reads) in [
+        (false, 0x40, &[0x2_0128u32, 0x2_0180][..]),
+        (true, 0x100, &[][..]),
+    ] {
+        p4.facts().props.is_virtual = is_virt;
+        eng.bar0_reads.clear();
+        let mut buf = [0u8; 12];
+        put_u32(&mut buf, 0, 0x1000);
+        let st = capability_control(
+            &mut p4.node,
+            &mut eng,
+            &ctx,
+            [p4.client, p4.subdevice],
+            CMD,
+            &mut buf,
+            &mut [],
+        );
+        assert_eq!((st, word(&buf, 4), word(&buf, 8)), (0, exp, 0x100));
+        assert_eq!(eng.bar0_reads, reads);
+    }
 }

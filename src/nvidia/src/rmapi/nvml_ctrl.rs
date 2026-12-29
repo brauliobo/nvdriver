@@ -4889,6 +4889,135 @@ pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const THERM_CLK_TIMING_0: u64 = 0x2_0128;
+const THERM_CLK_SLOWDOWN_0_BASE: u64 = 0x2_0160;
+const THERM_CLK_SLOWDOWN_2_BASE: u64 = 0x2_0180;
+const THERM_EVENT_BASE: u64 = 0x2_0700;
+const THERM_EVENT_TRIGGER: u64 = 0x2_0780;
+
+/// Maps `NV2080_CTRL_CLK_DOMAIN_*` to `NV_THERM_CLK_*` index (`_nv059066rm` + `_nv059450rm`).
+fn therm_slowdown_clk_index(clocks_1x: bool, clk_domain: u32) -> Option<u32> {
+    match (clocks_1x, clk_domain) {
+        (false, 0 | 0x1000) | (true, 0 | 0x0001) => Some(0),
+        (false, 0x8000) | (true, 0x0004) => Some(1),
+        (_, 0x2000) => Some(3),
+        _ => None,
+    }
+}
+
+/// Architectures routed to the legacy non-GSP `0x20808545` slowdown handler (`GM10x..GV100`).
+#[inline]
+pub const fn therm_slowdown_factor_supported_arch(arch: u32) -> bool {
+    matches!(arch, 0x110 | 0x120 | 0x130 | 0x140)
+}
+
+/// Reads active `NV_THERM` slowdown factor (`_nv059066rm`, `_nv059330rm`/`_nv059331rm`).
+/// Returns `Err(None)` on any PRI fault so callers consistently fall back to idle factor `0`.
+fn read_therm_slowdown_factor(
+    arch: u32,
+    clk_idx: u32,
+    rd32: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Result<u32, Option<NvStatus>> {
+    let mut rd = |off: u64| {
+        rd32(off)
+            .filter(|&w| !crate::gpu::bar0_poll::is_pri_fault_word(w))
+            .ok_or(None)
+    };
+    let cfg = rd(THERM_CLK_TIMING_0)?;
+    let idx = u64::from(clk_idx);
+    let mut factor = if (cfg & 0x4) == 0 {
+        rd(THERM_CLK_SLOWDOWN_2_BASE + 4 * idx)? & 0x3f
+    } else {
+        0
+    };
+    if (cfg & 0x1) == 0 {
+        let mut active = rd(THERM_EVENT_TRIGGER)? & rd(EVENT_USE)?;
+        if arch == 0x110 {
+            active &= !0x200; // GM10x pPmu+0x99f (_nv052499rm)
+        }
+        if active != 0 {
+            let sd0 = rd(THERM_CLK_SLOWDOWN_0_BASE + 4 * idx)?;
+            if (sd0 & 0x80) != 0 {
+                factor = factor.max(sd0 & 0x3f);
+            } else {
+                // pTherm+0x384 valid event mask & shift (_nv058844rm.._nv058847rm).
+                let (valid_mask, shift) = match arch {
+                    0x110 => (0x00f0_03ffu32, 8u32),
+                    0x120 => (0x03f0_03ffu32, 8u32),
+                    0x130 => (0x03f0_7fffu32, 24u32),
+                    0x140 => (0x13f0_7fffu32, 24u32),
+                    _ => return Err(Some(status::NOT_SUPPORTED)),
+                };
+                for evt in 0..32u32 {
+                    if (active >> evt) & 1 == 0 {
+                        continue;
+                    }
+                    if (valid_mask >> evt) & 1 == 0 {
+                        return Err(Some(status::INVALID_INDEX));
+                    }
+                    let w = rd(THERM_EVENT_BASE + 4 * u64::from(evt))?;
+                    factor = factor.max((w >> shift) & 0x3f);
+                }
+            }
+        }
+    }
+    Ok(factor)
+}
+
+/// 0x20808545 `_nv058651rm` -> `_nv059066rm` -> `_nv059450rm` / `_nv059081rm`
+/// (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`, 12 bytes) for Maxwell, Pascal, and GV100.
+///
+/// Reads `NV_THERM` slowdown registers via `rd32` when available (falling back to idle factor `0`,
+/// `0x100 / 0x100`, when `rd32` is absent or any register read returns a PRI fault); unmapped
+/// domains return `1 / 1`.
+#[inline(never)]
+pub fn therm_slowdown_factor_with_regs(
+    arch: u32,
+    rd32: Option<&mut dyn FnMut(u64) -> Option<u32>>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !therm_slowdown_factor_supported_arch(arch) {
+        return status::NOT_SUPPORTED;
+    }
+    let Some(clk_idx) = therm_slowdown_clk_index(arch == 0x140, get(params, 0)) else {
+        put(params, 4, 1);
+        put(params, 8, 1);
+        return status::OK;
+    };
+    let factor = match rd32 {
+        Some(rd32) => match read_therm_slowdown_factor(arch, clk_idx, rd32) {
+            Ok(f) => f,
+            Err(None) => 0,
+            Err(Some(rc)) => return rc,
+        },
+        None => 0,
+    };
+    let divisor = factor + 2;
+    put(params, 4, (0x200 + (divisor >> 1)) / divisor);
+    put(params, 8, 1 << 8);
+    status::OK
+}
+
+/// 0x20808545 (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`) dispatch wrapper for `GpuFacts`.
+/// Issues live `NV_THERM` BAR0 reads on physical GPUs; virtual/simulated GPUs skip BAR0 and report
+/// idle factor `0` (`0x100 / 0x100`).
+#[inline(never)]
+pub fn therm_slowdown_factor_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if gpu.is_physical() {
+        let mut rd32 = |off: u64| u32::try_from(off).ok().and_then(|reg| read_bar0(reg).ok());
+        therm_slowdown_factor_with_regs(gpu.arch()[0], Some(&mut rd32), params)
+    } else {
+        therm_slowdown_factor_with_regs(gpu.arch()[0], None, params)
+    }
+}
+
 /// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
 /// 12 bytes) on a GPU without GSP-RM: engine type, busy percentage, sampling period.
 /// stock divergence SD-156: no value before the first sample, and a period of 1 s.
@@ -5826,7 +5955,7 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
 fn pwr_policy_idx_dst<'a>(
     params: &'a mut [u8],
     map: &[(u8, usize)],
-) -> Result<(usize, usize, usize, &'a mut [u8]), NvStatus> {
+) -> Result<(usize, usize, usize, &'a mut [u8; PWR_POLICY_ENTRY_STRIDE]), NvStatus> {
     if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
         return Err(status::INVALID_PARAM_STRUCT);
     }
@@ -5839,25 +5968,116 @@ fn pwr_policy_idx_dst<'a>(
         None => return Err(status::NOT_SUPPORTED),
     };
     let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
-    let dst = &mut params[4..LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
-    zero_slice(dst);
+    let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
+        Some(dst) => dst,
+        None => return Err(status::INVALID_PARAM_STRUCT),
+    };
     Ok((slot, start, start + PWR_POLICY_ENTRY_STRIDE, dst))
+}
+
+/// Returns whether stock 580.178.04 `_nv053652rm` (`PWR_POLICY`) plus its policy subclass
+/// `getInfo` (`0x00` `_nv015785rm` + `_nv053583rm`/`_nv053580rm`, `0x03` `_nv015783rm`,
+/// `0x0b` `_nv015791rm` -> `_nv053646rm` + `_nv053584rm`) writes byte `off` of the 228-byte
+/// `NV2080_CTRL_PMGR_PWR_POLICY_INFO` struct; alignment padding and unused union tail bytes
+/// return `false` and stay untouched as in stock.
+fn pwr_policy_idx_byte_written(version: u8, policy_type: u8, static_flag: u8, off: usize) -> bool {
+    if off == 0
+        || (0x04..=0x06).contains(&off)
+        || (0x08..=0x25).contains(&off)
+        || (version > 0x2f && ((0xd8..=0xda).contains(&off) || (0xdc..=0xe1).contains(&off)))
+    {
+        return true;
+    }
+    match policy_type {
+        // TOTAL_GPU (`_nv015785rm` + `_nv053583rm` at +0x64 + `_nv053580rm` at +0xac)
+        0x00 => {
+            (0x2c..=0x63).contains(&off)
+                || (0x65..=0x6d).contains(&off)
+                || (0x70..=0x84).contains(&off)
+                || (static_flag == 0 && (0x85..=0x87).contains(&off))
+                || (0x88..=0xab).contains(&off)
+                || (0xad..=0xae).contains(&off)
+                || (0xb0..=0xd4).contains(&off)
+        }
+        // PROP_LIMIT (`_nv015783rm`): 3 u8 fields at +0x28..+0x2a
+        0x03 => (0x28..=0x2a).contains(&off),
+        // WORKLOAD_SINGLE_1X (`_nv015791rm` -> `_nv053646rm` + `_nv053584rm` at +0x35)
+        0x0b => {
+            off == 0x28
+                || (0x2c..=0x32).contains(&off)
+                || off == 0x34
+                || (0x36..=0x3c).contains(&off)
+        }
+        _ => false,
+    }
+}
+
+/// Zeroes only the stock-written field bytes of `dst` for `(version, policy_type, static_flag)`,
+/// leaving C-struct padding and unused union tail bytes untouched.
+pub(crate) fn zero_pwr_policy_idx_written(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    let mut zero_ranges = |ranges: &[(usize, usize)]| {
+        for &(off, len) in ranges {
+            crate::le::idx::zero(&mut dst[off..off + len]);
+        }
+    };
+    zero_ranges(&[(0x00, 1), (0x04, 3), (0x08, 0x1e)]);
+    if version > 0x2f {
+        zero_ranges(&[(0xd8, 3), (0xdc, 6)]);
+    }
+    match policy_type {
+        0x00 => {
+            zero_ranges(&[(0x2c, 0x38), (0x65, 9), (0xad, 2), (0xb0, 0x25)]);
+            if static_flag == 0 {
+                zero_ranges(&[(0x70, 0x3c)]);
+            } else {
+                zero_ranges(&[(0x70, 0x15), (0x88, 0x24)]);
+            }
+        }
+        0x03 => zero_ranges(&[(0x28, 3)]),
+        0x0b => zero_ranges(&[(0x28, 1), (0x2c, 7), (0x34, 1), (0x36, 7)]),
+        _ => {}
+    }
+}
+
+pub(crate) fn put_pwr_policy_idx_word(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    off: usize,
+    word: u32,
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    for i in 0..4usize {
+        if off + i < PWR_POLICY_ENTRY_STRIDE
+            && pwr_policy_idx_byte_written(version, policy_type, static_flag, off + i)
+        {
+            dst[off + i] = (word >> (i * 8)) as u8;
+        }
+    }
 }
 
 /// `0x2080a61c` `_nv058595rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`, 232 bytes):
 /// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) against the semantic
 /// `policyIdxs[0..19]` table exposed by [`pmgr_pwr_policy_info_for_limits`] (`+0x44..+0x57`) and
-/// writes the matching 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO` (`_nv053652rm`) into
-/// `params[4..232]`, preserving `params[0..4]` and leaving `params` untouched on error.
+/// writes only the stock-populated fields of the 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO`
+/// (`_nv053652rm`) into `params[4..232]`, preserving `params[0..4]`, C-struct padding/union tail
+/// bytes, and the entire buffer on error.
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
     let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
         Ok(v) => v,
         Err(st) => return st,
     };
+    let policy_type = if slot == 4 { 0x03 } else { 0x0b };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
     for &(off, word) in &GV100_PWR_POLICY_INFO_WORDS {
         if off >= start && off + 4 <= end {
-            put(dst, off - start, word);
+            put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
         }
     }
     if slot == 4 {
@@ -5878,6 +6098,12 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
             Ok(v) => v,
             Err(st) => return st,
         };
+    let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
+        0x00
+    } else {
+        0x0b
+    };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
     let board = [limits.min_mw, limits.default_mw, limits.max_mw];
     for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
         if *index == slot {
@@ -5886,7 +6112,13 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
             } else {
                 rated
             };
-            write_gp100_pwr_policy_entry(dst, 0, *kind, mw);
+            put_pwr_policy_idx_word(dst, 0, 0x30, 0x30, policy_type, 0);
+            put_pwr_policy_idx_word(dst, 0x04, *kind, 0x30, policy_type, 0);
+            for (i, &value) in mw.iter().enumerate() {
+                put(dst, 0x08 + 4 * i, value);
+                put(dst, 0x14 + 4 * i, u32::MAX);
+            }
+            put_pwr_policy_idx_word(dst, 0xd8, 1, 0x30, policy_type, 0);
             break;
         }
     }
@@ -5894,7 +6126,7 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
         for (i, &word) in words.iter().enumerate() {
             let off = at + 4 * i;
             if off >= start && off + 4 <= end {
-                put(dst, off - start, word);
+                put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
             }
         }
     }

@@ -8247,15 +8247,14 @@ pub struct UserSharedDataPoll {
     pub polled_data_mask: u64,
 }
 
-/// Shared backing state of an `NV_SEMAPHORE_SURFACE` (`0x00da`) across `DUP_OBJ` aliases.
-/// Backing `memory::Object` descriptors live in `GpuClasses::memory` under `(0, sem_pin)`
-/// and `(0, max_pin)` so `has_backing_ref()` keeps them alive without copying large structs.
-/// Layout matches `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` (`0x2080_1352`):
-/// stride `0x20`, monitored fence threshold at `+0x10`, maxSubmitted at `+0x18`.
+/// Per-client, total, and kernel-reserved waiter capacity limits for `NV_SEMAPHORE_SURFACE`.
 pub const SEMSURF_WAITERS_PER_CLIENT: usize = 128;
 pub const MAX_SEMSURF_WAITERS: usize = 512;
 pub const SEMSURF_KERNEL_WAITER_RESERVE: usize = 128;
 
+/// `NV_SEMAPHORE_SURFACE` (`0x00da`) slot layout matching
+/// `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` (`0x2080_1352`):
+/// stride `0x20`, monitored fence threshold at `+0x10`, maxSubmitted at `+0x18`.
 pub const SEMSURF_STRIDE: u64 = 0x20;
 pub const SEMSURF_MONITORED_FENCE_OFF: u64 = 0x10;
 pub const SEMSURF_MAX_SUBMITTED_OFF: u64 = 0x18;
@@ -17687,6 +17686,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
+            }
+            // 0x20808545 `_nv058651rm` -> `_nv059066rm`: thermal clock slowdown factor (12 B).
+            ctrl_ext4::CMD_THERM_8545
+                if crate::rmapi::nvml_ctrl::therm_slowdown_factor_supported_arch(gpu.arch()[0]) =>
+            {
+                crate::rmapi::nvml_ctrl::therm_slowdown_factor_for_gpu(
+                    gpu,
+                    |reg| self.engine.read_bar0(entry.gpu_id, reg),
+                    params,
+                )
             }
             // Tesla P40 and P4: the same set from the board's VBIOS.
             CMD_CLK_DOMAINS_GET_INFO
