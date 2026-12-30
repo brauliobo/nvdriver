@@ -156,7 +156,10 @@ impl VfVmmuSlot {
     /// PDB of the GFID.
     pub(crate) fn invalidate_pdb(&self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
         const ALL_PDB: u32 = 1 << 1;
-        match (reg_val & ALL_PDB != 0 || pdb_gpa == 0, self.spa(pdb_gpa, 1)) {
+        match (
+            reg_val & ALL_PDB != 0 || pdb_gpa == 0,
+            self.spa(pdb_gpa, 0x1000),
+        ) {
             (true, _) => Ok(0),
             (false, Some(_)) => Ok(pdb_gpa),
             (false, None) => Err(status::INVALID_ADDRESS),
@@ -438,6 +441,7 @@ mod tests {
 
         assert_eq!(slot.invalidate_pdb(0, 0), Ok(0));
         assert_eq!(slot.invalidate_pdb(0x1000, 0), Ok(0x1000));
+        assert_eq!(slot.invalidate_pdb(0x1800, 0), Err(status::INVALID_ADDRESS));
         assert_eq!(slot.invalidate_pdb(0x3000, 0), Err(status::INVALID_ADDRESS));
         assert_eq!(slot.invalidate_pdb(0x3000, 1 << 1), Ok(0));
 
