@@ -212,12 +212,20 @@ class LoadNvdriverModuleTests(unittest.TestCase):
             self.assertIn("Expected 6.9.0-other", mismatch.stderr)
 
     def test_missing_helper_aborts_cleanly_without_dma_retention_lib(self) -> None:
-        proc = subprocess.run(
-            ["sh", str(LOAD_MODULE), "--locked", "--verify-kmod", "/tmp"],
-            capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("ABORT: nvdriver loader helper activation_verify_kmod_selection", proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = Path(tmp) / "load_nvdriver_module.sh"
+            shutil.copyfile(LOAD_MODULE, isolated)
+            proc = subprocess.run(
+                ["sh", str(isolated), "--locked", "--verify-kmod", "/tmp"],
+                capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("ABORT: nvdriver loader helper activation_verify_kmod_selection", proc.stderr)
+            empty_snap = subprocess.run(
+                ["sh", str(isolated), "--locked", "--modprobe", "--rollback-snapshot", ""],
+                capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(empty_snap.returncode, 2)
 
     def test_modprobe_quoting_locking_and_dispatch_via_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,6 +286,26 @@ class LoadNvdriverModuleTests(unittest.TestCase):
                     "path:/kmods/nvidia_rs.ko:runtime_engines=1",
                 ],
             )
+
+    def test_duplicate_bdf_misc_nodes_fail_closed_in_either_order(self) -> None:
+        mod = load_minors_module()
+        for pair in ((0, 1), (1, 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                dev = td / "devices" / "0000:07:00.0"
+                driver = td / "driver"
+                misc = td / "misc"
+                dev.mkdir(parents=True)
+                driver.mkdir()
+                misc.mkdir()
+                (driver / "0000:07:00.0").symlink_to(dev)
+                for minor in pair:
+                    node = misc / f"nvidia-rs-rmapi-gpu{minor}"
+                    node.mkdir()
+                    (node / "device").symlink_to(dev)
+                with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "MISC", misc):
+                    with self.assertRaisesRegex(ValueError, "conflicting GPU misc nodes"):
+                        list(mod.binding_records())
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ def binding_records():
         if parent.is_symlink():
             bdf = by_identity.get(identity(parent))
             if bdf is not None:
+                if bdf in records:
+                    raise ValueError(f"conflicting GPU misc nodes for {bdf}: {records[bdf][1].name} and {node.name}")
                 records[bdf] = (minor, node, node_id, "pci")
         else:
             legacy_nodes[minor] = (node, node_id)

@@ -74,7 +74,7 @@ mode=$1
 shift
 case "$mode" in
     --modprobe)
-        [ "${1:-}" = --rollback-snapshot ] && [ "$#" -ge 2 ] || exit 2
+        [ "${1:-}" = --rollback-snapshot ] && [ "$#" -ge 2 ] && [ -n "$2" ] || exit 2
         require_helper activation_verify_kmod_selection
         activation_verify_kmod_selection "$tool_dir"
         export NVDRIVER_MODPROBE_LOCKED=1 NVDRIVER_ACTIVATION_SNAPSHOT="$2"
