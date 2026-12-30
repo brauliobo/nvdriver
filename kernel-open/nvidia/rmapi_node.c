@@ -227,6 +227,17 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+#ifndef NV_RS_PCI_TEST_EDU
+struct nv_rs_kcb_join_batch {
+    u32 mask;
+    u32 seq[8];
+};
+extern bool nv_rs_gpu_has_pending_kcbs(void);
+extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
+extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
+extern void nv_rs_ga10x_take_pending_kcb_joins(struct nv_rs_kcb_join_batch *out);
+extern void nv_rs_ga10x_finish_pending_kcb_joins(const struct nv_rs_kcb_join_batch *batch);
+#endif
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
 extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
@@ -12276,11 +12287,30 @@ static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
 #define NV_RS_IO_PAUSED 1 /* an access waits */
 #define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
 
+#ifndef NV_RS_PCI_TEST_EDU
+static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
+{
+    u32 mask = first_mask;
+
+    while (mask) {
+        u32 next_start = (u32)__ffs((unsigned long)mask) + 1u;
+
+        nv_rs_gpu_dispatch_pending_kcbs(mask);
+        mutex_lock(&nv_rs_rmapi_lock);
+        mask = nv_rs_rmapi_state ? nv_rs_gpu_acquire_pending_kcb_refs(next_start) : 0;
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+}
+#endif
+
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     bool had_map;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_kcb_join_batch kcb_joins;
+#endif
     (void)inode;
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
@@ -12299,7 +12329,14 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+#endif
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (kcb_joins.mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+#endif
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
@@ -13509,14 +13546,33 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-        mutex_unlock(&nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
-        {
-            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-            nv_rs_gpu_dispatch_pending_kcbs();
-        }
+        u32 kcb_mask = 0;
+        struct nv_rs_kcb_join_batch kcb_joins;
+        nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+        if (!kcb_joins.mask)
+            kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
 #endif
+        mutex_unlock(&nv_rs_rmapi_lock);
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (kcb_joins.mask) {
+            /*
+             * Finish cancellation joins before acquiring any dispatch pin so a
+             * slow callback on GPU A cannot hold GPU B's dispatch pin across the
+             * join wait.
+             */
+            nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+            mutex_lock(&nv_rs_rmapi_lock);
+            if (nv_rs_rmapi_state)
+                kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
+        if (kcb_mask)
+            nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+        else
+            nv_rs_gpu_dispatch_pending_kcbs(0);
+#endif
     }
     if (build_major && result)
         goto out;
@@ -16102,20 +16158,37 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
     extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
     extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
-    extern void nv_rs_gpu_dispatch_pending_kcbs(void);
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
+    u32 kcb_mask = 0;
+    bool active = false;
 
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         return;
     }
-    if (nv_rs_rmapi_state)
+    if (nv_rs_rmapi_state) {
+        active = true;
         count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
+        /* Do not pin a GPU slot's dispatch_refs across modeset dispatch. */
+        if (count == 0)
+            kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (count > 0)
+    if (count > 0) {
         nv_rs_gpu_events_dispatch_modeset(pending, count);
-    nv_rs_gpu_dispatch_pending_kcbs();
+        if (mutex_trylock(&nv_rs_rmapi_lock)) {
+            if (nv_rs_rmapi_state)
+                kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        } else {
+            schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+        }
+    }
+    if (kcb_mask)
+        nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+    else if (active)
+        nv_rs_gpu_dispatch_pending_kcbs(0);
     if (count >= ARRAY_SIZE(pending))
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
@@ -16963,6 +17036,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct nv_rs_gpu_owner *owner = NULL;
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_kcb_join_batch kcb_joins;
+#endif
     u32 generation = 0;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
@@ -17029,7 +17105,14 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         }
         minor = -1;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+#endif
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (kcb_joins.mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+#endif
     if (dropped_wb_ho)
         nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
     if (minor >= 0) {

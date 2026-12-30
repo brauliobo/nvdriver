@@ -9626,15 +9626,14 @@ fn rm_free_object(
     drop_on_failure: bool,
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
-    // returning to the caller.
+    // returning to the caller, including on `ENDING`/`QUARANTINED` slots that still
+    // retain `Ga10xGpu` for live callback ownership.
     crate::ga10x_events::SEMSURF_KCB.cancel(root, object);
     if kcb_may_exist(root, object) {
         purge_deferred_kcbs(root, object);
-        ga10x::each_active(|g| {
-            g.events().cancel_kernel_cb(root, object);
-        });
         kcb_track_remove(root, object);
     }
+    ga10x::cancel_kernel_cb_all(root, object);
     // host-side state keyed by `object`: `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
@@ -11771,16 +11770,11 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     } else {
         crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
     }
-    if !kcb_may_exist(client, handle) {
-        return;
+    if kcb_may_exist(client, handle) {
+        purge_deferred_kcbs(client, handle);
+        kcb_track_remove(client, handle);
     }
-    purge_deferred_kcbs(client, handle);
-    ga10x::each_active(|g| {
-        if kcb_may_exist_gpu(g.gpu_id, client, handle) {
-            g.events().cancel_kernel_cb(client, handle);
-        }
-    });
-    kcb_track_remove(client, handle);
+    ga10x::cancel_kernel_cb_all(client, handle);
 }
 #[inline(never)]
 /// Forgets every root mirror of `client` under `owner` without touching the firmware.
@@ -11830,11 +11824,11 @@ fn free_client(
     if kcb_may_exist(client, 0) {
         purge_deferred_kcbs_scoped(client, 0, Some(authorized));
         for &gpu in authorized {
-            if let Some(g) = ga10x::get(gpu) {
-                g.events().cancel_kernel_cb(client, 0);
-            }
             kcb_track_remove_gpu(gpu, client, 0);
         }
+    }
+    for &gpu in authorized {
+        ga10x::cancel_kernel_cb_for_gpu(gpu, client, 0);
     }
     drop_mem_mapper_client(client, owner);
     clear_nonstall_actions_client(client, authorized);
@@ -14551,18 +14545,38 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
-/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks queued while holding `nv_rs_rmapi_lock`
-/// (e.g. immediately satisfied `NV_SEMAPHORE_SURFACE` waiters).
+/// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
+/// pending without acquiring a slot reference.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_has_pending_kcbs() -> bool {
+    ga10x::has_pending_kcb_slots() || crate::ga10x_events::SEMSURF_KCB.has_pending()
+}
+
+/// Acquires a per-GPU lifetime reference for the first active GA10x GPU at or after `start_slot`
+/// that has deferred `0x78`/`0x7e` kernel callbacks pending. Returns a single-bit mask of the
+/// acquired slot index (or `0` if none) that MUST be passed to [`nv_rs_gpu_dispatch_pending_kcbs`]
+/// after releasing `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
+    ga10x::acquire_pending_kcb_slot(start_slot)
+}
+
+/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks for the GPU slots in `slot_mask` and
+/// releases the GPU lifetime references acquired by [`nv_rs_gpu_acquire_pending_kcb_refs`].
 ///
 /// # Safety
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
-    ga10x::each_active(|g| {
-        if g.events().has_pending_kcb() {
-            g.events().dispatch_kernel_cbs();
-        }
-    });
+pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
+    if slot_mask != 0 {
+        ga10x::dispatch_pending_kcb_slots(slot_mask);
+    }
     if crate::ga10x_events::SEMSURF_KCB.has_pending() {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
     }
