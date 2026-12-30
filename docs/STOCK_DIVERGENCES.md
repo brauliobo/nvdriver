@@ -4699,6 +4699,26 @@ Existing entries keep their original numbers.
   `tests/offline/test_rmapi_sysmem_budget.py`.
 - **Status:** open, to stay.
 
+### SD-4542: larger GPU pages of system memory need whole runs and a 4 KiB kernel
+- **Stock:** 580.178.04 `nv_alloc_pages` (`kernel-open/nvidia/nv.c:3865-3877`) takes the order from the GPU page size
+  on every kernel page size and returns `NV_ERR_INVALID_ARGUMENT` for a page size of zero. `nv_alloc_system_pages`
+  (`nv-vm.c:494-549`) rounds the request up to whole chunks (`NV_CEIL`) and hands out only the first `num_pages` of
+  them, so the last chunk may be short.
+- **nvdriver:** `nv_rs_rmapi_os_alloc_pages` gives a GPU page above the kernel's page only on a 4 KiB kernel, up to
+  2 MiB, and only for a `count` that is a whole number of runs. A short last run, a larger GPU page on a 16 KiB or
+  64 KiB kernel, a page size that is zero, below the kernel's or no power of two are `NOT_SUPPORTED` (0x56).
+- **Why:** `count` reaches this function in 4 KiB pages, and the DMA map and the user mapping of the record index it
+  in kernel pages. On a larger kernel page the two would describe different bytes. The class `0x3e` constructor
+  rounds the size up to the GPU page (`memory.rs`, `resources_for_arch`), so its requests are whole runs.
+- **Stock's likely reason:** a guess: its OS layer converts between RM pages and OS pages (`os.c`), so one path serves
+  every kernel page size and any length.
+- **Suspect it when:** a system-memory allocation with BIG or HUGE pages fails with 0x56 on an arm64 kernel with
+  16 KiB or 64 KiB pages where stock grants it, or a caller other than the `0x3e` constructor asks for a length that
+  is not a multiple of its GPU page.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_alloc_pages`, comment `stock divergence SD-4542`),
+  `tests/offline/test_rmapi_wb_ho_pool.py` (`sc8c`).
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
@@ -5785,10 +5805,10 @@ Existing entries keep their original numbers.
 ### SD-3973: Standalone EMA-damped 40 Hz power-cap governor and 20 ms PMGR sampling
 
 - **Stock:** 580.178.04 runs Boost 3.0 power-cap regulation inside the LS PMU falcon with VBIOS-configured power policies and `samplingPeriodms = 100` on `PMGR_PWR_CHANNEL_GROUP` (observed in GP102 mmiotrace L754551-L761790).
-- **nvdriver:** `gp10x_boost3_governor` implements a host-side closed-loop `Boost3Governor` at 40 Hz (`BOOST3_TICK_INTERVAL_NS = 25 ms`) paired with `samplingPeriodms = 20` on the INA3221 `PMGR_PWR_CHANNEL_GROUP` RPC (matching the INA3221 `0x7407` 13.44 ms conversion cycle), a 15/16 EMA power filter (`ema_power_mw`), a proactive 1-bin soft brake within 4 W of the power cap, an 18 W hysteresis deadband, 48/32/12-tick holdoffs, and damped +1 bin / 200 ms climb under sustained heavy load vs crisp +2 bin / 25 ms climb under light/decode load. This PR lands the pure `no_std` core module standalone without runtime wiring; `Boost3Ladder` and runtime integration follow once the GP107 clock VBIOS modules (`#3845`) merge.
-- **Why:** Running the host-side loop at 200 ms / 100 ms PMGR sampling allowed 200 ms overshoot bursts above the 250 W TDP on Tesla P40 (`10de:1b38`) prefill workloads. Tightening to 25 ms / 20 ms with EMA damping holds Tesla P40 at 0/53 and 0/51 samples above 250 W (peak 243/248 W, avg 189/194 W vs stock 189 W, core >= 1468 MHz).
+- **nvdriver:** `gp10x_boost3_governor` implements a host-side closed-loop `Boost3Governor` at 40 Hz (`BOOST3_TICK_INTERVAL_NS = 25 ms`) paired with `samplingPeriodms = 20` on the INA3221 `PMGR_PWR_CHANNEL_GROUP` RPC (matching the INA3221 `0x7407` 13.44 ms conversion cycle), a 15/16 EMA power filter (`ema_power_mw`), board-scaled [`Boost3PowerBands`] (`GP102` 250 W: 50 W hard overshoot, 3 W/bin drop, 4 W soft brake, 18 W deadband, 75 W fast-ramp / 65 W heavy-EMA headroom; `TESLA_P4` 75 W GP104: 15 W hard overshoot, 1 W/bin drop, 2 W soft brake, 5 W deadband, 20 W fast-ramp / 15 W heavy-EMA headroom), 48/32/12-tick holdoffs, and damped +1 bin / 200 ms climb under sustained heavy load vs crisp +2 bin / 25 ms climb under light/decode load. This PR lands the pure `no_std` core module standalone without runtime wiring; `Boost3Ladder` and runtime integration follow once the GP107 clock VBIOS modules (`#3845`) merge.
+- **Why:** Running the host-side loop at 200 ms / 100 ms PMGR sampling allowed 200 ms overshoot bursts above the 250 W TDP on Tesla P40 (`10de:1b38`) prefill workloads. Tightening to 25 ms / 20 ms with EMA damping holds Tesla P40 at 0/53 and 0/51 samples above 250 W (peak 243/248 W, avg 189/194 W vs stock 189 W, core >= 1468 MHz). Scaling the margin bands proportionally for GP104 Tesla P4 (`10de:1bb3`, `60..=75 W` power cap) prevents the 250 W deadband/headroom thresholds from locking out fast ramp on a 75 W board.
 - **Stock's likely reason:** the PMU falcon runs its own closed-loop power policy internally with sub-millisecond hardware visibility and does not depend on host RM round-trips.
-- **Suspect it when:** sustained prefill workloads on GP102 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu`.
+- **Suspect it when:** sustained prefill workloads on GP102 or GP104 Tesla P4 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu` / `gp104_pmu_i2c`.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
 
