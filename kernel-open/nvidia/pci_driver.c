@@ -2203,7 +2203,10 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
 out_put:
     pm_runtime_put_noidle(dev);
 out:
-    if (error)
+    if (error && freed)
+        dev_warn(dev, "nvidia_rs: FLR done, %u retained sets freed, but retained claim remains pinned (%d)\n",
+                 freed, error);
+    else if (error)
         dev_warn(dev, "nvidia_rs: release_retained refused or failed (%d); nothing was freed\n", error);
     else
         dev_info(dev, "nvidia_rs: FLR done, %u retained sets freed; reload nvidia_rs before binding this GPU again\n",
