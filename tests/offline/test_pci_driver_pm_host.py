@@ -647,6 +647,16 @@ struct mock_state {
     int userd_ready_calls;
     int engine_events_later_calls;
 
+    int register_open_ret;
+    int rm_gpu_add_calls;
+    int rm_gpu_add_ret;
+    bool open_on_rm_publish;
+    int hwmon_register_calls;
+    int hwmon_register_ret;
+    int hwmon_unregister_calls;
+    bool hwmon_registered;
+    bool hbm_ready;
+
     struct nv_rs_pci lease_obj;
     struct nv_rs_gpu_owner owner_obj;
 };
@@ -932,7 +942,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return M.register_open_ret; }
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return &owner->gpu_state_token; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner) {
@@ -994,8 +1004,14 @@ unsigned int nv_rs_gate_timeouts(void) { return M.gate_timeouts_val; }
 void nv_rs_gate_open(const void *closer) { (void)closer; M.gate_open_calls++; }
 
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner) {
-    (void)pdev; (void)boot0; (void)owner;
-    return 0;
+    (void)pdev; (void)boot0;
+    M.rm_gpu_add_calls++;
+    /* Schedule an RM open immediately after the owned entry is published. */
+    if (!M.rm_gpu_add_ret && M.open_on_rm_publish) {
+        assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+        M.hbm_ready = M.hwmon_registered;
+    }
+    return M.rm_gpu_add_ret;
 }
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 int (*read32)(void *cookie, u64 offset, u32 *value),
@@ -1036,8 +1052,17 @@ bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
-int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
-void nv_rs_hwmon_unregister(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_hwmon_register(struct pci_dev *pdev) {
+    (void)pdev;
+    M.hwmon_register_calls++;
+    M.hwmon_registered = M.hwmon_register_ret == 0;
+    return M.hwmon_register_ret;
+}
+void nv_rs_hwmon_unregister(struct pci_dev *pdev) {
+    (void)pdev;
+    M.hwmon_unregister_calls++;
+    M.hwmon_registered = false;
+}
 int nv_rs_acpi_power_init(void) { return 0; }
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
@@ -1045,6 +1070,7 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
 bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced) { (void)gpu_id; (void)quiesced; return true; }
+void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; return true; }
 void nv_rs_modeset_notify_suspend(u32 gpu_id) { (void)gpu_id; M.modeset_suspend_calls++; }
 void nv_rs_modeset_notify_resume(u32 gpu_id) { (void)gpu_id; M.modeset_resume_calls++; }
@@ -1206,6 +1232,55 @@ void nv_rs_ga10x_sleep_discard(u32 gpu_id) {
 bool nv_rs_ga10x_asleep(u32 gpu_id) { (void)gpu_id; return M.ga10x_asleep; }
 
 /* ---- Test cases ---- */
+
+static void test_probe_hwmon_ready_before_rm_open(void)
+{
+    const u16 device_ids[] = { 0x1dba, 0x1db4, 0x1db5, 0x2684 };
+    struct pci_dev pdev;
+    struct pci_bus bus;
+
+    for (size_t i = 0; i < sizeof(device_ids) / sizeof(device_ids[0]); i++) {
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pdev.device = device_ids[i];
+        M.open_on_rm_publish = true;
+        assert(M.registered_drv->probe(&pdev, NULL) == 0);
+        assert(M.rm_gpu_add_calls == 1 && M.runtime_start_calls == 1);
+        assert(M.hbm_ready == (i < 2));
+        assert(M.hwmon_register_calls == 1 && M.hwmon_registered);
+        M.registered_drv->remove(&pdev);
+        assert(M.hwmon_unregister_calls == 1 && !M.hwmon_registered);
+    }
+
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pdev.device = 0x1db4;
+    M.register_open_ret = -ENOMEM;
+    assert(M.registered_drv->probe(&pdev, NULL) == -ENOMEM);
+    assert(M.rm_gpu_add_calls == 0 && M.hwmon_register_calls == 0);
+
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pdev.device = 0x1db4;
+    M.open_on_rm_publish = true;
+    M.hwmon_register_ret = -ENOMEM;
+    assert(M.registered_drv->probe(&pdev, NULL) == 0);
+    assert(M.rm_gpu_add_calls == 1 && M.runtime_start_calls == 1);
+    assert(M.hwmon_register_calls == 1 && !M.hwmon_registered && !M.hbm_ready);
+    M.registered_drv->remove(&pdev);
+    assert(M.hwmon_unregister_calls == 1);
+
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pdev.device = 0x1db4;
+    M.open_on_rm_publish = true;
+    M.rm_gpu_add_ret = -ENOMEM;
+    assert(M.registered_drv->probe(&pdev, NULL) == 0);
+    assert(M.rm_gpu_add_calls == 1 && M.runtime_start_calls == 0);
+    assert(M.hwmon_register_calls == 1 && M.hwmon_registered && !M.hbm_ready);
+    M.registered_drv->remove(&pdev);
+    assert(M.hwmon_unregister_calls == 1 && !M.hwmon_registered);
+}
 
 static void test_rtd3_probe_and_remove(void)
 {
@@ -1712,6 +1787,7 @@ int main(void)
     assert(M.registered_drv->driver.pm != NULL);
     assert(M.registered_pm_nb != NULL && M.pm_notifier_reg_calls == 1);
 
+    test_probe_hwmon_ready_before_rm_open();
     test_rtd3_probe_and_remove();
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();

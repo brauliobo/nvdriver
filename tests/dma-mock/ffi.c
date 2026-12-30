@@ -100,7 +100,15 @@ static struct fixture_mmio_reg { u64 offset; u32 value; bool used; } fixture_mmi
 static unsigned fixture_mmio_write_count;
 static const uint8_t *fixture_prom_bytes;
 static size_t fixture_prom_size;
-void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;}
+static unsigned fixture_prom_read_count;
+static size_t fixture_prom_max_read_offset;
+static size_t fixture_prom_glitch_offset;
+static u32 fixture_prom_glitch_bits;
+void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;fixture_prom_read_count=0;fixture_prom_max_read_offset=0;fixture_prom_glitch_bits=0;}
+/* The next read of the word at `offset` returns it with `bits` inverted, once. */
+void fixture_prom_glitch_once(size_t offset,u32 bits){fixture_prom_glitch_offset=offset;fixture_prom_glitch_bits=bits;}
+unsigned fixture_prom_reads(void){return fixture_prom_read_count;}
+size_t fixture_prom_max_read(void){return fixture_prom_max_read_offset;}
 static u64 fixture_mmio_fail_read_offset;
 static u64 fixture_mmio_fail_read_again_offset;
 static u64 fixture_mmio_fail_read_nth_offset, fixture_mmio_after_reads_offset, fixture_mmio_halt_on_write_offset;
@@ -347,9 +355,15 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
      (fixture_mmio_fail_read_again_enabled&&offset==fixture_mmio_fail_read_again_offset))return -EIO;
   for(unsigned i=0;i<sizeof(fixture_mmio_regs)/sizeof(fixture_mmio_regs[0]);i++)
    if(fixture_mmio_regs[i].used&&fixture_mmio_regs[i].offset==offset){*value=fixture_mmio_regs[i].value;return 0;}
+  if(offset>=0x300000&&offset<0x400000){
+   size_t at=(size_t)(offset-0x300000);fixture_prom_read_count++;
+   if(at>fixture_prom_max_read_offset)fixture_prom_max_read_offset=at;
+  }
   if(fixture_prom_bytes&&offset>=0x300000&&offset-0x300000+4<=fixture_prom_size){
    size_t at=(size_t)(offset-0x300000);*value=(u32)fixture_prom_bytes[at]|(u32)fixture_prom_bytes[at+1]<<8|
-    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;return 0;
+    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;
+   if(fixture_prom_glitch_bits&&at==fixture_prom_glitch_offset){*value^=fixture_prom_glitch_bits;fixture_prom_glitch_bits=0;}
+   return 0;
   }
   *value=0;return 0;
  }

@@ -5,6 +5,7 @@
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
+use crate::gpu::vbios_image::{TableRule, VbiosError, VbiosImage};
 use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
@@ -33,6 +34,24 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 pub(crate) const PROM_BASE: u64 = 0x30_0000;
+
+fn open_prom_vbios_image<R>(
+    mut rd: R,
+    pri_filter: bool,
+) -> Result<VbiosImage<impl FnMut(u32) -> Option<u32>>, VbiosError>
+where
+    R: FnMut(u64) -> Option<u32>,
+{
+    VbiosImage::open(
+        move |at| rd(PROM_BASE.checked_add(u64::from(at))?),
+        pri_filter,
+    )
+}
+
+fn vbios_image_add(at: u32, offset: u32) -> Result<u32, VbiosError> {
+    at.checked_add(offset).ok_or(VbiosError::Bounds)
+}
+
 pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
@@ -746,6 +765,7 @@ struct PromPerfTables {
     clk_prog_ptr_offset: Option<u32>,
     nafll_ptr_offset: Option<u32>,
     adc_ptr_offset: Option<u32>,
+    freq_ctrl_ptr_offset: Option<u32>,
     perf_table_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
@@ -776,6 +796,8 @@ fn prom_perf_tables_in(
         .filter(|&(_, size)| size >= 20)
         .map(|(ptr, _)| ptr + 0x10);
     let adc_ptr_offset = clock_token.and_then(|(ptr, size)| (size >= 24).then_some(ptr + 0x14));
+    let freq_ctrl_ptr_offset =
+        clock_token.and_then(|(ptr, size)| (size >= 28).then_some(ptr + 0x18));
     let perf = prom_token_in_header(rd32, header, PERF_V2, perf_min);
     let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
     let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
@@ -787,6 +809,7 @@ fn prom_perf_tables_in(
         clk_prog_ptr_offset,
         nafll_ptr_offset,
         adc_ptr_offset,
+        freq_ctrl_ptr_offset,
         perf_table_raw,
         vpstate_raw,
         perf_token_ptr,
@@ -832,38 +855,45 @@ pub struct PerfTestSpec {
 /// 0 this deliberately differs from stock, which reads the image header at offset 0 as a table.
 #[inline(never)]
 pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
-    let tables = prom_perf_tables(&mut rd32, 0x48)?;
-    if tables.perf_token_size < 0x48 {
-        return None;
-    }
-    let raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x44);
-    let ptr = adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)?;
-    let size = if ptr.checked_add(2)? <= PROM_BYTES {
-        prom_u8(&mut rd32, ptr + 1)
-    } else {
-        return None;
-    };
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false).ok()?;
+    read_prom_perf_test_spec_from_image(&mut image).ok()
+}
+
+pub(crate) fn read_prom_perf_test_spec_from_image<R>(
+    image: &mut VbiosImage<R>,
+) -> Result<PerfTestSpec, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
+    let token = image.token(BitTokenId::Perf, 2..=2, 0x48)?;
+    let ptr = image.pointer(&token, 0x44)?;
+    let size = image.u8(vbios_image_add(ptr, 1)?)?;
     let long = match size {
-        0..=12 => return None,
+        0..=12 => return Err(VbiosError::Bounds),
         13 => false,
         _ => true,
     };
-    if ptr.checked_add(if long { 14 } else { 13 })? > PROM_BYTES {
-        return None;
-    }
     let mut reply = [0u8; 20];
-    put(&mut reply, 0, u32::from(prom_u8(&mut rd32, ptr + 2)) << 8);
-    crate::le::idx::put_u16(&mut reply, 4, prom_u16(&mut rd32, ptr + 3));
-    put(&mut reply, 8, prom_u32(&mut rd32, ptr + 5));
+    put(
+        &mut reply,
+        0,
+        u32::from(image.u8(vbios_image_add(ptr, 2)?)?) << 8,
+    );
+    crate::le::idx::put_u16(&mut reply, 4, image.u16(vbios_image_add(ptr, 3)?)?);
+    put(&mut reply, 8, image.u32(vbios_image_add(ptr, 5)?)?);
     let mut k = 0u32;
     while k < 4 {
-        reply[12 + k as usize] = prom_u8(&mut rd32, ptr + 9 + k);
+        reply[12 + k as usize] = image.u8(vbios_image_add(ptr, 9 + k)?)?;
         k += 1;
     }
     if long {
-        put(&mut reply, 16, u32::from(prom_u8(&mut rd32, ptr + 13)) << 8);
+        put(
+            &mut reply,
+            16,
+            u32::from(image.u8(vbios_image_add(ptr, 13)?)?) << 8,
+        );
     }
-    Some(PerfTestSpec { reply })
+    Ok(PerfTestSpec { reply })
 }
 
 /// Decodes the Clock Domains 3.0/3.5 header (`BIT 'C'[2]`, `clocksHAL` at `+4`, `_nv059905rm`),
@@ -3631,15 +3661,15 @@ pub fn copy_vbios_thermal_policy(dst: &mut VbiosThermalPolicy, src: &VbiosTherma
 }
 
 fn decode_thermal_policy_common_fields(
-    rd32: &mut impl FnMut(u64) -> u32,
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
     eptr: u32,
-) -> (u8, i16, i16, i16) {
-    let ch_idx = prom_u8(rd32, eptr + 1);
+) -> Result<(u8, i16, i16, i16), VbiosError> {
+    let ch_idx = image.u8(eptr + 1)?;
     // `_nv013046rm` / `_nv013047rm`: both v1.0 and v2.0 encode w0=limit_rated, w1=limit_min, w2=limit_max.
-    let limit_rated_raw = prom_u16(rd32, eptr + 2) as i16;
-    let limit_min_raw = prom_u16(rd32, eptr + 4) as i16;
-    let limit_max_raw = prom_u16(rd32, eptr + 6) as i16;
-    (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw)
+    let limit_rated_raw = image.u16(eptr + 2)? as i16;
+    let limit_min_raw = image.u16(eptr + 4)? as i16;
+    let limit_max_raw = image.u16(eptr + 6)? as i16;
+    Ok((ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3684,7 +3714,16 @@ pub fn read_prom_vbios_thermal_policy_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalPolicy,
 ) -> bool {
-    prom_bit_scan(&mut rd32, true).is_some_and(|h| read_prom_vbios_thermal_policy_in(rd32, h, out))
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
+        return false;
+    };
+    match read_prom_vbios_thermal_policy_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_policy(out);
+            false
+        }
+    }
 }
 
 /// Fallible thermal policy decoder separating BIT scan from required reads (`pri` rejects `0xbad*`).
@@ -3700,10 +3739,19 @@ pub fn try_read_prom_vbios_thermal_policy_into(
     #[rustfmt::skip]
     const TESLA_V100: [&[u8]; 5] = [b"G5000200", b"G5000201", b"G5030200", b"G5030201", b"G5030202"];
     let mut s = PromReadStatus::default();
-    let Some(ph) = s.find_bit(&mut rd, pri, true) else {
+    let Ok(mut image) = open_prom_vbios_image(&mut rd, pri) else {
         return false;
     };
-    let mut ok = read_prom_vbios_thermal_policy_in(s.pri(pri, &mut rd), ph, out);
+    let ph = image.bit_header();
+    let result = read_prom_vbios_thermal_policy_from_image(&mut image, out);
+    drop(image);
+    let mut ok = match result {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_policy(out);
+            return false;
+        }
+    };
     if ok && gv100 {
         let [no_off, no_idx] = {
             let mut r = s.pri(pri, &mut rd);
@@ -3728,78 +3776,62 @@ pub fn try_read_prom_vbios_thermal_policy_into(
 }
 
 #[inline(never)]
-fn read_prom_vbios_thermal_policy_in(
-    mut rd32: impl FnMut(u64) -> u32,
-    header: BitDirHeader,
+fn read_prom_vbios_thermal_policy_from_image<R>(
+    image: &mut VbiosImage<R>,
     out: &mut VbiosThermalPolicy,
-) -> bool {
+) -> Result<bool, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
     const THERMAL_POLICY_TOKEN_SLOT: u32 = 0x50;
-
-    let Some((dptr, image0_end, expansion_delta)) =
-        prom_perf_token_location(&mut rd32, header, THERMAL_POLICY_TOKEN_SLOT + 4)
-    else {
-        return false;
+    let rule = TableRule {
+        sizes: |version| match version {
+            0x10 => Some((6, 24)),
+            0x20 => Some((11, 40)),
+            _ => None,
+        },
+        max_count: MAX_VBIOS_THERMAL_POLICIES as u8,
     };
-
-    let raw = prom_u32(&mut rd32, dptr + THERMAL_POLICY_TOKEN_SLOT);
-    if raw == 0 {
+    let Some(table) = image.perf_table(THERMAL_POLICY_TOKEN_SLOT, &rule)? else {
         reset_vbios_thermal_policy(out);
-        return true;
-    }
-    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
-        return false;
+        return Ok(true);
     };
-    if PROM_BYTES - ptr < 4 {
-        return false;
-    }
-
-    let ver = prom_u8(&mut rd32, ptr);
-    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
-    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
-    let raw_cnt = usize::from(prom_u8(&mut rd32, ptr + 3));
-    if raw_cnt > MAX_VBIOS_THERMAL_POLICIES || hdr_sz > PROM_BYTES - ptr {
-        return false;
-    }
-    let table_bytes = hdr_sz.saturating_add((raw_cnt as u32).saturating_mul(ent_sz));
-    if table_bytes > PROM_BYTES - ptr {
-        return false;
-    }
-    match ver {
-        0x10 if hdr_sz >= 6 && ent_sz >= 24 => {}
-        0x20 if hdr_sz >= 11 && ent_sz >= 40 => {}
-        _ => return false,
-    }
+    let ptr = table.at;
+    let ver = table.version;
+    let hdr_sz = u32::from(table.header_size);
+    let ent_sz = u32::from(table.entry_size);
+    let raw_cnt = usize::from(table.count);
 
     reset_vbios_thermal_policy(out);
     match ver {
         0x10 => {
             // RM stores [gps, acoustic, mem, sw_slow] -> [0x180, 0x181, 0x182, 0x183].
-            out.indices[1] = prom_u8(&mut rd32, ptr + 4);
-            out.indices[0] = prom_u8(&mut rd32, ptr + 5);
+            out.indices[1] = image.u8(ptr + 4)?;
+            out.indices[0] = image.u8(ptr + 5)?;
             if hdr_sz >= 7 {
-                out.indices[2] = prom_u8(&mut rd32, ptr + 6);
+                out.indices[2] = image.u8(ptr + 6)?;
             }
             // `_nv013046rm`: from header size 9 on (`0x2a11ea`), and index 3 from 10 on (`0x2a11bd`).
             if hdr_sz >= 9 {
-                out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 7)) << 3;
+                out.hotspot_offset_fxp = u32::from(image.u16(ptr + 7)?) << 3;
             }
             if hdr_sz >= 10 {
-                out.indices[3] = prom_u8(&mut rd32, ptr + 9);
+                out.indices[3] = image.u8(ptr + 9)?;
             }
         }
         0x20 => {
-            out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 5)) << 3;
-            out.indices[1] = prom_u8(&mut rd32, ptr + 7);
-            out.indices[0] = prom_u8(&mut rd32, ptr + 8);
-            out.indices[2] = prom_u8(&mut rd32, ptr + 9);
-            out.indices[3] = prom_u8(&mut rd32, ptr + 10);
+            out.hotspot_offset_fxp = u32::from(image.u16(ptr + 5)?) << 3;
+            out.indices[1] = image.u8(ptr + 7)?;
+            out.indices[0] = image.u8(ptr + 8)?;
+            out.indices[2] = image.u8(ptr + 9)?;
+            out.indices[3] = image.u8(ptr + 10)?;
         }
-        _ => return false,
+        _ => return Err(VbiosError::Version),
     }
 
     for i in 0..raw_cnt {
-        let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
-        let cls = prom_u8(&mut rd32, eptr);
+        let eptr = table.entry(i as u8).ok_or(VbiosError::Bounds)?;
+        let cls = image.u8(eptr)?;
         if ver == 0x10 {
             // `_nv013046rm` (`0x2a140f..0x2a141a`, `0x2a16b2`): v1.0 skips `cls == 0` and
             // `cls == 2`, parses `cls == 1`, and returns `0x40` (`NV_ERR_INVALID_DATA`) on any
@@ -3808,26 +3840,24 @@ fn read_prom_vbios_thermal_policy_in(
                 continue;
             }
             if cls != 1 {
-                reset_vbios_thermal_policy(out);
-                return false;
+                return Err(VbiosError::Version);
             }
-            let d0 = prom_u32(&mut rd32, eptr + 8);
+            let d0 = image.u32(eptr + 8)?;
             let (policy_type, is_pwr) = match (d0 >> 28) & 0x7 {
                 1 => (1, false),
                 2 => (2, false),
                 3 => (7, false),
                 4 => (4, true),
                 _ => {
-                    reset_vbios_thermal_policy(out);
-                    return false;
+                    return Err(VbiosError::Version);
                 }
             };
             let (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw) =
-                decode_thermal_policy_common_fields(&mut rd32, eptr);
-            let d2 = prom_u32(&mut rd32, eptr + 16);
-            let d3 = prom_u32(&mut rd32, eptr + 20);
+                decode_thermal_policy_common_fields(image, eptr)?;
+            let d2 = image.u32(eptr + 16)?;
+            let d3 = image.u32(eptr + 20)?;
             let d4 = if ent_sz >= 28 {
-                prom_u32(&mut rd32, eptr + 24)
+                image.u32(eptr + 24)?
             } else {
                 0
             };
@@ -3870,27 +3900,25 @@ fn read_prom_vbios_thermal_policy_in(
         } else {
             let policy_type = match cls {
                 0 | 3..=5 => continue,
-                1 => match prom_u8(&mut rd32, eptr + 24) & 0x7 {
+                1 => match image.u8(eptr + 24)? & 0x7 {
                     1 => 1,
                     2 => 2,
                     3 => 4,
                     _ => {
-                        reset_vbios_thermal_policy(out);
-                        return false;
+                        return Err(VbiosError::Version);
                     }
                 },
                 2 => 7,
                 _ => {
-                    reset_vbios_thermal_policy(out);
-                    return false;
+                    return Err(VbiosError::Version);
                 }
             };
             let (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw) =
-                decode_thermal_policy_common_fields(&mut rd32, eptr);
-            let d6 = prom_u32(&mut rd32, eptr + 32);
+                decode_thermal_policy_common_fields(image, eptr)?;
+            let d6 = image.u32(eptr + 32)?;
             let dtc_deltas_raw = if cls == 1 {
-                let d1 = prom_u32(&mut rd32, eptr + 12);
-                let d2 = prom_u32(&mut rd32, eptr + 16);
+                let d1 = image.u32(eptr + 12)?;
+                let d2 = image.u32(eptr + 16)?;
                 [
                     ((d1 >> 16) & 0xffff) as i16,
                     (d1 & 0xffff) as i16,
@@ -3920,7 +3948,7 @@ fn read_prom_vbios_thermal_policy_in(
     for slot in &mut out.indices {
         *slot = sanitize_policy_index(*slot, out.policy_mask);
     }
-    true
+    Ok(true)
 }
 
 /// Whether the Power Policy Table names no thermal power policy. `None` if the table is refused.
@@ -4530,54 +4558,55 @@ pub fn read_prom_vbios_thermal_device_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalDevice,
 ) -> bool {
-    const THERMAL_DEVICE_TOKEN_SLOT: u32 = 0x14;
-    const MIN_TOKEN_BYTES: u32 = THERMAL_DEVICE_TOKEN_SLOT + 4;
-
-    let Some((dptr, image0_end, expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32, MIN_TOKEN_BYTES)
-    else {
-        return false;
-    };
-
-    let raw = prom_u32(&mut rd32, dptr + THERMAL_DEVICE_TOKEN_SLOT);
-    if raw == 0 {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
         reset_vbios_thermal_device(out);
-        return true;
-    }
-
-    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
         return false;
     };
-    if PROM_BYTES - ptr < 4 {
-        return false;
+    match read_prom_vbios_thermal_device_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_device(out);
+            false
+        }
     }
+}
 
-    // `_nv060166rm` reads header version byte masked with 0xf0; only v1.0 (0x10) uses `_nv013051rm`.
-    let version = prom_u8(&mut rd32, ptr);
-    if (version & 0xf0) != 0x10 {
-        return false;
-    }
-    let header_size = u32::from(prom_u8(&mut rd32, ptr + 1));
-    if header_size < 4 || header_size > PROM_BYTES - ptr {
-        return false;
-    }
-    let raw_entry_size = u32::from(prom_u8(&mut rd32, ptr + 2));
-    let entry_count = u32::from(prom_u8(&mut rd32, ptr + 3));
-    if entry_count as usize > MAX_VBIOS_THERMAL_DEVICES {
-        return false;
-    }
+pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
+    image: &mut VbiosImage<R>,
+    out: &mut VbiosThermalDevice,
+) -> Result<bool, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
+    let rule = TableRule {
+        sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
+        max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
+    };
+    let Some(table) = image.perf_table(0x14, &rule)? else {
+        reset_vbios_thermal_device(out);
+        return Ok(true);
+    };
+    let ptr = table.at;
+    // The stock thermal-device reader treats strides below three as three-byte rows.
+    let header_size = u32::from(table.header_size);
+    let raw_entry_size = u32::from(table.entry_size);
+    let entry_count = u32::from(table.count);
     let entry_stride = raw_entry_size.max(3);
-    let Some(entries_bytes) = entry_count.checked_mul(entry_stride) else {
-        return false;
-    };
-    if entries_bytes > PROM_BYTES - ptr - header_size {
-        return false;
+    if ptr
+        .checked_add(header_size)
+        .and_then(|v| v.checked_add(entry_count.checked_mul(entry_stride)?))
+        .is_none_or(|end| end > PROM_BYTES)
+    {
+        return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
-        let eoff = ptr + header_size + idx * entry_stride;
-        let vbios_class = prom_u8(&mut rd32, eoff);
+        let eoff = ptr
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(idx.checked_mul(entry_stride)?))
+            .ok_or(VbiosError::Bounds)?;
+        let vbios_class = image.u8(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
         if rm_class == 0 {
             continue;
@@ -4589,14 +4618,14 @@ pub fn read_prom_vbios_thermal_device_into(
                 // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
                 // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
                 if raw_entry_size > 3 {
-                    prom_u8(&mut rd32, eoff + 1) & 1
+                    image.u8(eoff + 1)? & 1
                 } else {
                     1
                 }
             }
-            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => prom_u8(&mut rd32, eoff + 1),
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => image.u8(eoff + 1)?,
             0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
-            _ => return false,
+            _ => return Err(VbiosError::Version),
         };
         out.device_mask |= 1u32 << idx;
         out.entries[idx as usize] = VbiosThermalDeviceEntry {
@@ -4604,7 +4633,7 @@ pub fn read_prom_vbios_thermal_device_into(
             param0,
         };
     }
-    true
+    Ok(true)
 }
 
 /// Maximum number of thermal channel entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
@@ -4769,67 +4798,71 @@ pub fn read_prom_vbios_thermal_channel_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalChannel,
 ) -> bool {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
+        reset_vbios_thermal_channel(out);
+        return false;
+    };
+    match read_prom_vbios_thermal_channel_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_channel(out);
+            false
+        }
+    }
+}
+
+fn read_prom_vbios_thermal_channel_from_image<R>(
+    image: &mut VbiosImage<R>,
+    out: &mut VbiosThermalChannel,
+) -> Result<bool, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
     const THERMAL_CHANNEL_TOKEN_SLOT: u32 = 0x48;
     const THERMAL_CHANNEL_ADJ_TOKEN_SLOT: u32 = 0x4c;
-
-    let Some((perf_token_ptr, image0_end, expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_TOKEN_SLOT + 4)
-    else {
-        return false;
+    let rule = TableRule {
+        sizes: |version| (version & 0xf0 == 0x10).then_some((9, 5)),
+        max_count: MAX_VBIOS_THERMAL_CHANNELS as u8,
     };
-
-    let raw = prom_u32(&mut rd32, perf_token_ptr + THERMAL_CHANNEL_TOKEN_SLOT);
-    if raw == 0 {
+    let Some(table) = image.perf_table(THERMAL_CHANNEL_TOKEN_SLOT, &rule)? else {
         reset_vbios_thermal_channel(out);
-        return true;
-    }
-    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
-        return false;
+        return Ok(true);
     };
-    if PROM_BYTES - ptr < 9 {
-        return false;
-    }
-
-    let ver = prom_u8(&mut rd32, ptr);
-    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
-    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
-    let raw_cnt = usize::from(prom_u8(&mut rd32, ptr + 3));
-    if (ver & 0xf0) != 0x10
-        || hdr_sz < 9
-        || ent_sz < 5
-        || raw_cnt > MAX_VBIOS_THERMAL_CHANNELS
-        || hdr_sz > PROM_BYTES - ptr
-    {
-        return false;
-    }
-    let Some(entries_bytes) = (raw_cnt as u32).checked_mul(ent_sz) else {
-        return false;
+    let ptr = table.at;
+    let raw_cnt = usize::from(table.count);
+    let adj_rule = TableRule {
+        sizes: |version| (version & 0xf0 == 0x10).then_some((4, 0)),
+        max_count: u8::MAX,
     };
-    if entries_bytes > PROM_BYTES - ptr - hdr_sz {
-        return false;
+    let adj_table = match image.perf_table(THERMAL_CHANNEL_ADJ_TOKEN_SLOT, &adj_rule) {
+        Ok(table) => table,
+        Err(VbiosError::Absent) => None,
+        Err(error) => return Err(error),
+    };
+    if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
+        return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_channel(out);
     for (k, dst) in out.pri_ch_idx.iter_mut().enumerate() {
-        *dst = prom_u8(&mut rd32, ptr + 4 + k as u32);
+        *dst = image.u8(ptr + 4 + k as u32)?;
     }
 
     for idx in 0..raw_cnt {
-        let ep = ptr + hdr_sz + (idx as u32) * ent_sz;
-        let class_id = prom_u8(&mut rd32, ep);
+        let ep = table.entry(idx as u8).ok_or(VbiosError::Bounds)?;
+        let class_id = image.u8(ep)?;
         if class_id != 1 {
             continue;
         }
-        let dev_idx = prom_u8(&mut rd32, ep + 1);
-        let dev_prov_idx = prom_u8(&mut rd32, ep + 2);
-        let rel_byte = prom_u8(&mut rd32, ep + 3);
-        let flags = prom_u8(&mut rd32, ep + 4);
+        let dev_idx = image.u8(ep + 1)?;
+        let dev_prov_idx = image.u8(ep + 2)?;
+        let rel_byte = image.u8(ep + 3)?;
+        let flags = image.u8(ep + 4)?;
         let rel_loc = rel_byte & 0x0f;
         let tgt_gpu = (rel_byte >> 4) & 0x01;
         // Matches `_nv000263rm` `0x2a4a24..0x2a4a44`: relLoc <= 4 and bit 7 must be clear.
         if rel_loc > 4 || (rel_byte & 0x80) != 0 {
-            reset_vbios_thermal_channel(out);
-            return false;
+            return Err(VbiosError::Version);
         }
 
         // Provider min/max bounds (`_nv016161rm`); `offset_sw_fxp` comes from BAR0
@@ -4854,61 +4887,23 @@ pub fn read_prom_vbios_thermal_channel_into(
 
     // Apply Thermal Channel Adjustment Table v1.0 (`BIT 'P'` v2 slot `0x4c` -> `_nv000261rm`)
     // when present; absent/zero slot returns `NV_ERR_NOT_SUPPORTED` which `_nv059427rm` accepts.
-    if let Some((adj_tok_ptr, adj_image0_end, adj_expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4)
-    {
-        let raw_adj = prom_u32(&mut rd32, adj_tok_ptr + THERMAL_CHANNEL_ADJ_TOKEN_SLOT);
-        if raw_adj != 0 {
-            let Some(adj_ptr) = adjust_prom_ptr(raw_adj, adj_image0_end, adj_expansion_delta)
-            else {
-                reset_vbios_thermal_channel(out);
-                return false;
-            };
-            if PROM_BYTES - adj_ptr < 4 {
-                reset_vbios_thermal_channel(out);
-                return false;
+    if let Some(adj) = adj_table {
+        let adj_cnt = usize::from(adj.count);
+        for i in 0..adj_cnt {
+            let ep = adj.entry(i as u8).ok_or(VbiosError::Bounds)?;
+            let ch_idx = usize::from(image.u8(ep)?);
+            if ch_idx >= MAX_VBIOS_THERMAL_CHANNELS || (out.channel_mask & (1u32 << ch_idx)) == 0 {
+                continue;
             }
-            let adj_ver = prom_u8(&mut rd32, adj_ptr);
-            let adj_hdr_sz = u32::from(prom_u8(&mut rd32, adj_ptr + 1));
-            let adj_ent_sz = u32::from(prom_u8(&mut rd32, adj_ptr + 2));
-            let adj_cnt = usize::from(prom_u8(&mut rd32, adj_ptr + 3));
-            let Some(adj_entries_bytes) = (adj_cnt as u32).checked_mul(adj_ent_sz) else {
-                reset_vbios_thermal_channel(out);
-                return false;
-            };
-            if (adj_ver & 0xf0) != 0x10
-                || adj_hdr_sz < 4
-                || (adj_cnt > 0 && adj_ent_sz < 5)
-                || adj_hdr_sz > PROM_BYTES - adj_ptr
-                || adj_entries_bytes > PROM_BYTES - adj_ptr - adj_hdr_sz
-            {
-                reset_vbios_thermal_channel(out);
-                return false;
-            }
-            for i in 0..adj_cnt {
-                let ep = adj_ptr + adj_hdr_sz + (i as u32) * adj_ent_sz;
-                let ch_idx = usize::from(prom_u8(&mut rd32, ep));
-                if ch_idx >= MAX_VBIOS_THERMAL_CHANNELS
-                    || (out.channel_mask & (1u32 << ch_idx)) == 0
-                {
-                    continue;
-                }
-                let scaling = crate::le::idx::u16(
-                    &[prom_u8(&mut rd32, ep + 1), prom_u8(&mut rd32, ep + 2)],
-                    0,
-                ) as i16;
-                let offset_hw = crate::le::idx::u16(
-                    &[prom_u8(&mut rd32, ep + 3), prom_u8(&mut rd32, ep + 4)],
-                    0,
-                ) as i16;
-                let e = &mut out.entries[ch_idx];
-                let (raw_min, raw_max) = raw_provider_temp_bounds(e.therm_dev_prov_idx);
-                e.scaling_supported = 1;
-                e.scaling = scaling;
-                e.offset_hw_fxp = i32::from(offset_hw);
-                e.min_temp_fxp = apply_channel_hw_scaling(raw_min, scaling, offset_hw);
-                e.max_temp_fxp = apply_channel_hw_scaling(raw_max, scaling, offset_hw);
-            }
+            let scaling = image.u16(ep + 1)? as i16;
+            let offset_hw = image.u16(ep + 3)? as i16;
+            let e = &mut out.entries[ch_idx];
+            let (raw_min, raw_max) = raw_provider_temp_bounds(e.therm_dev_prov_idx);
+            e.scaling_supported = 1;
+            e.scaling = scaling;
+            e.offset_hw_fxp = i32::from(offset_hw);
+            e.min_temp_fxp = apply_channel_hw_scaling(raw_min, scaling, offset_hw);
+            e.max_temp_fxp = apply_channel_hw_scaling(raw_max, scaling, offset_hw);
         }
     }
 
@@ -4918,7 +4913,7 @@ pub fn read_prom_vbios_thermal_channel_into(
             *dst = 0xff;
         }
     }
-    true
+    Ok(true)
 }
 
 /// Provider raw min/max FXP bounds (`_nv016161rm`) before any `0x4c` adjustment scaling.
@@ -7904,6 +7899,45 @@ pub fn clk_nafll_devices_info_tesla(
     status::OK
 }
 
+/// `0x20809025` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_INFO`, 6292 B) on Tesla P4/P40
+/// from VBIOS Frequency Controller Table 1.0 (`_nv057536rm`, `_nv000184rm`, `_nv012682rm`,
+/// `_nv060947rm`, `_nv000276rm`, `_nv020392rm`, `_nv012665rm`).
+#[inline(never)]
+pub fn clk_freq_controllers_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 6292 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let entries =
+        &clocks.freq_controllers[..usize::from(clocks.freq_ctrl_count).min(MAX_FREQ_CONTROLLERS)];
+    let active = |c: &[u8; 38]| {
+        c[0] < 32
+            && usize::from(c[1]) < TESLA_CLK_DOMAIN_MASKS.len()
+            && clk_gpc_bit(c[2], 12).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
+    };
+    let mut obj_mask = 0u32;
+    for c in entries.iter().filter(|c| active(c)) {
+        obj_mask |= 1u32 << u32::from(c[0]);
+    }
+    if obj_mask == 0 {
+        // `_nv019994rm` clears `OBJCLK+0x7f1` when empty; `_nv057536rm` returns OK untouched.
+        return status::OK;
+    }
+    zero_slice(params);
+    (params[0], params[0x10], params[0x11]) = (0xff, 0, clocks.freq_ctrl_continuous);
+    put(params, 0x04, obj_mask);
+    put(params, 0x0c, u32::from(clocks.freq_ctrl_sampling_ms));
+    for c in entries.iter().filter(|c| active(c)) {
+        let at = 0x14 + usize::from(c[0]) * 0xc4;
+        (params[at], params[at + 1]) = (1, 1);
+        crate::le::idx::copy(&mut params[at + 2..at + 38], &c[2..38]);
+    }
+    status::OK
+}
+
 /// Row flags of `0x2080a0a7` / `0x2080a0a8` per domain (3 fixed, 5 or 6 a range), the same in
 /// both captures.
 const TESLA_CLOCK_FLAGS: [u32; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
@@ -9158,6 +9192,8 @@ pub const MAX_THERM_MONITORS: usize = 32;
 /// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; stock divergence SD-4857: skips live
 /// `NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` readout from `_nv059442rm` -> `_nv021004rm`).
 const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
+/// Full stock `BOARDOBJGRP_E32` capacity for VBIOS Frequency Controller Table 1.0.
+pub const MAX_FREQ_CONTROLLERS: usize = 32;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -9177,6 +9213,8 @@ pub struct VbiosTeslaClocks {
     pub nafll_read: bool,
     /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
     pub therm_monitors_read: bool,
+    /// Frequency Controller Table 1.0 was decoded cleanly for `0x20809025`.
+    pub freq_ctrl_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -9211,6 +9249,13 @@ pub struct VbiosTeslaClocks {
     /// Active Thermal Monitor `BOARDOBJGRP_E32` mask and `[rm_type (class_id + 1), phy_inst_idx]`.
     pub therm_monitor_mask: u32,
     pub therm_monitors: [[u8; 2]; MAX_THERM_MONITORS],
+    /// VBIOS Frequency Controller Table 1.0 header + active PI 1.0 entries (`0x20809025`):
+    /// `[slot, dom_idx, ctrl_id, parts_mode, clk_dom_mask(4), gains/deltas(20), slowdown, poison,
+    /// ba_idx, 0, ba_pct(2), hw_idx, 0, hw_pct(2)]` (bytes `2..38` match reply `+0x02..+0x26`).
+    pub freq_ctrl_sampling_ms: u16,
+    pub freq_ctrl_continuous: u8,
+    pub freq_ctrl_count: u8,
+    pub freq_controllers: [[u8; 38]; MAX_FREQ_CONTROLLERS],
 }
 
 impl VbiosTeslaClocks {
@@ -9222,6 +9267,7 @@ impl VbiosTeslaClocks {
         clk_progs_read: false,
         nafll_read: false,
         therm_monitors_read: false,
+        freq_ctrl_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
@@ -9241,6 +9287,10 @@ impl VbiosTeslaClocks {
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
         therm_monitor_mask: 0,
         therm_monitors: [[0; 2]; MAX_THERM_MONITORS],
+        freq_ctrl_sampling_ms: 0,
+        freq_ctrl_continuous: 0,
+        freq_ctrl_count: 0,
+        freq_controllers: [[0; 38]; MAX_FREQ_CONTROLLERS],
     };
 
     #[inline(never)]
@@ -9283,6 +9333,16 @@ impl VbiosTeslaClocks {
         }
     }
 
+    fn clear_freq_ctrl(&mut self) {
+        self.freq_ctrl_read = false;
+        self.freq_ctrl_sampling_ms = 0;
+        self.freq_ctrl_continuous = 0;
+        self.freq_ctrl_count = 0;
+        for c in &mut self.freq_controllers {
+            crate::le::idx::zero(c);
+        }
+    }
+
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
@@ -9318,6 +9378,7 @@ impl VbiosTeslaClocks {
         self.clear_nafll();
         self.clear_adc();
         self.clear_therm_monitors();
+        self.clear_freq_ctrl();
     }
 }
 
@@ -9389,6 +9450,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_nafll();
     out.clear_adc();
     out.clear_therm_monitors();
+    out.clear_freq_ctrl();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
@@ -9396,6 +9458,7 @@ pub fn read_prom_vbios_tesla_clocks(
     let mut nafll_tables = None;
     let mut adc_ptr = None;
     let mut therm_mon_token = None;
+    let mut freq_ctrl_ptr = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -9415,6 +9478,7 @@ pub fn read_prom_vbios_tesla_clocks(
             tables.image0_end,
             tables.expansion_delta,
         ));
+        freq_ctrl_ptr = tables.freq_ctrl_ptr_offset;
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -9539,6 +9603,9 @@ pub fn read_prom_vbios_tesla_clocks(
             if let Some(adc) = adc_ptr.filter(|_| out.nafll_read) {
                 read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
             }
+            if let Some(fc) = freq_ctrl_ptr {
+                read_tesla_freq_controllers(&mut try_rd32, (fc, img_end, delta), out);
+            }
         }
         if let Some(token) = therm_mon_token {
             read_tesla_therm_monitors(&mut try_rd32, token, out);
@@ -9612,6 +9679,86 @@ fn read_tesla_therm_monitors(
     out.therm_monitors_read = status.finish(ok).is_some();
     if !out.therm_monitors_read {
         out.clear_therm_monitors();
+    }
+}
+
+/// Decodes VBIOS Frequency Controller Table 1.0 (`BIT 'C'` v2 `+0x18`, `_nv000184rm`)
+/// into `out.freq_controllers` for `0x20809025`; fails closed without disturbing `out.read`.
+#[inline(never)]
+fn read_tesla_freq_controllers(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (ptr, img_end, delta): (u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        let base = adjust_prom_ptr(prom_u32(&mut rd32, ptr), img_end, delta)
+            .filter(|&a| a <= PROM_BYTES - 6)?;
+        let [ver, hsz, esz, ecnt] = core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
+        let [hsz, esz, ecnt] = [hsz, esz, ecnt].map(u32::from);
+        let sampling_ms = prom_u16(&mut rd32, base + 4);
+        let end = base.checked_add(hsz)?.checked_add(ecnt.checked_mul(esz)?)?;
+        if (ver & 0xf0) != 0x10
+            || hsz < 6
+            || esz < 0x1a
+            || !(1..=32).contains(&ecnt)
+            || sampling_ms == 0
+            || end > PROM_BYTES
+        {
+            return None;
+        }
+        out.freq_ctrl_sampling_ms = sampling_ms;
+        out.freq_ctrl_continuous = u8::from(hsz >= 7 && prom_u8(&mut rd32, base + 6) & 1 != 0);
+        let mut count = 0usize;
+        for slot in 0..ecnt {
+            let off = base + hsz + slot * esz;
+            let kind = prom_u8(&mut rd32, off) & 0x0f;
+            if kind == 0 {
+                continue;
+            }
+            let dom_idx = prom_u8(&mut rd32, off + 1);
+            if kind != 1
+                || count >= MAX_FREQ_CONTROLLERS
+                || usize::from(dom_idx) >= TESLA_CLK_DOMAIN_MASKS.len()
+            {
+                return None;
+            }
+            let (p0, p1) = (prom_u16(&mut rd32, off + 2), prom_u16(&mut rd32, off + 4));
+            let words: [u32; 5] =
+                core::array::from_fn(|k| prom_u32(&mut rd32, off + 6 + (k as u32) * 4));
+            if (words[3] as i32) > (words[4] as i32) {
+                return None;
+            }
+            let hw = if esz >= 0x26 {
+                prom_u32(&mut rd32, off + 34)
+            } else {
+                0xff
+            };
+            let ba = if esz >= 0x2a {
+                prom_u32(&mut rd32, off + 38)
+            } else {
+                0xff
+            };
+            let dst = &mut out.freq_controllers[count];
+            crate::le::idx::zero(dst);
+            (dst[0], dst[1], dst[2], dst[3]) =
+                (slot as u8, dom_idx, p0 as u8, ((p0 >> 8) & 3) as u8);
+            put(dst, 4, TESLA_CLK_DOMAIN_MASKS[usize::from(dom_idx)]);
+            for (k, w) in words.into_iter().enumerate() {
+                put(dst, 8 + k * 4, w);
+            }
+            (dst[28], dst[29], dst[30], dst[34]) =
+                (p1 as u8, ((p1 >> 8) & 1) as u8, ba as u8, hw as u8);
+            crate::le::idx::put_u16(dst, 32, (ba >> 8) as u16);
+            crate::le::idx::put_u16(dst, 36, (hw >> 8) as u16);
+            count += 1;
+        }
+        (count > 0).then(|| out.freq_ctrl_count = count as u8)
+    })();
+    out.freq_ctrl_read = status.finish(ok).is_some();
+    if !out.freq_ctrl_read {
+        out.clear_freq_ctrl();
     }
 }
 
@@ -9948,42 +10095,46 @@ use crate::gpu::gv100_pmu_tables::sign_extend_volt_22 as sign_extend_volt_v50_22
 /// with no stack ROM buffer.
 #[inline(never)]
 pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosVoltPwmV50> {
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false).ok()?;
+    read_prom_vbios_volt_pwm_v50_from_image(&mut image).ok()
+}
+
+fn read_prom_vbios_volt_pwm_v50_from_image<R>(
+    image: &mut VbiosImage<R>,
+) -> Result<VbiosVoltPwmV50, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
     const VOLT_DEV_SLOT: u32 = 0x0c;
     const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
-
-    if let Some((dptr, image0_end, expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32, VOLT_DEV_SLOT + 4)
-    {
-        let raw_ptr = prom_u32(&mut rd32, dptr + VOLT_DEV_SLOT);
-        let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
-        if ptr.checked_add(HEADER_MIN_BYTES)? > PROM_BYTES {
-            return None;
-        }
-        let ver = prom_u8(&mut rd32, ptr);
-        let hsz = u32::from(prom_u8(&mut rd32, ptr + 1));
-        if ver != 0x50 || hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz)? > PROM_BYTES {
-            return None;
-        }
-        let mode = prom_u8(&mut rd32, ptr + 4) & 0x0f;
-        if mode != REGULATOR_MODE_PWM {
-            return None;
-        }
-        let min_uv = prom_u32(&mut rd32, ptr + 10) & 0x001f_ffff;
-        let max_uv = prom_u32(&mut rd32, ptr + 14) & 0x001f_ffff;
-        let base_uv = sign_extend_volt_v50_22(prom_u32(&mut rd32, ptr + 18));
-        let offset_scale_uv = sign_extend_volt_v50_22(prom_u32(&mut rd32, ptr + 22));
-        if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
-            return None;
-        }
-        return Some(VbiosVoltPwmV50 {
-            min_uv,
-            max_uv,
-            base_uv,
-            offset_scale_uv,
-        });
+    let token = image.token(BitTokenId::Perf, 2..=2, (VOLT_DEV_SLOT + 4) as u16)?;
+    let ptr = image.pointer(&token, VOLT_DEV_SLOT)?;
+    let ver = image.u8(ptr)?;
+    let hsz = u32::from(image.u8(ptr + 1)?);
+    if ver != 0x50 {
+        return Err(VbiosError::Version);
     }
-    None
+    if hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz).is_none_or(|end| end > PROM_BYTES) {
+        return Err(VbiosError::Bounds);
+    }
+    let mode = image.u8(ptr + 4)? & 0x0f;
+    if mode != REGULATOR_MODE_PWM {
+        return Err(VbiosError::Version);
+    }
+    let min_uv = image.u32(ptr + 10)? & 0x001f_ffff;
+    let max_uv = image.u32(ptr + 14)? & 0x001f_ffff;
+    let base_uv = sign_extend_volt_v50_22(image.u32(ptr + 18)?);
+    let offset_scale_uv = sign_extend_volt_v50_22(image.u32(ptr + 22)?);
+    if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
+        return Err(VbiosError::Bounds);
+    }
+    Ok(VbiosVoltPwmV50 {
+        min_uv,
+        max_uv,
+        base_uv,
+        offset_scale_uv,
+    })
 }
 
 /// Whether 580.178.04 adds the voltage part to the GPC PLL of a GM107: byte 4 of the noise-aware
@@ -10231,22 +10382,26 @@ pub fn volt_policies_get_info_for_gpu(
     }
 }
 
-/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205` (`_nv058682rm`).
+/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205`
+/// (`_nv058682rm`) and `0x2080b207` (`_nv058681rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevices {
     pub obj_mask: u32,
     pub entries_le: [u8; 32 * 56],
+    pub switch_delay_us_le: [u8; 32 * 2],
 }
 
 impl VbiosVoltDevices {
     pub const EMPTY: Self = Self {
         obj_mask: 0,
         entries_le: [0; 32 * 56],
+        switch_delay_us_le: [0; 32 * 2],
     };
     #[inline(never)]
     pub fn reset(&mut self) {
         self.obj_mask = 0;
         crate::le::idx::zero(&mut self.entries_le);
+        crate::le::idx::zero(&mut self.switch_delay_us_le);
     }
 }
 
@@ -10350,6 +10505,7 @@ pub fn try_read_prom_vbios_volt_devices_into(
                 put(e, 24 + j * 4, w2[j]);
             }
             put(e, 20, base as u32);
+            crate::le::idx::put_u16(&mut out.switch_delay_us_le, idx * 2, (w[0] >> 16) as u16);
             out.obj_mask |= 1u32 << idx;
         }
         Some(())
@@ -10381,6 +10537,57 @@ pub fn volt_devices_get_info(devices: Option<&VbiosVoltDevices>, params: &mut [u
         }
     }
     status::OK
+}
+
+/// `0x2080b207` (`NV2080_CTRL_CMD_VOLT_VOLT_DEVICES_GET_CONTROL`, 392 B, `_nv058681rm` ->
+/// `_nv017919rm` -> `_nv016569rm` -> `_nv060672rm` / `_nv018077rm`).
+///
+/// `_nv017919rm` writes `super.type = 0xff` (`params[0]`, `_nv017926rm`) before validating the E32
+/// `objMask` (`params[4..8]`) as a subset of `d.obj_mask` (`_nv018067rm` -> `INVALID_DATA` `0x25`).
+/// For each selected device `idx`, `_nv016569rm` indexes `0x08 + idx * 12` and `_nv060672rm` (not
+/// overridden by `VOLT_DEVICE_PWM` `_nv060662rm`) writes `entry[0] = type`, `entry[1] = type`, and
+/// `entry[4..8] = switchDelayus` (`u32` LE, zero-extended from the VBIOS `u16` at entry bytes
+/// `2..4` by `_nv000275rm`), leaving all other bytes untouched.
+#[inline(never)]
+pub fn volt_devices_get_control(devices: Option<&VbiosVoltDevices>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x188 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(d) = devices.filter(|d| d.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    params[0] = 0xff;
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & !d.obj_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for idx in 0..32 {
+        if (caller_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x08 + idx * 12;
+        let dev_type = d.entries_le[idx * 56];
+        params[base] = dev_type;
+        params[base + 1] = dev_type;
+        put(
+            params,
+            base + 4,
+            u32::from(crate::le::idx::u16(&d.switch_delay_us_le, idx * 2)),
+        );
+    }
+    status::OK
+}
+
+/// `0x2080b207` dispatched from `GpuFacts::vbios_volt_devices`.
+#[inline(never)]
+pub fn volt_devices_get_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_volt_devices {
+        Some(h) => h.with_table(|t| volt_devices_get_control(t, params)),
+        None => volt_devices_get_control(None, params),
+    }
 }
 
 /// Filters PRI error words before extracting clock bytes. All ones is valid ROM data.
@@ -11097,7 +11304,7 @@ struct PromPwrPolicyIndex {
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32)??;
+    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
@@ -11132,8 +11339,8 @@ pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) ->
     // This comes first: the index lookup ends with the check that the device is still there.
     let usable = last_perf_token_is_usable(&mut rd32);
     let no_limit = match prom_pwr_policy_index(&mut rd32) {
-        Some(None) => usable.then_some(true),
-        index => index.map(|_| false),
+        Ok(None) => usable.then_some(true),
+        index => index.ok().map(|_| false),
     };
     drop(rd32);
     status.finish(no_limit)
@@ -11170,35 +11377,55 @@ fn prom_pwr_policy_table(
     (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
 }
 
-/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
-/// image or the table is not usable.
-fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
-    let header = prom_bit_scan(rd32, true)?;
-    let Some(ptr) = prom_pwr_policy_table(rd32, header)? else {
-        return Some(None);
+/// Finds the policy index that NVML takes. `Ok(None)`: the VBIOS names no policy. `Err`: the image or
+/// the table is not usable.
+fn prom_pwr_policy_index(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Result<Option<PromPwrPolicyIndex>, VbiosError> {
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false)?;
+    let token = match image.token(BitTokenId::Perf, 2..=2, 0x30) {
+        Ok(token) => token,
+        Err(VbiosError::Absent) => {
+            return if image.token(BitTokenId::Perf, 2..=2, 0).is_ok() {
+                Ok(None)
+            } else {
+                Err(VbiosError::Absent)
+            };
+        }
+        Err(error) => return Err(error),
     };
-    let ver = prom_u8(rd32, ptr);
+    let ptr = match image.pointer(&token, 0x2c) {
+        Ok(ptr) => ptr,
+        Err(VbiosError::Absent) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let ver = image.u8(ptr)?;
     // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
     // has its own parser (`_nv013041rm`), which is not modelled here.
     let family = ver & 0xf0;
+    if family == 0x10 {
+        return Ok(None);
+    }
+    let table_rule = TableRule {
+        sizes: |version| match version & 0xf0 {
+            0x20 => Some((0x0b, 22)),
+            0x30 => Some((0x0b, 14)),
+            _ => None,
+        },
+        max_count: 32,
+    };
+    let table = image.table(ptr, &table_rule)?;
     // Header offsets of the policy indices in NVML's order, each with the smallest header
     // from which stock reads it.
-    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
-        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
-        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
-        0x10 => return Some(None),
-        _ => return None,
+    let idx_offs: &[(u32, u32)] = match family {
+        0x30 => &[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)],
+        0x20 => &[(0x09, 0x0b), (0x0e, 0x1f)],
+        _ => return Err(VbiosError::Version),
     };
-    let hdr_sz = u32::from(prom_u8(rd32, ptr + 1));
-    let ent_sz = u32::from(prom_u8(rd32, ptr + 2));
-    let ent_cnt = u32::from(prom_u8(rd32, ptr + 3));
-    if hdr_sz <= 0x0a
-        || ent_sz < min_ent_sz
-        || ent_cnt == 0
-        || ent_cnt > 32
-        || ptr.checked_add(hdr_sz)? > PROM_BYTES
-    {
-        return None;
+    let hdr_sz = u32::from(table.header_size);
+    let ent_cnt = u32::from(table.count);
+    if ent_cnt == 0 {
+        return Err(VbiosError::Bounds);
     }
     // The first index that is not 0xff decides, even when its entry is unusable.
     let mut found = None;
@@ -11207,7 +11434,7 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
         if hdr_sz < min_hdr {
             continue;
         }
-        let idx = u32::from(prom_u8(rd32, ptr + off));
+        let idx = u32::from(image.u8(vbios_image_add(ptr, off)?)?);
         if idx != 0xff {
             found = Some((nth, idx));
             break;
@@ -11217,15 +11444,21 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
     let Some((nth, idx)) = found else {
         // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
         // is damaged. A device that is gone also reads 0xff, so the version must still be there.
-        let refused =
-            (family == 0x30 && hdr_sz < 0x1e) || ptr + hdr_sz + ent_cnt * ent_sz > PROM_BYTES;
-        return (!refused && prom_u8(rd32, ptr) == ver).then_some(None);
+        let refused = family == 0x30 && hdr_sz < 0x1e;
+        if refused || image.u8(ptr)? != ver {
+            return Err(VbiosError::Bounds);
+        }
+        return Ok(None);
     };
-    let entry = ptr + hdr_sz + idx * ent_sz;
-    Some(Some(PromPwrPolicyIndex {
+    let entry = if idx < ent_cnt {
+        table.entry(idx as u8)
+    } else {
+        None
+    };
+    Ok(Some(PromPwrPolicyIndex {
         family,
         tgp: nth == 0,
-        entry: (idx < ent_cnt && entry + 14 <= PROM_BYTES).then_some(entry),
+        entry,
     }))
 }
 
@@ -17631,6 +17864,19 @@ mod tests {
         rom.resize(PROM_BYTES as usize, 0);
         rom[(PROM_BYTES - 0x40) as usize..][..4].copy_from_slice(&[0x30, 0x21, 0x2e, 1]);
         assert!(decode(&rom, None).unwrap().no_thermal_pwr_policy);
+
+        // The index names row 1. A failed read of that word must not end as index 0, a row that builds a policy.
+        let mut pwr = pwr3(0x24, 0x2e, 2, 1, 1, 0);
+        pwr[0x24] = 1;
+        let rom = mk_rom(0x600, &pwr);
+        assert!(!decode(&rom, None).unwrap().no_thermal_pwr_policy);
+        for marker in [Some(0xbadf_5040), None] {
+            assert!(
+                decode(&rom, Some((0x620, marker)))
+                    .unwrap()
+                    .no_thermal_pwr_policy
+            );
+        }
 
         let rom = mk_rom(0x600, &pwr3(0x21, 0x2e, 1, 0, 1, 0));
         for marker in [Some(0xbadf_5040), None] {

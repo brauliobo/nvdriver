@@ -30,6 +30,7 @@
 #endif
 #include "pci_adapter.h"
 #include "nv_rs_trace_emit.h"
+#include "hwmon_adapter.h"
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -1685,6 +1686,7 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
         return;
     mutex_lock(&p->access);
     p->suspend_dma_gen++;
+    nv_rs_hwmon_worker_stop(&p->pdev->dev);
     WRITE_ONCE(p->suspend_dma_revoked, true);
     if (!READ_ONCE(p->removed))
         pci_clear_master(p->pdev);

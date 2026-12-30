@@ -139,6 +139,12 @@ unsafe extern "C" {
     fn nv_rs_v100_pmu_volt() -> bool;
     fn nv_rs_v100_fan_control() -> bool;
     fn nv_rs_fan_start_log(gpu_id: u32, step: u32, status: u32, open_fails: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    safe fn nv_rs_hwmon_worker_begin(gpu_id: u32, channel: HwmonChannel) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    safe fn nv_rs_hwmon_worker_update(
+        gpu_id: u32, channel: HwmonChannel, acquisition: u64, acquired_ns: u64, valid: bool, value: i64,
+    );
     fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
@@ -4784,6 +4790,7 @@ fn run_runtime_engines(
                                         };
                                         tick_limit_mw = runtime_hbm_temp_and_limit(
                                             &mut pio,
+                                            this_gpu_id,
                                             tick_limit_mw,
                                             hw_power_mw,
                                             power_capping && !inputs_unwatched && !power_not_asked,
@@ -5104,6 +5111,7 @@ fn run_runtime_engines(
                                         // runtime worker.
                                         unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
                                     }
+                                    runtime_hwmon_die_temperature(regs, this_gpu_id);
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5281,16 +5289,72 @@ struct TickAux {
     pending_volt_drop_uv: Option<u32>,
 }
 
+/// Matches nv_rs_hwmon_worker_channel. Both FFI calls take only scalars and
+/// validate the session and one-shot ID under the adapter's slot lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum HwmonChannel {
+    Hbm,
+    Die,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl HwmonChannel {
+    fn publish(self, gpu_id: u32, id: u64, acquired_ns: u64, sample: Option<impl Into<i64>>) {
+        if id != 0 {
+            nv_rs_hwmon_worker_update(gpu_id, self, id, acquired_ns, sample.is_some(), sample.map_or(0, Into::into));
+        }
+    }
+}
+
+/// Samples the VBIOS GPU_AVG channel (TSENSE provider 5) for hwmon at the existing
+/// telemetry refresh. RM facts and thermal policy retain their own inputs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hwmon_die_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) {
+    use nv_rs_core::gpu::{
+        hwmon_telemetry::fxp24_8_to_millic,
+        thermal_power::{DieSensor, NV_THERM_TEMP1_SENSOR_TSENSE_BASE},
+    };
+
+    let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Die);
+    if acquisition == 0 {
+        return;
+    }
+    let acquired_ns = crate::clock::LinuxClock.monotonic_ns();
+    let temp_mc = regs
+        .read32(NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 5 * 4)
+        .ok()
+        .and_then(|raw| DieSensor::Indexed.decode(raw))
+        .map(|temp| fxp24_8_to_millic(temp.0));
+    HwmonChannel::Die.publish(gpu_id, acquisition, acquired_ns, temp_mc);
+}
+
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) -> Option<u8> {
+fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) -> Option<u8> {
     use nv_rs_core::gpu::hbm_temperature as hbm;
     // SAFETY: a busy wait of a few microseconds in process context.
     let celsius = hbm::hottest_stack(regs, || unsafe { nv_rs_os_busy_us(hbm::READ_PAUSE_US) });
-    // SAFETY: the locked GPU registers provide the live PCI token.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
     crate::rmapi_node::set_live_hbm_celsius(gpu_id, celsius);
+    celsius
+}
+
+/// Mirror the same acquisition to hwmon at startup and during each tick.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hwmon_hbm_temperature(regs: &mut LockedGpuRegisters, gpu_id: u32) -> Option<u8> {
+    let acquisition = nv_rs_hwmon_worker_begin(gpu_id, HwmonChannel::Hbm);
+    // Date the oldest part of the complete reading, before touching the first stack.
+    let acquired_ns = if acquisition == 0 {
+        0
+    } else {
+        crate::clock::LinuxClock.monotonic_ns()
+    };
+    let celsius = runtime_hbm_temperature(regs, gpu_id);
+    HwmonChannel::Hbm.publish(gpu_id, acquisition, acquired_ns, celsius);
     celsius
 }
 
@@ -5300,11 +5364,12 @@ fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) -> Option<u8> {
 #[inline(never)]
 fn runtime_hbm_temp_and_limit(
     io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
     limit_mw: u32,
     power_mw: Option<u32>,
     active: bool,
 ) -> u32 {
-    let celsius = runtime_hbm_temperature(io.registers);
+    let celsius = runtime_hwmon_hbm_temperature(io.registers, gpu_id);
     if !active {
         return limit_mw;
     }
@@ -5337,6 +5402,7 @@ fn runtime_init_tick_aux(
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
     let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
+    runtime_hwmon_die_temperature(io.registers, init_gpu_id);
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(
@@ -5348,7 +5414,7 @@ fn runtime_init_tick_aux(
             true,
         );
     }
-    runtime_hbm_temperature(io.registers);
+    runtime_hwmon_hbm_temperature(io.registers, init_gpu_id);
     let default_pl_mw =
         crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);
     let live_mclk_khz = hbm_session.current_khz;

@@ -729,6 +729,7 @@ bool nv_rs_modeset_unregister_gpu(u32 gpu_id)
 }
 bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool q)
 { (void)gpu_id; mock_modeset_quiesce_calls++; mock_modeset_last_quiescent = q; return mock_modeset_quiesce_ret; }
+void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 
 static void (*mock_reader_release)(void *) = NULL;
 static void *mock_reader_cookie = NULL;

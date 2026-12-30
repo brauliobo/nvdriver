@@ -23,9 +23,12 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
         return -EINVAL;
     return 0;
 }
+static uint8_t fixture_pci_bus, fixture_pci_dev, fixture_pci_func;
+void fixture_pci_bdf_set(uint8_t bus, uint8_t dev, uint8_t func)
+{ fixture_pci_bus = bus; fixture_pci_dev = dev; fixture_pci_func = func; }
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
+    (void)pci; *domain = 0; *bus = fixture_pci_bus; *dev = fixture_pci_dev; *func = fixture_pci_func; return true;
 }
 u32 nv_rs_force_pcie_gen(void) { return 0; }
 size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
@@ -520,6 +523,71 @@ void nv_rs_test_fake_sem_memory(bool on, u64 value)
     fake_sem_on = on;
     fake_sem_value = value;
 }
+
+/* Shared 256-byte semaphore backing for kernel-unit tests exercising both KernelOs and AllocLockedSemMem. */
+static _Thread_local bool shared_sem_on;
+static _Thread_local u64 shared_sem_token;
+static _Thread_local uint8_t shared_sem_mem[256];
+static _Thread_local u32 shared_sem_read_busy;
+static _Thread_local u32 shared_sem_cmpxchg_busy;
+static _Thread_local bool shared_sem_adv_armed;
+static _Thread_local u64 shared_sem_adv_off;
+static _Thread_local u64 shared_sem_adv_val;
+
+static inline bool shared_sem_matches(u64 token)
+{
+    return shared_sem_on && token == shared_sem_token;
+}
+static inline bool shared_sem_range_ok(u64 offset, size_t length)
+{
+    return offset <= sizeof(shared_sem_mem) &&
+           length <= sizeof(shared_sem_mem) - (size_t)offset;
+}
+static u32 shared_sem_read_bytes(u64 offset, void *out, size_t length)
+{
+    if (shared_sem_read_busy > 0) {
+        shared_sem_read_busy--;
+        return 0x03; /* NV_ERR_BUSY_RETRY */
+    }
+    if (!shared_sem_range_ok(offset, length))
+        return 0x1f;
+    memcpy(out, shared_sem_mem + (size_t)offset, length);
+    return 0;
+}
+
+void nv_rs_test_shared_sem_backing(bool on, u64 token)
+{
+    shared_sem_on = on;
+    shared_sem_token = token;
+    memset(shared_sem_mem, 0, sizeof(shared_sem_mem));
+    shared_sem_read_busy = 0;
+    shared_sem_cmpxchg_busy = 0;
+    shared_sem_adv_armed = false;
+}
+void nv_rs_test_shared_sem_write_u64(u64 offset, u64 val)
+{
+    if (shared_sem_range_ok(offset, sizeof(val)))
+        memcpy(shared_sem_mem + (size_t)offset, &val, sizeof(val));
+}
+u64 nv_rs_test_shared_sem_read_u64(u64 offset)
+{
+    u64 val = 0;
+    if (shared_sem_range_ok(offset, sizeof(val)))
+        memcpy(&val, shared_sem_mem + (size_t)offset, sizeof(val));
+    return val;
+}
+void nv_rs_test_shared_sem_busy(u32 read_busy, u32 cmpxchg_busy)
+{
+    shared_sem_read_busy = read_busy;
+    shared_sem_cmpxchg_busy = cmpxchg_busy;
+}
+void nv_rs_test_shared_sem_advance_on_cmpxchg(u64 offset, u64 new_val)
+{
+    shared_sem_adv_armed = true;
+    shared_sem_adv_off = offset;
+    shared_sem_adv_val = new_val;
+}
+
 static void need_fake_sem(const char *name)
 {
     if (!fake_sem_on) {
@@ -530,6 +598,8 @@ static void need_fake_sem(const char *name)
 u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
 {
     (void)gpu;
+    if (shared_sem_matches(token))
+        return shared_sem_read_bytes(offset, value, sizeof(*value));
     (void)token;
     (void)offset;
     need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
@@ -539,6 +609,8 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *v
 u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
 {
     (void)gpu;
+    if (shared_sem_matches(token))
+        return shared_sem_read_bytes(offset, value, sizeof(*value));
     (void)token;
     (void)offset;
     need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
@@ -547,6 +619,12 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *v
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
+    if (shared_sem_matches(token)) {
+        if (!shared_sem_range_ok(offset, length))
+            return 0x1f;
+        memcpy(shared_sem_mem + (size_t)offset, bytes, length);
+        return 0;
+    }
     if (kernel_write_log_on) {
         if (kernel_write_count == 16 || length > 16) {
             fputs("kernel write log: too many or too long writes\n", stderr);
@@ -624,6 +702,7 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
+u32 nv_rs_test_engine_events_later_calls(void) { return fixture_gp102_ee_later; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
@@ -756,6 +835,19 @@ void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 te
     if (temp_crit_c)
         stored_crit_mc = temp_crit_c * 1000;
 }
+
+u64 nv_rs_hwmon_worker_begin(u32 gpu_id, u32 channel)
+{
+    (void)gpu_id; (void)channel;
+    return 0;
+}
+
+void nv_rs_hwmon_worker_update(u32 gpu_id, u32 channel,
+                               u64 acquisition, u64 acquired_ns, bool valid, int64_t value)
+{
+    (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
+}
+
 struct nv_rs_hwmon_sample_head {
     u32 valid_mask;
     int32_t temp_mc;
@@ -2229,13 +2321,55 @@ unsigned long fixture_freed_pages(void)
     return freed_page_calls;
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u64, u32, u64, u64, u64, u64, u64 *)
+static u32 shared_sem_cmpxchg_bytes(const char *name, u64 token, u64 offset,
+                                    const void *expected, const void *desired,
+                                    void *prev, size_t width)
+{
+    if (!shared_sem_matches(token)) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+    if (shared_sem_cmpxchg_busy > 0) {
+        shared_sem_cmpxchg_busy--;
+        return 0x03;
+    }
+    if (!shared_sem_range_ok(offset, width))
+        return 0x1f;
+    memcpy(prev, shared_sem_mem + (size_t)offset, width);
+    if (memcmp(prev, expected, width) == 0) {
+        memcpy(shared_sem_mem + (size_t)offset, desired, width);
+        if (shared_sem_adv_armed) {
+            shared_sem_adv_armed = false;
+            nv_rs_test_shared_sem_write_u64(shared_sem_adv_off, shared_sem_adv_val);
+        }
+    }
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu, u64 token, u64 offset, u32 expected, u32 desired, u32 *prev)
+{
+    (void)gpu;
+    return shared_sem_cmpxchg_bytes("nv_rs_rmapi_os_kernel_cmpxchg_u32", token, offset,
+                                    &expected, &desired, prev, sizeof(u32));
+}
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu, u64 token, u64 offset, u64 expected, u64 desired, u64 *prev)
+{
+    (void)gpu;
+    return shared_sem_cmpxchg_bytes("nv_rs_rmapi_os_kernel_cmpxchg_u64", token, offset,
+                                    &expected, &desired, prev, sizeof(u64));
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
+u32 nv_rs_rmapi_os_kernel_read(u32 gpu, u64 token, u64 offset, uint8_t *out, size_t len)
+{
+    (void)gpu;
+    if (!shared_sem_matches(token)) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_kernel_read\n", stderr);
+        abort();
+    }
+    return shared_sem_read_bytes(offset, out, len);
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
@@ -2455,8 +2589,10 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 void nv_rs_hmm_lock(void) {}
 void nv_rs_hmm_unlock(void) {}
 
-/* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
-bool nv_rs_ri_inforom(void) { return false; }
+/* Services of the Maxwell/Pascal start. */
+static bool fixture_ri_inforom;
+void fixture_ri_inforom_set(bool value) { fixture_ri_inforom = value; }
+bool nv_rs_ri_inforom(void) { return fixture_ri_inforom; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 static bool fixture_gp100_cold_post;
 void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }

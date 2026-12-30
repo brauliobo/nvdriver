@@ -125,6 +125,9 @@ static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+struct device;
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
+static void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
 
 static void mutex_lock(struct mutex *m)
 {
