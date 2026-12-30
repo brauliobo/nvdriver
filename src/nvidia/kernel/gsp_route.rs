@@ -1706,7 +1706,7 @@ fn clear_mirror_slot(idx: usize) {
     t[idx].cuda_limit_inflight = false;
     t[idx].retired = None;
     t[idx].next = 0;
-    if e.class == 0x80 || e.class == 0x2080 {
+    if e.retired.is_none() && (e.class == 0x80 || e.class == 0x2080) {
         clear_inflight_owed_for_object(e.gpu, e.client, e.object);
     }
     let mut hi = mirror_hi();
@@ -2301,6 +2301,9 @@ fn forget_host_state(
 ) {
     if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
         gpu_nice.remove_object(client, e.object);
+    }
+    if e.class == 0x80 || e.class == 0x2080 {
+        clear_inflight_owed_for_object(e.gpu, client, e.object);
     }
     if e.class == 0x2080 || is_nvdisp_api_class(e.class) {
         clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
