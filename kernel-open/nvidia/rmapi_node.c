@@ -12296,7 +12296,7 @@ static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
         u32 next_start = (u32)__ffs((unsigned long)mask) + 1u;
 
         nv_rs_gpu_dispatch_pending_kcbs(mask);
-        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_lock_acquire();
         mask = nv_rs_rmapi_state ? nv_rs_gpu_acquire_pending_kcb_refs(next_start) : 0;
         mutex_unlock(&nv_rs_rmapi_lock);
     }
@@ -13563,7 +13563,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * join wait.
              */
             nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
-            mutex_lock(&nv_rs_rmapi_lock);
+            nv_rs_rmapi_lock_acquire();
             if (nv_rs_rmapi_state)
                 kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
             mutex_unlock(&nv_rs_rmapi_lock);
