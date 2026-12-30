@@ -269,6 +269,7 @@ struct nv_rs_pci {
     struct nv_rs_pci *next_retained;
     bool retained_dma;
     bool gsp_dma_retained;
+    u64 gsp_dma_retire_seq;
     bool dma_module_pin;
     bool devinit_dma_retained;
     bool removed_dma_drained;
@@ -1763,16 +1764,20 @@ void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *p, struct nv_rs_dma_context
 }
 void nv_rs_pci_retire_gsp_dma(struct nv_rs_pci *p)
 {
-    bool released;
-    bool put = false;
+    bool released, put = false;
+    u64 seq;
 
     if (!p) return;
+    mutex_lock(&p->access);
+    seq = p->gsp_dma_retire_seq;
+    mutex_unlock(&p->access);
     released = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(p));
     mutex_lock(&p->access);
     if (released) {
+        p->gsp_dma_retire_seq++;
         put = p->gsp_dma_retained;
         WRITE_ONCE(p->gsp_dma_retained, false);
-    } else if (!p->gsp_dma_retained) {
+    } else if (!p->gsp_dma_retained && p->gsp_dma_retire_seq == seq) {
         nv_rs_pci_track_retained_dma_locked(p);
         kref_get(&p->refs);
         WRITE_ONCE(p->gsp_dma_retained, true);

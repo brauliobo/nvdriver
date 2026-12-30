@@ -626,6 +626,7 @@ static struct {
     int reap_claim_calls;
     int bus_notifiers_registered;
     bool retry_dma_leases_ok;
+    struct nv_rs_pci *retire_race_pci;
 } M;
 
 struct bus_type pci_bus_type;
@@ -633,7 +634,16 @@ u64 ktime_get_ns(void) { return M.now_ns; }
 int bus_register_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered++; return 0; }
 int bus_unregister_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered--; return 0; }
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0x100u; }
-bool nv_rs_gpu_pm_retry_dma_leases(u32 id) { (void)id; return M.retry_dma_leases_ok; }
+bool nv_rs_gpu_pm_retry_dma_leases(u32 id) {
+    (void)id;
+    if (M.retire_race_pci) {
+        struct nv_rs_pci *rp = M.retire_race_pci;
+        M.retire_race_pci = NULL; M.retry_dma_leases_ok = true;
+        nv_rs_pci_retire_gsp_dma(rp);
+        return false;
+    }
+    return M.retry_dma_leases_ok;
+}
 int nvdriver_pci_drain_dma(struct pci_dev *pdev) {
     u16 cmd, status;
     if (!pci_is_pcie(pdev)) return -ENODEV;
@@ -1236,39 +1246,24 @@ static void test_bar_mmio_and_config_access(void)
 static void test_retention_and_aer_recovery_hooks(void)
 {
     reset_mock();
-    struct pci_bus bus;
-    struct pci_dev pdev;
-    struct nv_rs_pci *p = NULL;
+    struct pci_bus bus; struct pci_dev pdev; struct nv_rs_pci *p = NULL;
     init_pdev(&pdev, &bus, false);
-
     assert(nv_rs_pci_retained_dma_register() == 0 && M.bus_notifiers_registered == 1);
-    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
-    assert(!nv_rs_pci_is_aer_recovering(p));
-
-    /* AER recovering blocks bus_master enable, write32_boot, call_while_operational,
-     * and store_queue_word(reject_aer=true), while aer_restore_bus_master is allowed. */
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL && !nv_rs_pci_is_aer_recovering(p));
     u32 qword = 1;
     nv_rs_pci_set_aer_recovering(p, true);
     assert(nv_rs_pci_is_aer_recovering(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
-    assert(nv_rs_pci_bus_master(p, true) == -EACCES);
-    assert(nv_rs_pci_aer_restore_bus_master(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
-    assert(nv_rs_pci_write32_boot(p, 0x10, 0x1234, NULL, NULL, U64_MAX) == -EAGAIN);
-    assert(nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -EAGAIN);
-    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == -EIO);
-    assert(nv_rs_pci_store_queue_word(p, &qword, 2, true) == -EIO && qword == 1);
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES && nv_rs_pci_aer_restore_bus_master(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x1234, NULL, NULL, U64_MAX) == -EAGAIN && nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -EAGAIN);
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == -EIO && nv_rs_pci_store_queue_word(p, &qword, 2, true) == -EIO && qword == 1);
     assert(nv_rs_pci_store_queue_word(p, &qword, 3, false) == 0 && qword == 3);
-
     nv_rs_pci_set_aer_recovering(p, false);
-    assert(!nv_rs_pci_is_aer_recovering(p));
     M.now_ns = 100;
-    assert(nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
-    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, NULL, NULL, 100) == 0);
-    assert(nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
+    assert(!nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, NULL, NULL, 100) == 0 && nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
     assert(*(u32 *)(g_bar0_mem + 0x10) == 0xaa && *(u32 *)(g_bar0_mem + 0x14) == 0xbb);
-    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0);
-    assert(nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
-    struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000;
-    struct nv_rs_dma_context *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0 && nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
+    struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000, *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;
     assert(nv_rs_pci_dma_acquire(p, 32) == 0);
     nv_rs_pci_abandon_dma_context(p, fake_ctx, &next_ctx);
     assert(next_ctx == NULL);
@@ -1281,9 +1276,10 @@ static void test_retention_and_aer_recovery_hooks(void)
     pdev.disconnected = false;
     M.retry_dma_leases_ok = false;
     nv_rs_pci_retire_gsp_dma(p);
-    M.retry_dma_leases_ok = true;
+    M.retire_race_pci = p;
     nv_rs_pci_retire_gsp_dma(p);
     nv_rs_pci_put(p);
+    assert(!pdev.enabled);
     nv_rs_pci_retained_dma_unregister();
     assert(M.bus_notifiers_registered == 0);
 }
