@@ -702,7 +702,7 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 
 | Error | Meaning |
 |---|---|
-| `EBUSY` | Before reset: the GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again; not reset). After reset: FLR completed and any matching retained sets were freed, but a retained PCI DMA claim remained pinned because the original DMA configuration changed (restore the original IOMMU/DMA configuration or reboot). |
+| `EBUSY` | Before reset: the GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again; not reset). After reset: FLR completed and any matching retained sets were freed, but retained memory remained (for example a pinned PCI DMA claim whose original DMA configuration changed, or memory retained concurrently by a teardown worker; retry or restore the original IOMMU/DMA configuration / reboot). |
 | `ENOENT` | Nothing that this switch can free is kept for this GPU. Something else holds the module, for example a buffer whose PCI lease could not be released (`PCIe DMA quiesce failed, keeping PCI lease` in the kernel log), which this switch neither resets nor frees. Not reset. |
 | `EOPNOTSUPP` | No FLR, a GPU from before Turing or from Hopper on, or a GPU in D3hot that loses its config space on the way out. Not reset. |
 | `ENODEV` | No PCI device with this address, or its registers read all ones (before or after the reset). |

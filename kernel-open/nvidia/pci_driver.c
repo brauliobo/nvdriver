@@ -2204,7 +2204,7 @@ out_put:
     pm_runtime_put_noidle(dev);
 out:
     if (error && freed)
-        dev_warn(dev, "nvidia_rs: FLR done, %u retained sets freed, but retained claim remains pinned (%d)\n",
+        dev_warn(dev, "nvidia_rs: FLR done, %u retained sets freed, but retained memory remains (%d)\n",
                  freed, error);
     else if (error)
         dev_warn(dev, "nvidia_rs: release_retained refused or failed (%d); nothing was freed\n", error);
