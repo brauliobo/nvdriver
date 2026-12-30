@@ -2196,6 +2196,8 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     if (!error) {
         nv_rs_modeset_clear_disp_instmem(nv_rs_pdev_gpu_id(pdev));
         freed = nv_rs_free_retained(dev);
+        if (nv_rs_has_retained(dev))
+            error = -EBUSY;
     }
     pci_dev_unlock(pdev);
 out_put:

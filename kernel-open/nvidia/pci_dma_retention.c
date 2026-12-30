@@ -120,22 +120,20 @@ static void nv_rs_pci_unpin_claim(void)
 static bool nv_rs_pci_claim_dma_config_matches(struct nv_rs_pci_claim *claim)
 {
     struct device *dev = &claim->pdev->dev;
-
-    return claim->dma_ops == get_dma_ops(dev) &&
-           claim->dma_domain == iommu_get_domain_for_dev(dev) &&
-           claim->dma_ranges == dev->dma_range_map;
+    if (claim->dma_ops == get_dma_ops(dev) &&
+        claim->dma_domain == iommu_get_domain_for_dev(dev) &&
+        claim->dma_ranges == dev->dma_range_map)
+        return true;
+    dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
+             "If it cannot be restored, reboot is required to release the claim.\n");
+    return false;
 }
 
 static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim)
 {
     struct pci_dev *pdev = claim->pdev;
-    struct device *dev = &pdev->dev;
-
-    if (!nv_rs_pci_claim_dma_config_matches(claim)) {
-        dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
-                 "If it cannot be restored, reboot is required to release the claim.\n");
+    if (!nv_rs_pci_claim_dma_config_matches(claim))
         return -EBUSY;
-    }
     if (pci_dev_is_disconnected(pdev))
         return 0;
     /* A bus-master drain or config/boot0 FLR check alone does not prove GSP firmware
