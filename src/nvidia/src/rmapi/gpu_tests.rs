@@ -48565,16 +48565,19 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
     reg(&mut c, &mut os, &s2, mk(s2.id, 2, 0x20, 0, 4, 0, 1, 0));
     reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 2, 4, 1, 0));
     let (mut fired, mut cap) = (std::vec::Vec::new(), 1usize);
-    let n = c.poll_ready_semsurf_waiters_with_callback_reservations(
+    let (n, wrote) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,
         4,
         |_| cap.checked_sub(1).inspect(|&rem| cap = rem),
         |_, f, _| fired.push(f.callback_arg),
     );
-    assert_eq!((n, fired.as_slice(), os.get(50, 0)), (1, &[2][..], 4));
+    assert_eq!(
+        (n, wrote, fired.as_slice(), os.get(50, 0)),
+        (1, true, &[2][..], 4)
+    );
     assert!(!c.has_pending_semsurf_thresholds() && os.get(50, off(0)) == 4);
-    let n2 = c.poll_ready_semsurf_waiters_with_callback_reservations(
+    let (n2, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,
         4,
@@ -48585,6 +48588,50 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
         (n2, fired.as_slice(), os.get(50, off(0))),
         (1, &[2, 4][..], u64::MAX)
     );
+    // Mixed-GPU anchor group under gpu_filter: polling GPU 1 must not emit GPU 2's waiter.
+    let mut w_gpu2 = mk(s2.id, 2, 0x20, 0, 4, 0, 1, 0);
+    w_gpu2.gpu = 2;
+    reg(&mut c, &mut os, &s2, w_gpu2);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 4, 0, 1, 0));
+    fired.clear();
+    let (n_g1, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, f, _| fired.push(f.gpu as u64),
+    );
+    assert_eq!((n_g1, fired.as_slice()), (1, &[1][..]));
+    assert!(c.has_semsurf_waiters());
+    let (n_g2, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(2),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, f, _| fired.push(f.gpu as u64),
+    );
+    assert_eq!((n_g2, fired.as_slice()), (1, &[1, 2][..]));
+    // Backpressure: a blocked callback waiter must not head-of-line block a ready non-callback waiter.
+    os.set(50, 0, 10);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 1, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 12, 0, 0));
+    let (n_bp, wrote_bp) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Option::<()>::None,
+        |_, _, _| {},
+    );
+    assert_eq!((n_bp, wrote_bp, os.get(50, 0)), (0, true, 12));
+    assert!(c.has_semsurf_waiters());
+    let (n_cb, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!((n_cb, c.has_semsurf_waiters()), (1, false));
     for i in 0..SEMSURF_WAITERS_PER_CLIENT {
         assert!(c
             .add_semsurf_waiter(mk(s1.id, 9, 0x30, 1, i as u64 + 1, 0, 0, 0))

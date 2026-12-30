@@ -14868,19 +14868,21 @@ fn poll_semsurf_waiters_and_queue(
                 pass_fired = true;
             }
         }
-        node.classes
-            .flush_pending_semsurf_thresholds(&mut crate::rmapi_node::memory_os::KernelOs);
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
-            if cap == 0 {
-                break;
-            }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
-                scan_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
-            );
+            let mut reservations = [None, None, None, None, None, None, None, None];
+            let (n, rm_wrote) = node
+                .classes
+                .poll_ready_semsurf_waiters_with_callback_reservations(
+                    scan_filter,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    batch.len(),
+                    |_gpu| crate::ga10x_events::SEMSURF_KCB.reserve_slot(),
+                    |idx, fired, res| {
+                        batch[idx] = fired;
+                        reservations[idx] = res;
+                    },
+                );
             if rm_wrote {
                 // An RM waiter (including a silent value-only waiter with notify_handle == 0)
                 // wrote to backing memory that may be shared across GPUs; force another
@@ -14894,16 +14896,27 @@ fn poll_semsurf_waiters_and_queue(
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
+            for i in 0..n {
+                let f = batch[i];
                 if f.callback_fn != 0 {
-                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
-                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    let cb = semsurf_waiter_cb(
+                        f.gpu,
+                        f.client,
+                        f.handle,
+                        (f.callback_fn, f.callback_arg),
+                        0,
+                    );
+                    if let Some(res) = reservations[i].take() {
+                        let _ = res.commit(cb);
+                    } else {
+                        let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    }
                 } else if f.os_file != 0 {
                     // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
