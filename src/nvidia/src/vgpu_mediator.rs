@@ -1305,6 +1305,10 @@ fn declared_overruns(payload: &[u8], off: usize, hdr: usize) -> bool {
     (rd_u32(payload, off) as usize) > payload.len().saturating_sub(hdr)
 }
 
+const fn promote_fault_method_buffers_entries_valid(num_entries: u32) -> bool {
+    num_entries <= 2
+}
+
 /// Validates function-specific payload invariants before request admission so malformed requests
 /// return a definite header-only error reply without superseding owed replies or invoking the host
 /// backend.
@@ -1317,7 +1321,8 @@ fn pre_admit_payload_error(function: u32, payload: &[u8]) -> Option<u32> {
             declared_overruns(payload, 0x10, 0x28).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
         }
         vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS if payload.len() >= 8 + 0x54 => {
-            (rd_u32(payload, 8 + 0x50) > 2).then_some(rpc_result::INVALID_ARGUMENT)
+            (!promote_fault_method_buffers_entries_valid(rd_u32(payload, 8 + 0x50)))
+                .then_some(rpc_result::INVALID_ARGUMENT)
         }
         vgpu_func::IDLE_CHANNELS => {
             let malformed =
@@ -3453,7 +3458,7 @@ impl VgpuSession {
                 let h_client = rd_u32(payload, 0x00);
                 let h_object = rd_u32(payload, 0x04);
                 let num_entries = rd_u32(payload, 8 + 0x50);
-                if num_entries > 2 {
+                if !promote_fault_method_buffers_entries_valid(num_entries) {
                     return rpc_result::INVALID_ARGUMENT;
                 }
                 let mut params = [0u8; 0x58];
@@ -6502,6 +6507,8 @@ mod tests {
         let mut promote = [0u8; 8 + 0x54];
         wr_u32(&mut promote, 0x00, 0xc100_00aa);
         wr_u32(&mut promote, 0x04, 0x7560_00bb);
+        wr_u32(&mut promote, 8, 0x1122_3344);
+        wr_u32(&mut promote, 8 + 0x40, 0x5566_7788);
         wr_u32(&mut promote, 8 + 0x50, 2);
         let f = vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS;
         assert_eq!(
@@ -6515,6 +6522,33 @@ mod tests {
             CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
         );
         assert_eq!(b.last_control_params_len, 0x58);
+        let mut out = [0u8; RPC_HEADER_BYTES + 8 + 0x54];
+        b.read_guest_mem(MSG_GPA, &mut out).unwrap();
+        assert_eq!(
+            (
+                rd_u32(&out, RPC_HEADER_BYTES + 8),
+                rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x40),
+                rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x50),
+            ),
+            (0x1122_3344, 0x5566_7788, 2)
+        );
+
+        // Record an outstanding saved owed reply and verify malformed pre-admission refusals
+        // leave it intact and recoverable without re-dispatching.
+        let owed_slot = s
+            .replies
+            .record(
+                PendingRpcReply {
+                    request_id: 99,
+                    reply_len: RPC_HEADER_BYTES,
+                    stat_func: vgpu_func::NOP,
+                    stat_seq: 99,
+                    status: rpc_result::SUCCESS,
+                },
+                ReplyBody::Saved(0),
+            )
+            .unwrap();
+        assert_eq!(s.replies.saved(), Some(owed_slot));
 
         wr_u32(&mut promote, 8 + 0x50, 3);
         assert_eq!(
@@ -6532,6 +6566,12 @@ mod tests {
             send_vrpc_status(&mut s, &mut b, 4, vgpu_func::GSP_RM_CONTROL, &bad_ctrl),
             rpc_result::RPC_INVALID_MESSAGE_FORMAT
         );
+        let mut bad_alloc = [0u8; 24 + 4];
+        wr_u32(&mut bad_alloc, 0x10, 12);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 8, vgpu_func::ALLOC_OBJECT, &bad_alloc),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
         assert_eq!(b.control_count, 1);
 
         assert_eq!(
@@ -6545,6 +6585,13 @@ mod tests {
             rpc_result::INVALID_ARGUMENT
         );
         assert_eq!(b.idle_chan_count, 0);
+        // Saved owed reply 99 survived every malformed pre-admission refusal and recovers cleanly.
+        assert_eq!(s.replies.saved(), Some(owed_slot));
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 99, vgpu_func::NOP, &[]),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(s.replies.saved(), None);
 
         let mut good_idle = [0u8; 24];
         wr_u32(&mut good_idle, 8, 1);
