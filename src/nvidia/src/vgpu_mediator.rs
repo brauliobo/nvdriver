@@ -1036,9 +1036,16 @@ impl RpcReplies {
         dropped
     }
 
-    /// Records a reply, or refuses it when the queue is full.
-    fn record(&mut self, reply: PendingRpcReply, body: ReplyBody) -> Result<usize, i32> {
+    fn insert(
+        &mut self,
+        reply: PendingRpcReply,
+        body: ReplyBody,
+        inline: Option<&[u8]>,
+    ) -> Result<usize, i32> {
         let slot = self.owed.iter().position(Option::is_none).ok_or(-16)?;
+        if let Some(bytes) = inline {
+            crate::le::idx::copy(&mut self.short_errors[slot][..bytes.len()], bytes);
+        }
         self.owed[slot] = Some(OwedReply {
             reply,
             body,
@@ -1047,22 +1054,16 @@ impl RpcReplies {
         self.next_age += 1;
         Ok(slot)
     }
-
-    /// Records a bounded inline error reply directly into the slot's parallel buffer (avoiding
-    /// large stack copies or `memcpy` emissions in kernel builds), or refuses it when full.
+    /// Records a reply, or refuses it when the queue is full.
+    fn record(&mut self, reply: PendingRpcReply, body: ReplyBody) -> Result<usize, i32> {
+        self.insert(reply, body, None)
+    }
+    /// Records a bounded inline error reply directly into the slot's parallel buffer, or refuses it when full.
     fn record_short_error(&mut self, reply: PendingRpcReply, bytes: &[u8]) -> Result<usize, i32> {
-        if bytes.len() > SHORT_ERROR_INLINE_BYTES {
+        if bytes.len() > SHORT_ERROR_INLINE_BYTES || reply.reply_len != bytes.len() {
             return Err(-22);
         }
-        let slot = self.owed.iter().position(Option::is_none).ok_or(-16)?;
-        crate::le::idx::copy(&mut self.short_errors[slot][..bytes.len()], bytes);
-        self.owed[slot] = Some(OwedReply {
-            reply,
-            body: ReplyBody::ShortError,
-            age: self.next_age,
-        });
-        self.next_age += 1;
-        Ok(slot)
+        self.insert(reply, ReplyBody::ShortError, Some(bytes))
     }
 
     /// The guest has the reply in `slot`: it goes, and so does every reply recorded before it, except that a FREE
@@ -5677,20 +5678,32 @@ mod tests {
         );
         assert!(r.spare_frames().eq([1]));
 
-        // Oversized inline error is rejected with -EINVAL without consuming a slot.
+        // Oversized or mismatched-length inline error is rejected with -EINVAL without consuming a slot.
         let big = [0u8; SHORT_ERROR_INLINE_BYTES + 1];
         assert_eq!(
             r.record_short_error(mk(15, big.len(), vf::GSP_RM_CONTROL), &big),
             Err(-22)
         );
-
-        // Acknowledging a newer non-FREE reply drops older owed replies including Saved.
+        assert_eq!(
+            r.record_short_error(mk(15, short.len() + 4, vf::GSP_RM_CONTROL), &short),
+            Err(-22)
+        );
         assert!(r.acknowledged(s2) && r.saved().is_none() && r.find(10).is_none());
         assert_eq!((r.find(12), r.find(13)), (None, Some(s3)));
         assert!(r.spare_frames().eq([0, 1]));
-
+        let tiny = [0x3cu8; RPC_HEADER_BYTES];
+        let s_reuse = r
+            .record_short_error(mk(16, tiny.len(), vf::NOP), &tiny)
+            .unwrap();
+        assert!(s_reuse < s3 && r.short_errors[s_reuse][..tiny.len()] == tiny[..]);
+        assert!(r.acknowledged(s_reuse) && r.find(13).is_none() && !r.pending());
         assert!(!r.drop_where(|o| o.reply.request_id == 999));
-        assert!(r.drop_where(|o| o.reply.request_id == 13) && !r.pending() && !r.clear());
+        let s_drop = r.record(mk(17, 64, vf::NOP), err).unwrap();
+        assert!(
+            r.find(17) == Some(s_drop)
+                && r.drop_where(|o| o.reply.request_id == 17)
+                && !r.pending()
+        );
         let err_hdr = [0x5au8; RPC_HEADER_BYTES];
         let s4 = r
             .record(mk(20, RPC_HEADER_BYTES, vf::NOP), ReplyBody::Error(err_hdr))
