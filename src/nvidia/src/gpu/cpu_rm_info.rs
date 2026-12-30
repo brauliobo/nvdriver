@@ -254,7 +254,7 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Opt
         if entry.len() < 8 {
             return;
         }
-        let index = crate::le::idx::u32(entry, 0);
+        let index = crate::le::idx::u32(entry, 0) & 0x00ff_ffff;
         if let Some(v) = gpu_info(index, family) {
             put(entry, v);
         }
