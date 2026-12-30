@@ -3780,6 +3780,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         crate::le::idx::copy(&mut self.last_control_params_head[..head], &params[..head]);
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
+        } else if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS && params.len() >= 0x48
+        {
+            wr_u32(params, 0x40, rd_u32(params, 0x40) ^ 0x00ff_00ff);
         } else if cmd == CTRL_CMD_CH_GPFIFO_SCHEDULE && params.len() >= 3 {
             self.last_sched_params = [params[0], params[1], params[2]];
         } else if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && params.len() >= 4 {
@@ -6530,7 +6533,7 @@ mod tests {
                 rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x40),
                 rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x50),
             ),
-            (0x1122_3344, 0x5566_7788, 2)
+            (0x1122_3344, 0x5566_7788 ^ 0x00ff_00ff, 2)
         );
 
         // Record an outstanding saved owed reply and verify malformed pre-admission refusals
