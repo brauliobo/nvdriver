@@ -1094,20 +1094,22 @@ impl RpcReplies {
     }
 
     /// The reply in `slot` was delivered to the guest: it goes, and so does every reply recorded before it, except
-    /// that a FREE runs behind the saved reply while that reply waits for its publication, so the FREE's reply leaves
-    /// it. True if any older reply was still owed, which the guest moved on from undelivered (the caller records it
-    /// as abandoned).
+    /// that a `FREE` or an unadmitted error reply runs behind a saved reply while that reply waits for publication,
+    /// so acknowledging it leaves the older `Saved` reply intact. True if any older reply was still owed and dropped
+    /// (which the caller records as abandoned).
     fn acknowledged(&mut self, slot: usize) -> bool {
-        let Some((age, free)) = self
+        let Some((age, preserve_saved)) = self
             .owed
             .get(slot)
             .and_then(Option::as_ref)
-            .map(|o| (o.age, matches!(o.body, ReplyBody::Free(_))))
+            .map(|o| (o.age, !matches!(o.body, ReplyBody::Saved(_))))
         else {
             return false;
         };
         self.owed[slot] = None;
-        self.drop_where(|o| o.age < age && !(free && matches!(o.body, ReplyBody::Saved(_))))
+        self.drop_where(|o| {
+            o.age < age && !(preserve_saved && matches!(o.body, ReplyBody::Saved(_)))
+        })
     }
 
     fn find(&self, request_id: u32) -> Option<usize> {
@@ -5874,8 +5876,10 @@ mod tests {
             r.record_short_error(mk(15, short.len() + 4, vf::GSP_RM_CONTROL), &short),
             Err(-22)
         );
-        assert!(r.acknowledged(s2) && r.saved().is_none() && r.find(10).is_none());
+        // Acknowledging an unadmitted error reply also preserves the older Saved reply.
+        assert!(!r.acknowledged(s2) && r.saved() == Some(s0) && r.find(10) == Some(s0));
         assert_eq!((r.find(12), r.find(13)), (None, Some(s3)));
+        assert!(!r.acknowledged(s0) && r.saved().is_none() && r.find(10).is_none());
         assert!(r.spare_frames().eq([0, 1]));
         let tiny = [0x3cu8; RPC_HEADER_BYTES];
         let s_reuse = r
@@ -6036,7 +6040,7 @@ mod tests {
             s.handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, b)
         };
         let mut frame = [0u8; RPC_HEADER_BYTES + 0x28];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, frame.len() as u32, 7, 1)
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28, 7, 1)
             .encode(&mut frame[..RPC_HEADER_BYTES])
             .unwrap();
         wr_u32(
@@ -6046,10 +6050,21 @@ mod tests {
         );
         assert_eq!(send(&mut session, &mut b, 91, &frame), Err(-16));
         assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
+        // An unadmitted unknown-function error ack while `91` is saved and fenced must not discard `91`.
+        let mut bad_f = [0u8; RPC_HEADER_BYTES];
+        RpcHeader::request(0xdead_beef, 0, 77, 1)
+            .encode(&mut bad_f[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 90, &bad_f), Ok(()));
+        assert_eq!(
+            session.stats.last_rpc_result,
+            rpc_result::RPC_UNKNOWN_FUNCTION
+        );
+        assert!(b.ctrl_calls == 1 && b.pub_pending && session.has_pending_rpc_reply());
         // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
         // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
         let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-        RpcHeader::request(vgpu_func::FREE, free_f.len() as u32, 8, 1)
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 8, 1)
             .encode(&mut free_f[..RPC_HEADER_BYTES])
             .unwrap();
         assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
@@ -6082,9 +6097,14 @@ mod tests {
         assert!(!session.has_pending_rpc_reply());
         // Resending a fragmented primary cleanly restarts an incomplete continuation.
         let mut frag = [0u8; 4096];
-        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 4096, 9, 1)
-            .encode(&mut frag[..RPC_HEADER_BYTES])
-            .unwrap();
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (4096 - RPC_HEADER_BYTES) as u32,
+            9,
+            1,
+        )
+        .encode(&mut frag[..RPC_HEADER_BYTES])
+        .unwrap();
         wr_u32(&mut frag, RPC_HEADER_BYTES + 0x10, 4600);
         assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
         assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
