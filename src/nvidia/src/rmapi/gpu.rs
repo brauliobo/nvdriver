@@ -12607,12 +12607,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
         if !matches!(current, Err(st) if !is_permanent_semsurf_waiter_error(st)) {
             for slot_idx in anchor_idx..total {
-                if waiter_mask_contains(&group_mask, slot_idx)
-                    && current.map_or(true, |cur| {
-                        self.semsurf_waiters[slot_idx].is_some_and(|w| cur >= w.wait_val)
-                    })
-                {
+                if !waiter_mask_contains(&group_mask, slot_idx) {
+                    continue;
+                }
+                let Some(w) = self.semsurf_waiters[slot_idx] else {
+                    continue;
+                };
+                if current.map_or(true, |cur| cur >= w.wait_val) {
                     waiter_mask_insert(&mut ready_mask, slot_idx);
+                } else if w.threshold_pending
+                    && self
+                        .find_semsurf(w.semsurf_id)
+                        .and_then(|rec| self.monitored_threshold_surface(&rec))
+                        .is_some_and(|target| {
+                            Self::lower_semsurf_threshold_in(
+                                &self.memory,
+                                &target,
+                                w.index,
+                                w.wait_val,
+                                os,
+                            ) == status::OK
+                        })
+                {
+                    self.semsurf_waiters[slot_idx]
+                        .as_mut()
+                        .unwrap()
+                        .threshold_pending = false;
                 }
             }
         }
