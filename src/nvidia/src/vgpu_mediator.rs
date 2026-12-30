@@ -1280,7 +1280,7 @@ const fn min_payload_bytes(function: u32) -> usize {
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
-        vgpu_func::ALLOC_MEMORY => 0x40,
+        vgpu_func::ALLOC_MEMORY => 0x3c,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
@@ -2271,7 +2271,7 @@ impl VgpuSession {
             {
                 if err == CONTROL_PUBLICATION_INVALID_ADDRESS {
                     invalid = true;
-                } else if backend.channel_publication_pending() {
+                } else {
                     return Err(err);
                 }
             }
@@ -2317,6 +2317,47 @@ impl VgpuSession {
             self.had_abandoned_rpc_reply = true;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_and_publish_dispatched_reply<B: VgpuHostBackend>(
+        &mut self,
+        request_id: u32,
+        mut hdr: RpcHeader,
+        reply_len: usize,
+        status: u32,
+        staging: usize,
+        backend: &mut B,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        resp_gpa: u64,
+    ) -> Result<(), i32> {
+        hdr.rpc_result = status;
+        if hdr.rpc_result_private == rpc_result::RPC_PENDING {
+            hdr.rpc_result_private = status;
+        }
+        let _ = hdr.encode(&mut self.frames[staging][..RPC_HEADER_BYTES]);
+        let reply = PendingRpcReply {
+            request_id,
+            reply_len,
+            stat_func: hdr.function,
+            stat_seq: hdr.sequence,
+            status,
+        };
+        let slot = self
+            .replies
+            .record(reply, ReplyBody::dispatched(hdr.function, staging))?;
+        self.publish_owed_reply(
+            slot,
+            backend,
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            resp_gpa,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2556,28 +2597,17 @@ impl VgpuSession {
             let payload_len = self.large_rpc_received.saturating_sub(RPC_HEADER_BYTES);
             let status = self.dispatch_vrpc(&mut primary_hdr, payload_len, backend);
 
-            primary_hdr.rpc_result = status;
-            if primary_hdr.rpc_result_private == rpc_result::RPC_PENDING {
-                primary_hdr.rpc_result_private = status;
-            }
             // Write the full reassembled reply contiguously into `msgBuf` (up to negotiated
             // `msg_buf_bytes`) so bidirectional fragmented RPCs (`GSP_RM_CONTROL`, `ALLOC_OBJECT`)
             // deliver output bytes past 4096 in a single guest-compatible transfer.
             let write_len = self.large_rpc_received.min(msg_buf_bytes);
             primary_hdr.length = write_len as u32;
-            let _ = primary_hdr.encode(&mut self.frames[staging][..RPC_HEADER_BYTES]);
-            let reply = PendingRpcReply {
+            return self.record_and_publish_dispatched_reply(
                 request_id,
-                reply_len: write_len,
-                stat_func: primary_hdr.function,
-                stat_seq: primary_hdr.sequence,
+                primary_hdr,
+                write_len,
                 status,
-            };
-            let slot = self
-                .replies
-                .record(reply, ReplyBody::dispatched(primary_hdr.function, staging))?;
-            return self.publish_owed_reply(
-                slot,
+                staging,
                 backend,
                 msg_ap,
                 msg_gpa,
@@ -2754,24 +2784,12 @@ impl VgpuSession {
         let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
         self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
-
-        rpc.rpc_result = status;
-        if rpc.rpc_result_private == rpc_result::RPC_PENDING {
-            rpc.rpc_result_private = status;
-        }
-        let _ = rpc.encode(&mut self.frames[staging][..RPC_HEADER_BYTES]);
-        let reply = PendingRpcReply {
+        self.record_and_publish_dispatched_reply(
             request_id,
-            reply_len: effective_len,
-            stat_func: rpc.function,
-            stat_seq: rpc.sequence,
+            rpc,
+            effective_len,
             status,
-        };
-        let slot = self
-            .replies
-            .record(reply, ReplyBody::dispatched(rpc.function, staging))?;
-        self.publish_owed_reply(
-            slot,
+            staging,
             backend,
             msg_ap,
             msg_gpa,
@@ -5920,7 +5938,7 @@ mod tests {
             (vf::CTRL_GPFIFO_SCHEDULE, 0x0d),
             (vf::FREE, FREE_PARAMS_BYTES),
             (vf::GSP_RM_CONTROL, 0x28),
-            (vf::ALLOC_MEMORY, 0x40),
+            (vf::ALLOC_MEMORY, 0x3c),
             (vf::SET_PAGE_DIRECTORY, 0),
             (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 0),
             (vf::ALLOC_CHANNEL_DMA, 0xf4),
@@ -5955,6 +5973,7 @@ mod tests {
             pub_pending: bool,
             retired_invalid: bool,
             pub_err: i32,
+            clear_on_err: bool,
             ctrl_calls: u32,
         }
         macro_rules! fwd {
@@ -5983,6 +6002,9 @@ mod tests {
             }
             fn complete_control_publication(&mut self) -> Result<(), i32> {
                 if self.pub_err != 0 {
+                    if self.clear_on_err {
+                        self.pub_pending = false;
+                    }
                     return Err(self.pub_err);
                 }
                 self.pub_pending = false;
@@ -6003,6 +6025,7 @@ mod tests {
             pub_pending: false,
             retired_invalid: false,
             pub_err: -16,
+            clear_on_err: false,
             ctrl_calls: 0,
         };
         let send = |s: &mut VgpuSession, b: &mut PubBackend, id: u32, f: &[u8]| {
@@ -6032,8 +6055,7 @@ mod tests {
         assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
         assert!(b.inner.free_count == 1 && !b.pub_pending && session.has_pending_rpc_reply());
         assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
-        // Delivering 91 leaves the newer FREE reply 92 owed.
-        assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
+        assert!(b.ctrl_calls == 1 && !session.has_pending_rpc_reply());
         let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
         b.read_guest_mem(MSG_GPA, &mut out).unwrap();
         b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
@@ -6047,7 +6069,16 @@ mod tests {
             (rd_u32(&out, RPC_HEADER_BYTES + 0x0c), rd_u32(&rid, 0)),
             (rpc_result::INVALID_ADDRESS, 91)
         );
-        assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
+        // Non-INVALID_ADDRESS completion error must propagate even if it clears the pending latch.
+        b.pub_err = -5;
+        b.clear_on_err = true;
+        assert_eq!(send(&mut session, &mut b, 94, &frame), Err(-5));
+        assert!(!b.pub_pending && session.has_pending_rpc_reply());
+        b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
+        assert_eq!(rd_u32(&rid, 0), 91);
+        b.pub_err = 0;
+        b.clear_on_err = false;
+        assert_eq!(send(&mut session, &mut b, 94, &frame), Ok(()));
         assert!(!session.has_pending_rpc_reply());
         // Resending a fragmented primary cleanly restarts an incomplete continuation.
         let mut frag = [0u8; 4096];
@@ -6066,17 +6097,22 @@ mod tests {
         setup_test_session(&mut session, &mut fb);
         // Requests the dispatcher never runs: an unknown function, and ALLOC_MEMORY one byte short of its payload.
         let cases = [
-            (60u32, 0xdead_beef, RPC_HEADER_BYTES, rpc_result::RPC_UNKNOWN_FUNCTION),
+            (
+                60u32,
+                0xdead_beef,
+                RPC_HEADER_BYTES,
+                rpc_result::RPC_UNKNOWN_FUNCTION,
+            ),
             (
                 61,
                 vgpu_func::ALLOC_MEMORY,
-                RPC_HEADER_BYTES + 0x3f,
+                RPC_HEADER_BYTES + 0x3b,
                 rpc_result::RPC_INVALID_MESSAGE_FORMAT,
             ),
         ];
         for (id, function, len, status) in cases {
-            let mut frame = [0u8; RPC_HEADER_BYTES + 0x3f];
-            RpcHeader::request(function, len as u32, id, 1)
+            let mut frame = [0u8; RPC_HEADER_BYTES + 0x3b];
+            RpcHeader::request(function, (len - RPC_HEADER_BYTES) as u32, id, 1)
                 .encode(&mut frame[..RPC_HEADER_BYTES])
                 .unwrap();
             let mut req_id = [0u8; 4];
@@ -6096,6 +6132,6 @@ mod tests {
             assert_eq!(session.stats.last_rpc_result, status);
             assert!(!session.has_pending_rpc_reply());
         }
-        assert_eq!(fb.unload_calls, 0);
+        assert_eq!(fb.unload_count, 0);
     }
 }
