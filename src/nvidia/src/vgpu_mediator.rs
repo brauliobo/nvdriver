@@ -3443,7 +3443,8 @@ impl VgpuSession {
             vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => {
                 // `rpc_ctrl_internal_promote_fault_method_buffers_v1E_07`:
                 // +0x00 hClient, +0x04 hObject, +0x08 NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS
-                // (`methodBufferMemdesc[2]` 64 B, `bar2Addr[2]` 16 B, `numValidEntries` at +0x50).
+                // (`methodBufferMemdesc[2]` 64 B, `bar2Addr[2]` 16 B, `numValidEntries` at +0x50,
+                // plus 4 B trailing alignment padding -> 0x58 B host SDK struct).
                 if payload.len() < 8 + 0x54 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
@@ -3453,12 +3454,17 @@ impl VgpuSession {
                 if num_entries > 2 {
                     return rpc_result::INVALID_ARGUMENT;
                 }
-                backend.rm_control(
+                let mut params = [0u8; 0x58];
+                let wire_len = (payload.len() - 8).min(params.len());
+                crate::le::idx::copy(&mut params[..wire_len], &payload[8..8 + wire_len]);
+                let st = backend.rm_control(
                     h_client,
                     h_object,
                     CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
-                    &mut payload[8..8 + 0x54],
-                )
+                    &mut params,
+                );
+                crate::le::idx::copy(&mut payload[8..8 + wire_len], &params[..wire_len]);
+                st
             }
 
             vgpu_func::SET_PAGE_DIRECTORY => {
@@ -6506,7 +6512,7 @@ mod tests {
             b.last_control_cmd,
             CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
         );
-        assert_eq!(b.last_control_params_len, 0x54);
+        assert_eq!(b.last_control_params_len, 0x58);
 
         wr_u32(&mut promote, 8 + 0x50, 3);
         assert_eq!(
