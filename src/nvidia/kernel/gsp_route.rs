@@ -2554,7 +2554,7 @@ fn mark_retiring(
     m: Mirror,
 ) {
     if m.retired.is_some()
-        || slot_of(m.client, m.object, None).is_none_or(|i| mirrors()[i].gpu != m.gpu)
+        || !mirrors_of(m.client, m.object).any(|(_, e)| e.gpu == m.gpu && e.retired.is_none())
     {
         return;
     }
@@ -35898,7 +35898,7 @@ mod tests {
         let (gpu, owner, client, dev, sub) = (0, 0x9104, 0xc1d0_9104, 0x80_9104, 0x2080_9104);
         let mut node = Node::new();
         let mut reply = [0u8; 20];
-        wr(&mut reply, 16, nv_rs_core::rmapi::status::INVALID_CLIENT.0);
+        wr(&mut reply, 12, nv_rs_core::rmapi::status::INVALID_CLIENT.0);
         let st = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &reply)], |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 add_test_device_tree(gpu, owner, client, dev, sub);
