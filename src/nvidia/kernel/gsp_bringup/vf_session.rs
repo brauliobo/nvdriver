@@ -57,18 +57,20 @@ pub(crate) struct GspVaSpace {
     pub(crate) pde3: u64,
 }
 
-pub(crate) fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) {
-    if let Some(i) = spaces
+pub(crate) fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) -> bool {
+    let Some(i) = spaces
         .iter()
         .position(|s| s.client == client && s.handle == handle)
         .or_else(|| spaces.iter().position(|s| s.client == 0))
-    {
-        spaces[i] = GspVaSpace {
-            client,
-            handle,
-            pde3,
-        };
-    }
+    else {
+        return false;
+    };
+    spaces[i] = GspVaSpace {
+        client,
+        handle,
+        pde3,
+    };
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +88,12 @@ impl VfChannelBacking {
     };
 
     pub(crate) fn address(self, offset: u64, bytes: u64) -> Option<u64> {
-        (offset.checked_add(bytes)? <= self.bytes).then(|| self.spa + offset)
+        if offset.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        let spa = self.spa.checked_add(offset)?;
+        spa.checked_add(bytes)?;
+        Some(spa)
     }
 
     pub(crate) fn guest_address(self) -> Option<u64> {
@@ -377,6 +384,8 @@ mod tests {
         }
         assert_eq!(VfChannelBacking::EMPTY.guest_address(), None);
         assert_eq!(VfChannelBacking::EMPTY.address(0, 8), None);
+        let hi = VfChannelBacking { gpa: 0, spa: u64::MAX - 4, bytes: 16 };
+        assert_eq!((hi.address(0, 8), hi.address(8, 4)), (None, None));
     }
 
     #[test]
@@ -469,17 +478,17 @@ mod tests {
         assert_eq!(rm_status(Err(EBUSY)), status::BUSY_RETRY);
         assert_eq!(rm_status(Err(-1)), status::INVALID_STATE);
 
-        let mut windows = 0usize;
-        assert!(scrub_vf_framebuffer(0x1000_0000, 0x2_4000, |_, _| { windows += 1; true }));
-        assert_eq!(windows, 3);
-        let mut overflow_calls = 0usize;
+        let (mut seen, mut windows, mut stop_calls, mut overflow_calls) = ([(0u64, 0u64); 3], 0usize, 0usize, 0usize);
+        assert!(scrub_vf_framebuffer(0x1000_0000, 0x2_4000, |a, n| { seen[windows] = (a, n); windows += 1; true }));
+        assert_eq!(seen, [(0x1000_0000, 0x1_0000), (0x1001_0000, 0x1_0000), (0x1002_0000, 0x4000)]);
+        assert!(!scrub_vf_framebuffer(0x1000_0000, 0x2_4000, |_, _| { stop_calls += 1; stop_calls < 2 }));
+        assert_eq!(stop_calls, 2);
         assert!(!scrub_vf_framebuffer(u64::MAX - 0x1000, 0x2_0000, |_, _| { overflow_calls += 1; true }));
         assert_eq!(overflow_calls, 0);
 
         let mut spaces = [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 2];
-        record_vas(&mut spaces, 1, 2, 0xabcd);
-        record_vas(&mut spaces, 1, 2, 0xef01);
-        assert_eq!(spaces[0].pde3, 0xef01);
-        assert_eq!(spaces[1].client, 0);
+        assert!(record_vas(&mut spaces, 1, 2, 0xabcd) && record_vas(&mut spaces, 1, 2, 0xef01));
+        assert!(record_vas(&mut spaces, 2, 3, 0x1111) && !record_vas(&mut spaces, 3, 4, 0x2222));
+        assert_eq!((spaces[0].pde3, spaces[1].client), (0xef01, 2));
     }
 }
