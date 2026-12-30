@@ -1299,18 +1299,22 @@ const fn request_frame_valid(function: u32, len: usize, msg_buf_bytes: usize) ->
     frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= min_payload_bytes(function)
 }
 
+/// True when the declared length at `off` is larger than the bytes `payload` holds after `hdr`.
+/// Shared by `pre_admit_payload_error` and `dispatch_vrpc` so the bound is written once.
+fn declared_overruns(payload: &[u8], off: usize, hdr: usize) -> bool {
+    (rd_u32(payload, off) as usize) > payload.len().saturating_sub(hdr)
+}
+
 /// Validates function-specific payload invariants before request admission so malformed requests
 /// return a definite header-only error reply without superseding owed replies or invoking the host
 /// backend.
 fn pre_admit_payload_error(function: u32, payload: &[u8]) -> Option<u32> {
     match function {
         vgpu_func::ALLOC_OBJECT if payload.len() >= 24 => {
-            let declared = rd_u32(payload, 0x10) as usize;
-            (declared > payload.len() - 24).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+            declared_overruns(payload, 0x10, 24).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
         }
         vgpu_func::GSP_RM_CONTROL if payload.len() >= 0x28 => {
-            let declared = rd_u32(payload, 0x10) as usize;
-            (declared > payload.len() - 0x28).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+            declared_overruns(payload, 0x10, 0x28).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
         }
         vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS if payload.len() >= 8 + 0x54 => {
             (rd_u32(payload, 8 + 0x50) > 2).then_some(rpc_result::INVALID_ARGUMENT)
@@ -2998,8 +3002,7 @@ impl VgpuSession {
                 let h_object = rd_u32(payload, 0x08);
                 let guest_class = rd_u32(payload, 0x0c);
                 let declared_param_len = rd_u32(payload, 0x10) as usize;
-                let avail_param_len = payload.len().saturating_sub(24);
-                if declared_param_len > avail_param_len {
+                if declared_overruns(payload, 0x10, 24) {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let param_len = declared_param_len;
@@ -3142,8 +3145,7 @@ impl VgpuSession {
                 let h_object = rd_u32(payload, 0x04);
                 let cmd = rd_u32(payload, 0x08);
                 let declared_params_size = rd_u32(payload, 0x10) as usize;
-                let avail_params_size = payload.len().saturating_sub(0x28);
-                if declared_params_size > avail_params_size {
+                if declared_overruns(payload, 0x10, 0x28) {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let params_size = declared_params_size;
