@@ -8650,13 +8650,23 @@ pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
-            let _ = end_with_restore(
-                s.gpu_id.load(Ordering::Relaxed),
-                true,
-                false,
-                ga10x_gsp::retry_ga100_hbm_baseline_restore,
-            );
+        match s.state.load(Ordering::Acquire) {
+            ACTIVE => {
+                let _ = end_with_restore(
+                    s.gpu_id.load(Ordering::Relaxed),
+                    true,
+                    false,
+                    ga10x_gsp::retry_ga100_hbm_baseline_restore,
+                );
+            }
+            ENDING => {
+                let pending_joins = take_pending_kcb_joins();
+                if pending_joins.mask != 0 {
+                    finish_pending_kcb_joins(&pending_joins);
+                }
+                s.wait_ending_complete(false);
+            }
+            _ => {}
         }
     }
 }
@@ -10253,6 +10263,22 @@ mod tests {
         assert!(!is_ending(gpu_id));
         assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
         assert_eq!(end_with_restore(gpu_id, true, true, |_, _| false), Err(EIO));
+
+        // `end_all()` must also wait for slots already in `ENDING` instead of skipping them.
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ENDING, Ordering::Release);
+        record_pending_kcb_join(0, 9);
+        let before = TEST_WAIT_ENDING_ENTERED.load(Ordering::Acquire);
+        let ender = std::thread::spawn(end_all);
+        while TEST_WAIT_ENDING_ENTERED.load(Ordering::Acquire) == before {
+            std::thread::yield_now();
+        }
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+        slot.finish_teardown(0, 0xdead_beef, true, 0);
+        ender.join().unwrap();
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
