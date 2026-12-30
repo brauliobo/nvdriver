@@ -94,7 +94,6 @@ impl VfChannelBacking {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct VfVmmuSlot {
     pub(crate) geometry: VmmuGeometry,
     pub(crate) base: u64,
@@ -131,7 +130,7 @@ impl VfVmmuSlot {
         self.control_publication_invalid_address = false;
     }
 
-    pub(crate) fn spa(self, gpa: u64, bytes: u64) -> Option<u64> {
+    pub(crate) fn spa(&self, gpa: u64, bytes: u64) -> Option<u64> {
         if !self.ready || bytes == 0 || gpa.checked_add(bytes)? > self.bytes {
             return None;
         }
@@ -143,7 +142,7 @@ impl VfVmmuSlot {
     /// The VF's TLB is tagged by the PDB address its instance blocks hold, a GPA, as when the
     /// guest writes `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` itself. `0` invalidates every
     /// PDB of the GFID.
-    pub(crate) fn invalidate_pdb(self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
+    pub(crate) fn invalidate_pdb(&self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
         const ALL_PDB: u32 = 1 << 1;
         match (reg_val & ALL_PDB != 0 || pdb_gpa == 0, self.spa(pdb_gpa, 1)) {
             (true, _) => Ok(0),
@@ -153,7 +152,7 @@ impl VfVmmuSlot {
     }
 
     pub(crate) fn channel_backing(
-        self,
+        &self,
         gpa: u64,
         bytes: u64,
         block_bytes: u64,
@@ -168,7 +167,7 @@ impl VfVmmuSlot {
         })
     }
 
-    pub(crate) fn scrubbing(self) -> bool {
+    pub(crate) fn scrubbing(&self) -> bool {
         self.reservation
             .is_some_and(|r| r.state() == VF_RESERVATION_SCRUBBING)
     }
@@ -181,26 +180,29 @@ impl VfVmmuSlot {
         }
     }
 
+    fn complete_pending(
+        pending: &mut bool,
+        run: impl FnOnce() -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if *pending {
+            run()?;
+            *pending = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn complete_scrub_flush(
         &mut self,
         flush: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.scrub_flush_pending {
-            flush()?;
-            self.scrub_flush_pending = false;
-        }
-        Ok(())
+        Self::complete_pending(&mut self.scrub_flush_pending, flush)
     }
 
     pub(crate) fn complete_pdb_flush(
         &mut self,
         publish: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.pdb_flush_pending {
-            publish()?;
-            self.pdb_flush_pending = false;
-        }
-        Ok(())
+        Self::complete_pending(&mut self.pdb_flush_pending, publish)
     }
 }
 
@@ -227,13 +229,17 @@ pub(crate) fn vf_carve(
     client_last: u64,
     heap_base: u64,
 ) -> Option<(u64, u64, u64)> {
+    if vram_bytes == 0 || !seg.is_power_of_two() {
+        return None;
+    }
     let bytes = vram_bytes.div_ceil(seg).checked_mul(seg)?;
-    let base = (client_last + 1).checked_sub(bytes)? & !(seg - 1);
+    let base = client_last.checked_add(1)?.checked_sub(bytes)? & !(seg - 1);
     let heap = base.checked_sub(PLUGIN_HEAP_BYTES)? & !(seg - 1);
+    let heap_floor = heap_base.checked_add(0x20_0000)?;
     let inside = vf_framebuffer_namespaces_disjoint(base, bytes)
         && heap >= 0x1000_0000
         && heap >= client_base
-        && heap > heap_base + 0x20_0000;
+        && heap > heap_floor;
     inside.then_some((base, bytes, heap))
 }
 
@@ -244,6 +250,9 @@ pub(crate) fn scrub_vf_framebuffer(
     mut zero: impl FnMut(u64, u64) -> bool,
 ) -> bool {
     const WINDOW_BYTES: u64 = 0x1_0000;
+    if base.checked_add(bytes).is_none() {
+        return false;
+    }
     (0..bytes)
         .step_by(WINDOW_BYTES as usize)
         .all(|offset| zero(base + offset, (bytes - offset).min(WINDOW_BYTES)))
@@ -263,7 +272,7 @@ pub(crate) fn rm_status(rc: Result<u32, i32>) -> NvStatus {
 /// when `flags.aperture == VIDMEM (0)`, verifies the guest-physical PDB address lies within
 /// the VF's VMMU partition (`slot.spa`), while keeping the GPA intact because hardware VMMU
 /// translates `NV_RAMIN_PAGE_DIR_BASE` (`inst+0x200`) for GFID!=0 channels.
-pub(crate) fn validate_set_page_directory(slot: VfVmmuSlot, params: &[u8]) -> Result<(), NvStatus> {
+pub(crate) fn validate_set_page_directory(slot: &VfVmmuSlot, params: &[u8]) -> Result<(), NvStatus> {
     if params.len() < 32 {
         return Err(status::INVALID_PARAM_STRUCT);
     }
@@ -386,6 +395,11 @@ mod tests {
             vf_carve(seg, 0x3800_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).unwrap();
         assert_eq!((base, bytes, heap), (0x1_c000_0000, 0x4000_0000, 0x1_b000_0000));
         assert!(vf_carve(seg, 0x1_e000_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).is_none());
+        assert!(vf_carve(0, 0x3800_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).is_none());
+        assert!(vf_carve(0x3000_0000, 0x3800_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).is_none());
+        assert!(vf_carve(seg, 0, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).is_none());
+        assert!(vf_carve(seg, 0x3800_0000, 0x2000_0000, u64::MAX, 0x0100_0000).is_none());
+        assert!(vf_carve(seg, 0x3800_0000, 0x2000_0000, 0x1_ffff_ffff, u64::MAX - 0x10_0000).is_none());
     }
 
     #[test]
@@ -431,12 +445,12 @@ mod tests {
         let mut vid = [0u8; 32];
         wr64(&mut vid, 0x00, 0x0012_3000);
         wr32(&mut vid, 0x0c, 0);
-        assert_eq!(validate_set_page_directory(slot, &vid), Ok(()));
-        assert_eq!(validate_set_page_directory(slot, &vid[..16]), Err(status::INVALID_PARAM_STRUCT));
+        assert_eq!(validate_set_page_directory(&slot, &vid), Ok(()));
+        assert_eq!(validate_set_page_directory(&slot, &vid[..16]), Err(status::INVALID_PARAM_STRUCT));
         wr64(&mut vid, 0x00, 0x9000_0000);
-        assert_eq!(validate_set_page_directory(slot, &vid), Err(status::INVALID_ADDRESS));
+        assert_eq!(validate_set_page_directory(&slot, &vid), Err(status::INVALID_ADDRESS));
         wr32(&mut vid, 0x0c, 1);
-        assert_eq!(validate_set_page_directory(slot, &vid), Ok(()));
+        assert_eq!(validate_set_page_directory(&slot, &vid), Ok(()));
 
         use ChannelDescPlacement::*;
         assert_eq!(channel_desc_placement(3, 0x1000, 4), Ok(Virtual));
@@ -458,6 +472,9 @@ mod tests {
         let mut windows = 0usize;
         assert!(scrub_vf_framebuffer(0x1000_0000, 0x2_4000, |_, _| { windows += 1; true }));
         assert_eq!(windows, 3);
+        let mut overflow_calls = 0usize;
+        assert!(!scrub_vf_framebuffer(u64::MAX - 0x1000, 0x2_0000, |_, _| { overflow_calls += 1; true }));
+        assert_eq!(overflow_calls, 0);
 
         let mut spaces = [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 2];
         record_vas(&mut spaces, 1, 2, 0xabcd);
