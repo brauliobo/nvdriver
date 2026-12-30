@@ -1,10 +1,6 @@
 """Offline unit tests for the foundation helpers in tools/dma_retention_module.sh."""
-import fcntl
-import os
+import fcntl, os, subprocess, tempfile, unittest
 from pathlib import Path
-import subprocess
-import tempfile
-import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "tools" / "dma_retention_module.sh"
@@ -14,10 +10,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
-        self.sysfs = self.tmp / "sys" / "module"
-        self.proc = self.tmp / "proc"
-        self.run_dir = self.tmp / "run"
-        self.bin_dir = self.tmp / "bin"
+        self.sysfs, self.proc, self.run_dir, self.bin_dir = (
+            self.tmp / "sys" / "module", self.tmp / "proc", self.tmp / "run", self.tmp / "bin",
+        )
         for d in (self.sysfs, self.proc, self.run_dir, self.bin_dir):
             d.mkdir(parents=True)
         self.base_env = {
@@ -62,14 +57,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention && '
             f'with_saved_module_parameters "{snap}" "" "extra=1" printf "%s\\n"'
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.splitlines(), ["retained_dma_flr=0000:b3:00.0", "extra=1"])
-
-        rc = self.run_sh("retention_has_refcount 1")
-        self.assertEqual(rc.returncode, 2)
-        missing_note = self.run_sh("require_loaded_module_build_id nvidia_rs")
-        self.assertEqual(missing_note.returncode, 2)
-
+        self.assertEqual((res.returncode, res.stdout.splitlines()), (0, ["retained_dma_flr=0000:b3:00.0", "extra=1"]), res.stderr)
+        self.assertEqual(self.run_sh("retention_has_refcount 1").returncode, 2)
+        self.assertEqual(self.run_sh("require_loaded_module_build_id nvidia_rs").returncode, 2)
         payload = self.tmp / "boot-payload"
         payload.write_text("# nvdriver desktop boot payload v1\n")
         self.assertEqual(self.run_sh(f'desktop_boot_uses_module_payload "{payload}"').returncode, 0)
@@ -133,6 +123,8 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         ):
             (restore / "module-installation").write_text(bad)
             self.assertNotEqual(self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal').returncode, 0, bad)
+        for bad_w in ('stage_dir=rel staged_identity=1:2', 'stage_dir=/tmp/stage staged_identity=-'):
+            self.assertNotEqual(self.run_sh(f'activation_configure_journal "{restore}" && {bad_w} previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"').returncode, 0, bad_w)
 
     def test_acquire_lock_contention_and_pending_block(self):
         ok = self.run_sh('with_dma_retention_lock printf "ran\\n"')

@@ -239,13 +239,37 @@ activation_configure_journal() {
     journal_kind=activation
 }
 
-activation_write_journal() (
+activation_validate_journal() {
     case "$stage_dir" in
-        *[[:space:]]*|"")
-            echo "ABORT: invalid nvdriver stage directory." >&2
-            return 1
-            ;;
+        /*) case "$stage_dir" in *[[:space:]]*) return 1 ;; esac ;;
+        *) return 1 ;;
     esac
+    if [ "$journal_kind" = disk ]; then
+        [ -z "$previous_core_instance" ] &&
+            printf '%s %s\n' "$staged_identity" "$previous_identity" |
+            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$'
+        return
+    fi
+    [ "$journal_kind" = activation ] &&
+        printf '%s %s %s\n' "$staged_identity" "$previous_identity" "$previous_core_instance" |
+        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' &&
+        [ "${#activation_id}" -eq 32 ] && [ "$restore_activation_id" = "restore-$activation_id" ] &&
+        printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'
+}
+
+activation_write_journal() (
+    previous_core_instance=''
+    activation_id=''
+    restore_activation_id=''
+    if [ -n "${1:-}" ]; then
+        read -r previous_core_instance activation_id restore_activation_id <<RECORD
+$1
+RECORD
+    fi
+    if ! activation_validate_journal; then
+        echo "ABORT: invalid nvdriver activation journal." >&2
+        return 1
+    fi
     activation_root rm -f "$dependency_restore_pending" "$disk_rollback_done" \
         "$restored_core_snapshot" "$legacy_restore_pending" || return
     printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
@@ -276,12 +300,6 @@ activation_read_journal() {
                 activation_id restore_activation_id <<RECORD
 $_activation_journal
 RECORD
-            if [ "$journal_kind" = disk ] && [ -z "$previous_core_instance" ]; then
-                case "$stage_dir" in
-                    /*) printf '%s %s\n' "$staged_identity" "$previous_identity" |
-                        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$' && return 0 ;;
-                esac
-            fi
             ;;
         v2\ *)
             read -r journal_version stage_dir staged_identity previous_identity previous_core_instance \
@@ -299,12 +317,7 @@ RECORD
             ;;
         *) journal_version=unknown ;;
     esac
-    if [ "$journal_version" = unknown ] || [ "$journal_kind" != activation ] ||
-        [ "${stage_dir#/}" = "$stage_dir" ] ||
-        ! printf '%s %s %s\n' "$staged_identity" "$previous_identity" "$previous_core_instance" |
-            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' ||
-        [ "${#activation_id}" -ne 32 ] || [ "$restore_activation_id" != "restore-$activation_id" ] ||
-        ! printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'; then
+    if [ "$journal_version" = unknown ] || ! activation_validate_journal; then
         echo "ABORT: unrecognized nvdriver activation journal." >&2
         return 1
     fi
