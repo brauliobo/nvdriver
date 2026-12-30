@@ -707,6 +707,8 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
         driver = CSource(ROOT / "kernel-open/nvidia/pci_driver.c")
         body = driver.function("static pci_ers_result_t nv_rs_aer_slot_reset(")
         self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("pci_enable_device_mem(pdev)"))
+        self.assertIn("nv_rs_pci_aer_restore_bus_master(lease)", body)
+        self.assertNotIn("nv_rs_pci_bus_master(lease, true)", body)
 
     def test_open_lifecycle_and_aer_fail_closed(self) -> None:
         owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")

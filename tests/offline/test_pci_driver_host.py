@@ -595,6 +595,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable)
     pci->bm_enabled = enable;
     return 0;
 }
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci)
+{
+    return nv_rs_pci_bus_master(pci, true);
+}
 static int mock_pm_holds_retire_calls = 0;
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci) { (void)pci; mock_pm_holds_retire_calls++; }
 static int mock_flr_ret = 0;

@@ -2058,7 +2058,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             }
             if (!diagnostic_only) {
-                bm_err = nv_rs_pci_bus_master(lease, true);
+                bm_err = nv_rs_pci_aer_restore_bus_master(lease);
                 if (bm_err) {
                     if (was_revoked)
                         nv_rs_pci_revoke_bus_master_for_suspend(lease);
