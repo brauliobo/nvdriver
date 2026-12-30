@@ -12350,21 +12350,30 @@ static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
     }
 }
 
-/* Caller holds nv_rs_rmapi_lock. Takes the cancellation joins, drops the lock, then waits
- * for them outside it. */
-static void nv_rs_rmapi_unlock_and_finish_kcb_joins(void)
+/* Caller holds nv_rs_rmapi_lock. Takes any cancellation joins so the caller can wait after unlock. */
+static void nv_rs_rmapi_take_kcb_joins_locked(struct nv_rs_kcb_join_batch *joins)
 {
-    struct nv_rs_kcb_join_batch kcb_joins;
+    nv_rs_ga10x_take_pending_kcb_joins(joins);
+}
 
-    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (kcb_joins.mask)
-        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+static void nv_rs_rmapi_finish_kcb_joins_unlocked(struct nv_rs_kcb_join_batch *joins)
+{
+    if (joins->mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(joins);
 }
 #else
-static void nv_rs_rmapi_unlock_and_finish_kcb_joins(void)
+struct nv_rs_kcb_join_batch {
+    u32 mask;
+};
+
+static void nv_rs_rmapi_take_kcb_joins_locked(struct nv_rs_kcb_join_batch *joins)
 {
-    mutex_unlock(&nv_rs_rmapi_lock);
+    joins->mask = 0;
+}
+
+static void nv_rs_rmapi_finish_kcb_joins_unlocked(struct nv_rs_kcb_join_batch *joins)
+{
+    (void)joins;
 }
 #endif
 
@@ -12372,6 +12381,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
+    struct nv_rs_kcb_join_batch kcb_joins;
     bool had_map;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
@@ -12391,7 +12401,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    nv_rs_rmapi_unlock_and_finish_kcb_joins();
+    nv_rs_rmapi_take_kcb_joins_locked(&kcb_joins);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_finish_kcb_joins_unlocked(&kcb_joins);
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
@@ -17092,6 +17104,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct nv_rs_gpu_owner *owner = NULL;
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
+    struct nv_rs_kcb_join_batch kcb_joins;
     u32 generation = 0;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
@@ -17158,7 +17171,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         }
         minor = -1;
     }
-    nv_rs_rmapi_unlock_and_finish_kcb_joins();
+    nv_rs_rmapi_take_kcb_joins_locked(&kcb_joins);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_finish_kcb_joins_unlocked(&kcb_joins);
     if (dropped_wb_ho)
         nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
     if (minor >= 0) {
