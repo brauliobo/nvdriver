@@ -2178,7 +2178,7 @@ fn add(m: Mirror) -> bool {
     if !has_mirror_capacity_for_owner(m.owner) {
         return false;
     }
-    let root_slot = if m.class == CLASS_ROOT {
+    let root_slot = if m.class == CLASS_ROOT && m.retired.is_none() {
         let Some(ri) = roots_table().iter().position(|r| !r.used) else {
             return false;
         };
@@ -2465,6 +2465,7 @@ fn drop_tree(
     if top.retired.is_none() {
         // Reap any remaining same-(gpu, client) live non-root orphans whose parent is missing
         // (e.g. parent == 0, already absent, or deeper than MAX_SUBTREE_DEPTH) until fixed point.
+        let has_live_root = find_root(top.gpu, top.client).is_some();
         loop {
             let mut reaped = false;
             for i in 0..mirror_hi() {
@@ -2474,7 +2475,7 @@ fn drop_tree(
                     && e.client == top.client
                     && e.class != CLASS_ROOT
                     && e.retired.is_none()
-                    && e.parent != top.client
+                    && !(has_live_root && e.parent == top.client)
                     && !mirrors_of(top.client, e.parent)
                         .any(|(_, m)| m.gpu == top.gpu && m.retired.is_none())
                 {
@@ -2839,6 +2840,17 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
                 pending_roots().clear(idx);
             }
         }
+    } else if let Some(slot) = find_retired_root(g.gpu_id, client) {
+        if mirrors()[slot].owner != owner {
+            return false;
+        }
+        let free_r = g.rm_free(client, 0, client);
+        if !pending_root_free_confirmed(free_r) {
+            return false;
+        }
+        g.purge_gsp_posted_events(client, None);
+        objs::client_free(g, client);
+        drop_client(g.gpu_id, client);
     }
     // Check per-owner quota, global mirror capacity, and root-slot capacity before
     // allocating the firmware root so a rejected mirror can never orphan an untracked
@@ -35897,5 +35909,33 @@ mod tests {
             })
         });
         assert_eq!(st, 0);
+        // Retired-root fallback (when PENDING_ROOTS is full) is retried by ensure_client and
+        // never shadows a future live root in ROOTS.
+        let mut alloc_ok = [0u8; 120];
+        let mut free_ok = [0u8; 20];
+        wr(&mut free_ok, 16, 0);
+        assert!(add(Mirror {
+            used: true,
+            gpu,
+            owner,
+            client,
+            object: client,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            ..EMPTY
+        }));
+        assert!(find_root(gpu, client).is_none() && find_retired_root(gpu, client).is_some());
+        crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &free_ok), (fw::function::GSP_RM_ALLOC, &alloc_ok)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    assert!(!ensure_client(g, client, owner + 1, 1));
+                    assert!(ensure_client(g, client, owner, 1));
+                    assert!(find_root(gpu, client).is_some() && find_retired_root(gpu, client).is_none());
+                    drop_client(gpu, client);
+                });
+            },
+        );
     }
 }
