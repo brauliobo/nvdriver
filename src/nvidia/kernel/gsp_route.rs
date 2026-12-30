@@ -11049,6 +11049,7 @@ impl KcbTracker {
         false
     }
 
+    #[cfg(test)]
     #[inline]
     fn may_exist_gpu(&self, gpu: u32, client: u32, handle: u32) -> bool {
         if self.overflow {
@@ -11246,6 +11247,7 @@ fn kcb_may_exist(client: u32, handle: u32) -> bool {
     unsafe { (*core::ptr::addr_of!(KCB_TRACK)).may_exist(client, handle) }
 }
 
+#[cfg(test)]
 #[inline]
 fn kcb_may_exist_gpu(gpu: u32, client: u32, handle: u32) -> bool {
     let _guard = FastSemSurfLockGuard::acquire();
