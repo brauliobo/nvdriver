@@ -2353,13 +2353,8 @@ impl VgpuSession {
     }
 
     /// Selects a staging frame not held by any owed reply or active continuation (or the
-    /// continuation's own frame when `continuing`), and completes any pending control
-    /// publication fencing new requests.
-    fn stage_frame_for_request<B: VgpuHostBackend>(
-        &mut self,
-        continuing: bool,
-        backend: &mut B,
-    ) -> Result<(), i32> {
+    /// continuation's own frame when `continuing`).
+    fn stage_frame_for_request(&mut self, continuing: bool) -> Result<(), i32> {
         let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
         if let (true, Some(frame)) = (continuing, continuation) {
             self.staging = frame;
@@ -2370,19 +2365,26 @@ impl VgpuSession {
                 .find(|&f| Some(f) != continuation)
                 .ok_or(-16)?;
         }
-        if self.replies.saved().is_some() && backend.control_publication_pending() {
-            self.try_complete_control_publication(backend)?;
-        }
         Ok(())
     }
 
     /// Admits a validated request for dispatch, completing any pending PF control publication
-    /// and superseding owed replies and any partial continuation.
-    fn admit_request<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
-        if backend.control_publication_pending() {
+    /// except for `FREE` (which may retire a fenced channel while preserving any owed reply).
+    fn admit_request<B: VgpuHostBackend>(
+        &mut self,
+        function: u32,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        let may_settle = function == vgpu_func::FREE;
+        let pub_pending = backend.control_publication_pending();
+        if !may_settle && pub_pending {
             self.try_complete_control_publication(backend)?;
         }
-        if self.replies.clear() {
+        if may_settle && pub_pending && self.replies.pending() {
+            if !self.replies.has_room() {
+                return Err(-16);
+            }
+        } else if self.replies.clear() {
             self.had_abandoned_rpc_reply = true;
         }
         self.large_rpc_active = false;
@@ -2438,7 +2440,7 @@ impl VgpuSession {
         )?;
         let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         let continuing = decoded_hdr.is_some_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
-        self.stage_frame_for_request(continuing, backend)?;
+        self.stage_frame_for_request(continuing)?;
         let staging = self.staging;
         let mut rpc = match decoded_hdr {
             Some(h) => h,
@@ -2532,7 +2534,7 @@ impl VgpuSession {
                 )?;
             }
             if chunk_len == remaining {
-                self.admit_request(backend)?;
+                self.admit_request(self.large_rpc_hdr.function, backend)?;
             }
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
@@ -2700,9 +2702,6 @@ impl VgpuSession {
                         VGPU_MAX_RPC_FRAME_BYTES
                     };
                     if total <= max_allowed {
-                        if self.large_rpc_active {
-                            return Err(-16);
-                        }
                         self.large_rpc_active = true;
                         self.large_rpc_frame = staging;
                         self.large_rpc_hdr = rpc;
@@ -2745,7 +2744,7 @@ impl VgpuSession {
         }
 
         let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
-        self.admit_request(backend)?;
+        self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
 
         rpc.rpc_result = status;
@@ -5995,6 +5994,13 @@ mod tests {
             pub_err: -16,
             ctrl_calls: 0,
         };
+        let send = |s: &mut VgpuSession, b: &mut PubBackend, id: u32, f: &[u8]| {
+            let mut rid = [0u8; 4];
+            wr_u32(&mut rid, 0, id);
+            b.write_guest_mem(CTRL_GPA + 4, &rid).unwrap();
+            b.write_guest_mem(MSG_GPA, f).unwrap();
+            s.handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, b)
+        };
         let mut frame = [0u8; RPC_HEADER_BYTES + 0x28];
         RpcHeader::request(vgpu_func::GSP_RM_CONTROL, frame.len() as u32, 7, 1)
             .encode(&mut frame[..RPC_HEADER_BYTES])
@@ -6004,25 +6010,15 @@ mod tests {
             RPC_HEADER_BYTES + 0x08,
             CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
         );
-        let mut rid = [0u8; 4];
-        wr_u32(&mut rid, 0, 91);
-        b.write_guest_mem(CTRL_GPA + 4, &rid).unwrap();
-        b.write_guest_mem(MSG_GPA, &frame).unwrap();
-        assert_eq!(
-            session.handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, &mut b),
-            Err(-16)
-        );
-        assert_eq!(b.ctrl_calls, 1);
-        assert!(session.has_pending_rpc_reply());
+        assert_eq!(send(&mut session, &mut b, 91, &frame), Err(-16));
+        assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
         // Retry once publication discovers invalid USERD: rewrites saved reply to INVALID_ADDRESS.
         b.pub_err = CONTROL_PUBLICATION_INVALID_ADDRESS;
-        session
-            .handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, &mut b)
-            .unwrap();
-        assert_eq!(b.ctrl_calls, 1);
-        assert!(!session.has_pending_rpc_reply());
-        let mut out = [0u8; RPC_HEADER_BYTES + 0x28];
+        assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
+        assert!(b.ctrl_calls == 1 && !session.has_pending_rpc_reply());
+        let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
         b.read_guest_mem(MSG_GPA, &mut out).unwrap();
+        b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
         assert_eq!(
             RpcHeader::decode(&out[..RPC_HEADER_BYTES])
                 .unwrap()
@@ -6030,10 +6026,26 @@ mod tests {
             rpc_result::INVALID_ADDRESS
         );
         assert_eq!(
-            rd_u32(&out, RPC_HEADER_BYTES + 0x0c),
-            rpc_result::INVALID_ADDRESS
+            (rd_u32(&out, RPC_HEADER_BYTES + 0x0c), rd_u32(&rid, 0)),
+            (rpc_result::INVALID_ADDRESS, 91)
         );
-        b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
-        assert_eq!(rd_u32(&rid, 0), 91);
+
+        // FREE must still reach rm_free while the fenced channel's publication stays pending.
+        let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, free_f.len() as u32, 8, 1)
+            .encode(&mut free_f[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
+        assert_eq!(b.inner.free_count, 1);
+
+        // Resending a fragmented primary cleanly restarts an incomplete continuation.
+        b.pub_pending = false;
+        let mut frag = [0u8; 4096];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 4096, 9, 1)
+            .encode(&mut frag[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut frag, RPC_HEADER_BYTES + 0x10, 4600);
+        assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
+        assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
     }
 }
