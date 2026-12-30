@@ -9,35 +9,18 @@ nvdriver_default_rollback_workspace=${NVDRIVER_DEFAULT_ROLLBACK_WORKSPACE:-/run/
 nvdriver_lock_attempts=${NVDRIVER_LOCK_ATTEMPTS:-10}
 nvdriver_lock_retry_delay=${NVDRIVER_LOCK_RETRY_DELAY:-1}
 
-activation_root() {
-    if [ "${activation_via_sudo:-0}" = 1 ]; then
-        sudo "$@"
-    else
-        "$@"
-    fi
-}
+activation_root() { if [ "${activation_via_sudo:-0}" = 1 ]; then sudo "$@"; else "$@"; fi; }
 
-activation_identity() {
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        stat -c '%d:%i' -- "$1"
-    else
-        printf '%s\n' -
-    fi
-}
+activation_identity() { if [ -e "$1" ] || [ -L "$1" ]; then stat -c '%d:%i' -- "$1"; else printf '%s\n' -; fi; }
 
-nvdriver_companion_modules() {
-    printf '%s\n' nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm
-}
+nvdriver_companion_modules() { printf '%s\n' nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm; }
 
-desktop_boot_uses_module_payload() {
-    [ -f "$1" ] && grep -Fxq '# nvdriver desktop boot payload v1' "$1"
-}
+desktop_boot_uses_module_payload() { [ -f "$1" ] && grep -Fxq '# nvdriver desktop boot payload v1' "$1"; }
 
 require_loaded_module_build_id() {
-    if [ ! -r "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id" ]; then
-        echo "ABORT: the kernel does not expose the loaded $1 build ID in sysfs." >&2
-        return 2
-    fi
+    [ -r "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id" ] || {
+        echo "ABORT: the kernel does not expose the loaded $1 build ID in sysfs." >&2; return 2
+    }
 }
 
 read_module_parameter() {
@@ -270,25 +253,30 @@ RECORD
         echo "ABORT: invalid nvdriver activation journal." >&2
         return 1
     fi
+    journal_file=$installation_snapshot.$$
+    if ! printf '%s\n' "v3 $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
+        activation_root tee "$journal_file" >/dev/null ||
+        ! activation_root mv -f -- "$journal_file" "$installation_snapshot"; then
+        activation_root rm -f -- "$journal_file" >/dev/null 2>&1 || :
+        return 1
+    fi
     activation_root rm -f "$dependency_restore_pending" "$disk_rollback_done" \
         "$restored_core_snapshot" "$legacy_restore_pending" || return
-    journal_file=$installation_snapshot.$$
-    printf '%s\n' "v3 $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
-        activation_root tee "$journal_file" >/dev/null || return
-    activation_root mv -f -- "$journal_file" "$installation_snapshot" || return
+    pending_file=$activation_pending.$$
     if [ "$activation_owner" = install ] && [ "$restore_dir" = "$nvdriver_default_rollback_workspace" ]; then
-        activation_root touch "$activation_pending"
+        : | activation_root tee "$pending_file" >/dev/null || return
     else
         process=$(activation_identity "$nvdriver_proc_root/$$") || return
-        pending_file=$activation_pending.$$
         printf '%s %s %s %s\n' "$activation_owner" "$$" "$process" "$restore_dir" |
             activation_root tee "$pending_file" >/dev/null || return
-        activation_root mv -f -- "$pending_file" "$activation_pending"
     fi
+    activation_root mv -f -- "$pending_file" "$activation_pending"
 )
 
 activation_read_journal() {
     _activation_journal=$(activation_root cat "$installation_snapshot") || return
+    case "$_activation_journal" in *'
+'*) echo "ABORT: unrecognized nvdriver activation journal." >&2; return 1 ;; esac
     journal_kind=activation
     stage_dir=''
     staged_identity=''
@@ -326,10 +314,11 @@ RECORD
 }
 
 acquire_dma_retention_lock() {
+    _lock_attempts=$nvdriver_lock_attempts
+    case "$_lock_attempts" in ''|*[!0-9]*) echo "ABORT: invalid nvdriver lock attempts." >&2; return 1 ;; esac
     _lock_path=$nvdriver_dma_retention_lock
     (umask 077; : >> "$_lock_path") && chmod 0600 "$_lock_path" || return 1
     exec 8< "$_lock_path"
-    _lock_attempts=$nvdriver_lock_attempts
     until flock -x -n 8; do
         if [ "$_lock_attempts" -eq 0 ]; then
             echo "ABORT: could not acquire the nvdriver activation lock." >&2

@@ -120,11 +120,17 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f"v3 activation /tmp/stage bad 1:3 1:4 {aid} restore-{aid}\n",
             f"v3 activation /tmp/stage 1:2 bad 1:4 {aid} restore-{aid}\n",
             f"v3 activation /tmp/stage 1:2 1:3 bad {aid} restore-{aid}\n",
+            f"v3 activation /tmp/stage 1:2 1:3 1:4 {aid} restore-{aid}\nextra\n",
         ):
             (restore / "module-installation").write_text(bad)
             self.assertNotEqual(self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal').returncode, 0, bad)
         for bad_w in ('stage_dir=rel staged_identity=1:2', 'stage_dir=/tmp/stage staged_identity=-'):
             self.assertNotEqual(self.run_sh(f'activation_configure_journal "{restore}" && {bad_w} previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"').returncode, 0, bad_w)
+        default_ws = self.run_dir / "core-rollback"
+        default_ws.mkdir()
+        (self.run_dir / "activation.pending").write_text(f"dev-reload 1 1:1 {restore}\n")
+        pub = self.run_sh(f'activation_configure_journal "{default_ws}" install && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"')
+        self.assertEqual((pub.returncode, (self.run_dir / "activation.pending").read_text()), (0, ""), pub.stderr)
 
     def test_acquire_lock_contention_and_pending_block(self):
         ok = self.run_sh('with_dma_retention_lock printf "ran\\n"')
@@ -139,6 +145,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
+        self.assertNotEqual(self.run_sh("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "-1"}).returncode, 0)
         (self.run_dir / "activation.pending").write_text("")
         self.assertNotEqual(self.run_sh("acquire_dma_retention_lock").returncode, 0)
         rec = self.run_sh('acquire_dma_retention_lock --recovery && printf "ok\\n"')
