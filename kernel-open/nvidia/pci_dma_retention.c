@@ -73,8 +73,12 @@ int nvdriver_pci_drain_dma(struct pci_dev *pdev)
     return 0;
 }
 
+static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim);
+
 void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *claim)
 {
+    if (!claim->dma || nv_rs_pci_confirm_claim_idle(claim))
+        return;
     nv_rs_dma_context_reap_abandoned(claim->dma);
     claim->dma = NULL;
 }

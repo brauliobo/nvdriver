@@ -1267,8 +1267,6 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(*(u32 *)(g_bar0_mem + 0x10) == 0xaa && *(u32 *)(g_bar0_mem + 0x14) == 0xbb);
     assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0);
     assert(nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
-
-    /* abandon_dma_context + finish_remove retains while connected, reaps once disconnected. */
     struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000;
     struct nv_rs_dma_context *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;
     assert(nv_rs_pci_dma_acquire(p, 32) == 0);
@@ -1281,13 +1279,10 @@ static void test_retention_and_aer_recovery_hooks(void)
     nv_rs_pci_finish_remove(p);
     assert(M.reap_claim_calls == 1);
     pdev.disconnected = false;
-
-    /* retire_gsp_dma retains a ref on failure and drops it when retry succeeds. */
     M.retry_dma_leases_ok = false;
     nv_rs_pci_retire_gsp_dma(p);
     M.retry_dma_leases_ok = true;
     nv_rs_pci_retire_gsp_dma(p);
-
     nv_rs_pci_put(p);
     nv_rs_pci_retained_dma_unregister();
     assert(M.bus_notifiers_registered == 0);
