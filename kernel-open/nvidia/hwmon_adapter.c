@@ -6,7 +6,9 @@
  *   - temp1_input (millidegrees C), temp1_max (slowdown mC), temp1_crit (shutdown mC)
  *   - temp2_input / temp2_label ("hotspot", GPU hotspot millidegrees C when present)
  *   - temp3_input / temp3_label ("mem", VRAM junction millidegrees C when present)
- *   - power1_average (microwatts), power1_cap (active TGP limit microwatts)
+ *   - temp1_max_alarm (PCIe GV100, THERMAL_1 when it supplies temp1_max)
+ *   - power1_input (PCIe GV100 worker), power1_average (legacy providers),
+ *     power2_input (PCIe slot), power3_input (external), power1_cap (reported cap), all in microwatts
  *   - in0_input (millivolts)
  *   - opt-in (`hwmon_12vhpwr_pins=1|2`): curr1..6 (mA, labels, 9500 mA crit on
  *     12V-2x6 monitors) and in1..6 (mV, labels) from allowlisted 12V-2x6 I2C
@@ -37,6 +39,7 @@
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
+#include "pci_adapter.h"
 #include "nv_rs_pci_id.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
@@ -178,6 +181,10 @@ struct nv_rs_hwmon_slot {
     u64 worker_session;
     bool worker_ready;
     struct nv_rs_hwmon_worker_sample worker_samples[NV_RS_HWMON_WORKER_COUNT];
+    /* The complete board policy applies for this worker session. */
+    s32 worker_temp_max_mc;
+    s32 worker_temp_crit_mc;
+    bool worker_thermal1_sets_max;
     u64 mirror_seq;
     bool has_poll;
     bool attempted;
@@ -278,6 +285,9 @@ static void nv_rs_hwmon_reset_worker(struct nv_rs_hwmon_slot *slot, u64 session)
     slot->worker_ready = false;
     for (i = 0; i < NV_RS_HWMON_WORKER_COUNT; i++)
         slot->worker_samples[i] = (struct nv_rs_hwmon_worker_sample){ 0 };
+    slot->worker_temp_max_mc = 0;
+    slot->worker_temp_crit_mc = 0;
+    slot->worker_thermal1_sets_max = false;
     /* Retire duty and speed even if the PMU never replied (stock divergence SD-187). */
     atomic_set(&slot->fan_valid_mask, 0);
     atomic_set(&slot->fan_pwm, 0);
@@ -581,6 +591,22 @@ static int nv_rs_hwmon_read_worker(struct nv_rs_hwmon_slot *slot,
     if (nv_rs_hwmon_worker_active(slot) && sample->valid &&
         ktime_get_ns() - sample->acquired_ns < ttl_ns) {
         *val = sample->value;
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return rc;
+}
+
+static int nv_rs_hwmon_read_worker_thermal_limit(struct nv_rs_hwmon_slot *slot,
+                                                  u32 bit, long *val)
+{
+    unsigned long flags;
+    int rc = -ENODATA;
+
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (nv_rs_hwmon_worker_active(slot) && slot->worker_temp_max_mc > 0) {
+        *val = bit == NV_RS_HWMON_VALID_TEMP_MAX ?
+            slot->worker_temp_max_mc : slot->worker_temp_crit_mc;
         rc = 0;
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
@@ -925,17 +951,38 @@ static void nv_rs_hwmon_observe_fn(struct work_struct *work)
     nv_rs_hwmon_refresh(slot, false);
 }
 
+static const struct nv_rs_hwmon_pcie_rail {
+    enum nv_rs_hwmon_worker_channel worker;
+    const char *label;
+} nv_rs_hwmon_pcie_rails[] = {
+    { NV_RS_HWMON_WORKER_PCIE_SLOT, "pcie_slot_12v" },
+    { NV_RS_HWMON_WORKER_PCIE_EXT, "external_12v" },
+};
+
+static const struct nv_rs_hwmon_pcie_rail *
+nv_rs_hwmon_pcie_power_rail(const struct nv_rs_hwmon_slot *slot, int channel)
+{
+    unsigned int rail = (unsigned int)channel - 1;
+
+    if (!slot || !slot->worker_gv100 || rail >= ARRAY_SIZE(nv_rs_hwmon_pcie_rails))
+        return NULL;
+    return &nv_rs_hwmon_pcie_rails[rail];
+}
+
 static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       enum hwmon_sensor_types type,
                                       u32 attr,
                                       int channel)
 {
-    (void)drvdata;
+    const struct nv_rs_hwmon_slot *slot = drvdata;
+
     switch (type) {
     case hwmon_temp:
         if (channel == 0) {
             if (attr == hwmon_temp_input || attr == hwmon_temp_max ||
                 attr == hwmon_temp_crit || attr == hwmon_temp_label)
+                return 0444;
+            if (attr == hwmon_temp_max_alarm && slot && slot->worker_gv100)
                 return 0444;
             return 0;
         }
@@ -946,8 +993,12 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         }
         return 0;
     case hwmon_power:
+        if ((attr == hwmon_power_input || attr == hwmon_power_label) &&
+            nv_rs_hwmon_pcie_power_rail(slot, channel))
+            return 0444;
         if (channel == 0 &&
-            (attr == hwmon_power_average || attr == hwmon_power_cap))
+            (attr == hwmon_power_average || attr == hwmon_power_cap ||
+             (attr == hwmon_power_input && slot && slot->worker_gv100)))
             return 0444;
         return 0;
     case hwmon_in:
@@ -1124,6 +1175,9 @@ static int nv_rs_hwmon_read_limit(struct nv_rs_hwmon_slot *slot, u32 bit,
     long value;
     u32 session;
 
+    if (slot->worker_gv100 && bit != NV_RS_HWMON_VALID_POWER_CAP)
+        return nv_rs_hwmon_read_worker_thermal_limit(slot, bit, val);
+
     nv_rs_hwmon_maybe_refresh(slot);
     if (READ_ONCE(slot->removing))
         return -ENODATA;
@@ -1204,38 +1258,51 @@ static int nv_rs_hwmon_read(struct device *dev,
 
     switch (type) {
     case hwmon_temp:
-        if (channel == 1) {
-            if (attr == hwmon_temp_input)
-                return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_HOTSPOT, val);
-            return -EOPNOTSUPP;
-        }
-        if (channel == 2) {
-            if (attr != hwmon_temp_input)
-                return -EOPNOTSUPP;
-            if (slot->worker_gv100)
-                return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_HBM, val);
-            return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_MEM, val);
-        }
-        if (channel != 0)
+        if (channel < 0 || channel > 2)
             return -EINVAL;
         if (attr == hwmon_temp_input) {
+            static const enum nv_rs_hwmon_worker_channel worker[] = {
+                NV_RS_HWMON_WORKER_DIE, NV_RS_HWMON_WORKER_HOTSPOT, NV_RS_HWMON_WORKER_HBM,
+            };
+            static const int live[] = {
+                NV_RS_HWMON_LIVE_TEMP, NV_RS_HWMON_LIVE_TEMP_HOTSPOT, NV_RS_HWMON_LIVE_TEMP_MEM,
+            };
+
             if (slot->worker_gv100)
-                return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_DIE, val);
-            return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP, val);
+                return nv_rs_hwmon_read_worker(slot, worker[channel], val);
+            return nv_rs_hwmon_read_live(slot, live[channel], val);
         }
+        if (channel != 0)
+            return -EOPNOTSUPP;
         if (attr == hwmon_temp_max)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_MAX, val);
+        if (attr == hwmon_temp_max_alarm && slot->worker_gv100)
+            return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_MAX_ALARM, val);
         if (attr == hwmon_temp_crit)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_CRIT, val);
         return -EOPNOTSUPP;
-    case hwmon_power:
-        if (channel != 0)
-            return -EINVAL;
-        if (attr == hwmon_power_average)
+    case hwmon_power: {
+        const struct nv_rs_hwmon_pcie_rail *rail = nv_rs_hwmon_pcie_power_rail(slot, channel);
+
+        if (channel != 0) {
+            if (!rail)
+                return -EINVAL;
+            if (attr != hwmon_power_input)
+                return -EOPNOTSUPP;
+            return nv_rs_hwmon_read_worker(slot, rail->worker, val);
+        }
+        if (attr == hwmon_power_input && slot->worker_gv100)
+            return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_POWER, val);
+        if (attr == hwmon_power_average) {
+            /* No qualified averaging window for the PCIe GV100 worker. */
+            if (slot->worker_gv100)
+                return -ENODATA;
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_POWER, val);
+        }
         if (attr == hwmon_power_cap)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_POWER_CAP, val);
         return -EOPNOTSUPP;
+    }
     case hwmon_in:
         if (channel == 0) {
             if (attr == hwmon_in_input)
@@ -1341,15 +1408,25 @@ static int nv_rs_hwmon_read_string(struct device *dev,
         *str = nv_rs_hwmon_pin_label(slot, (unsigned int)(channel - 1));
         return 0;
     }
+    if (type == hwmon_power && attr == hwmon_power_label) {
+        const struct nv_rs_hwmon_pcie_rail *rail = nv_rs_hwmon_pcie_power_rail(slot, channel);
+
+        if (rail) {
+            *str = rail->label;
+            return 0;
+        }
+    }
     return -EOPNOTSUPP;
 }
 
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
     HWMON_CHANNEL_INFO(temp,
-                       HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL,
+                       HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL | HWMON_T_MAX_ALARM,
                        HWMON_T_INPUT | HWMON_T_LABEL,
                        HWMON_T_INPUT | HWMON_T_LABEL),
-    HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
+    HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_AVERAGE | HWMON_P_CAP,
+                       HWMON_P_INPUT | HWMON_P_LABEL,
+                       HWMON_P_INPUT | HWMON_P_LABEL),
     HWMON_CHANNEL_INFO(in,
                        HWMON_I_INPUT,
                        HWMON_I_INPUT | HWMON_I_LABEL,
@@ -1770,6 +1847,28 @@ void nv_rs_hwmon_worker_ready(struct device *dev)
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
+/* The runtime worker calls this once after readiness with its own live PCI
+ * lease. Stop retires the slot before waking the worker and joins the old
+ * worker before the same device can start a new session. */
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, s32 max_mc,
+                                              s32 crit_mc, bool thermal1_sets_max)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_worker(nv_rs_pci_device(pci), &flags);
+
+    if (!slot)
+        return;
+    if (nv_rs_hwmon_worker_active(slot) && !nv_rs_pci_is_removed(pci)) {
+        bool valid = max_mc > 0 && crit_mc >= max_mc;
+
+        slot->worker_temp_max_mc = valid ? max_mc : 0;
+        slot->worker_temp_crit_mc = valid ? crit_mc : 0;
+        slot->worker_thermal1_sets_max = valid && thermal1_sets_max;
+        slot->worker_samples[NV_RS_HWMON_WORKER_MAX_ALARM] = (struct nv_rs_hwmon_worker_sample){ 0 };
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel)
 {
     unsigned long flags;
@@ -1782,7 +1881,8 @@ u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel
 
     if (!slot)
         return 0;
-    if (nv_rs_hwmon_worker_admitted(slot)) {
+    if (nv_rs_hwmon_worker_admitted(slot) &&
+        (channel != NV_RS_HWMON_WORKER_MAX_ALARM || slot->worker_thermal1_sets_max)) {
         acquisition = nv_rs_hwmon_new_worker_id();
         slot->worker_samples[channel].pending = acquisition;
     }
@@ -1807,9 +1907,13 @@ void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel chann
     if (sample->pending == acquisition) {
         sample->pending = 0;
         sample->acquired_ns = acquired_ns;
-        /* HBM arrives in whole degrees, die in millidegrees. */
+        /* HBM arrives in degrees C, die and hotspot in mC, alarm as 0 or 1, power in mW. */
         if (channel == NV_RS_HWMON_WORKER_HBM)
             value = (s64)(u8)value * 1000;
+        else if (channel == NV_RS_HWMON_WORKER_POWER ||
+                 channel == NV_RS_HWMON_WORKER_PCIE_SLOT ||
+                 channel == NV_RS_HWMON_WORKER_PCIE_EXT)
+            value = (s64)(u32)value * 1000;
         sample->value = value;
         sample->valid = valid;
     }
@@ -2055,6 +2159,12 @@ void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel chann
                                u64 acquisition, u64 acquired_ns, bool valid, s64 value)
 {
     (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
+}
+
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, s32 max_mc,
+                                              s32 crit_mc, bool thermal1_sets_max)
+{
+    (void)pci; (void)max_mc; (void)crit_mc; (void)thermal1_sets_max;
 }
 
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)

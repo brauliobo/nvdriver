@@ -3436,6 +3436,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 		if (!dev->hw_channels_ready || i != (int)dev->num_heads) {
 			kms_put_device_locked(dev);
+			kms_creating_drop();
 			mutex_unlock(&nv_rs_kms_open_lock);
 			return -EIO;
 		}
@@ -6367,22 +6368,29 @@ static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *dev,
 }
 
 /* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
- * new SOR route is not live and RM refuses packet and audio controls for it. */
+ * new SOR route is not live and RM refuses packet and audio controls for it. A failed query and a
+ * timeout are logged, as in stock's GetChannelState and EvoInitWindowMapping3 (580.178.04
+ * nvkms-evo3.c): the refusals that follow do not say that the Core update is what hangs. */
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 {
-	u32 tries;
+	u32 tries, st, state = 0U;
 
 	for (tries = 0; tries < 250U; tries++) {
 		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
 		u32 params[5] = { 0, dev->caps.core_channel_class };
 
-		if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
-				   NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params)) != 0)
+		st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
+				    NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params));
+		if (st != 0U) {
+			kms_fail(st, "Core channel state query: RM status 0x%x", st);
 			return false;
-		if (params[4] == 1U) /* STATE_IDLE */
+		}
+		state = params[4];
+		if (state == 1U) /* STATE_IDLE */
 			return true;
 		usleep_range(1000, 2000);
 	}
+	kms_fail(-ETIMEDOUT, "timed out waiting for the Core channel to go idle (state 0x%x)", state);
 	return false;
 }
 

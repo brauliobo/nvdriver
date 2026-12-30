@@ -16,6 +16,7 @@ use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_pointer_controls as pointers;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::gpu::{BoundMemory, DmaMapMade};
@@ -4451,6 +4452,20 @@ pub(crate) fn pre_for_file(
         wr(top, 28, 0);
         return Some(0);
     }
+    if cmd == pointers::SET_MSA_PROPERTIES {
+        if m.class != nv_rs_core::gpu::display::display_channels::NV04_DISPLAY_COMMON || rd(top, 12) != 0 {
+            return None;
+        }
+        let st = pointers::set_msa_properties(params, nested, |v2_cmd, v2| {
+            if let Err(st) = validate(v2_cmd, v2.len(), owner == KERNEL_MODESET_OWNER, false, None) {
+                return st;
+            }
+            let reply = g.rm_control_with_copyback(client, object, v2_cmd, v2);
+            status(require_copyback(reply))
+        });
+        wr(top, 28, st);
+        return Some(0);
+    }
     // the host-only controls (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too; every
     // other control, including GSS-legacy 0x2080_8165 (bit 15, ROUTE_TO_PHYSICAL as in stock), goes through
     // `pass_through_gmc` to GSP-RM
@@ -5555,8 +5570,8 @@ pub(crate) fn pre_for_file(
         nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
     };
     // A flat block would carry the caller's NvP64 into GSP-RM as a GSP-side pointer.
-    if !nv_rs_core::gpu::gsp_pointer_controls::ga10x_route_forwards_flat(cmd, nested.is_empty())
-        || nv_rs_core::gpu::gsp_pointer_controls::holds_user_pointer(abi, cmd)
+    if !pointers::ga10x_route_forwards_flat(cmd, nested.is_empty())
+        || pointers::holds_user_pointer(abi, cmd)
     {
         trace(
             b"control with user pointers: nvdriver's (object, command)\0",
@@ -5996,8 +6011,7 @@ pub(crate) fn pre_for_file(
     if mirror_hwmon {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
-            let map = ht::parse_thermal_channels(params);
-            if !map.is_empty() {
+            if let Some(map) = thermal_channel_reply(params) {
                 g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
@@ -6237,13 +6251,8 @@ fn forward_r620_resized_gsp(
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails = pwr_bindings.rediscovered(v580);
-            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
-                && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
-            {
-                // Record channel discovery from the translated R580 reply, as the
-                // non-translated route does before mirroring the same control.
-                r620_therm_map =
-                    Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
+            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO {
+                r620_therm_map = thermal_channel_reply(v580);
             }
             let st = match r620::decode_single_reply(cmd, v580, params) {
                 Ok(()) => 0,
@@ -6293,9 +6302,7 @@ fn forward_r620_resized_gsp(
         g.record_hwmon_pwr_rails(mask, rails);
     }
     if let Some(map) = r620_therm_map {
-        if !map.is_empty() {
-            g.record_hwmon_therm_map(map);
-        }
+        g.record_hwmon_therm_map(map);
     }
     // `st == 0`: GSP-RM succeeded and its reply was translated into `params`
     if let Some(gsp_status) = gsp_status {
@@ -7013,6 +7020,15 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
     if sample.valid_mask != 0 {
         crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
     }
+}
+
+/// R580 GET_INFO is output-only. A complete reply replaces the channel map
+/// even when no supported sensors remain. Short replies cannot.
+fn thermal_channel_reply(
+    params: &[u8],
+) -> Option<nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap> {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    (params.len() == ht::LEN_THERMAL_CHANNEL_GET_INFO).then(|| ht::parse_thermal_channels(params))
 }
 
 /// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
@@ -10810,7 +10826,9 @@ fn has_async_waiters(node: &Node) -> bool {
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
+    let rm_async = rm_semsurf
+        || node.classes.has_pending_semsurf_thresholds()
+        || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -13332,7 +13350,7 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
     // the callbacks, and the normal poll for those that stay
-    if queued || node.classes.has_semsurf_waiters() {
+    if queued || node.classes.has_pending_semsurf_work() {
         schedule_engine_events_now();
     }
 }
@@ -14863,16 +14881,20 @@ fn poll_semsurf_waiters_and_queue(
             }
         }
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
-            if cap == 0 {
-                break;
-            }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
-                scan_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
-            );
+            let mut reservations = [None, None, None, None, None, None, None, None];
+            let (n, rm_wrote) = node
+                .classes
+                .poll_ready_semsurf_waiters_with_callback_reservations(
+                    scan_filter,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    batch.len(),
+                    |_gpu| crate::ga10x_events::SEMSURF_KCB.reserve_slot(),
+                    |idx, fired, res| {
+                        batch[idx] = fired;
+                        reservations[idx] = res;
+                    },
+                );
             if rm_wrote {
                 // An RM waiter (including a silent value-only waiter with notify_handle == 0)
                 // wrote to backing memory that may be shared across GPUs; force another
@@ -14886,16 +14908,27 @@ fn poll_semsurf_waiters_and_queue(
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
+            for i in 0..n {
+                let f = batch[i];
                 if f.callback_fn != 0 {
-                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
-                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    let cb = semsurf_waiter_cb(
+                        f.gpu,
+                        f.client,
+                        f.handle,
+                        (f.callback_fn, f.callback_arg),
+                        0,
+                    );
+                    if let Some(res) = reservations[i].take() {
+                        let _ = res.commit(cb);
+                    } else {
+                        let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    }
                 } else if f.os_file != 0 {
                     // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
@@ -14912,7 +14945,7 @@ fn poll_semsurf_waiters_and_queue(
     fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
-        node.classes.has_semsurf_waiters()
+        node.classes.has_pending_semsurf_work()
             || fast_retry
             || mm_pending
             || loop_capped
@@ -17249,6 +17282,92 @@ mod tests {
             (0x16, 0x5e80, full - 1),
         ] {
             assert_eq!(mirror(event, raw, len), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn hwmon_thermal_rediscovery_retires_a_withdrawn_slot() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::r620_translate as r620;
+        let (gpu, owner, client, subdev) = (0x0007_0a04, 0x7794, 0xc1e0_0f05, 0x2080_0f05);
+        let info = ht::CMD_THERMAL_CHANNEL_GET_INFO;
+        let status = ht::CMD_THERMAL_CHANNEL_GET_STATUS;
+        // Even after GET_INFO withdraws slot zero, a caller can still ask
+        // for it and receive a plausible temperature in GET_STATUS.
+        let discovery = |present: bool| {
+            let mut p = [0; ht::LEN_THERMAL_CHANNEL_GET_INFO];
+            p[0x24..=0x28].fill(0xff);
+            if present {
+                wr(&mut p, 4, 1);
+                p[0x24] = 0;
+            }
+            assert_eq!(thermal_channel_reply(&p[..0x29]), None);
+            control_reply(info, 0, &p)
+        };
+        let edge = discovery(true);
+        let empty = discovery(false);
+        let mut request = [0; ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(ht::encode_thermal_channel_status_req(&mut request, 0));
+        let mut reading = request;
+        wr(&mut reading, 0x2c, 42 << 8);
+        let temp = control_reply(status, 0, &reading);
+        // The primaries fit, but the descriptor table is missing.
+        let short = control_reply(info, 0, &[0xff; 0x29]);
+        let replies = [&edge, &short, &temp, &empty, &temp, &edge, &temp]
+            .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        for size in [
+            ht::LEN_THERMAL_CHANNEL_GET_INFO,
+            r620::SIZE_610_THERMAL_CHANNEL_INFO,
+            r620::SIZE_620_THERMAL_CHANNEL_INFO,
+        ] {
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                    }
+                    let mut node = Node::new();
+                    let mut ask = |cmd, p: &mut [u8]| {
+                        control_through_pre(&mut node, (client, owner), subdev, cmd, p, &mut [])
+                    };
+                    crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
+                    for (step, primary) in [0, 0xff, 0].into_iter().enumerate() {
+                        let mut p = std::vec![0xff; size];
+                        assert_eq!(ask(info, &mut p), (Some(0), 0));
+                        assert_eq!(p[0x24], primary);
+                        if step == 0 {
+                            // A successful header without a full body cannot be copied back.
+                            let mut caller = std::vec![0xa5; size];
+                            assert_eq!(ask(info, &mut caller), (Some(0), ST_NOT_SUPPORTED));
+                            assert_eq!(caller, std::vec![0xa5; size]);
+                            assert_eq!(ga10x::get(gpu).unwrap().hwmon_therm_map().gpu_edge, Some(0));
+                        }
+                        let status_size = if size == r620::SIZE_620_THERMAL_CHANNEL_INFO {
+                            r620::SIZE_620_THERMAL_CHANNEL_STATUS
+                        } else {
+                            request.len()
+                        };
+                        let mut req = std::vec![0; status_size];
+                        assert!(ht::encode_thermal_channel_status_req(&mut req, 0));
+                        assert_eq!(ask(status, &mut req), (Some(0), 0));
+                        assert_eq!(&req[..reading.len()], &reading);
+                        let published = crate::rmapi_node::TEST_HWMON_SAMPLE
+                            .with(|last| last.borrow_mut().take());
+                        if primary == 0 {
+                            let sample = published.expect("thermal sample published");
+                            assert_eq!(sample.temp_mc, 42_000);
+                        } else if let Some(sample) = published {
+                            assert_eq!(sample.valid_mask & ht::VALID_TEMP, 0);
+                        }
+                    }
+                    // No reply to the final GET_INFO. A timeout supplies no new map.
+                    let mut p = std::vec![0xff; size];
+                    assert_eq!(ask(info, &mut p), (Some(0), ST_INVALID_STATE));
+                    assert_eq!(ga10x::get(gpu).unwrap().hwmon_therm_map().gpu_edge, Some(0));
+                    drop_client(gpu, client);
+                });
+                assert_eq!(gsp.rpc_timeouts(), 1);
+            });
         }
     }
 
@@ -26768,6 +26887,33 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn msa_clear_reaches_gsp_as_inline_v2() {
+        let (gpu, owner, client, object) = (0x632, KERNEL_MODESET_OWNER, 0xc1d0_0632, 0x7300_0632);
+        let mut node = Node::new();
+        let mut v1 = [0u8; 64];
+        wr(&mut v1, 4, 0x20);
+        v1[10] = 1;
+        let reply = control_reply(0x731381, 0, &[0xaa; 80]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            let before = v1;
+            let result = ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object, class: 0x73, ..EMPTY }));
+                let r = control_through_pre(&mut node, (client, owner), object, 0x73136a, &mut v1, &mut []);
+                drop_client(gpu, client);
+                r
+            });
+            assert_eq!(result, (Some(0), 0));
+            assert_eq!(v1, before);
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let sent = gsp.test_cmdq_payload(0, 120);
+            assert_eq!((rd(&sent, 8), rd(&sent, 16)), (0x731381, 80));
+            assert_eq!(&sent[40..92], &before[..52]);
+            assert_eq!(&sent[92..], &[0; 28]);
+        });
     }
 
     #[test]

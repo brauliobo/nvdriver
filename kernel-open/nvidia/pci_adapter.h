@@ -39,6 +39,7 @@ int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *pci, u64 offset);
  * `nv_rs_pci_finish_remove` reaps retained DMA only once the function is disconnected
  * (a bus-master drain alone does not prove GSP firmware has halted). */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
+void nv_rs_pci_close_access(struct nv_rs_pci *pci);
 void nv_rs_pci_finish_remove(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);

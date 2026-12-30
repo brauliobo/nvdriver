@@ -74,6 +74,7 @@ def _extract_worker() -> str:
             ),
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",
+            "static int nv_rs_open_admission(",
             "static int open_gpu_locked(",
         )
     ])

@@ -6,6 +6,7 @@
 
 struct device;
 struct pci_dev;
+struct nv_rs_pci;
 
 /* Quadro GV100 and Tesla V100 PCIe 16 GiB use the worker telemetry cache. */
 static inline bool nv_rs_hwmon_uses_worker_gv100(u16 vendor, u16 device)
@@ -17,6 +18,7 @@ static inline bool nv_rs_hwmon_uses_worker_gv100(u16 vendor, u16 device)
 #define NV_RS_HWMON_VALID_TEMP      (1u << 0)
 #define NV_RS_HWMON_VALID_TEMP_MAX  (1u << 1)
 #define NV_RS_HWMON_VALID_TEMP_CRIT (1u << 2)
+/* Legacy board statistic. The GV100 input uses the dated worker cache. */
 #define NV_RS_HWMON_VALID_POWER     (1u << 3)
 #define NV_RS_HWMON_VALID_POWER_CAP (1u << 4)
 #define NV_RS_HWMON_VALID_VOLT      (1u << 5)
@@ -115,17 +117,27 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 void nv_rs_hwmon_worker_session_open(struct device *dev);
 void nv_rs_hwmon_worker_stop(struct device *dev);
 void nv_rs_hwmon_worker_ready(struct device *dev);
-/* Order matches HwmonChannel in pmu_bringup.rs. Values are degrees C for HBM
- * and millidegrees C for die. */
+/* Order matches HwmonChannel in pmu_bringup.rs. Values are degrees C for HBM,
+ * millidegrees C for die and hotspot, and mW for board and PCIe power.
+ * The alarm is 0 or 1. */
 enum nv_rs_hwmon_worker_channel {
     NV_RS_HWMON_WORKER_HBM,
+    NV_RS_HWMON_WORKER_POWER,
     NV_RS_HWMON_WORKER_DIE,
+    NV_RS_HWMON_WORKER_HOTSPOT,
+    NV_RS_HWMON_WORKER_MAX_ALARM,
+    NV_RS_HWMON_WORKER_PCIE_SLOT,
+    NV_RS_HWMON_WORKER_PCIE_EXT,
     NV_RS_HWMON_WORKER_COUNT,
 };
 
 u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel);
 void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel,
                                u64 acquisition, u64 acquired_ns, bool valid, s64 value);
+
+/* Publishes a complete activation policy in millidegrees. Zero withdraws the pair. */
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, s32 max_mc,
+                                              s32 crit_mc, bool thermal1_sets_max);
 
 /* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);

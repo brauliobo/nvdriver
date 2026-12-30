@@ -12,11 +12,17 @@ enum Event {
     Clock,
     Read(u32),
     Complete(u32, u64, u64, bool, i32),
+    CacheHotspot(Option<i32>),
+    Hotspot(u64, Option<i32>),
+    Alarm(u64, Option<bool>),
 }
 
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static ADMISSION: Cell<u64> = const { Cell::new(0) };
+    static ALARM_ID: Cell<u64> = const { Cell::new(0) };
+    static DEVICE_ID: Cell<Result<u16, i32>> = const { Cell::new(Ok(0x1dba)) };
+    static EVENT_WORDS: Cell<[Result<u32, i32>; 2]> = const { Cell::new([Ok(0); 2]) };
 }
 
 fn record(event: Event) {
@@ -28,7 +34,28 @@ struct LockedGpuRegisters(Result<u32, i32>);
 impl LockedGpuRegisters {
     fn read32(&mut self, register: u32) -> Result<u32, i32> {
         record(Event::Read(register));
-        self.0
+        match register {
+            0x20798 => EVENT_WORDS.get()[0],
+            0x20780 => EVENT_WORDS.get()[1],
+            _ => self.0,
+        }
+    }
+
+    fn device_id(&self) -> Result<u16, i32> {
+        DEVICE_ID.get()
+    }
+
+    fn suspending(&self) -> bool {
+        false
+    }
+}
+
+mod rmapi_node {
+    use nv_rs_core::gpu::thermal_power::NvTemp;
+
+    pub fn set_live_gv100_hotspot(gpu_id: u32, acquired_ns: u64, temp: Option<NvTemp>) {
+        assert_eq!((gpu_id, acquired_ns), (super::GPU_ID, super::ACQUIRED_NS));
+        super::record(super::Event::CacheHotspot(temp.map(|temp| temp.0)));
     }
 }
 
@@ -38,6 +65,8 @@ fn nv_rs_hwmon_worker_begin(gpu_id: u32, channel: HwmonChannel) -> u64 {
             record(Event::Begin(gpu_id));
             ADMISSION.get()
         }
+        HwmonChannel::Hotspot => ADMISSION.get(),
+        HwmonChannel::MaxAlarm => ALARM_ID.get(),
         _ => unreachable!(),
     }
 }
@@ -55,8 +84,86 @@ fn nv_rs_hwmon_worker_update(
     let value = i32::try_from(value).unwrap();
     record(match channel {
         HwmonChannel::Die => Event::Complete(gpu_id, id, ns, valid, value),
+        HwmonChannel::Hotspot => Event::Hotspot(id, valid.then_some(value)),
+        HwmonChannel::MaxAlarm => Event::Alarm(id, valid.then_some(value != 0)),
         _ => unreachable!(),
     });
+}
+
+#[test]
+fn hotspot_and_thermal1_use_only_the_verified_read_registers() {
+    ADMISSION.set(11);
+    ALARM_ID.set(12);
+    for (enable, trigger, expected) in [
+        (Ok(0x6e), Ok(0x40), Some(true)),
+        (Ok(0x6e), Ok(0x390), Some(false)),
+        (Ok(0x2e), Ok(0x48), Some(false)),
+        (Ok(0x6e), Ok(u32::MAX), None),
+        (Ok(0x6e), Ok(0xbadf_1040), None),
+        (Ok(0x6e), Err(-5), None),
+    ] {
+        EVENT_WORDS.set([enable, trigger]);
+        runtime_gv100_thermal_status(&mut LockedGpuRegisters(Ok(0x4001_fff8)), GPU_ID, true);
+        assert_eq!(
+            EVENTS.take(),
+            [
+                Event::Clock,
+                Event::Read(0x20478),
+                Event::CacheHotspot(Some(-8)),
+                Event::Read(0x20798),
+                Event::Read(0x20780),
+                Event::Hotspot(11, Some(-32)),
+                Event::Alarm(12, expected),
+            ]
+        );
+    }
+    EVENT_WORDS.set([Ok(u32::MAX), Ok(0x40)]);
+    runtime_gv100_thermal_status(&mut LockedGpuRegisters(Ok(u32::MAX)), GPU_ID, true);
+    assert_eq!(
+        EVENTS.take(),
+        [
+            Event::Clock,
+            Event::Read(0x20478),
+            Event::CacheHotspot(None),
+            Event::Read(0x20798),
+            Event::Hotspot(11, None),
+            Event::Alarm(12, None),
+        ]
+    );
+}
+
+#[test]
+fn halt_loss_and_disabled_alarm_do_not_read_its_registers() {
+    ADMISSION.set(11);
+    ALARM_ID.set(12);
+    for (device, live) in [(Ok(0x1dba), false), (Err(-19), true)] {
+        DEVICE_ID.set(device);
+        runtime_gv100_thermal_status(&mut LockedGpuRegisters(Ok(0x6000_3608)), GPU_ID, live);
+        assert_eq!(
+            EVENTS.take(),
+            [
+                Event::Clock,
+                Event::CacheHotspot(None),
+                Event::Hotspot(11, None),
+                Event::Alarm(12, None),
+            ]
+        );
+    }
+    DEVICE_ID.set(Ok(0x1db4));
+    ADMISSION.set(0);
+    ALARM_ID.set(0);
+    runtime_gv100_thermal_status(&mut LockedGpuRegisters(Ok(0x6000_3608)), GPU_ID, true);
+    assert_eq!(
+        EVENTS.take(),
+        [
+            Event::Clock,
+            Event::Read(0x20478),
+            Event::CacheHotspot(Some(54 * 256 + 8)),
+        ]
+    );
+    DEVICE_ID.set(Ok(0x1db5));
+    runtime_gv100_thermal_status(&mut LockedGpuRegisters(Ok(0x6000_3608)), GPU_ID, true);
+    assert!(EVENTS.take().is_empty());
 }
 
 mod clock {

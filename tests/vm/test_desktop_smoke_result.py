@@ -41,6 +41,20 @@ class DesktopSmokeResultTests(unittest.TestCase):
                 self.assertEqual(read_smoke_result(serial, errors), result)
                 self.assertEqual(errors, expected)
 
+    def test_printk_caller_tags_can_interrupt_a_result(self):
+        serial = (
+            'NV_RS_DESK[    0.901338][    T1] init: starting\n'
+            'TOP_JSON {"passed":tr[    1.153489][    C0] fb0: switching to drm\nue,'
+            '"checks":{"atomic_modeset_vblank":true}}\n'
+        )
+        errors = []
+        expected = {"passed": True, "checks": {"atomic_modeset_vblank": True}}
+        self.assertEqual(read_smoke_result(serial, errors), expected)
+        self.assertEqual(errors, [])
+        kernel_only = '[    1.153489][T123456] driver: NV_RS_DESKTOP_JSON {"passed":true}\n'
+        self.assertIsNone(read_smoke_result(kernel_only, errors))
+        self.assertTrue(errors)
+
     def test_requires_one_object_with_a_boolean_passed_field(self):
         for payload in ('{"passed":"false"}', '{"passed":1}', '{}', '[1]', 'null',
                         'invalid', '{"passed":false}\nNV_RS_DESKTOP_JSON {"passed":true}'):

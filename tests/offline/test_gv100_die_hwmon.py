@@ -15,7 +15,7 @@ class Gv100DieHwmonTests(unittest.TestCase):
         fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             "\n".join((worker_channels(source), rust_function(source, "runtime_hwmon_die_temperature"),
-                       fixture)),
+                       rust_function(source, "runtime_gv100_thermal_status"), fixture)),
             "gv100_die_hwmon",
         )
 

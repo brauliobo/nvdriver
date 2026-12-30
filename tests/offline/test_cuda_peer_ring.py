@@ -63,9 +63,13 @@ class CompilerTests(unittest.TestCase):
     @staticmethod
     def _run_build_unittest(directory, compiler):
         script = """
+import signal
 import unittest
 from pathlib import Path
 from test_cuda_peer_ring import build_probe
+
+# Background jobs can inherit SIG_IGN. Exercise SIGINT during teardown.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 class Build(unittest.TestCase):
     def test_build(self):
@@ -141,10 +145,12 @@ unittest.main()
                 "wait\n",
             )
             script = """
-import os, select, sys
+import os, select, signal, sys
 from pathlib import Path
 from _process_group import run_process_group
 
+# Require Ctrl-C delivery in this child even if the outer runner ignores it.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 read_fd, write_fd = os.pipe()
 try:
     try:
