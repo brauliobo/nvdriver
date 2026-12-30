@@ -8649,6 +8649,10 @@ pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
 
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
+    let pending_joins = take_pending_kcb_joins();
+    if pending_joins.mask != 0 {
+        finish_pending_kcb_joins(&pending_joins);
+    }
     for s in SLOTS.iter() {
         match s.state.load(Ordering::Acquire) {
             ACTIVE => {
@@ -8659,13 +8663,7 @@ pub(crate) fn end_all() {
                     ga10x_gsp::retry_ga100_hbm_baseline_restore,
                 );
             }
-            ENDING => {
-                let pending_joins = take_pending_kcb_joins();
-                if pending_joins.mask != 0 {
-                    finish_pending_kcb_joins(&pending_joins);
-                }
-                s.wait_ending_complete(false);
-            }
+            ENDING => s.wait_ending_complete(false),
             _ => {}
         }
     }
