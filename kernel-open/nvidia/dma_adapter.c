@@ -70,7 +70,7 @@ bool nv_rs_has_retained(struct device *dev)
     mutex_lock(&nv_rs_retained_lock);
     for (r = nv_rs_retained_list; r && r->dev != dev; r = r->next) {}
     mutex_unlock(&nv_rs_retained_lock);
-    return r != NULL;
+    return r != NULL || nvdriver_pci_has_retained_claim(dev);
 }
 unsigned int nv_rs_free_retained(struct device *dev)
 {
@@ -86,6 +86,7 @@ unsigned int nv_rs_free_retained(struct device *dev)
         ++count;
     }
     mutex_unlock(&nv_rs_retained_lock);
+    count += nvdriver_pci_release_retained_after_flr(dev);
     return count;
 }
 static u64 allocate_token(void)

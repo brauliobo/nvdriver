@@ -202,6 +202,8 @@ struct nv_rs_pci {
 };
 
 static unsigned int mock_dma_slots = 0;
+bool nvdriver_pci_has_retained_claim(struct device *dev) { (void)dev; return false; }
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev) { (void)dev; return 0; }
 
 bool nvdriver_pci_dma_reserve_slot(void)
 {
