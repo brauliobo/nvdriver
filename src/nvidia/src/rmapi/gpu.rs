@@ -12331,21 +12331,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Writes the threshold of a slot of `rec`, which has thresholds.
-    fn set_semsurf_threshold(
-        &self,
-        rec: &SemSurfEntry,
-        index: u64,
-        min_wait: u64,
-        os: &mut dyn OsMemory,
-    ) -> NvStatus {
-        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
-        else {
-            return status::INVALID_STATE;
-        };
-        os.kernel_write(gpu, pages, off, &min_wait.to_le_bytes())
-    }
-
     /// Arms the non-stall interrupt for a monitored-fence wait on Ampere+.
     #[inline(never)]
     pub fn lower_semsurf_threshold(
