@@ -272,8 +272,10 @@ RECORD
     fi
     activation_root rm -f "$dependency_restore_pending" "$disk_rollback_done" \
         "$restored_core_snapshot" "$legacy_restore_pending" || return
-    printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
-        activation_root tee "$installation_snapshot" >/dev/null || return
+    journal_file=$installation_snapshot.$$
+    printf '%s\n' "v3 $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
+        activation_root tee "$journal_file" >/dev/null || return
+    activation_root mv -f -- "$journal_file" "$installation_snapshot" || return
     if [ "$activation_owner" = install ] && [ "$restore_dir" = "$nvdriver_default_rollback_workspace" ]; then
         activation_root touch "$activation_pending"
     else

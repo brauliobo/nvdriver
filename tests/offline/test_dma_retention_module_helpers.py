@@ -140,12 +140,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
         (self.run_dir / "activation.pending").write_text("")
-        blocked = self.run_sh("acquire_dma_retention_lock")
-        self.assertNotEqual(blocked.returncode, 0)
-        recovery = self.run_sh('acquire_dma_retention_lock --recovery && printf "ok\\n"')
-        self.assertEqual(recovery.returncode, 0, recovery.stderr)
-        self.assertEqual(recovery.stdout.strip(), "ok")
-
+        self.assertNotEqual(self.run_sh("acquire_dma_retention_lock").returncode, 0)
+        rec = self.run_sh('acquire_dma_retention_lock --recovery && printf "ok\\n"')
+        self.assertEqual((rec.returncode, rec.stdout.strip()), (0, "ok"), rec.stderr)
 
 if __name__ == "__main__":
     unittest.main()
