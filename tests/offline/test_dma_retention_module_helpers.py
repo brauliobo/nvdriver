@@ -102,6 +102,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         bad_apply = self.run_sh('apply_retention_policy "other=1"')
         self.assertNotEqual(bad_apply.returncode, 0)
 
+        param.write_text("0000:00:00.0\n")
+        changed = self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertEqual(param.read_bytes().rstrip(b"\0"), b"0000:b3:00.0")
+
     def test_journal_roundtrip_and_pending_workspace(self):
         restore = self.tmp / "restore"
         restore.mkdir()
