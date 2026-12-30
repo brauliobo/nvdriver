@@ -47191,7 +47191,10 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
         let mut r = SplitFailureReservation::new(&mut f, r2).unwrap();
         assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
         // Reusing an already-committed reservation fails closed without touching memory.
+        os.err.remove(&3);
+        let cnt0 = os.cnt;
         assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
+        assert_eq!(os.cnt, cnt0);
     }
     assert!(os.cnt[2] == 1 && find(&f, 3, 0) == Some(FK::Poisoned));
 
