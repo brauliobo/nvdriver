@@ -11210,8 +11210,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let mut at = 0;
         while let Some(first) = self.semsurf_waiters.get(at) {
             let slot = slot_of(self.semsurfs.as_slice(), &first);
-            // the surface with thresholds, the lowest value of its waiters that stay, and whether one was taken
-            let (mut monitored, mut lowest, mut taken) = (None, u64::MAX, false);
+            // the monitored threshold target for this slot (if any) and whether a waiter was taken
+            let (mut monitored, mut taken) = (None, false);
             let mut busy = false;
             while let Some(w) = self.semsurf_waiters.get(at) {
                 if slot_of(self.semsurfs.as_slice(), &w) != slot {
@@ -11230,22 +11230,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     // done: the normal poll must not do it again if the value is lowered
                     w.new_val = 0;
                 }
-                let thresholds = rec.filter(|rec| rec.monitored_fence);
-                monitored = monitored.or(thresholds);
+                let target = rec.and_then(|rec| self.monitored_threshold_surface(&rec));
+                monitored = monitored.or(target);
                 if ended && !busy && w.callback_fn != 0 && room() {
                     self.semsurf_waiters[at] = None;
                     taken = true;
                     queue(w.fired(0), reached == Ok(true));
-                } else if thresholds.is_some() {
-                    lowest = lowest.min(w.wait_val);
                 }
                 at += 1;
             }
             if let Some(rec) = monitored.filter(|_| taken) {
-                let st = self.set_semsurf_threshold(&rec, first.index, lowest, os);
-                if semsurf_threshold_needs_retry(st, lowest) {
-                    self.defer_semsurf_threshold(rec.id, first.index, os);
-                }
+                self.refresh_semsurf_threshold_after_removal(&rec, first.index, os);
             }
         }
     }
