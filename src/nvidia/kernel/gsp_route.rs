@@ -15037,15 +15037,19 @@ pub extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
 
 /// Dispatches any deferred `0x78`/`0x7e` kernel callbacks for the GPU slots in `slot_mask` and
 /// releases the GPU lifetime references acquired by [`nv_rs_gpu_acquire_pending_kcb_refs`].
+/// When `slot_mask == 0`, drains the global `SEMSURF_KCB` queue once after all pinned GPU slots
+/// have finished dispatching.
 ///
 /// # Safety
-/// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
+/// Every set bit in `slot_mask` MUST have been returned by [`nv_rs_gpu_acquire_pending_kcb_refs`]
+/// and MUST be consumed at most once. Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`,
+/// or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
+pub unsafe extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
     if slot_mask != 0 {
-        ga10x::dispatch_pending_kcb_slots(slot_mask);
-    }
-    if crate::ga10x_events::SEMSURF_KCB.has_pending() {
+        // SAFETY: Caller upholds the single-consumption ownership contract for `slot_mask`.
+        unsafe { ga10x::dispatch_pending_kcb_slots(slot_mask) };
+    } else if crate::ga10x_events::SEMSURF_KCB.has_pending() {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
     }
 }

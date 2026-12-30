@@ -7739,8 +7739,11 @@ pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
 /// Dispatches pending `0x78`/`0x7e` kernel callbacks for every slot bit in `mask` and releases
 /// each slot's lifetime reference acquired by [`acquire_pending_kcb_slot`].
 ///
-/// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
-pub(crate) fn dispatch_pending_kcb_slots(mask: u32) {
+/// # Safety
+/// Every set bit in `mask` MUST correspond to a `dispatch_refs` pin acquired by
+/// [`acquire_pending_kcb_slot`] that has not already been consumed, and the caller MUST NOT hold
+/// `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
+pub(crate) unsafe fn dispatch_pending_kcb_slots(mask: u32) {
     for (i, s) in SLOTS.iter().enumerate() {
         if (mask & (1u32 << i)) == 0 {
             continue;
@@ -10629,7 +10632,8 @@ mod tests {
                 let mask = acquire_pending_kcb_slot(0);
                 assert_eq!(mask, 1u32 << 0);
                 assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::Acquire), 1);
-                dispatch_pending_kcb_slots(mask);
+                // SAFETY: `mask` was returned by `acquire_pending_kcb_slot` above and is consumed once here.
+                unsafe { dispatch_pending_kcb_slots(mask) };
                 assert_eq!(observed.load(Ordering::Acquire), 1);
                 assert_eq!(SLOTS[0].dispatch_refs.load(Ordering::Acquire), 0);
                 assert!(!has_pending_kcb_slots());

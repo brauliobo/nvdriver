@@ -12348,6 +12348,8 @@ static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
         nv_rs_gpu_dispatch_pending_kcbs(mask);
         mask = nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(next_start);
     }
+    /* Drain global SEMSURF_KCB once after all pinned GPU slots finish dispatching. */
+    nv_rs_gpu_dispatch_pending_kcbs(0);
 }
 
 /* Caller holds nv_rs_rmapi_lock. Takes any cancellation joins so the caller can wait after unlock. */
