@@ -8460,9 +8460,9 @@ impl SplitMaxRollback {
             _ => {
                 let cur = os.kernel_read_u64_status(g, p, o)?;
                 if cur == self.provisional_max {
-                    let st = os_write_le(os, g, p, o, self.orig_max, true);
-                    if st != status::OK {
-                        return Err(st);
+                    match os_write_le(os, g, p, o, self.orig_max, true) {
+                        status::OK => {}
+                        st => return Err(st),
                     }
                 }
                 cur
@@ -8473,7 +8473,6 @@ impl SplitMaxRollback {
             .ok_or(status::INVALID_STATE)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitSlotFailureKind {
     Reserved,
@@ -8481,45 +8480,50 @@ pub enum SplitSlotFailureKind {
     Poisoned,
 }
 
-/// Seqlock guard coordinating a single writer (`&mut self`, serialized by the RM node lock)
-/// with concurrent lockless readers. Words: `[0]=seq, [1..5]=[sem, max, off, prior]`.
+/// Seqlock guard coordinating writers (serialized via `writing`) with concurrent lockless `&self`
+/// readers. Words: `[0]=seq, [1..5]=[sem, max, off, prior]`.
 #[derive(Default)]
-pub struct InFlightSplitGuard([core::sync::atomic::AtomicU64; 5]);
+pub struct InFlightSplitGuard {
+    words: [core::sync::atomic::AtomicU64; 5],
+    writing: core::sync::atomic::AtomicBool,
+}
 impl InFlightSplitGuard {
     pub const fn new() -> Self {
-        Self([const { core::sync::atomic::AtomicU64::new(0) }; 5])
+        Self {
+            words: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
+            writing: core::sync::atomic::AtomicBool::new(false),
+        }
     }
     #[inline]
     pub fn seq_load(&self) -> u64 {
-        self.0[0].load(core::sync::atomic::Ordering::Acquire)
+        self.words[0].load(core::sync::atomic::Ordering::Acquire)
     }
-    pub fn begin(&mut self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
-        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+    pub fn begin(&self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        while self.writing.swap(true, Acquire) {
+            core::hint::spin_loop();
+        }
         let vals = [s.sem_pages, s.max_pages, s.slot_off, prior];
-        for (a, x) in self.0[1..].iter().zip(vals) {
+        for (a, x) in self.words[1..].iter().zip(vals) {
             a.store(x, Relaxed);
         }
-        self.0[0].fetch_add(1, SeqCst);
+        self.words[0].fetch_add(1, SeqCst);
         SplitGuardScope(self)
     }
     fn matching_at_seq(&self, seq1: u64, s: SplitSlot) -> Option<u64> {
         use core::sync::atomic::{fence, Ordering::*};
-        let v = [1, 2, 3, 4].map(|i| self.0[i].load(Relaxed));
+        let v = [1, 2, 3, 4].map(|i| self.words[i].load(Relaxed));
         fence(SeqCst);
         let same = v[0] == s.sem_pages && v[1] == s.max_pages && v[2] == s.slot_off;
         (self.seq_load() == seq1 && same).then_some(v[3])
     }
 }
-pub struct SplitGuardScope<'a>(&'a mut InFlightSplitGuard);
-impl SplitGuardScope<'_> {
-    #[inline]
-    pub fn guard(&self) -> &InFlightSplitGuard {
-        self.0
-    }
-}
+pub struct SplitGuardScope<'a>(&'a InFlightSplitGuard);
 impl Drop for SplitGuardScope<'_> {
     fn drop(&mut self) {
-        self.0 .0[0].fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        use core::sync::atomic::Ordering::{Release, SeqCst};
+        self.0.words[0].fetch_add(1, SeqCst);
+        self.0.writing.store(false, Release);
     }
 }
 
@@ -8573,18 +8577,16 @@ pub fn read_split_consistent(
     s: SplitSlot,
 ) -> SplitReadResult {
     let e = SplitReadResult::Error;
+    let r = |os: &mut dyn OsMemory, mo| {
+        os.kernel_read_u64_status(s.max_gpu, s.max_pages, mo)
+            .map_err(e)
+    };
     read_split_consistent_with(g, f, s, |mo| {
-        let m1 = os
-            .kernel_read_u64_status(s.max_gpu, s.max_pages, mo)
-            .map_err(e)?;
+        let m1 = r(os, mo)?;
         let lo = os_read_u32_mut(os, s.sem_gpu, s.sem_pages, s.slot_off).map_err(e)?;
-        let m2 = os
-            .kernel_read_u64_status(s.max_gpu, s.max_pages, mo)
-            .map_err(e)?;
-        Ok((m1, lo, m2))
+        Ok((m1, lo, r(os, mo)?))
     })
 }
-
 /// Immutable-OS variant of [`read_split_consistent`].
 #[inline(never)]
 pub fn read_split_consistent_ref(
@@ -8595,13 +8597,13 @@ pub fn read_split_consistent_ref(
 ) -> SplitReadResult {
     let p = SplitReadResult::Poisoned;
     read_split_consistent_with(g, f, s, |mo| {
-        let m1 = os.kernel_read_u64(s.max_pages, mo).ok_or(p)?;
-        let lo = os.kernel_read_u64(s.sem_pages, s.slot_off).ok_or(p)? as u32;
-        let m2 = os.kernel_read_u64(s.max_pages, mo).ok_or(p)?;
-        Ok((m1, lo, m2))
+        Ok((
+            os.kernel_read_u64(s.max_pages, mo).ok_or(p)?,
+            os.kernel_read_u64(s.sem_pages, s.slot_off).ok_or(p)? as u32,
+            os.kernel_read_u64(s.max_pages, mo).ok_or(p)?,
+        ))
     })
 }
-
 fn semsurf_set_err(st: NvStatus) -> NvStatus {
     if st == status::OK || st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
         st
@@ -8609,7 +8611,6 @@ fn semsurf_set_err(st: NvStatus) -> NvStatus {
         status::INVALID_STATE
     }
 }
-
 fn check_bounced(
     c: &mut Option<bool>,
     os: &mut dyn OsMemory,
@@ -8657,7 +8658,7 @@ pub fn atomic_set_u64(os: &mut dyn OsMemory, g: u32, p: u64, o: u64, desired: u6
 #[inline(never)]
 pub fn atomic_set_split_32(
     os: &mut dyn OsMemory,
-    in_flight: &mut InFlightSplitGuard,
+    in_flight: &InFlightSplitGuard,
     lookup: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
     mut on_rollback_failure: impl FnMut(SplitSlotFailureKind),
     s: SplitSlot,
@@ -8668,7 +8669,7 @@ pub fn atomic_set_split_32(
     let (sg, sp, mg, mp, o) = (s.sem_gpu, s.sem_pages, s.max_gpu, s.max_pages, s.slot_off);
     let (mo, desired_lo) = (o + SEMSURF_MAX_SUBMITTED_OFF, desired as u32);
     let (mut payload_bounced, mut max_bounced) = (None, None);
-    for _ in 0..64 {
+    'outer: for _ in 0..64 {
         let (cur_max, mut exp_lo) = match read_split_consistent(in_flight, &lookup, os, s) {
             SR::Consistent(m, lo) => (m, lo),
             SR::Retry | SR::InFlightPrior(_) => return Err(status::BUSY_RETRY),
@@ -8678,36 +8679,48 @@ pub fn atomic_set_split_32(
         let sem_b = check_bounced(&mut payload_bounced, os, (sg, sp, o, 4))?;
         let max_b = check_bounced(&mut max_bounced, os, (mg, mp, mo, 8))?;
         let needs_bump = desired > cur_max;
-        let stored = reconstruct_split_64(cur_max.max(desired), desired_lo);
+        let mut live_max = cur_max.max(desired);
         let _guard = in_flight.begin(s, reconstruct_split_64(cur_max, exp_lo));
-        if needs_bump && max_b {
-            match os_write_le(os, mg, mp, mo, desired, true) {
-                status::OK => {}
-                st => return Err(semsurf_set_err(st)),
-            }
-        } else if needs_bump {
-            match os.kernel_cmpxchg_u64(mg, mp, mo, cur_max, desired) {
-                Ok(obs) if obs == cur_max => {}
-                Ok(_) => continue,
-                Err(st) if st == status::NOT_SUPPORTED => {
-                    max_bounced = Some(true);
-                    continue;
+        if needs_bump {
+            let st = if max_b {
+                os_write_le(os, mg, mp, mo, desired, true)
+            } else {
+                match os.kernel_cmpxchg_u64(mg, mp, mo, cur_max, desired) {
+                    Ok(obs) if obs == cur_max => status::OK,
+                    Ok(_) => continue,
+                    Err(st) if st == status::NOT_SUPPORTED => {
+                        max_bounced = Some(true);
+                        continue;
+                    }
+                    Err(st) => st,
                 }
-                Err(st) => return Err(semsurf_set_err(st)),
+            };
+            if st != status::OK {
+                return Err(semsurf_set_err(st));
             }
         }
-        let (mut fail, mut write_lo) = (status::BUSY_RETRY, sem_b);
+        let mut fail = status::BUSY_RETRY;
+        let mut write_lo = sem_b;
         if !write_lo {
             for _ in 0..64 {
                 match os.kernel_cmpxchg_u32(sg, sp, o, exp_lo, desired_lo) {
-                    Ok(obs) if obs == exp_lo => return Ok(stored),
-                    Ok(obs) => exp_lo = obs,
-                    Err(st) if st == status::NOT_SUPPORTED => {
-                        write_lo = true;
-                        break;
+                    Ok(obs) if obs == exp_lo => {
+                        return Ok(reconstruct_split_64(live_max, desired_lo))
                     }
+                    Ok(_) if !needs_bump => continue 'outer,
+                    Ok(obs) => match os.kernel_read_u64_status(mg, mp, mo) {
+                        Ok(m) => (live_max, exp_lo) = (live_max.max(m), obs),
+                        Err(st) => {
+                            fail = semsurf_set_err(st);
+                            break;
+                        }
+                    },
                     Err(st) => {
-                        fail = semsurf_set_err(st);
+                        if st == status::NOT_SUPPORTED {
+                            write_lo = true;
+                        } else {
+                            fail = semsurf_set_err(st);
+                        }
                         break;
                     }
                 }
@@ -8716,15 +8729,14 @@ pub fn atomic_set_split_32(
         if write_lo {
             fail = semsurf_set_err(os_write_le(os, sg, sp, o, u64::from(desired_lo), false));
             if fail == status::OK {
-                return Ok(stored);
+                return Ok(reconstruct_split_64(live_max, desired_lo));
             }
         }
         if needs_bump {
-            let (orig_max, provisional_max, bounced) = (cur_max, desired, max_b);
             let rb = SplitMaxRollback {
-                orig_max,
-                provisional_max,
-                bounced,
+                orig_max: cur_max,
+                provisional_max: desired,
+                bounced: max_b,
             };
             match rb.restore(os, mg, mp, mo) {
                 Ok(()) => {}
