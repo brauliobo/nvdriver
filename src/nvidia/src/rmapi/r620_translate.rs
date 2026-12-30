@@ -1869,8 +1869,6 @@ impl GpuInfoV2Plan {
     }
 }
 
-/// Mask for `NV2080_CTRL_GPU_INFO_INDEX_INDEX` (bits `23:0`, `ctrl2080gpu.h:65`).
-const GPU_INFO_INDEX_MASK: u32 = 0x00ff_ffff;
 /// `INDEX_FORWARD_TO_PHYSICAL` (`NV2080_CTRL_GPU_INFO_INDEX_RESERVED`, bit 31): set by a vGPU
 /// guest or GSP client RM on entries that physical RM must answer (`subdevice_ctrl_gpu_kernel.c:87`).
 const GPU_INFO_INDEX_FORWARD_TO_PHYSICAL: u32 = 0x8000_0000;
@@ -1897,7 +1895,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     };
     let mut i = 0usize;
     while i < count {
-        let base_idx = idx::u32(r620_in, 4 + i * 8) & GPU_INFO_INDEX_MASK;
+        let base_idx = crate::gpu::cpu_rm_info::gpu_info_base_index(idx::u32(r620_in, 4 + i * 8));
         if base_idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
@@ -1980,7 +1978,7 @@ pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], upt
     while i < count {
         if !plan.is_forwarded(i) {
             let raw_idx = idx::u32(r620_out, 4 + i * 8);
-            let base_idx = raw_idx & GPU_INFO_INDEX_MASK;
+            let base_idx = crate::gpu::cpu_rm_info::gpu_info_base_index(raw_idx);
             wr32(
                 r620_out,
                 4 + i * 8,
@@ -3182,14 +3180,14 @@ mod tests {
         assert_eq!(idx::u32(&v580, 4), fwd_raw);
         assert_eq!(idx::u32(&v580, 8), 0x1234_5678);
 
-        // Reply preserves bit 31 on the forwarded entry and sets reply data.
-        wr32(&mut v580, 4, fwd_raw);
+        // Simulated physical-RM reply clears bit 31 on the forwarded entry and sets reply data.
+        wr32(&mut v580, 4, 0x11);
         wr32(&mut v580, 8, 0xabcd_0011);
         gpu_info_v2_decode_batch(&plan, 0, 1, &v580, &mut r620);
         gpu_info_v2_fill_r620_only(&plan, &mut r620, 99);
 
-        // Forwarded entry preserves bit 31 and receives 580 reply data.
-        assert_eq!(idx::u32(&r620, 4), fwd_raw);
+        // Decode writes back the reply's raw index word (bit 31 cleared by physical RM) and data.
+        assert_eq!(idx::u32(&r620, 4), 0x11);
         assert_eq!(idx::u32(&r620, 8), 0xabcd_0011);
         // R620-only entry clears bit 31 and zeroes data.
         assert_eq!(idx::u32(&r620, 12), 0x48);
@@ -3197,6 +3195,25 @@ mod tests {
         // Local GPU_UPTIME entry clears bit 31 and fills uptime_s.
         assert_eq!(idx::u32(&r620, 20), GPU_INFO_INDEX_GPU_UPTIME);
         assert_eq!(idx::u32(&r620, 24), 99);
+
+        // R610 boundary with high bit set: max R610 index passes, max + 1 is rejected.
+        let mut r610 = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut r610, 0, 1);
+        wr32(
+            &mut r610,
+            4,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | GPU_INFO_INDEX_MAX_610,
+        );
+        assert!(gpu_info_v2_plan(&r610).is_ok());
+        wr32(
+            &mut r610,
+            4,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | (GPU_INFO_INDEX_MAX_610 + 1),
+        );
+        assert_eq!(
+            gpu_info_v2_plan(&r610).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
 
         // base_idx > GPU_INFO_INDEX_MAX_620 is still rejected when high bits are set.
         wr32(
