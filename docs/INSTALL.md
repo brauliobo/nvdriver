@@ -698,7 +698,7 @@ sudo rmmod nvidia_rs
 
 Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
 
-Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
+Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails before the reset, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
 
 | Error | Meaning |
 |---|---|

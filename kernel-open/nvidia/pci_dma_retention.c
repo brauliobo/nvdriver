@@ -200,6 +200,12 @@ bool nvdriver_pci_has_retained_claim(struct device *dev)
     mutex_unlock(&claim_lock);
     return found;
 }
+/*
+ * Callers must hold the PCI device lock immediately after a completed root-initiated FLR
+ * (release_retained_store -> nv_rs_pci_flr_unbound). That FLR provides firmware-halt proof, so
+ * this path intentionally bypasses nv_rs_pci_confirm_claim_idle() while still verifying
+ * nv_rs_pci_claim_dma_config_matches() before freeing backing memory.
+ */
 unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev)
 {
     struct nv_rs_pci_claim **link, *claim;

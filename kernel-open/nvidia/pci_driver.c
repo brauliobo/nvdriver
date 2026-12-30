@@ -2162,6 +2162,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     struct device *dev = bus_find_device_by_name(&pci_bus_type, NULL, buf);
     struct pci_dev *pdev;
     unsigned int freed = 0;
+    bool flr_done = false;
     int error;
 
     if (!dev)
@@ -2194,6 +2195,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
         error = -ENOSPC;
     if (!error) {
+        flr_done = true;
         nv_rs_modeset_clear_disp_instmem(nv_rs_pdev_gpu_id(pdev));
         freed = nv_rs_free_retained(dev);
         if (nv_rs_has_retained(dev))
@@ -2203,7 +2205,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
 out_put:
     pm_runtime_put_noidle(dev);
 out:
-    if (error && freed)
+    if (error && flr_done)
         dev_warn(dev, "nvidia_rs: FLR done, %u retained sets freed, but retained memory remains (%d)\n",
                  freed, error);
     else if (error)
