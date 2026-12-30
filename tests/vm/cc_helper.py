@@ -74,6 +74,15 @@ KMS_FAIL_NOOP_STUB = (
     "static inline int kms_fail_stub(int st) { return st; }\n"
     "#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))"
 )
+KMS_DP_SLEEP_RESTORE_STUBS = (
+    "static bool kms_dp_link_down_test(const struct nv_rs_kms_device *d, u32 dpy) "
+    "{ (void)d; (void)dpy; return false; }\n"
+    "static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *d, u32 dpy, bool r) "
+    "{ (void)d; (void)dpy; (void)r; }\n"
+    "static bool kms_dp_dpy_owned_by_other_head(const struct nv_rs_kms_device *d, "
+    "const struct nv_rs_kms_head_state *hs, u32 dpy) "
+    "{ (void)d; (void)hs; (void)dpy; return false; }"
+)
 KMS_HDMI_COMMIT_NOOP_STUBS = (
     "static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) "
     "{ (void)d; (void)dpy; (void)hz; return 0; }\n"

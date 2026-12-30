@@ -3282,6 +3282,9 @@ pub struct GpuFacts {
     /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
     pub vbios_pwr_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrDevices>>,
+    /// VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`) decoded for `0x2080a616`.
+    pub vbios_pwr_equations:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrEquations>>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3297,6 +3300,9 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// Active VOLT 3.x Voltage Rail Table 1.0 mask (`BIT 'P'` v2 slot `0x68`,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask`]) for `0x2080b213`.
+    pub vbios_volt_rail_mask: Option<u32>,
     /// The `0x20802605` reply of the legacy volt load
     /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
     /// `vbios_volt3x_built` is `Some(false)`.
@@ -3485,6 +3491,19 @@ impl GpuProps {
             rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog::new(),
             edp_power: crate::gpu::edp_power::EdpPowerSequencer::new(),
         }
+    }
+
+    /// Native `0x0080_1909` (`CMD_PERF_SET_CUDA_LIMIT`) refcount transition (`_nv022243rm`).
+    pub fn apply_cuda_limit(&mut self, enable: u8) -> NvStatus {
+        if enable == 0 {
+            if self.cuda_limit_refs == 0 {
+                return status::INVALID_REQUEST;
+            }
+            self.cuda_limit_refs -= 1;
+        } else {
+            self.cuda_limit_refs = self.cuda_limit_refs.saturating_add(1);
+        }
+        status::OK
     }
 
     /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
@@ -3688,6 +3707,7 @@ impl GpuFacts {
             vbios_no_pwr_limit: false,
             vbios_ina3221: None,
             vbios_pwr_devices: None,
+            vbios_pwr_equations: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_video_util: Default::default(),
@@ -3701,6 +3721,7 @@ impl GpuFacts {
             vbios_volt_pwm: None,
             vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
+            vbios_volt_rail_mask: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             vbios_fan_policies: None,
@@ -4141,15 +4162,19 @@ impl GpuFacts {
         }
     }
 
+    /// Tesla P4 (`GP104`, `10de:1bb3`).
+    pub fn is_tesla_p4(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 4, 0x1bb3)
+    }
+
     /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`) and the Tesla P4
     /// (`10de:1bb3`), whose whole reply set is known (`docs/gp102-p40-clock-controls.md`). A
     /// GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
     pub fn has_tesla_clocks(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
-        matches!(
-            (architecture, implementation, self.pci_device_id >> 16),
-            (0x130, 2, 0x1b38) | (0x130, 4, 0x1bb3)
-        )
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+            || self.is_tesla_p4()
     }
 
     /// GP102 to GP108, where `0x20809004` answers the domain of the public video clock (NVDCLK in
@@ -9634,6 +9659,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls_live: usize,
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
+    /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
+    pub(super) semsurfs_orphaned: bool,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
@@ -9801,6 +9828,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls_live: 0,
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
+            semsurfs_orphaned: false,
             semsurf_waiters: Slab::new(),
             pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
             semsurf_rescan: None,
@@ -10588,38 +10616,58 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
-        if id == 0 {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        s.refcount = s.refcount.saturating_sub(1);
+        if s.refcount == 0 {
+            self.drop_semsurf(id, os, engine);
+        }
+    }
+
+    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
+    pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        if !self.semsurfs_orphaned {
             return;
         }
-        let mut drop_id = None;
-        for slot in self.semsurfs.iter_mut() {
-            if let Some(s) = slot {
-                if s.id == id {
-                    s.refcount = s.refcount.saturating_sub(1);
-                    if s.refcount == 0 {
-                        drop_id = Some(id);
-                        *slot = None;
-                    }
-                    break;
-                }
+        self.semsurfs_orphaned = false;
+        for idx in 0..self.semsurfs.len() {
+            let Some(surface) = &mut self.semsurfs[idx] else {
+                continue;
+            };
+            let id = surface.id;
+            let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
+            // only entries hold references, and the teardown did not give back those of the ones it dropped
+            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            if left > 0 {
+                surface.refcount = left as u32;
+            } else {
+                self.drop_semsurf(id, os, engine);
             }
         }
-        if let Some(id) = drop_id {
-            for wslot in self.semsurf_waiters.iter_mut() {
-                if wslot.is_some_and(|w| w.semsurf_id == id) {
-                    *wslot = None;
-                }
+    }
+
+    /// Frees a surface without references. One that a kernel callback still waits on, of a client whose entry a GPU
+    /// teardown dropped, stays for the poll and for the next [`Self::reap_semsurfs`].
+    fn drop_semsurf(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let calls = |w: &SemSurfWaiter| w.callback_fn != 0 && w.semsurf_id == id;
+        if self.semsurf_waiters.iter().flatten().any(calls) {
+            self.semsurfs_orphaned = true;
+            return;
+        }
+        for slot in self.semsurfs.iter_mut() {
+            if slot.is_some_and(|s| s.id == id) {
+                *slot = None;
             }
-            for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
-                if let Some(mem) = self.memory.remove(0, pin_handle) {
-                    self.release_backing_if_unreferenced(
-                        os,
-                        engine,
-                        mem.gpu,
-                        mem.size,
-                        mem.backing,
-                    );
-                }
+        }
+        for wslot in self.semsurf_waiters.iter_mut() {
+            if wslot.is_some_and(|w| w.semsurf_id == id) {
+                *wslot = None;
+            }
+        }
+        for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
+            if let Some(mem) = self.memory.remove(0, pin_handle) {
+                self.release_backing_if_unreferenced(os, engine, mem.gpu, mem.size, mem.backing);
             }
         }
     }
@@ -14397,6 +14445,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     while let Some(s_slot) = self.space_slot(c, h) {
                         let _ = self.clear_space_slot(s_slot);
                     }
+                    // no later free finds the entry; the surface must not go here, callbacks queued for it are to run
+                    self.semsurfs_orphaned |= entry.kind == Kind::SemaphoreSurface;
                 }
             }
         }
@@ -16357,6 +16407,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
+        let gpus = &*self.gpus;
         // Objects that implement INotifier (Subdevice, Channel, EngineObject, display/sync BinaryApi
         // and ContextDma).
         let source = |handle: u32| {
@@ -16365,6 +16416,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == handle)?;
             let kind = match entry.kind {
+                Kind::Subdevice if gpus.facts(entry.gpu_id).is_some_and(GpuFacts::is_tesla_p4) => {
+                    event::Source::SubdeviceOsNonstall
+                }
                 Kind::Subdevice => event::Source::Subdevice,
                 Kind::Channel | Kind::EngineObject | Kind::BinaryApi | Kind::ContextDma => {
                     event::Source::Notifier
@@ -17076,6 +17130,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                 }
             }
+            // one that a GPU teardown left would hold its memory against the new one
+            self.classes.reap_semsurfs(self.os, self.engine);
             let id = self.classes.next_semsurf_id;
             let mut memory_id = id;
             if let memory::Backing::System { pages, .. } = sem_mem.backing {
@@ -19061,6 +19117,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::INVALID_PARAM_STRUCT
                 }
             }
+            ctrl_ext4::CMD_CLK_901D
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_progs_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_CLK_901F
                 if gpu.is_physical()
                     && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
@@ -19111,6 +19173,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
             {
                 crate::rmapi::nvml_ctrl::clk_freq_controllers_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
+            ctrl_ext4::CMD_CLK_90B2
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_nafll_devices_control_tesla(
                     clocks,
                     gpu.tesla_gpc_mask(),
                     params,
@@ -19176,6 +19247,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 devs.with_table(|d| {
                     if let Some(d) = d.filter(|d| d.is_valid()) {
                         st = crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(d, params);
+                    }
+                });
+                st
+            }
+            ctrl_ext4::CMD_PMGR_A616 if let Some(eqs) = gpu.vbios_pwr_equations => {
+                let mut st = status::NOT_SUPPORTED;
+                eqs.with_table(|e| {
+                    if let Some(e) = e.filter(|e| e.is_valid()) {
+                        st = crate::rmapi::nvml_ctrl::pmgr_pwr_equations_info(e, params);
                     }
                 });
                 st
@@ -19343,17 +19423,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.uses_gsp_rm(),
             ),
             // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
-            CMD_PERF_SET_CUDA_LIMIT => {
-                if params[0] == 0 {
-                    if gpu.props.cuda_limit_refs == 0 {
-                        return NvStatus(0x3f);
-                    }
-                    gpu.props.cuda_limit_refs -= 1;
-                } else {
-                    gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
-                }
-                status::OK
-            }
+            CMD_PERF_SET_CUDA_LIMIT => gpu.props.apply_cuda_limit(params[0]),
             // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
             CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
@@ -21519,6 +21589,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
+            // `_nv058691rm` (`0x2080b213`, 1036 B): VOLT 3.x Voltage Rail Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B213 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_control_for_gpu(gpu, params)
             }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.

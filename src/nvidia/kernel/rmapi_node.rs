@@ -3633,6 +3633,9 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             let node = &mut *ptr;
+            // The surfaces lose their objects below, and the next close may free their pages (`reap_semsurfs`). Not every
+            // caller has taken them out of the fast table.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             crate::gsp_route::end_rm_semsurf_callbacks(node, gpu_id, &mut KernelOs);
             let server = &node.server;
             node.classes.remove_gpu_except(gpu_id, |client| {
@@ -8114,6 +8117,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
         facts.vbios_fan_cooler_built = None;
+        facts.vbios_volt_rail_mask = None;
         facts.volt_legacy_block = None;
         if thermal_channel.is_some() {
             facts.vbios_thermal_channel = None;
@@ -8166,6 +8170,10 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             }
             facts.vbios_volt3x_built =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+            if facts.vbios_volt3x_built == Some(true) {
+                facts.vbios_volt_rail_mask =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(true, try_rd);
+            }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
@@ -8350,6 +8358,27 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                                 |addr| acpi_cache.try_read32(addr, acpi_fetch),
                                 try_rd,
                             );
+                    } else if facts.vbios_volt3x_built == Some(true) {
+                        acpi_cache.clear_failed_page();
+                        let acpi_rails = if acpi_volt3x == Some(true) {
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                                false,
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            )
+                        } else {
+                            None
+                        };
+                        let acpi_failed = acpi_cache.take_read_failure();
+                        facts.vbios_volt_rail_mask = if acpi_volt3x == Some(true) && !acpi_failed {
+                            acpi_rails
+                        } else {
+                            acpi_rails.or_else(|| {
+                                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                                    true, try_rd,
+                                )
+                            })
+                        };
+                        acpi_cache.clear_failed_page();
                     }
                     if let Some(dev_slot) = thermal_device.as_deref_mut() {
                         acpi_cache.clear_failed_page();
@@ -8470,6 +8499,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                if facts.vbios_volt3x_built == Some(true) {
+                    facts.vbios_volt_rail_mask =
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                            true, try_rd,
+                        );
+                }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
@@ -16254,6 +16289,51 @@ mod scrub_wait_tests {
             assert_eq!(wait_for(&mut top, u32::MAX, 1, 0), (1, true));
         }
     }
+
+    #[test]
+    fn owed_perf_ctrl_filter_and_wrapper_keep_non_owed_controls_locked() {
+        use nv_rs_core::le::idx::put_u32;
+        let mut top = [0u8; 32];
+        // SAFETY: `is_owed_perf_ctrl` rejects null pointers and short lengths before dereferencing.
+        assert!(!unsafe { is_owed_perf_ctrl(ptr::null(), 32) });
+        // SAFETY: `top` is a live 32-byte buffer; passing length 8 tests the short-buffer guard.
+        assert!(!unsafe { is_owed_perf_ctrl(top.as_ptr(), 8) });
+        for (cmd, expected) in [
+            (nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST, true),
+            (nv_rs_core::rmapi::gpu::CMD_PERF_SET_CUDA_LIMIT, true),
+            (0x2080_0142, false),
+            (0x2080_a0d1, false),
+        ] {
+            put_u32(&mut top, 8, cmd);
+            // SAFETY: `top` is a live 32-byte buffer.
+            assert_eq!(unsafe { is_owed_perf_ctrl(top.as_ptr(), top.len()) }, expected, "{cmd:#x}");
+        }
+        let test = test_rmapi_node();
+        put_u32(&mut top, 8, nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST);
+        let before = UNLOCKS.get();
+        let mut rc = 0;
+        let mut inner_unlocks = 0;
+        with_lock(|| {
+            let u0 = UNLOCKS.get();
+            // SAFETY: `with_lock` holds the node lock once and `test.node`/`top` are live for this call.
+            rc = unsafe {
+                with_unlocked_owed_ctrl(
+                    test.node,
+                    (top.as_mut_ptr(), top.len()),
+                    (ptr::null_mut(), 0),
+                    false,
+                    |sink| {
+                        assert!(sink.is_some());
+                        11
+                    },
+                )
+            };
+            inner_unlocks = UNLOCKS.get() - u0;
+        });
+        assert_eq!(rc, 11);
+        assert_eq!(inner_unlocks, 0, "no unlock inside wrapper when nothing was stashed");
+        assert_eq!(UNLOCKS.get() - before, 1, "only with_lock's own unlock");
+    }
 }
 
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
@@ -18897,6 +18977,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 ) -> i32 {
     // SAFETY: The caller holds the node mutex and supplies live kernel buffers as documented.
     unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let run_owed = |owed_sink: Option<&mut crate::gsp_route::OwedCtrlSink>| {
+            execute(
+                node, owner, file_owner, admin, control_node, gpu_access, escape, top, top_length, params, params_length, nested, nested_length, writes, write_count, os_desc, build_major, owed_sink,
+            )
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let run = || run_owed(None);
+        #[cfg(nv_rs_edu_guest)]
         let run = || {
             execute(
                 node, owner, file_owner, admin, control_node, gpu_access, escape, top, top_length, params, params_length, nested, nested_length, writes, write_count, os_desc, build_major,
@@ -18907,6 +18996,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if escape != 0x2a {
                 let evict = |short, most| evict_mapped(short, most);
                 return with_mapped_eviction(node, (top, top_length), (params, params_length), run, evict);
+            }
+            if is_owed_perf_ctrl(top, top_length) {
+                // stock divergence SD-4864: `note_context_ready` is tied to the owed enable's
+                // validated reconciliation (or runs synchronously when no owed RPC was started).
+                return with_unlocked_owed_ctrl(
+                    node,
+                    (top, top_length),
+                    (params, params_length),
+                    true,
+                    run_owed,
+                );
             }
             let result = run();
             if result == 0 {
@@ -18919,8 +19019,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if escape == nv_rs_core::rmapi::escape::RM_CONTROL && nv_rs_rmapi_lock_park_enabled() {
-            return with_unlocked_control_wait(node, (top, top_length), run);
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL {
+            if is_owed_perf_ctrl(top, top_length) {
+                // stock divergence SD-4864
+                return with_unlocked_owed_ctrl(
+                    node,
+                    (top, top_length),
+                    (params, params_length),
+                    false,
+                    run_owed,
+                );
+            }
+            if nv_rs_rmapi_lock_park_enabled() {
+                return with_unlocked_control_wait(node, (top, top_length), run);
+            }
         }
         run()
     }
@@ -19043,6 +19155,73 @@ unsafe fn with_unlocked_control_wait(node: *mut Node, top: (*mut u8, usize), run
         if mem::take(&mut (*node).classes.control_wait) == owed {
             crate::gsp_route::control_wait_abandon(gpu, ticket);
         }
+        result
+    }
+}
+
+/// True when `top` carries an input-only clock/perf control (`0x2080_200a` `PERF_BOOST` or
+/// `0x0080_1909` `PERF_CUDA_LIMIT_SET_CONTROL`) eligible for unlocked owed-reply polling.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+unsafe fn is_owed_perf_ctrl(top: *const u8, top_length: usize) -> bool {
+    if top.is_null() || top_length < 12 {
+        return false;
+    }
+    // SAFETY: caller supplies a live kernel buffer of `top_length >= 12` bytes.
+    let bytes = unsafe { slice::from_raw_parts(top, top_length) };
+    let cmd = nv_rs_core::le::idx::u32(bytes, 8);
+    cmd == nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST
+        || cmd == nv_rs_core::rmapi::gpu::CMD_PERF_SET_CUDA_LIMIT
+}
+
+/// `run` for userspace `0x2080_200a` (`PERF_BOOST`) and `0x0080_1909` (`PERF_CUDA_LIMIT_SET_CONTROL`):
+/// pushes the GSP-RM RPC under `nv_rs_rmapi_lock`, then yields the lock in `pause_without_lock`
+/// while waiting for GSP-RM's reply so other RM calls (`GPU_GET_ID`, allocations, frees) do not
+/// stall behind the multi-millisecond P-state transition (stock divergence SD-4864).
+///
+/// # Safety
+/// As [`with_unlocked_scrub_wait`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn with_unlocked_owed_ctrl(
+    node: *mut Node,
+    top: (*mut u8, usize),
+    params: (*mut u8, usize),
+    evict_mapped: bool,
+    run: impl Fn(Option<&mut crate::gsp_route::OwedCtrlSink>) -> i32,
+) -> i32 {
+    use crate::ga10x_gsp::poll_pausing_until;
+    // SAFETY: caller holds `nv_rs_rmapi_lock` once, no other lock, and no reference into `node`;
+    // `pause_without_lock` unlocks, sleeps 20 us, and re-locks with no Rust borrows live.
+    unsafe {
+        let mut sink = crate::gsp_route::OwedCtrlSink {
+            evict_mapped,
+            owed: None,
+        };
+        let can_owe = valid(node) && !top.0.is_null() && top.1 >= 32;
+        let result = run(can_owe.then_some(&mut sink));
+        let Some(owed) = sink.owed.take() else {
+            if evict_mapped && result == 0 {
+                note_context_ready(node, top, params);
+            }
+            return result;
+        };
+        let (gpu, ticket, deadline_ns) = (owed.gpu(), owed.ticket(), owed.deadline_ns());
+        let mut reply: Option<Result<u32, i32>> = None;
+        let done = poll_pausing_until(
+            deadline_ns,
+            || {
+                reply = crate::gsp_route::poll_owed_ctrl(gpu, ticket);
+                reply.is_some()
+            },
+            || pause_without_lock(),
+        );
+        let final_reply = if done {
+            reply.unwrap_or(Err(crate::ga10x_gsp::ENODEV))
+        } else {
+            crate::gsp_route::timeout_owed_ctrl(gpu, ticket)
+        };
+        crate::gsp_route::finish_owed_ctrl(&mut *node, owed, final_reply, block(top.0, top.1));
         result
     }
 }
@@ -19477,6 +19656,7 @@ pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
 }
 
 /// [`nv_rs_rmapi_execute`] once.
+#[allow(clippy::too_many_arguments)]
 unsafe fn execute(
     node: *mut Node,
     owner: u64,
@@ -19495,6 +19675,7 @@ unsafe fn execute(
     write_count: *mut u32,
     os_desc: *mut OsDescPin,
     build_major: *mut u32,
+    #[cfg(not(nv_rs_edu_guest))] owed_sink: Option<&mut crate::gsp_route::OwedCtrlSink>,
 ) -> i32 {
     // SAFETY: Caller holds the RMAPI node lock, passes a valid initialized `node` (checked below),
     // valid kernel-copied input/output buffers for the declared lengths, and valid `writes`,
@@ -19619,6 +19800,7 @@ unsafe fn execute(
                     top,
                     params_slice,
                     block(nested, nested_length),
+                    owed_sink,
                 ) {
                     return v;
                 }
@@ -24213,6 +24395,61 @@ fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
     let results: std::vec::Vec<_> = (1..=calls).filter_map(|call| read(call).1).collect();
     assert!(!results.contains(&(false, false)));
     assert!(results.contains(&(false, true)) && results.contains(&(true, false)));
+}
+
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_publishes_and_resets_volt_rail_mask() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard;
+    use nv_rs_core::le::idx;
+    let build_rom = |boot_uv: u32| -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x2000];
+        idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'P', 2, 0x74, 0x300);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, &b| s.wrapping_sub(b));
+        put_u32(&mut rom, 0x200, 0x8604_0000);
+        // 5-byte rail header on page 0 (`0x0ffb..0x1000`), rail entries on page 1 (`0x1000`).
+        for (o, v) in [(0x368, 0x0ffb), (0x36c, 0x440), (0x370, 0x480), (0x1000, boot_uv), (0x100b, 0x000c_3500)] {
+            put_u32(&mut rom, o, v);
+        }
+        idx::copy(&mut rom[0x0ffb..0x1000], &[0x10, 5, 11, 2, 1]);
+        idx::copy(&mut rom[0x440..0x445], &[0x10, 4, 0x18, 1, 2]);
+        idx::copy(&mut rom[0x480..0x486], &[0x10, 5, 9, 1, 0, 1]);
+        rom
+    };
+    let rd = |rom: &[u8], a: u64| -> u32 {
+        let i = a.wrapping_sub(0x30_0000) as usize;
+        if i + 4 <= rom.len() { idx::u32(rom, i) } else { 0 }
+    };
+    let (p4, bad) = (build_rom(0x000c_3500), build_rom(0));
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    // SAFETY: null PCI token; BAR0 closures read only local buffers.
+    unsafe {
+        read_vbios_facts(ptr::null_mut(), &mut facts, |a| rd(&p4, a), |a| Some(rd(&p4, a)), false, None, None, None);
+    }
+    assert_eq!((facts.vbios_volt3x_built, facts.vbios_volt_rail_mask), (Some(true), Some(0x3)));
+    // SAFETY: null PCI token; empty BAR0 closures clear stale activation facts.
+    unsafe {
+        read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None, None);
+    }
+    assert_eq!(facts.vbios_volt_rail_mask, None);
+    for (img, fail_off, expected, expect_bar0) in [(&p4, 0u32, Some(0x3), false), (&bad, 0, None, false), (&p4, 0x1000, Some(0x3), true)] {
+        let bar0_hits = core::cell::Cell::new(0usize);
+        let _guard = AcpiImageGuard::install(img);
+        let try_bar0 = |a: u64| {
+            if a >= 0x30_1000 { bar0_hits.set(bar0_hits.get() + 1); }
+            Some(rd(&p4, a))
+        };
+        // SAFETY: null PCI handle; `AcpiImageGuard` keeps `img` installed and resets on drop.
+        unsafe {
+            if fail_off != 0 { nv_rs_test_rom_acpi_fail_once(fail_off); }
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, try_bar0, false, None, None, None);
+        }
+        assert_eq!((facts.vbios_volt3x_built, facts.vbios_volt_rail_mask, bar0_hits.get() > 0), (Some(true), expected, expect_bar0));
+    }
 }
 
 /// The rated and the boost clock of a Maxwell board whose version comes from the ACPI `_ROM` image,

@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/vm") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import KMS_DP_SLEEP_RESTORE_STUBS, cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
@@ -806,7 +806,7 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled, link_bw, lane_count; };
 struct nv_rs_kms_head_state {
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_win_off, hw_win_off_unconfirmed;
-    bool hw_dsc_enabled, hw_audio_active;
+    bool hw_dsc_enabled, hw_10bpc, hw_audio_active;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -935,6 +935,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
     return 0;
 }
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
+__KMS_DP_SLEEP_RESTORE_STUBS__
 static u32 kms_dp_pending_dsc_mask(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }
 static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 a, u32 c) { (void)hs; (void)a; (void)c; }
@@ -1224,7 +1225,13 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_hw_commit_head(",
             )
         ]
-        program = "\n\n".join([COMMIT_HARNESS_HEADER, *funcs, COMMIT_TEST_MAIN])
+        program = "\n\n".join(
+            [
+                COMMIT_HARNESS_HEADER.replace("__KMS_DP_SLEEP_RESTORE_STUBS__", KMS_DP_SLEEP_RESTORE_STUBS),
+                *funcs,
+                COMMIT_TEST_MAIN,
+            ]
+        )
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "hdmi_commit_probe"
             subprocess.run(

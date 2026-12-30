@@ -28,6 +28,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _modeset_source import (
     KMS_FAIL_NOOP_STUB,
+    KMS_DP_SLEEP_RESTORE_STUBS,
     KMS_HDMI_COMMIT_NOOP_STUBS,
     KMS_HW_DETACH_HEAD_CORE_STUB,
     KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
@@ -127,7 +128,7 @@ struct nv_rs_kms_head_state {
     u32 dpy_id, flip_seq;
     bool hw_win_off, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending;
-    bool hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto;
     u32 hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -293,6 +294,7 @@ static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_b
 static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 __KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
+__KMS_DP_SLEEP_RESTORE_STUBS__
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d,
                                            struct nv_rs_kms_head_state *hs, u32 dpy) {
     (void)d; (void)hs; (void)dpy;
@@ -905,6 +907,7 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
             .replace("__KMS_HW_DETACH_HEAD_CORE_STUB__", KMS_HW_DETACH_HEAD_CORE_STUB)
             .replace("__KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__", KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB)
             .replace("__KMS_FAIL_NOOP_STUB__", KMS_FAIL_NOOP_STUB)
+            .replace("__KMS_DP_SLEEP_RESTORE_STUBS__", KMS_DP_SLEEP_RESTORE_STUBS)
             .replace("__KMS_HDMI_COMMIT_NOOP_STUBS__", KMS_HDMI_COMMIT_NOOP_STUBS)
         )
         funcs = "\n".join(
