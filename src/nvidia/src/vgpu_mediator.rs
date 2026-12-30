@@ -1196,7 +1196,6 @@ const fn is_known_rpc_function(function: u32) -> bool {
             | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
             | vgpu_func::CTRL_STOP_CHANNEL
             | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
-            | vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
             | vgpu_func::SET_PAGE_DIRECTORY
             | vgpu_func::UNSET_PAGE_DIRECTORY
             | vgpu_func::LOG
@@ -1247,18 +1246,16 @@ const fn min_payload_bytes(function: u32) -> usize {
         | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => 8,
         vgpu_func::INVALIDATE_TLB => 12,
         vgpu_func::CTRL_GPFIFO_SCHEDULE => 0x0d,
-        vgpu_func::ALLOC_SHARE_DEVICE | vgpu_func::UNSET_PAGE_DIRECTORY => 0x10,
+        vgpu_func::ALLOC_SHARE_DEVICE => 0x10,
         vgpu_func::FREE => FREE_PARAMS_BYTES,
         vgpu_func::ALLOC_OBJECT | vgpu_func::UPDATE_BAR_PDE => 24,
-        vgpu_func::DUP_OBJECT | vgpu_func::ALLOC_EVENT => 28,
+        vgpu_func::DUP_OBJECT => 28,
         vgpu_func::GSP_RM_ALLOC | vgpu_func::RM_API_CONTROL => 0x20,
         vgpu_func::ALLOC_SUBDEVICE => 36,
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
-        vgpu_func::SET_PAGE_DIRECTORY => 0x30,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
         vgpu_func::ALLOC_MEMORY => 0x40,
-        vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => 8 + 0x54,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
@@ -5721,12 +5718,16 @@ mod tests {
             vf::NOP,
             vf::FREE,
             vf::GSP_RM_CONTROL,
-            vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
             vf::UNLOADING_GUEST_DRIVER,
         ] {
             assert!(is_known_rpc_function(f));
         }
-        for f in [vf::CONTINUATION_RECORD, vf::ALLOC_DEVICE, 0xdead_beef] {
+        for f in [
+            vf::CONTINUATION_RECORD,
+            vf::ALLOC_DEVICE,
+            vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            0xdead_beef,
+        ] {
             assert!(!is_known_rpc_function(f));
         }
 
@@ -5738,7 +5739,8 @@ mod tests {
             (vf::CTRL_GPFIFO_SCHEDULE, 0x0d),
             (vf::FREE, FREE_PARAMS_BYTES),
             (vf::GSP_RM_CONTROL, 0x28),
-            (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 8 + 0x54),
+            (vf::SET_PAGE_DIRECTORY, 0),
+            (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 0),
             (vf::ALLOC_CHANNEL_DMA, 0xf4),
             (vf::SET_GUEST_SYSTEM_INFO_EXT, 0x10c),
             (0xdead_beef, 0),
