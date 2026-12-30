@@ -14855,6 +14855,44 @@ fn check_semsurf_busy_retry(monitored: bool) {
         assert_eq!(threshold(&mut os), 5);
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 5, 0));
         session_end(&mut node, &mut os);
+
+        // A surface that a GPU teardown left without its entry does not keep its memory from a new one.
+        let left = surface(&mut node, &mut os, 0x105, 0x10e);
+        node.classes.remove_entry(client, 0x10e);
+        node.classes.semsurfs_orphaned = true;
+        let shared = surface(&mut node, &mut os, 0x105, 0x10f);
+        assert!(node.classes.find_semsurf(left.id).is_none());
+
+        // The callback of a client whose entry the teardown dropped outlives the last free of another client.
+        let waiter = super::gpu::SemSurfWaiter {
+            semsurf_id: shared.id,
+            gpu: shared.gpu,
+            client: client + 1,
+            handle: 0x10f,
+            index: 0,
+            wait_val: 50,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn: 1,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        };
+        let registered = node
+            .classes
+            .register_semsurf_waiter(&shared, waiter, &mut os);
+        assert_eq!(registered, status::OK);
+        node.classes
+            .release_semsurf_ref(shared.id, &mut os, &mut engine);
+        assert!(node.classes.find_semsurf(shared.id).is_some());
+        assert!(node.classes.has_semsurf_waiters());
+        node.classes.remove_entry(client, 0x10f);
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client + 1, shared.id, 0, 50, 0));
+        node.classes.reap_semsurfs(&mut os, &mut engine);
+        assert!(node.classes.find_semsurf(shared.id).is_none());
         return;
     }
 
@@ -43148,6 +43186,316 @@ fn tesla_p4_clk_progs_control_matches_stock_0x2080901f() {
     for mut sub in fallbacks {
         let mut buf = std::vec![0xa5u8; 19_416];
         assert!(sub.control(CMD_CLK_901F, &mut buf) == ok && buf.iter().all(|&b| b == 0xa5));
+    }
+}
+
+#[test]
+fn tesla_p4_clk_progs_info_matches_stock_0x2080901d_and_header_bounds() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_901D;
+    // Real Tesla P4 13-byte base / 29-byte stride layout (bsz=13, ssz=3, scnt=4, vfsz=2, vfcnt=2).
+    const PROG_OFF: usize = 0xc00;
+    const BSZ: usize = 13;
+    const STRIDE: usize = BSZ + 3 * 4 + 2 * 2;
+    let mut rom = P4_ROM.prom();
+    rom.resize(0x2000, 0);
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
+    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[0x10, 8, BSZ as u8, 30, 3, 4, 2, 2]);
+    #[rustfmt::skip]
+    let mut entries: std::vec::Vec<(u8, u16, u8, u8)> = std::vec![
+        (0x11, 405, 0xff, 0), (0x01, 405, 0xff, 0), (0x01, 810, 0xff, 0), (0x81, 2505, 0xff, 0),
+        (0x81, 3003, 0xff, 0), (0xa0, 3822, 0xff, 0), (0x12, 810, 0xff, 0), (0x02, 1, 0xff, 0),
+        (0x02, 2, 0xff, 0), (0x02, 3, 0xff, 0), (0x02, 3, 0xff, 0), (0x22, 3695, 0xff, 0),
+        (0x22, 3417, 0xff, 0),
+    ];
+    entries.resize(30, (0x00, 0, 0xff, 0));
+    for (idx, &(fl, mhz, p0, p1)) in entries.iter().enumerate() {
+        let eo = PROG_OFF + 8 + idx * STRIDE;
+        rom[eo] = fl;
+        put_u16(&mut rom, eo + 1, mhz);
+        (rom[eo + 3], rom[eo + 4]) = (p0, p1);
+        for s in 0..4usize {
+            rom[eo + BSZ + s * 3..eo + BSZ + s * 3 + 3].fill(0xff);
+        }
+        for v in 0..2usize {
+            rom[eo + BSZ + 12 + v * 2..eo + BSZ + 12 + v * 2 + 2].copy_from_slice(&[0xff, 0xff]);
+        }
+    }
+    let set_sub = |rom: &mut [u8], idx: usize, s: usize, dom: u8, word: u16| {
+        let at = PROG_OFF + 8 + idx * STRIDE + BSZ + s * 3;
+        rom[at] = dom;
+        put_u16(rom, at + 1, word);
+    };
+    let set_vf = |rom: &mut [u8], idx: usize, v0: u8, v1: u8| {
+        let at = PROG_OFF + 8 + idx * STRIDE + BSZ + 12;
+        (rom[at], rom[at + 2]) = (v0, v1);
+    };
+    // Populate real P4 slave + VF entries; also verify master NAFLL bsz>12 param2/param3 scaling.
+    set_sub(&mut rom, 0, 0, 0x04, 810);
+    set_vf(&mut rom, 0, 0x2b, 0x2f);
+    for (idx, g, v0, v1) in [
+        (1, 1u16, 0x42, 0x55),
+        (2, 2, 0x35, 0x48),
+        (3, 3, 0x34, 0x47),
+        (4, 3, 0x33, 0x46),
+    ] {
+        set_sub(&mut rom, idx, 0, 0x08, g);
+        set_vf(&mut rom, idx, v0, v1);
+    }
+    set_sub(&mut rom, 5, 0, 0x01, 0x0561);
+    set_sub(&mut rom, 5, 1, 0x03, 0x005a);
+    set_vf(&mut rom, 5, 0x0d, 0x13);
+    let e5_off = PROG_OFF + 8 + 5 * STRIDE;
+    put_u32(&mut rom, e5_off + 5, 0x0007_a120);
+    put_u32(&mut rom, e5_off + 9, 0x2e);
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clk_progs_read && c.clk_prog_vf_count == 2));
+    let mut buf = std::vec![0xa5u8; 32_680];
+    let ok = status::OK.0;
+    assert_eq!(p4.control(CMD_CLK_901D, &mut buf), ok);
+    // Header: type=0xff, 1..4 untouched, objMask bits 0..30, scnt=4, vfcnt=2, vfSecCnt=0, 0x27 untouched.
+    assert_eq!(
+        (
+            buf[0],
+            &buf[1..4],
+            buf[0x24],
+            buf[0x25],
+            buf[0x26],
+            buf[0x27]
+        ),
+        (0xff, [0xa5u8; 3].as_slice(), 4, 2, 0, 0xa5)
+    );
+    assert_eq!(crate::le::idx::u32(&buf, 4), (1u32 << 30) - 1);
+    for w in 1..8usize {
+        assert_eq!(crate::le::idx::u32(&buf, 4 + w * 4), 0);
+    }
+    let slot = |i: usize| &buf[0x28 + i * 0x80..0x28 + (i + 1) * 0x80];
+    // Entry 5 (dom 0 master NAFLL ratio): vfIdx 0..=79 and 80..=159, NAFLL param2/param3/deltaUV.
+    let e5 = slot(5);
+    assert_eq!(
+        (
+            e5[0],
+            e5[1],
+            e5[4],
+            crate::le::idx::u16(e5, 6),
+            crate::le::idx::u16(e5, 8)
+        ),
+        (3, 3, 2, 3822, 0)
+    );
+    assert_eq!((e5[0x0d], e5[0x26]), (1, 2));
+    assert_eq!(
+        (
+            e5[0x0e],
+            e5[0x0f],
+            crate::le::idx::u16(e5, 0x10),
+            crate::le::idx::u16(e5, 0x12)
+        ),
+        (0x0d, 0, 0, 79)
+    );
+    assert_eq!(
+        (
+            e5[0x14],
+            e5[0x15],
+            crate::le::idx::u16(e5, 0x16),
+            crate::le::idx::u16(e5, 0x18)
+        ),
+        (0x13, 0, 80, 159)
+    );
+    assert_eq!(&e5[0x1a..0x26], &[0xff; 12]);
+    assert_eq!(
+        (
+            crate::le::idx::u32(e5, 0x28),
+            crate::le::idx::u32(e5, 0x2c),
+            crate::le::idx::u32(e5, 0x30)
+        ),
+        (0x0007_a120, 0x2e, ((0x2eu64 * 10_000) >> 12) as u32)
+    );
+    assert_eq!(
+        &e5[0x35..0x41],
+        &[1, 0x61, 3, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    );
+    assert!(
+        e5[0x0c] == 0xa5
+            && e5[0x27] == 0xa5
+            && e5[0x34] == 0xa5
+            && e5[0x41..].iter().all(|&b| b == 0xa5)
+    );
+    // Entry 1 (dom 2 master PLL table): sourceData=[0xff, 0], vfIdx 160..=160 and 161..=161.
+    let e1 = slot(1);
+    assert_eq!(
+        (
+            e1[0],
+            e1[1],
+            e1[4],
+            crate::le::idx::u16(e1, 6),
+            e1[8],
+            e1[9],
+            e1[0x0d]
+        ),
+        (4, 4, 0, 405, 0xff, 0, 0)
+    );
+    assert_eq!(
+        (
+            e1[0x0e],
+            crate::le::idx::u16(e1, 0x10),
+            crate::le::idx::u16(e1, 0x12)
+        ),
+        (0x42, 160, 160)
+    );
+    assert_eq!(
+        (
+            e1[0x14],
+            crate::le::idx::u16(e1, 0x16),
+            crate::le::idx::u16(e1, 0x18)
+        ),
+        (0x55, 161, 161)
+    );
+    assert_eq!(&e1[0x36..0x3e], &[8, 0, 1, 0, 0xff, 0, 0xff, 0x3f]);
+    assert_eq!(&e1[0x46..0x4e], &[0xff; 8]);
+    assert!(e1[0x34..0x36] == [0xa5, 0xa5] && e1[0x4e..].iter().all(|&b| b == 0xa5));
+    // Entry 0 (dom 7 master OneSrc table): vfIdx 168..=168 and 169..=169.
+    let e0 = slot(0);
+    assert_eq!(
+        (
+            e0[0],
+            e0[4],
+            crate::le::idx::u16(e0, 6),
+            e0[0x0e],
+            crate::le::idx::u16(e0, 0x10),
+            crate::le::idx::u16(e0, 0x16)
+        ),
+        (4, 1, 405, 0x2b, 168, 169)
+    );
+    // Entry 6 (slave OneSrc): only base CLK_PROG_1X bytes written; master/slave tail untouched.
+    let e6 = slot(6);
+    assert_eq!(
+        (
+            e6[0],
+            e6[1],
+            e6[4],
+            crate::le::idx::u16(e6, 6),
+            crate::le::idx::u16(e6, 8)
+        ),
+        (1, 1, 1, 810, 0)
+    );
+    assert!(e6[0x0c..].iter().all(|&b| b == 0xa5));
+    // Inactive slot 30 untouched.
+    assert!(slot(30).iter().all(|&b| b == 0xa5));
+
+    // Short buffer rejected with INVALID_ARGUMENT through RM control table, and direct helper guards.
+    let mut short = std::vec![0xa5u8; 32_679];
+    assert!(
+        p4.control(CMD_CLK_901D, &mut short) == status::INVALID_ARGUMENT.0
+            && short.iter().all(|&b| b == 0xa5)
+    );
+    let clocks = p4.facts().tesla_clocks().unwrap();
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::clk_progs_info_tesla(clocks, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    let empty_clocks = crate::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    let mut unsup = std::vec![0xa5u8; 32_680];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::clk_progs_info_tesla(&empty_clocks, &mut unsup),
+        status::NOT_SUPPORTED
+    );
+    assert!(unsup.iter().all(|&b| b == 0xa5));
+
+    // Synthetic PLL step_mhz > 0, non-increasing max_mhz, and monotonic 255-point VF cap.
+    let mut cap_clocks = *clocks;
+    cap_clocks.clk_progs[1][5] = 100; // dom 2 entry 1: 405 MHz / step 100 -> 5 VF pts/rail
+    put_u16(&mut cap_clocks.clk_progs[2], 2, 405); // max_mhz <= prev_mhz -> 1 pt/rail
+    cap_clocks.clk_progs[2][5] = 100;
+    cap_clocks.clk_progs[3][1] = 2; // NAFLL (80 pts) hits 255 cap -> monotonic break 'vf
+    let mut cap_buf = std::vec![0xa5u8; 32_680];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::clk_progs_info_tesla(&cap_clocks, &mut cap_buf),
+        status::OK
+    );
+    let ce1 = &cap_buf[0x28 + 0x80..0x28 + 2 * 0x80];
+    let ce2 = &cap_buf[0x28 + 2 * 0x80..0x28 + 3 * 0x80];
+    let ce3 = &cap_buf[0x28 + 3 * 0x80..0x28 + 4 * 0x80];
+    let ce0 = &cap_buf[0x28..0x28 + 0x80];
+    assert_eq!(
+        (
+            crate::le::idx::u16(ce1, 0x10),
+            crate::le::idx::u16(ce1, 0x12)
+        ),
+        (160, 164)
+    );
+    assert_eq!(
+        (
+            crate::le::idx::u16(ce2, 0x10),
+            crate::le::idx::u16(ce2, 0x12)
+        ),
+        (170, 170)
+    );
+    assert_eq!(
+        (
+            crate::le::idx::u16(ce3, 0x10),
+            crate::le::idx::u16(ce3, 0x12)
+        ),
+        (172, 251)
+    );
+    assert_eq!(
+        (
+            crate::le::idx::u16(ce3, 0x16),
+            crate::le::idx::u16(ce0, 0x10)
+        ),
+        (0xffff, 0xffff)
+    );
+
+    // PROM fault injection on NAFLL param2/param3 (+5/+9) and VF entry reads rolls back cleanly.
+    let vf_e5 = e5_off + BSZ + 4 * 3;
+    let vf_e4 = PROG_OFF + 8 + 4 * STRIDE + BSZ + 4 * 3 + 2;
+    for fault_addr in [(e5_off + 5) & !3, (e5_off + 9) & !3, vf_e5 & !3, vf_e4 & !3] {
+        let fault_off = 0x30_0000u64 + fault_addr as u64;
+        for fault_val in [None, Some(0xbad0_0100u32)] {
+            let mut f = crate::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+            crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(
+                |a| {
+                    if a == fault_off {
+                        fault_val
+                    } else {
+                        Some(crate::le::idx::u32(&rom, (a - 0x30_0000) as usize))
+                    }
+                },
+                &mut f,
+            );
+            assert!(
+                f.read
+                    && f.clock_steps_read
+                    && !f.clk_progs_read
+                    && (
+                        f.clk_prog_count,
+                        f.clk_prog_slave_count,
+                        f.clk_prog_vf_count,
+                        f.clk_progs[0][0]
+                    ) == (0, 0, 0, 0),
+                "fault at {fault_addr:#x} val={fault_val:?}"
+            );
+        }
+    }
+
+    // Header boundary checks (ssz < 3, vfsz < 2, vfcnt > 3) fail closed on clk_progs_read.
+    for (hdr_off, bad_val) in [(4usize, 2u8), (6, 1), (7, 4)] {
+        let mut bad = rom.clone();
+        bad[PROG_OFF + hdr_off] = bad_val;
+        let t = tesla_tables(&bad);
+        assert!(t.read && !t.clk_progs_read && t.clk_prog_count == 0 && t.clk_prog_vf_count == 0);
+    }
+    // Virtual / fallback / GV100 stay on existing stub path without writing buffer.
+    p4.facts().props.is_virtual = true;
+    #[rustfmt::skip]
+    let fallbacks = [p4, tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom()), Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de)];
+    for mut sub in fallbacks {
+        let mut b = std::vec![0xa5u8; 32_680];
+        assert!(sub.control(CMD_CLK_901D, &mut b) == ok && b.iter().all(|&x| x == 0xa5));
     }
 }
 
