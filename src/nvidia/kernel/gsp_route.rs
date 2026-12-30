@@ -35911,7 +35911,7 @@ mod tests {
         assert_eq!(st, 0);
         // Retired-root fallback (when PENDING_ROOTS is full) is retried by ensure_client and
         // never shadows a future live root in ROOTS.
-        let mut alloc_ok = [0u8; 120];
+        let alloc_ok = [0u8; 120];
         let mut free_ok = [0u8; 20];
         wr(&mut free_ok, 16, 0);
         assert!(add(Mirror {
