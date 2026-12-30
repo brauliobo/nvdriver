@@ -2680,7 +2680,7 @@ impl VgpuSession {
             // Check whether `_issueRpcLarge` / `_issuePteDescRpc` fragmented this RPC across
             // subsequent `CONTINUATION_RECORD` (71) messages.
             let expected_total = if rpc.function == vgpu_func::ALLOC_MEMORY
-                && frame_len >= RPC_HEADER_BYTES + 0x40
+                && frame_len >= RPC_HEADER_BYTES + 0x3c
             {
                 let pte_count =
                     (rd_u32(&self.frames[staging][RPC_HEADER_BYTES..], 0x38) >> 16) as usize;
