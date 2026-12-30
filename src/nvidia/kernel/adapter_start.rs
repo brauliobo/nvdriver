@@ -3251,7 +3251,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // SAFETY: sleepable first-open context with no register lock held.
     let mut guard = unsafe { lease.lock_register_io() }?;
-    let gp100_baseline = if profile.id == ChipId::Gp100 && !runtime {
+    let gp100_baseline = if profile.id == ChipId::Gp100 && (!runtime || level == 0) {
         guard.refresh_gp100_hbm_baseline()?
     } else {
         gp100_baseline
@@ -6688,6 +6688,13 @@ mod pm_verify_tests {
 
             fixture_pci_set_dsn(pci, 0);
             let lease = prepare();
+            let before = fixture_register_accesses();
+            let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100,
+            );
+            assert_eq!(super::boot_maxwell_pascal_pre_gsp(&lease, gp100, 0, true), Err(-95));
+            assert_eq!(super::boot_maxwell_pascal_pre_gsp(&lease, gp100, 1, false), Err(-11));
+            assert_eq!(fixture_register_accesses(), before);
             let mut guard = lease.lock_register_io().unwrap();
             let before = fixture_register_accesses();
             assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
@@ -6711,6 +6718,13 @@ mod pm_verify_tests {
             };
             assert_eq!(page.pci, pci);
             page.dma.force_close().unwrap();
+            fixture_pci_set_dsn(pci, dsn);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
+            // Populated baseline must still fail closed if live DSN becomes 0 or mismatches.
+            fixture_pci_set_dsn(pci, 0);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Err(-11));
+            fixture_pci_set_dsn(pci, dsn ^ 1);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Err(-11));
             fixture_pci_set_dsn(pci, dsn);
             assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
             lease.clear_gp100_hbm_baseline();

@@ -1167,11 +1167,21 @@ impl LockedGpuRegisters {
         let lease = &self.registers.gpu;
         // SAFETY: `lease` keeps `KernelGpu` alive; only probe-immutable/atomic fields are read.
         let gpu = unsafe { lease.raw.as_ref() };
-        if gpu.gp100_hbm_baseline.load(Ordering::Acquire) == 0 && let Some(id) = gpu.pci_identity {
+        if let Some(id) = gpu.pci_identity {
             let dsn = gpu.read_pci_dsn();
-            let baseline = load_retained_gp100_baseline_verified(id, dsn, gpu.boot.boot0)?;
-            if dsn != 0 { gpu.pci_dsn.store(dsn, Ordering::Release); }
-            if baseline != 0 { gpu.gp100_hbm_baseline.store(baseline, Ordering::Release); }
+            if gpu.gp100_hbm_baseline.load(Ordering::Acquire) != 0 {
+                let cached = gpu.pci_dsn.load(Ordering::Acquire);
+                if dsn == 0 || (cached != 0 && dsn != cached) {
+                    return Err(-11);
+                }
+                if cached == 0 {
+                    gpu.pci_dsn.store(dsn, Ordering::Release);
+                }
+            } else {
+                let baseline = load_retained_gp100_baseline_verified(id, dsn, gpu.boot.boot0)?;
+                if dsn != 0 { gpu.pci_dsn.store(dsn, Ordering::Release); }
+                if baseline != 0 { gpu.gp100_hbm_baseline.store(baseline, Ordering::Release); }
+            }
         }
         Ok(lease.gp100_hbm_baseline())
     }
