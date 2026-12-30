@@ -48632,6 +48632,33 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
         |_, _, _| {},
     );
     assert_eq!((n_cb, c.has_semsurf_waiters()), (1, false));
+    // Permanent read/write errors fail closed: retain waiter and emit no false-success callback.
+    os.set(50, 0, 20);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 20, 25, 1, 0));
+    os.err.insert(50, status::INVALID_STATE);
+    let (n_err, wrote_err) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!(
+        (n_err, wrote_err, c.has_semsurf_waiters()),
+        (0, false, true)
+    );
+    os.err.remove(&50);
+    let (n_ok, wrote_ok) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!(
+        (n_ok, wrote_ok, os.get(50, 0), c.has_semsurf_waiters()),
+        (1, true, 25, false)
+    );
     for i in 0..SEMSURF_WAITERS_PER_CLIENT {
         assert!(c
             .add_semsurf_waiter(mk(s1.id, 9, 0x30, 1, i as u64 + 1, 0, 0, 0))
