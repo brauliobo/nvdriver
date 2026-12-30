@@ -1279,7 +1279,7 @@ const fn min_payload_bytes(function: u32) -> usize {
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
-        vgpu_func::ALLOC_MEMORY => 0x40,
+        vgpu_func::ALLOC_MEMORY => 0x3c,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
