@@ -559,6 +559,10 @@ static bool set_aer_on_runtime_trylock;
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *, bool);
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev->dev; }
+static void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering)
+{ if (pci && aer_owner && aer_owner->pci == pci) aer_owner->aer_recovering = recovering; }
+static bool nv_rs_pci_is_aer_recovering(const struct nv_rs_pci *pci)
+{ return pci && aer_owner && aer_owner->pci == pci && aer_owner->aer_recovering; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { assert(dev); }
 static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *pdev) { (void)pdev; return aer_owner; }
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
