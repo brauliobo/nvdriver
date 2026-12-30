@@ -976,25 +976,31 @@ impl Slot {
         }
     }
 
+    fn rmapi_node_unlock_if(holds_node_lock: bool) {
+        #[cfg(not(any(test, feature = "host")))]
+        if holds_node_lock {
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock` when `holds_node_lock` is true.
+            unsafe { nv_rs_rmapi_node_unlock() };
+        }
+        #[cfg(any(test, feature = "host"))]
+        let _ = holds_node_lock;
+    }
+
+    fn rmapi_node_lock_if(holds_node_lock: bool) {
+        #[cfg(not(any(test, feature = "host")))]
+        if holds_node_lock {
+            // SAFETY: Re-acquires `nv_rs_rmapi_node_lock` previously released by `rmapi_node_unlock_if`.
+            unsafe { nv_rs_rmapi_node_lock() };
+        }
+        #[cfg(any(test, feature = "host"))]
+        let _ = holds_node_lock;
+    }
+
     fn wait_dispatch_refs_drain(&self, holds_node_lock: bool) {
         self.wait_dispatch_refs_drain_with(
             holds_node_lock,
-            || {
-                #[cfg(not(any(test, feature = "host")))]
-                if holds_node_lock {
-                    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` when `holds_node_lock` is true.
-                    unsafe { nv_rs_rmapi_node_unlock() };
-                }
-                #[cfg(any(test, feature = "host"))]
-                let _ = holds_node_lock;
-            },
-            || {
-                #[cfg(not(any(test, feature = "host")))]
-                if holds_node_lock {
-                    // SAFETY: Re-acquires `nv_rs_rmapi_node_lock` previously released above.
-                    unsafe { nv_rs_rmapi_node_lock() };
-                }
-            },
+            || Self::rmapi_node_unlock_if(holds_node_lock),
+            || Self::rmapi_node_lock_if(holds_node_lock),
         );
     }
 
@@ -1035,22 +1041,8 @@ impl Slot {
     fn wait_ending_complete(&self, holds_node_lock: bool) {
         self.wait_ending_complete_with(
             holds_node_lock,
-            || {
-                #[cfg(not(any(test, feature = "host")))]
-                if holds_node_lock {
-                    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` when `holds_node_lock` is true.
-                    unsafe { nv_rs_rmapi_node_unlock() };
-                }
-                #[cfg(any(test, feature = "host"))]
-                let _ = holds_node_lock;
-            },
-            || {
-                #[cfg(not(any(test, feature = "host")))]
-                if holds_node_lock {
-                    // SAFETY: Re-acquires `nv_rs_rmapi_node_lock` previously released above.
-                    unsafe { nv_rs_rmapi_node_lock() };
-                }
-            },
+            || Self::rmapi_node_unlock_if(holds_node_lock),
+            || Self::rmapi_node_lock_if(holds_node_lock),
         );
     }
 
