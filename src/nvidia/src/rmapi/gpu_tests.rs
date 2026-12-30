@@ -46321,9 +46321,7 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
             if self.cnt[4] > 0 {
                 self.cnt[4] -= 1;
                 self.mem[i] = cur.wrapping_add(1) & m;
-                if i == 0 {
-                    self.mem[1] = self.mem[1].wrapping_add(1u64 << 32);
-                }
+                self.mem[1] = self.mem[1].wrapping_add(u64::from(i == 0) << 32);
                 return Ok(self.mem[i]);
             }
             if cur == exp {
@@ -46353,20 +46351,8 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
             kernel_read_u32_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u32> { self.g_err[0].map_or(Ok(self.mem[(p - 1) as usize] as u32), Err) }
             kernel_cmpxchg_u64(&mut self, _: u32, p: OsToken, _: u64, e: u64, n: u64) -> R<u64> { self.cas(p, e, n, u64::MAX) }
             kernel_cmpxchg_u32(&mut self, _: u32, p: OsToken, _: u64, e: u32, n: u32) -> R<u32> { Ok(self.cas(p, e.into(), n.into(), !0u32 as u64)? as u32) }
-            kernel_read_u64_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u64> {
-                if let Some(e) = self.g_err[0] { return Err(e); }
-                let i = (p - 1) as usize;
-                let t = usize::from(i == 1 && self.cnt[3] > 0);
-                self.cnt[3] -= t;
-                Ok(self.mem[i] ^ (t as u64 & self.cnt[3] as u64))
-            }
-            kernel_write(&mut self, _: u32, p: OsToken, _: u64, src: &[u8]) -> NvStatus {
-                let i = (p - 1) as usize;
-                self.cnt[1] += usize::from(i == 1);
-                if let Some(e) = self.g_err[1].filter(|_| i == 1 && self.cnt[1] == 2).or(self.err[0][i]) { return e; }
-                self.mem[i] = if src.len() == 8 { le_u64(src, 0) } else { le_u32(src, 0).into() };
-                OK
-            }
+            kernel_read_u64_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u64> { if let Some(e) = self.g_err[0] { return Err(e); } let i = (p - 1) as usize; let t = usize::from(i == 1 && self.cnt[3] > 0); self.cnt[3] -= t; Ok(self.mem[i] ^ (t as u64 & self.cnt[3] as u64)) }
+            kernel_write(&mut self, _: u32, p: OsToken, _: u64, src: &[u8]) -> NvStatus { let i = (p - 1) as usize; self.cnt[1] += usize::from(i == 1); if let Some(e) = self.g_err[1].filter(|_| i == 1 && self.cnt[1] == 2).or(self.err[0][i]) { return e; } self.mem[i] = if src.len() == 8 { le_u64(src, 0) } else { le_u32(src, 0).into() }; OK }
         }
     }
     let mut s = SplitSlot::default();
@@ -46389,18 +46375,15 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
         assert!(r(&mut os) == SR::Error(st) && rr(&os) == SR::Poisoned);
     }
     os.g_err[0] = None;
-    let sc = g.begin(s, 0x1234);
+    let mut w = g.lock_writer();
+    assert!(g.try_lock_writer().is_none() && r(&mut os) == SR::Consistent(5, 0x20));
+    let p = w.publish(s, 0x1234);
     assert!(r(&mut os) == SR::InFlightPrior(0x1234));
-    drop(sc);
-    for (fk, want) in [
-        (FK::Poisoned, SR::Poisoned),
-        (
-            FK::PendingRollback(SplitMaxRollback::atomic(1, 2)),
-            SR::Retry,
-        ),
-    ] {
-        assert!(read_split_consistent(&g, |_, _| Some(fk), &mut os, s) == want);
-    }
+    drop(p);
+    drop(w);
+    let pr = FK::PendingRollback(SplitMaxRollback::atomic(1, 2));
+    assert!(read_split_consistent(&g, |_, _| Some(FK::Poisoned), &mut os, s) == SR::Poisoned);
+    assert!(read_split_consistent(&g, |_, _| Some(pr), &mut os, s) == SR::Retry);
     let (mut os, mut fb, hi) = (SplitOs::default(), None, 0x1_0000_0000u64);
     for (cf, b, ce, v, want) in [
         (0, false, None, 200, (OK, 200)),
@@ -46430,12 +46413,8 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
         assert!(exp_fb.is_some() || os.mem[1] == hi + 2);
     };
     let (pr, po) = (Some(FK::PendingRollback(rb)), Some(FK::Poisoned));
-    let (nm, ia, br, is) = (
-        Some(NO_MEMORY),
-        Some(INVALID_ARGUMENT),
-        Err(BUSY_RETRY),
-        Err(INVALID_STATE),
-    );
+    let (nm, ia) = (Some(NO_MEMORY), Some(INVALID_ARGUMENT));
+    let (br, is) = (Err(BUSY_RETRY), Err(INVALID_STATE));
     chk(true, None, hi + 0x10, br, [2, 0, 0], None);
     chk(false, None, hi + 0x20, br, [0, 2, 0], None);
     chk(false, nm, hi + 0x30, br, [0, 2, 1], pr);

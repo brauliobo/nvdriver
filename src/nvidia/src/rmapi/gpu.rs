@@ -8498,17 +8498,18 @@ impl InFlightSplitGuard {
     pub fn seq_load(&self) -> u64 {
         self.words[0].load(core::sync::atomic::Ordering::Acquire)
     }
-    pub fn begin(&self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
-        use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-        while self.writing.swap(true, Acquire) {
+    pub fn try_lock_writer(&self) -> Option<SplitWriterGuard<'_>> {
+        use core::sync::atomic::Ordering::Acquire;
+        (!self.writing.swap(true, Acquire)).then_some(SplitWriterGuard(self))
+    }
+    pub fn lock_writer(&self) -> SplitWriterGuard<'_> {
+        while self
+            .writing
+            .swap(true, core::sync::atomic::Ordering::Acquire)
+        {
             core::hint::spin_loop();
         }
-        let vals = [s.sem_pages, s.max_pages, s.slot_off, prior];
-        for (a, x) in self.words[1..].iter().zip(vals) {
-            a.store(x, Relaxed);
-        }
-        self.words[0].fetch_add(1, SeqCst);
-        SplitGuardScope(self)
+        SplitWriterGuard(self)
     }
     fn matching_at_seq(&self, seq1: u64, s: SplitSlot) -> Option<u64> {
         use core::sync::atomic::{fence, Ordering::*};
@@ -8518,12 +8519,29 @@ impl InFlightSplitGuard {
         (self.seq_load() == seq1 && same).then_some(v[3])
     }
 }
-pub struct SplitGuardScope<'a>(&'a InFlightSplitGuard);
-impl Drop for SplitGuardScope<'_> {
-    fn drop(&mut self) {
-        use core::sync::atomic::Ordering::{Release, SeqCst};
+pub struct SplitWriterGuard<'a>(&'a InFlightSplitGuard);
+impl SplitWriterGuard<'_> {
+    pub fn publish(&mut self, s: SplitSlot, prior: u64) -> SplitPublishGuard<'_> {
+        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let vals = [s.sem_pages, s.max_pages, s.slot_off, prior];
+        for (a, x) in self.0.words[1..].iter().zip(vals) {
+            a.store(x, Relaxed);
+        }
         self.0.words[0].fetch_add(1, SeqCst);
-        self.0.writing.store(false, Release);
+        SplitPublishGuard(self.0)
+    }
+}
+impl Drop for SplitWriterGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .writing
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+pub struct SplitPublishGuard<'a>(&'a InFlightSplitGuard);
+impl Drop for SplitPublishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.words[0].fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -8669,6 +8687,7 @@ pub fn atomic_set_split_32(
     let (sg, sp, mg, mp, o) = (s.sem_gpu, s.sem_pages, s.max_gpu, s.max_pages, s.slot_off);
     let (mo, desired_lo) = (o + SEMSURF_MAX_SUBMITTED_OFF, desired as u32);
     let (mut payload_bounced, mut max_bounced) = (None, None);
+    let mut writer = in_flight.lock_writer();
     'outer: for _ in 0..64 {
         let (cur_max, mut exp_lo) = match read_split_consistent(in_flight, &lookup, os, s) {
             SR::Consistent(m, lo) => (m, lo),
@@ -8680,7 +8699,7 @@ pub fn atomic_set_split_32(
         let max_b = check_bounced(&mut max_bounced, os, (mg, mp, mo, 8))?;
         let needs_bump = desired > cur_max;
         let mut live_max = cur_max.max(desired);
-        let _guard = in_flight.begin(s, reconstruct_split_64(cur_max, exp_lo));
+        let _pub = writer.publish(s, reconstruct_split_64(cur_max, exp_lo));
         if needs_bump {
             let st = if max_b {
                 os_write_le(os, mg, mp, mo, desired, true)
