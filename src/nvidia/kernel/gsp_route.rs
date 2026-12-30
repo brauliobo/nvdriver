@@ -2274,13 +2274,17 @@ fn end_mirror_slot(
         if unconfirmed_zbc_fallback {
             g.zbc_mutated = true;
         }
-        if release_fw {
-            g.purge_gsp_posted_events(client, Some(e.object));
-            objs::obj_free(g, client, e.object);
-        } else {
-            objs::mark_vas_retained(g, client, e.object);
-            if is_gsp_channel_class(e.class) {
-                objs::retire_channels_host(g, client, Some(e.object));
+        let reused_live = e.retired.is_some()
+            && mirrors_of(client, e.object).any(|(_, m)| m.gpu == e.gpu && m.retired.is_none());
+        if !reused_live {
+            if release_fw {
+                g.purge_gsp_posted_events(client, Some(e.object));
+                objs::obj_free(g, client, e.object);
+            } else {
+                objs::mark_vas_retained(g, client, e.object);
+                if is_gsp_channel_class(e.class) {
+                    objs::retire_channels_host(g, client, Some(e.object));
+                }
             }
         }
     }
@@ -2455,6 +2459,31 @@ fn drop_tree(
     each_deepest_first(top, |i, e| {
         drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e);
     });
+    if top.retired.is_none() {
+        // Reap any remaining same-(gpu, client) live non-root orphans whose parent is missing
+        // (e.g. parent == 0, already absent, or deeper than MAX_SUBTREE_DEPTH) until fixed point.
+        loop {
+            let mut reaped = false;
+            for i in 0..mirror_hi() {
+                let e = table()[i];
+                if e.used
+                    && e.gpu == top.gpu
+                    && e.client == top.client
+                    && e.class != CLASS_ROOT
+                    && e.retired.is_none()
+                    && e.parent != top.client
+                    && !mirrors_of(top.client, e.parent)
+                        .any(|(_, m)| m.gpu == top.gpu && m.retired.is_none())
+                {
+                    drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e);
+                    reaped = true;
+                }
+            }
+            if !reaped {
+                break;
+            }
+        }
+    }
 }
 
 /// Deeper than any RM object hierarchy (client, device, subdevice, channel group, channel, engine
@@ -2560,11 +2589,15 @@ fn drop_client_keeping_retiring(
     for i in 0..mirror_hi() {
         let e = table()[i];
         if e.used && e.gpu == gpu && e.client == client && e.retired.is_none() {
-            if keep_retired_root && e.class == CLASS_ROOT {
-                table()[i].retired = Some(RetiredTree::next(gpu));
+            if e.class == CLASS_ROOT {
                 remove_root_slot(i);
+                if keep_retired_root {
+                    table()[i].retired = Some(RetiredTree::next(gpu));
+                } else {
+                    clear_mirror_slot(i);
+                }
             } else {
-                clear_mirror_slot(i);
+                drop_mirror_slot(gpu_nice, g.as_deref_mut(), false, i, client, e);
             }
         }
     }
@@ -2788,18 +2821,19 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
             if !pr.orphaned && pr.owner != owner {
                 return false;
             }
-            if pr.from_free || !has_retired_trees_of(g.gpu_id, client) {
-                let free_r = g.rm_free(client, 0, client);
-                if !pending_root_free_confirmed(free_r) {
-                    return false;
-                }
-                g.purge_gsp_posted_events(client, None);
-                objs::client_free(g, client);
-                if pr.from_free {
-                    drop_client(g.gpu_id, client);
-                } else {
-                    pending_roots().clear(idx);
-                }
+            if !pr.from_free && has_retired_trees_of(g.gpu_id, client) {
+                return false;
+            }
+            let free_r = g.rm_free(client, 0, client);
+            if !pending_root_free_confirmed(free_r) {
+                return false;
+            }
+            g.purge_gsp_posted_events(client, None);
+            objs::client_free(g, client);
+            if pr.from_free {
+                drop_client(g.gpu_id, client);
+            } else {
+                pending_roots().clear(idx);
             }
         }
     }
@@ -2860,8 +2894,13 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
     }
     release_pid(pid_ref);
     let free_r = g.rm_free(client, 0, client);
-    if !pending_root_free_confirmed(free_r) {
-        let _ = record_pending_root(g.gpu_id, client, owner, false);
+    if !pending_root_free_confirmed(free_r)
+        && !record_pending_root(g.gpu_id, client, owner, false)
+    {
+        let _ = add(Mirror {
+            retired: Some(RetiredTree::next(g.gpu_id)),
+            ..root
+        });
     }
     false
 }
@@ -35787,16 +35826,28 @@ mod tests {
         let tree = mirrors_of(client, dev).next().unwrap().1.retired.unwrap();
         assert_eq!(mirrors()[slot_of(client, sub, Some(tree)).unwrap()].retired, Some(tree));
         assert_eq!(mirrors()[slot_of(client, ch, Some(tree)).unwrap()].retired, Some(tree));
-        // Reuse the same (client, dev, sub) handles for a fresh live tree and verify drop isolation.
-        for (parent, object, class) in [(client, dev, 0x80), (dev, sub, 0x2080)] {
+        // Reuse the same (client, dev, sub, ch) handles for a fresh live tree and verify drop
+        // isolation (including GPU-backed confirmed retirement not clobbering live replacement state).
+        for (parent, object, class) in [(client, dev, 0x80), (dev, sub, 0x2080), (dev, ch, 0xc56f)]
+        {
             assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
         }
         assert_eq!(subdevice_of(client, gpu), Some(sub));
-        drop_subtree(&mut gpu_nice, None, false, gpu, client, dev);
-        assert!(find(client, dev).is_none() && slot_of(client, sub, Some(tree)).is_some());
         let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
-        drop_tree(&mut gpu_nice, None, false, retired_dev);
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                objs::seed_test_channel(g, client, ch, 0x3000_0001, 0);
+                drop_tree(&mut gpu_nice, Some(g), true, retired_dev);
+                assert_eq!(g.objs.test_count_chan(client, ch), 1);
+                objs::obj_free(g, client, ch);
+            });
+        });
         assert!(!has_retired_trees_of(gpu, client) && slot_of(client, ch, Some(tree)).is_none());
+        // Orphaned non-root mirror with missing parent is reaped by live drop_subtree.
+        assert!(add(Mirror { gpu, owner, client, parent: 0xdead_beef, object: 0x9999, class: 0xc56f, ..EMPTY }));
+        drop_subtree(&mut gpu_nice, None, false, gpu, client, dev);
+        assert!(find(client, dev).is_none() && find(client, 0x9999).is_none());
         drop_client(gpu, client);
     }
 
@@ -35813,6 +35864,11 @@ mod tests {
         assert!(record_pending_root(gpu_a, c1, owner, true));
         assert!(record_pending_root(gpu_a, c2, owner, false));
         assert!(record_pending_root(gpu_b, c1, owner, false));
+        // keep_retired_root == false removes ROOTS entry and cleans non-device live mirrors.
+        add_test_device_tree(gpu_a, owner, c2, dev + 1, sub + 1);
+        assert!(add(Mirror { gpu: gpu_a, owner, client: c2, parent: c2, object: 0x7777, class: 0xc56f, ..EMPTY }));
+        drop_client_keeping_retiring(&mut gpu_nice, None, gpu_a, c2, false);
+        assert!(find_root(gpu_a, c2).is_none() && find_retired_root(gpu_a, c2).is_none() && find(c2, 0x7777).is_none());
         drop_client(gpu_a, c1);
         assert!(find_pending_root(gpu_a, c1).is_none() && find_retired_root(gpu_a, c1).is_none());
         assert!(!has_retired_trees_of(gpu_a, c1));
