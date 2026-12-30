@@ -1328,6 +1328,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status;
     }
     bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id) { (void)gpu_id; return true; }
+    bool nv_rs_modeset_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
+        (void)gpu_id; (void)cfg; (void)addr; return true;
+    }
+    bool nv_rs_modeset_get_disp_instmem(u32 gpu_id, u32 *out_cfg, u32 *out_addr) {
+        (void)gpu_id; (void)out_cfg; (void)out_addr; return false;
+    }
     void nv_rs_irq_stats_dump(void) {}
 
     u32 nv_rs_modeset_get_rm_ops(void *rm_ops) {

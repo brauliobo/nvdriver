@@ -27,6 +27,8 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _modeset_source import (
+    KMS_FAIL_NOOP_STUB,
+    KMS_HDMI_COMMIT_NOOP_STUBS,
     KMS_HW_DETACH_HEAD_CORE_STUB,
     KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
     REPO_ROOT,
@@ -160,7 +162,7 @@ struct nv_rs_kms_device {
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
-    u32 dsc_disconnected_mask;
+    u32 dsc_disconnected_mask, hdmi_pending_disable_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -307,8 +309,8 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, 
     memset(out_plan, 0, sizeof(*out_plan));
     return true;
 }
-static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) { (void)d; (void)dpy; (void)on; }
-static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) { (void)d; (void)dpy; (void)hz; return true; }
+__KMS_FAIL_NOOP_STUB__
+__KMS_HDMI_COMMIT_NOOP_STUBS__
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {
     (void)d; (void)hbase; (void)p;
 }
@@ -902,6 +904,8 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
             HARNESS_PREFIX.replace("__EXTRACTED_DEFINES__", defines)
             .replace("__KMS_HW_DETACH_HEAD_CORE_STUB__", KMS_HW_DETACH_HEAD_CORE_STUB)
             .replace("__KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__", KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB)
+            .replace("__KMS_FAIL_NOOP_STUB__", KMS_FAIL_NOOP_STUB)
+            .replace("__KMS_HDMI_COMMIT_NOOP_STUBS__", KMS_HDMI_COMMIT_NOOP_STUBS)
         )
         funcs = "\n".join(
             [

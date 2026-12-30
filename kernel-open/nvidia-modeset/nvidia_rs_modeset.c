@@ -8876,6 +8876,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (connector_type == NV_RS_KMS_CONN_HDMI) {
 		struct nv_rs_kms_hdmi_sink hdmi_sink;
 
+		if (is_10bpc &&
+		    !kms_hdmi_tmds_10bpc_allowed(dev->caps.core_channel_class,
+						 pclk_hz, tmds_hz))
+			return -EINVAL;
 		kms_hdmi_sink_load(dev, dpy_id, &hdmi_sink);
 		if (!kms_hdmi_mode_allowed(&hdmi_sink, dev->caps.core_channel_class,
 					   tmds_hz)) {

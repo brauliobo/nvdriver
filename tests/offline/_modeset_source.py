@@ -14,6 +14,8 @@ VM_TEST_INCLUDE_DIR = REPO_ROOT / "tests/vm"
 if str(VM_TEST_INCLUDE_DIR) not in sys.path:
     sys.path.insert(0, str(VM_TEST_INCLUDE_DIR))
 from cc_helper import (  # noqa: F401
+    KMS_FAIL_NOOP_STUB,
+    KMS_HDMI_COMMIT_NOOP_STUBS,
     KMS_HW_DETACH_HEAD_CORE_STUB,
     KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
     cc_cmd,
