@@ -13190,8 +13190,8 @@ static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *u
     return same;
 }
 
-/* RM_ALLOC (0x2b) and RM_CONTROL (0x2a): the class or control command a request block names and
- * the RM status it carries; false for other requests and short blocks. */
+/* RM_ALLOC (0x2b), RM_CONTROL (0x2a) and RM_VID_HEAP_CONTROL (0x4a): the class, control command or heap function a
+ * request block names and the RM status it carries; false for other requests and short blocks. */
 static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
 {
     if (size < 0x20)
@@ -13204,6 +13204,11 @@ static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *
     if (command == 0x2a) {
         *id = *(const u32 *)(top + 8);
         *st = *(const u32 *)(top + 28);
+        return true;
+    }
+    if (command == 0x4a && size >= 0xb8) {
+        *id = *(const u32 *)(top + 8);
+        *st = *(const u32 *)(top + 0x14);
         return true;
     }
     return false;
@@ -13527,8 +13532,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    /* An allocation of video memory (stock divergences SD-243, SD-278) or, with lock_park, a control (SD-3145) may
-     * release nv_rs_rmapi_lock in here for a while. */
+    /* An allocation of video memory (stock divergences SD-243, SD-278), an owed clock/perf control (SD-4864),
+     * or, with lock_park, a parked control (SD-3145) may release nv_rs_rmapi_lock in here for a while. */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);

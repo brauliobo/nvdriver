@@ -242,6 +242,7 @@ extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_ind
 extern int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16]);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
+extern u8 nv_rs_nvkms_edid_sync_limits(const u8 *edid, u32 edid_len, u32 out_limits[4]);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern u64 nv_rs_nvkms_surface_backing(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip(u64 address, u32 size, u32 abi, u32 device_handle,
@@ -1240,6 +1241,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
 EXPORT_SYMBOL(nv_rs_nvkms_output_bpc);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
+EXPORT_SYMBOL(nv_rs_nvkms_edid_sync_limits);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_backing);
 EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);

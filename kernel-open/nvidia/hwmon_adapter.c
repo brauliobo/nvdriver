@@ -1049,7 +1049,9 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     /* Read under sample_lock: a publication tagged with a newer session
      * cannot land between this lookup and the compare below. */
     session = nv_rs_hwmon_session(slot);
-    if (READ_ONCE(slot->removing)) {
+    if (READ_ONCE(slot->removing) ||
+        (idx == NV_RS_HWMON_LIVE_VOLT && slot->worker_gv100 &&
+         !nv_rs_hwmon_worker_active(slot))) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return -ENODATA;
     }
@@ -1687,7 +1689,15 @@ void nv_rs_hwmon_update(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
-/* Counts as a publication, so a poll already in flight cannot bring the old value back. */
+/* Caller holds sample_lock. Counts as a publication so an in-flight poll
+ * cannot bring the old value back. */
+static void nv_rs_hwmon_invalidate_live_locked(struct nv_rs_hwmon_slot *slot, int idx)
+{
+    atomic_andnot(nv_rs_hwmon_live_bits[idx], &slot->valid_mask);
+    slot->pub_seq[idx]++;
+    slot->mirror_seq++;
+}
+
 static void nv_rs_hwmon_invalidate_live(u32 gpu_id, int idx)
 {
     unsigned long flags;
@@ -1695,9 +1705,7 @@ static void nv_rs_hwmon_invalidate_live(u32 gpu_id, int idx)
 
     if (!slot)
         return;
-    atomic_andnot(nv_rs_hwmon_live_bits[idx], &slot->valid_mask);
-    slot->pub_seq[idx]++;
-    slot->mirror_seq++;
+    nv_rs_hwmon_invalidate_live_locked(slot, idx);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
@@ -1734,6 +1742,8 @@ static void nv_rs_hwmon_change_worker_session(struct device *dev, bool running)
     if (!slot)
         return;
     nv_rs_hwmon_reset_worker(slot, running ? nv_rs_hwmon_new_worker_id() : 0);
+    /* Stock divergence SD-47. Both open and stop retire the previous voltage. */
+    nv_rs_hwmon_invalidate_live_locked(slot, NV_RS_HWMON_LIVE_VOLT);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
@@ -1887,6 +1897,9 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         (!(eff.pin_valid_mask & 0x3fu) ||
          !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    /* Stage voltage during startup, but discard diagnostic and retiring ticks' voltage. */
+    if (slot->worker_gv100 && !nv_rs_hwmon_worker_admitted(slot))
+        eff.valid_mask &= ~NV_RS_HWMON_VALID_VOLT;
     if (!eff.valid_mask) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return;

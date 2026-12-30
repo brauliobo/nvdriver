@@ -145,9 +145,9 @@ static long read_power_cap(void)
     return rc ? rc : val;
 }
 
-static int read_volt(long *mv)
+static int read_volt(struct device *dev, long *mv)
 {
-    return nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, mv);
+    return nv_rs_hwmon_read(dev, hwmon_in, hwmon_in_input, 0, mv);
 }
 
 static void sample_temp(int mc)
@@ -268,13 +268,13 @@ static void test_invalidated_voltage_is_gone_at_once(void)
     m.volt_mv = 825;
     m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT;
     nv_rs_hwmon_update_sample(6, &m);
-    CHECK(read_volt(&volt) == 0 && volt == 825, "published voltage");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "published voltage");
     nv_rs_hwmon_invalidate_volt(6);
-    CHECK(read_volt(&volt) == -ENODATA, "invalidated voltage is gone without waiting");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "invalidated voltage is gone without waiting");
     CHECK(read_temp() == 40000, "other channels stay");
     m.volt_mv = 718;
     nv_rs_hwmon_update_sample(6, &m);
-    CHECK(read_volt(&volt) == 0 && volt == 718, "a voltage published later shows");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 718, "a voltage published later shows");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -298,7 +298,7 @@ static void test_invalidated_memory_clock_is_gone_at_once(void)
     nv_rs_hwmon_invalidate_mem_clk(6);
     CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) == -ENODATA,
           "invalidated memory clock is gone without waiting");
-    CHECK(read_volt(&volt) == 0 && volt == 825, "the voltage stays");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "the voltage stays");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -318,13 +318,13 @@ static void test_poll_does_not_restore_an_invalidated_voltage(void)
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 7) == 0, "register");
     mock_on_poll = invalidate_volt_during_poll;
     mock_jiffies += 1000;
-    CHECK(read_volt(&volt) == -ENODATA, "a poll in flight does not bring the voltage back");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "a poll in flight does not bring the voltage back");
     mock_on_poll = NULL;
     mock_jiffies += 1000;
-    CHECK(read_volt(&volt) == 0 && volt == 825, "the next poll does");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "the next poll does");
     mock_jiffies += 1000;
     sample_temp(41000);
-    CHECK(read_volt(&volt) == -ENODATA, "a poll without a voltage clears it");
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA, "a poll without a voltage clears it");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -467,11 +467,11 @@ static void test_temperature_age_is_independent_of_other_telemetry(void)
     m.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
     nv_rs_hwmon_update_sample(10, &m);
     CHECK(read_temp() == 40000, "limits-only publication leaves temperature readable");
-    CHECK(read_volt(&volt) == 0 && volt == 825,
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825,
           "limits-only publication leaves the voltage readable");
     mock_jiffies += 1600;
     CHECK(read_temp() == -ENODATA, "temperature expired by its own age, bit still set");
-    CHECK(read_volt(&volt) == -ENODATA,
+    CHECK(read_volt(&mock_dev, &volt) == -ENODATA,
           "a voltage that later samples leave out expires too");
     CHECK(read_power_cap() == 250000000, "limits publication unaffected");
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -1660,6 +1660,73 @@ static void test_gv100_worker_hbm(void)
     }
 }
 
+static void test_gv100_worker_voltage_lifecycle(void)
+{
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev quadro = init_pci_dev(&bus, 0, 0x1dba);
+    struct pci_dev peer = init_pci_dev(&bus, 8, 0x1db4);
+    const u32 a = nv_rs_pci_dev_id32(&quadro), b = nv_rs_pci_dev_id32(&peer);
+    struct nv_rs_hwmon_sample voltage = { .valid_mask = NV_RS_HWMON_VALID_VOLT, .volt_mv = 750 };
+    const struct nv_rs_hwmon_sample diagnostic = {
+        .valid_mask = NV_RS_HWMON_VALID_VOLT | NV_RS_HWMON_VALID_GPC_CLK,
+        .volt_mv = 825,
+        .gpc_mhz = 1230,
+    };
+    const struct nv_rs_hwmon_sample pending = { .valid_mask = NV_RS_HWMON_VALID_TEMP, .temp_mc = 44000 };
+    const struct nv_rs_hwmon_slot *slot;
+    u64 stopped_seq;
+    long mv = 0;
+
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    quadro.dev.pci = &quadro;
+    peer.dev.pci = &peer;
+    CHECK(nv_rs_hwmon_register(&quadro) == 0 && nv_rs_hwmon_register(&peer) == 0, "register both GPUs");
+    slot = dev_get_drvdata(&quadro.dev);
+    nv_rs_hwmon_update_sample(a, &diagnostic);
+    CHECK(read_gpc_clock_mhz(&quadro.dev) == 1230, "diagnostic sample keeps its graphics clock");
+    CHECK(!(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_VOLT) &&
+          slot->pub_seq[NV_RS_HWMON_LIVE_VOLT] == 0, "diagnostic voltage is never published");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "readiness cannot expose diagnostic voltage");
+
+    nv_rs_hwmon_worker_session_open(&quadro.dev);
+    nv_rs_hwmon_update_sample(a, &voltage);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "staged voltage waits for worker readiness");
+    nv_rs_hwmon_worker_ready(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 750, "readiness exposes this session's voltage");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "session open clears voltage even without a prior stop");
+    nv_rs_hwmon_update_sample(a, &voltage);
+    start_hwmon_worker(&peer.dev);
+    nv_rs_hwmon_update_sample(b, &voltage);
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 750, "pending VID retains fresh voltage");
+
+    nv_rs_hwmon_invalidate_volt(a);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "halt removes the last confirmation immediately");
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "pending VID cannot revive a revoked confirmation");
+    CHECK(read_volt(&peer.dev, &mv) == 0 && mv == 750, "a peer retains its own confirmation");
+    voltage.volt_mv = 718;
+    nv_rs_hwmon_update_sample(a, &voltage);
+    nv_rs_hwmon_update_sample(a, &pending);
+    CHECK(read_volt(&quadro.dev, &mv) == 0 && mv == 718, "settled VID recovers and can age during a later pending read");
+
+    nv_rs_hwmon_worker_stop(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "worker stop revokes voltage immediately");
+    stopped_seq = slot->mirror_seq;
+    nv_rs_hwmon_update_sample(a, &voltage);
+    CHECK(slot->mirror_seq == stopped_seq && !(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_VOLT),
+          "a retiring voltage-only tick publishes nothing");
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "a retiring tick stays hidden");
+    start_hwmon_worker(&quadro.dev);
+    CHECK(read_volt(&quadro.dev, &mv) == -ENODATA, "a restarted worker starts without voltage from the old session");
+    CHECK(read_volt(&peer.dev, &mv) == 0 && mv == 750, "stop and restart leave peer voltage valid");
+    nv_rs_hwmon_unregister(&quadro);
+    nv_rs_hwmon_unregister(&peer);
+}
+
 static void test_gv100_worker_die(void)
 {
     const struct nv_rs_hwmon_sample legacy = {
@@ -2496,7 +2563,7 @@ static void replay_gp104(void)
         nv_rs_hwmon_update_sample(legacy_gpu_id, &values);
         CHECK(read_temp() == temperatures[i], "GP104 historical die temperature");
     }
-    CHECK(read_volt(&voltage) == 0 && voltage == 943, "GP104 reported voltage");
+    CHECK(read_volt(&mock_dev, &voltage) == 0 && voltage == 943, "GP104 reported voltage");
     check_extra(gpc_clock_mhz_show, "1733\n", "GP104 reported GPC clock");
     check_extra(mem_clock_mhz_show, "4513\n", "GP104 reported memory clock");
     check_extra(gpu_util_pct_show, "0\n", "GP104 reported idle GPU zero");
@@ -2609,6 +2676,7 @@ int main(void)
     test_hotspot_and_vram_temp_channels();
     test_gv100_worker_startup();
     test_gv100_worker_hbm();
+    test_gv100_worker_voltage_lifecycle();
     test_gv100_worker_die();
     test_12vhpwr_pin_and_pmgr_rail_channels();
     test_reregister_does_not_reinit_sample_lock();

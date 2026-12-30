@@ -3317,6 +3317,11 @@ fn run_runtime_engines(
                                             parts: unsafe { &mut *parts_ptr },
                                         };
                                         runtime_take_messages(&mut pio, this_gpu_id);
+                                        clear_pmu_volt_if_transport_failed(
+                                            parts_ptr,
+                                            &mut p0_state.pmu_volt_loaded,
+                                            tick_aux,
+                                        );
                                     }
                                     let (gpc_lock, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
@@ -4031,9 +4036,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     if hw_idle_sample.is_some() {
                                         work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
@@ -4767,9 +4770,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
@@ -5112,6 +5113,12 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
                                     }
                                     runtime_hwmon_die_temperature(regs, this_gpu_id);
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    clear_pmu_volt_if_transport_failed(
+                                        parts_ptr,
+                                        &mut p0_state.pmu_volt_loaded,
+                                        tick_aux,
+                                    );
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5151,9 +5158,7 @@ fn run_runtime_engines(
                                         clear_pmu_volt_if_transport_failed(
                                             parts_ptr,
                                             &mut p0_state.pmu_volt_loaded,
-                                            &mut tick_aux.pending_idle_volt_uv,
-                                            &mut tick_aux.pending_idle_volt_ndiv,
-                                            &mut tick_aux.pending_volt_drop_uv,
+                                            tick_aux,
                                         );
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -5401,6 +5406,7 @@ fn runtime_init_tick_aux(
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
+    let live_volt_uv = live_volt_uv.filter(|_| !field!(io, transport).has_failed());
     let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
     runtime_hwmon_die_temperature(io.registers, init_gpu_id);
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
@@ -8015,6 +8021,11 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     if cpuctl == u32::MAX || (cpuctl & 0xfff0_0000) == 0xbad0_0000 || (cpuctl & 0x10) == 0 {
         return false;
     }
+    // Stock divergence SD-47: revoke the published voltage at detection, even
+    // when a late query runs after telemetry or the RM node lock is busy.
+    if !field!(io, transport).is_falcon_halted() {
+        crate::rmapi_node::invalidate_voltage_for_hwmon(gpu_id);
+    }
     if !field!(io, transport).has_failed() {
         pmu_log_halt_icd(io, gpu_id);
     }
@@ -8037,23 +8048,21 @@ fn pmu_handle_if_halted(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
     pmu_handle_halted_cpuctl(io, gpu_id, cpuctl)
 }
 
-/// Disables runtime PMU VOLT scaling and clears deferred voltage-drop retries once the PMU
-/// FBQ transport has failed (e.g. after a PMU Falcon halt) so the clock governor immediately
-/// falls back to the hardware PWM rail ceiling instead of retrying a dead PMU every second.
+/// Revokes the worker's voltage confirmation and deferred drops when its
+/// transport fails. The retained rollback record still tracks mutations.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn clear_pmu_volt_if_transport_failed(
     parts_ptr: *mut Parts<'_>,
     pmu_volt_loaded: &mut bool,
-    pending_idle_volt_uv: &mut u32,
-    pending_idle_volt_ndiv: &mut u16,
-    pending_volt_drop_uv: &mut Option<u32>,
+    tick_aux: &mut TickAux,
 ) {
     if transport_has_failed(parts_ptr) {
         *pmu_volt_loaded = false;
-        *pending_idle_volt_uv = 0;
-        *pending_idle_volt_ndiv = 0;
-        *pending_volt_drop_uv = None;
+        tick_aux.live_volt_uv = None;
+        tick_aux.pending_idle_volt_uv = 0;
+        tick_aux.pending_idle_volt_ndiv = 0;
+        tick_aux.pending_volt_drop_uv = None;
     }
 }
 

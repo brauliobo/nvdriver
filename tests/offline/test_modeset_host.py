@@ -170,14 +170,18 @@ MOCK_HEADERS: dict[str, str] = {
             memcpy(dest, src, len + 1);
             return (ssize_t)len;
         }
-        static inline int scnprintf(char *buf, size_t size, const char *fmt, ...) {
+        static inline int vscnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             if (!size) return 0;
-            va_list ap;
-            va_start(ap, fmt);
             int n = vsnprintf(buf, size, fmt, ap);
-            va_end(ap);
             if (n < 0) return 0;
             return (size_t)n >= size ? (int)(size - 1) : n;
+        }
+        static inline int scnprintf(char *buf, size_t size, const char *fmt, ...) {
+            va_list ap;
+            va_start(ap, fmt);
+            int n = vscnprintf(buf, size, fmt, ap);
+            va_end(ap);
+            return n;
         }
 
         static inline void *ERR_PTR(long error) { return (void *)(intptr_t)error; }
@@ -853,6 +857,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/delay.h": '#include "mock_modeset_state.h"\n',
     "linux/dma-buf.h": '#include "mock_modeset_state.h"\n',
     "linux/dma-mapping.h": '#include "mock_modeset_state.h"\n',
+    "linux/errno.h": '#include "mock_modeset_state.h"\n',
     "linux/file.h": '#include "mock_modeset_state.h"\n',
     "linux/fs.h": '#include "mock_modeset_state.h"\n',
     "linux/highmem.h": '#include "mock_modeset_state.h"\n',
@@ -860,8 +865,10 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/idr.h": '#include "mock_modeset_state.h"\n',
     "linux/io.h": '#include "mock_modeset_state.h"\n',
     "linux/ioctl.h": '#include "mock_modeset_state.h"\n',
+    "linux/kernel.h": '#include "mock_modeset_state.h"\n',
     "linux/ktime.h": '#include "mock_modeset_state.h"\n',
     "linux/list.h": '#include "mock_modeset_state.h"\n',
+    "linux/math64.h": '#include "mock_modeset_state.h"\n',
     "linux/miscdevice.h": '#include "mock_modeset_state.h"\n',
     "linux/mm.h": '#include "mock_modeset_state.h"\n',
     "linux/module.h": '#include "mock_modeset_state.h"\n',
@@ -876,6 +883,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/scatterlist.h": '#include "mock_modeset_state.h"\n',
     "linux/slab.h": '#include "mock_modeset_state.h"\n',
     "linux/spinlock.h": '#include "mock_modeset_state.h"\n',
+    "linux/string.h": '#include "mock_modeset_state.h"\n',
     "linux/sysfs.h": '#include "mock_modeset_state.h"\n',
     "linux/types.h": '#include "mock_modeset_state.h"\n',
     "linux/uaccess.h": '#include "mock_modeset_state.h"\n',
@@ -1755,6 +1763,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_nvkms_edid_name(const u8 *e, u32 l, u8 *out, u32 cap) {
         (void)e; (void)l;
         if (cap > 8) { memcpy(out, "VIRTUAL", 8); return 7; }
+        return 0;
+    }
+    /* Host-fixture exception (AGENTS.md §4): this harness compiles the driver and mock as separate
+     * translation units so it needs an external linker symbol and NULL-guards out, unlike the inline
+     * VM macro in tests/vm/_nvkms_test_stubs.py. */
+    u8 nv_rs_nvkms_edid_sync_limits(const u8 *e, u32 l, u32 out[4]) {
+        (void)e; (void)l;
+        if (out) memset(out, 0, 4u * sizeof(u32));
         return 0;
     }
     u8 nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) { (void)f; (void)d; (void)s; return 0; }

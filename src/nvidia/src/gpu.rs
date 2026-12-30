@@ -76,6 +76,7 @@ pub mod evo_pushbuf;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;
+pub mod falcon_dmem;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
 pub mod fan_cooler;

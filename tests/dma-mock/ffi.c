@@ -334,8 +334,30 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
 void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
 static atomic_bool fixture_dma_revoked;
-void fixture_suspend_dma_revoke(bool revoked){atomic_store(&fixture_dma_revoked,revoked);}
-bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){return p&&atomic_load(&fixture_dma_revoked);}
+static atomic_uint fixture_dma_revoke_after;
+void fixture_suspend_dma_revoke(bool revoked)
+{
+ atomic_store(&fixture_dma_revoke_after,0);
+ atomic_store(&fixture_dma_revoked,revoked);
+}
+void fixture_suspend_dma_revoke_after(unsigned checks)
+{
+ atomic_store(&fixture_dma_revoked,false);
+ atomic_store(&fixture_dma_revoke_after,checks);
+}
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
+{
+ if(!p)return false;
+ if(atomic_load(&fixture_dma_revoked))return true;
+ unsigned left=atomic_load(&fixture_dma_revoke_after);
+ while(left){
+  if(atomic_compare_exchange_weak(&fixture_dma_revoke_after,&left,left-1)){
+   if(left==1)atomic_store(&fixture_dma_revoked,true);
+   break;
+  }
+ }
+ return false;
+}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
 {

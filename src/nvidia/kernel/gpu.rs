@@ -134,6 +134,9 @@ impl Gp104PmuI2cRecovery {
     const DMA_RETAINED: u16 = 1 << 15;
     /// `NV_PMC_ENABLE_PGRAPH` was ungated for ACR unload and still needs gating.
     const PGRAPH_RESTORE_GATED: u8 = 1 << 0;
+    /// Owned WPR1 was staged with GP104 GR clients (FECS+GPCCS), so ACR unload
+    /// must ungate `NV_PMC_ENABLE_PGRAPH` before launching `0x11413c0`.
+    const WPR_HAS_GR_CLIENTS: u8 = 1 << 1;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -203,6 +206,21 @@ impl Gp104PmuI2cRecovery {
     pub(crate) fn set_wpr_obligation(&mut self, owned: bool) {
         self.set_wpr_owned(owned);
         self.set_wpr_unresolved(owned);
+        if !owned {
+            self.set_wpr_has_gr_clients(false);
+        }
+    }
+
+    pub(crate) const fn wpr_has_gr_clients(self) -> bool {
+        self.gr_flags & Self::WPR_HAS_GR_CLIENTS != 0
+    }
+
+    pub(crate) fn set_wpr_has_gr_clients(&mut self, value: bool) {
+        if value {
+            self.gr_flags |= Self::WPR_HAS_GR_CLIENTS;
+        } else {
+            self.gr_flags &= !Self::WPR_HAS_GR_CLIENTS;
+        }
     }
 
     pub(crate) const fn pgraph_restore_gated(self) -> bool {
@@ -329,7 +347,7 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
                 | Self::DMA_RETAINED);
-        self.gr_flags |= extra.gr_flags & Self::PGRAPH_RESTORE_GATED;
+        self.gr_flags |= extra.gr_flags & (Self::PGRAPH_RESTORE_GATED | Self::WPR_HAS_GR_CLIENTS);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -1379,6 +1397,7 @@ impl LockedGpuRegisters {
             let mut rec = rec;
             if rec.is_clean() {
                 rec.set_reset_evidence_required(false);
+                rec.set_wpr_has_gr_clients(false);
             } else if (*gpu).gp104_devinit_posted.get() != Some(true) {
                 // Recording work without having observed POST complete cannot be
                 // retired later by the same clear Devinit level.
