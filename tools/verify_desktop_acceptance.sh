@@ -257,7 +257,7 @@ run_vaapi_probe() {
 }
 
 run_hda_eld_probe() {
-    local gpu audio f card device eld
+    local gpu audio f card device eld line monitor
     # Match the selected DRM function to its sibling HDA controller.
     # ALSA card numbers have no relationship to DRM card numbers.
     [ -n "${NV_DRM_CARD:-}" ] || return 1
@@ -274,10 +274,25 @@ run_hda_eld_probe() {
         [[ "$device" -ef "$audio" ]] || continue
         if grep -qE '^monitor_present[[:space:]]+1$' <<<"$eld" &&
            grep -qE '^eld_valid[[:space:]]+1$' <<<"$eld"; then
+            if [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
+                monitor=""
+                # Trim field padding while preserving embedded whitespace.
+                while IFS= read -r line; do
+                    if [[ "$line" == monitor_name[[:space:]]* ]]; then
+                        monitor="${line#monitor_name}"
+                        monitor="${monitor#"${monitor%%[![:space:]]*}"}"
+                        monitor="${monitor%"${monitor##*[![:space:]]}"}"
+                    fi
+                done <<<"$eld"
+                [ "$monitor" = "$EXPECTED_AUDIO_MONITOR" ] || continue
+            fi
             grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' <<<"$eld" >&2 || true
             return 0
         fi
     done
+    if [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
+        printf 'error: no valid ELD for monitor %s on %s\n' "$EXPECTED_AUDIO_MONITOR" "$NV_DRM_CARD" >&2
+    fi
     return 1
 }
 
@@ -563,10 +578,13 @@ else
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="
-if [ "${REQUIRE_AUDIO_ELD}" = "1" ]; then
+# REQUIRE_AUDIO_ELD=1 accepts any sink on the selected GPU. Set
+# EXPECTED_AUDIO_MONITOR to require a specific ALSA monitor_name instead.
+# Identically named displays cannot be distinguished. ELD does not prove playback.
+if [ "${REQUIRE_AUDIO_ELD}" = "1" ] || [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
     check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
 else
-    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 to require)"
+    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 or EXPECTED_AUDIO_MONITOR)"
 fi
 
 echo "=== 6. CUDA coexistence while the desktop is active ==="

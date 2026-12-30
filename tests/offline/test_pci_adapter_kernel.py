@@ -604,7 +604,14 @@ static struct {
     u32 config_dword_val;
     int config_dword_ret;
     int dev_trylock_ok;
+    struct device *retired_hwmon_dev;
 } M;
+
+void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    assert(mock_active_mutex_locks == 1);
+    M.retired_hwmon_dev = dev;
+}
 
 static void reset_mock(void)
 {
@@ -1025,6 +1032,7 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     assert(nv_rs_pci_bus_master_disable_for_gen(p, gen0) == 0);
 
     nv_rs_pci_revoke_bus_master_for_suspend(p);
+    assert(M.retired_hwmon_dev == &pdev.dev);
     assert(nv_rs_pci_is_suspend_dma_revoked(p));
     assert(nv_rs_pci_bus_master(p, true) == -EACCES);
     assert(nv_rs_pci_write32_unless_suspend_revoked(p, 0, 0x1234u) == -EIO);

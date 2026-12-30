@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 C_HARNESS = Path(__file__).with_suffix(".c")
 RS_HARNESS = Path(__file__).with_suffix(".rs")
 KERNEL = ROOT / "src/nvidia/kernel"
-EXPECTED_SCHEDULES = 21
+EXPECTED_SCHEDULES = 23
 
 
 def _load_resolve_rustc():
@@ -49,6 +49,9 @@ def _extract_worker() -> str:
     return "\n".join(waits + [
         section(owner, signature)
         for signature in (
+            "bool nv_rs_gpu_owner_aer_recovering(",
+            "static bool nv_rs_runtime_hwmon_allowed(",
+            "static void nv_rs_runtime_prepare_hwmon_cb(",
             "static int runtime_kthread_fn(",
             "static struct nv_rs_gpu_owner *find_runtime_owner(",
             "static void nv_rs_runtime_publish_ready_cb(",
@@ -70,7 +73,6 @@ def _extract_worker() -> str:
                 "                                               unsigned long deadline, bool *out_retired)\n{\n"
             ),
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
-            "bool nv_rs_gpu_owner_aer_recovering(",
             "static bool nv_rs_runtime_stop_pending(",
             "static int open_gpu_locked(",
         )

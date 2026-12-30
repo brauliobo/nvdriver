@@ -77,6 +77,9 @@ static int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev, void (*read)(void),
     (void)pdev; (void)read; (void)release; (void)lease; return 0;
 }
 static void nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner) { (void)pdev; (void)owner; }
+static bool nv_rs_hwmon_uses_worker_gv100(unsigned short vendor, unsigned short device) {
+    (void)vendor; (void)device; return false;
+}
 static int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static bool nv_rs_runtime_engines(void) { return true; }
 """

@@ -63,8 +63,10 @@ int nvdriver_pci_drain_dma(struct pci_dev *pdev)
     pci_clear_master(pdev);
     if (nv_rs_pci_read_disabled_command(pdev, &command))
         return -EIO;
-    if (!pci_wait_for_pending_transaction(pdev))
+    if (!pci_wait_for_pending_transaction(pdev)) {
+        dev_warn(&pdev->dev, "DMA transactions still pending after bus mastering was cleared\n");
         return -ETIMEDOUT;
+    }
     if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;

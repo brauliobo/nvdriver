@@ -241,7 +241,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
-    int error;
+    bool worker_gv100;
+    int error, hwmon_error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
 #ifdef CONFIG_PCI_IOV
@@ -316,6 +317,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * runtime-suspended GPUs still preserve direct_complete. */
     dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
 #endif
+    /* Publishing the RM owner admits first open. Its worker may reach
+     * readiness before probe continues, so give that callback its slot now. */
+    worker_gv100 = nv_rs_hwmon_uses_worker_gv100(pdev->vendor, pdev->device);
+    if (worker_gv100)
+        hwmon_error = nv_rs_hwmon_register(pdev);
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add_owned(pdev, info.boot0, owner);
     if (error < 0)
@@ -326,7 +332,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
-    if (nv_rs_hwmon_register(pdev) < 0)
+    if (!worker_gv100)
+        hwmon_error = nv_rs_hwmon_register(pdev);
+    if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()
@@ -489,6 +497,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
         (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+        nv_rs_modeset_clear_disp_instmem(gpu_id);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {
@@ -694,6 +703,7 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
 
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
+    nv_rs_modeset_clear_disp_instmem(gpu_id);
     if (stop_err)
         dev_warn(&pdev->dev, "runtime worker teardown reported error during PM suspend (%d)\n",
                  stop_err);
@@ -723,6 +733,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
                                  bool runtime)
 {
     nv_rs_pm_revoke_lost_bus_master(pdev, owner, gpu_id);
+    nv_rs_modeset_clear_disp_instmem(gpu_id);
     if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
     return nv_rs_pm_enter_d3hot(pdev, runtime);
@@ -2145,8 +2156,10 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
      * before anything is freed, because a second write finds nothing kept and could not make up for it. */
     if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
         error = -ENOSPC;
-    if (!error)
+    if (!error) {
+        nv_rs_modeset_clear_disp_instmem(nv_rs_pdev_gpu_id(pdev));
         freed = nv_rs_free_retained(dev);
+    }
     pci_dev_unlock(pdev);
 out_put:
     pm_runtime_put_noidle(dev);

@@ -7,9 +7,12 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define GFP_KERNEL 0
@@ -74,6 +77,9 @@ static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};
+/* This PCI-only fixture does not create an hwmon device. */
+static inline void nv_rs_hwmon_worker_stop(struct device *dev)
+{ (void)dev; }
 static inline void device_lock(struct device *d)
 { assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)

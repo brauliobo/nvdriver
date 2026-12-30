@@ -1740,6 +1740,12 @@ struct MemMapperNotification {
 }
 
 impl MemMapper {
+    /// It has an operation in its queue or a failure to tell. An idle one needs neither the lock nor a thread: every
+    /// Vulkan and GL program has one or two.
+    fn has_work(&self) -> bool {
+        self.used && (self.queue.q_head != 0 || self.notification_pending)
+    }
+
     fn publish_failure(&mut self, write: impl FnOnce(MemMapperNotification, u32) -> u32) {
         if self.notification_pending {
             self.notification_pending =
@@ -8665,7 +8671,7 @@ fn pump_all_mem_mappers(
     }
     let result = pump_mapper_slots(&mut next_slot, hi, remaining, |slot, remaining| {
         let mm = &mem_mappers()[slot];
-        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+        if !mm.has_work() {
             return (false, false);
         }
         if gpu_filter.is_some_and(|id| id != mm.gpu) {
@@ -8780,7 +8786,14 @@ fn handle_mem_mapper_ctrl(
         }
     }
     wr(params, 0x3_8008, processed);
-    if signaled_any || queueing {
+    // stock divergence SD-4347: when any fast semaphore-surface waiter is active, even an idle or zero-operation
+    // submit enters `poll_semsurf_waiters_and_queue(..., None, ...)` so a wait that already finished and raised a
+    // fence threshold for RM waiters alone is lowered again; that helper also pumps all eligible mapper queues,
+    // and schedules a delayed retry only if work still requires another pass.
+    if signaled_any
+        || queueing
+        || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+    {
         let (fired_any, still_waiting) =
             poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
         if fired_any && owner == KERNEL_MODESET_OWNER {
@@ -10314,15 +10327,16 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     }
 }
 
-/// A live mapper or published lock-decoupled `0x00da` surface requires IRQ-thread
-/// evaluation even when no RM-owned waiter is currently queued.
+/// A live RM SemSurf waiter or a MemMapper with work requires IRQ-thread evaluation.
+/// Lock-decoupled `0x00da` fast SemSurf waiters are pumped by `pump_fast_semsurf_waiters`
+/// without disabling hardirq OS-event posting or touching `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 fn has_async_waiters(node: &Node) -> bool {
     let rm_semsurf = node.classes.has_semsurf_waiters();
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(|m| m.used);
+    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -13278,23 +13292,48 @@ fn update_fast_semsurf_threshold(
     schedule_engine_events_now();
 }
 
+#[inline]
+fn clear_fast_semsurf_threshold_pending(slot: usize, slot_order: u64) {
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `slot < MAX_FAST_SEMSURF_WAITERS`.
+    let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[slot] };
+    if w.active && w.order == slot_order {
+        w.threshold_pending = false;
+    }
+}
+
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
+///
+/// Returns `true` only when at least one matching fast waiter still requires another
+/// retry pass (in-flight firing, already-satisfied KCB rollback, unresolved
+/// `threshold_pending`, transient `ST_BUSY_RETRY`, or semaphore value already `>= wait_val`
+/// observed after lowering). An interrupt-armed waiter with `cur < wait_val` returns `false`
+/// so callers do not spin delayed polling work.
 #[inline(never)]
-fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSurfMem) {
+fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSurfMem) -> bool {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+        return false;
     }
+    let mut needs_retry = false;
     let mut i = 0usize;
     while i < MAX_FAST_SEMSURF_WAITERS {
-        let pin = {
+        let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
             let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || w.firing || gpu_filter.is_some_and(|g| g != w.gpu) {
-                None
+            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
+                (None, 0, false)
+            } else if w.firing {
+                needs_retry = true;
+                (None, 0, false)
             } else {
+                if w.satisfied {
+                    needs_retry = true;
+                }
                 let s_idx = w.surf_slot as usize;
-                if s_idx < MAX_FAST_SEMSURFS {
+                let pin = if s_idx < MAX_FAST_SEMSURFS {
+                    // SAFETY: `FAST_SEMSURFS` is synchronized by `FastSemSurfLockGuard` and `s_idx < MAX_FAST_SEMSURFS`.
                     let s = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURFS))[s_idx] };
                     if s.active && s.monitored_fence && s.semsurf_id == w.semsurf_id {
                         FAST_SEMSURF_INFLIGHT[s_idx]
@@ -13307,14 +13346,34 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
                     }
                 } else {
                     None
+                };
+                if pin.is_none() && w.threshold_pending {
+                    needs_retry = true;
                 }
+                (pin, w.order, w.threshold_pending)
             }
         };
         if let Some((pin, index, wait_val)) = pin {
-            let _ = lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os);
+            let st = lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os);
+            if st == ST_BUSY_RETRY {
+                needs_retry = true;
+            } else if st == 0 {
+                if was_thresh_pend {
+                    clear_fast_semsurf_threshold_pending(i, slot_order);
+                }
+                // Close the lost-IRQ window if the GPU advanced `>= wait_val` while the
+                // monitored fence threshold was raised before lowering became visible.
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                match read_fast_semsurf_value(&pin.rec, index, os) {
+                    Ok(cur) if cur >= wait_val => needs_retry = true,
+                    Err(ST_BUSY_RETRY) => needs_retry = true,
+                    _ => {}
+                }
+            }
         }
         i += 1;
     }
+    needs_retry
 }
 
 #[inline]
@@ -13572,19 +13631,27 @@ fn dispatch_fired_fast_waiters(
 
 /// Evaluates pending lock-decoupled `0x00da` waiters matching `(gpu_filter, sid_filter)`
 /// without acquiring `nv_rs_rm_api_lock` or `nv_rs_rmapi_lock`.
+/// Returns `(fired_any, wrote_any, need_retry)`:
+/// - `fired_any`: at least one waiter completed (including a value-only waiter with no notification);
+/// - `wrote_any`: at least one waiter raised backing semaphore memory (which can precede
+///   callback delivery, e.g. when KCB-ring backpressure retains the waiter for retry);
+/// - `need_retry`: `true` only if transient contention, KCB-ring backpressure, or
+///   chain-pass capping left unfinished work.
 #[inline(never)]
-fn pump_fast_semsurf_waiters_inner(
+fn pump_fast_semsurf_waiters_with_retry(
     gpu_filter: Option<u32>,
     sid_filter: Option<u32>,
     can_invoke_direct: bool,
     kick_async: bool,
     os: &mut dyn FastSemSurfMem,
-) -> bool {
+) -> (bool, bool, bool) {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return false;
+        return (false, false, false);
     }
     let mut fired_any = false;
+    let mut wrote_any = false;
     let mut need_rm_kick = false;
+    let mut need_retry = false;
     let mut chain_passes = 0u32;
     let mut batch: [core::mem::MaybeUninit<FiredFastSemWaiter>; 8] =
         [const { core::mem::MaybeUninit::uninit() }; 8];
@@ -13660,21 +13727,23 @@ fn pump_fast_semsurf_waiters_inner(
             let need_write = if already_satisfied {
                 false
             } else {
-                let Ok(cur) = read_fast_semsurf_value(&pin.rec, index, os) else {
-                    drop(pin);
-                    i += 1;
-                    continue;
+                let cur = match read_fast_semsurf_value(&pin.rec, index, os) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        if st == ST_BUSY_RETRY {
+                            need_retry = true;
+                            need_rm_kick = true;
+                        }
+                        drop(pin);
+                        i += 1;
+                        continue;
+                    }
                 };
                 if cur < wait_val {
                     if thresh_pend
                         && lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os) == 0
                     {
-                        let _guard = FastSemSurfLockGuard::acquire();
-                        let w =
-                            unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
-                        if w.active && w.order == order {
-                            w.threshold_pending = false;
-                        }
+                        clear_fast_semsurf_threshold_pending(i, order);
                     }
                     drop(pin);
                     i += 1;
@@ -13715,6 +13784,7 @@ fn pump_fast_semsurf_waiters_inner(
                     Ok(raised) => {
                         if raised {
                             wrote_new = true;
+                            wrote_any = true;
                             if HAS_RM_SEMSURF_OR_MM_WAITERS
                                 .load(core::sync::atomic::Ordering::Acquire)
                             {
@@ -13736,6 +13806,7 @@ fn pump_fast_semsurf_waiters_inner(
                         if rollback_firing_waiter(i, order, false) {
                             update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         } else if st == ST_BUSY_RETRY {
+                            need_retry = true;
                             need_rm_kick = true;
                         }
                         drop(pin);
@@ -13780,6 +13851,7 @@ fn pump_fast_semsurf_waiters_inner(
                         let retired_on_cancel = rollback_firing_waiter(i, order, true);
                         update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         if !retired_on_cancel {
+                            need_retry = true;
                             need_rm_kick = true;
                         }
                         drop(pin);
@@ -13825,6 +13897,7 @@ fn pump_fast_semsurf_waiters_inner(
             break;
         }
         if chain_passes >= 4 {
+            need_retry = true;
             need_rm_kick = true;
             break;
         }
@@ -13832,7 +13905,19 @@ fn pump_fast_semsurf_waiters_inner(
     if need_rm_kick && kick_async {
         schedule_engine_events_now();
     }
-    fired_any
+    (fired_any, wrote_any, need_retry)
+}
+
+#[inline]
+fn pump_fast_semsurf_waiters_inner(
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+    can_invoke_direct: bool,
+    kick_async: bool,
+    os: &mut dyn FastSemSurfMem,
+) -> bool {
+    pump_fast_semsurf_waiters_with_retry(gpu_filter, sid_filter, can_invoke_direct, kick_async, os)
+        .0
 }
 
 /// Evaluates lock-decoupled `0x00da` SemaphoreSurface waiters for `gpu` outside
@@ -14275,21 +14360,35 @@ fn poll_semsurf_waiters_and_queue(
 ) -> (bool, bool) {
     let mut fired_any = false;
     let mut mm_pending = false;
-    for _pass in 0..8 {
-        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
+    let mut fast_retry = false;
+    let mut loop_capped = false;
+    let mut scan_filter = gpu_filter;
+    for pass in 0..8 {
+        fast_retry = false;
+        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, scan_filter, remaining);
         mm_pending = pend;
+        if mm_sig {
+            // A memory mapper signal wrote to semaphore backing memory, which may be
+            // shared with surfaces on another GPU.
+            scan_filter = None;
+        }
         let mut pass_fired = false;
-        if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
-            && pump_fast_semsurf_waiters_inner(
-                gpu_filter,
+        if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            let (fast_fired, fast_wrote, retry) = pump_fast_semsurf_waiters_with_retry(
+                scan_filter,
                 None,
                 false,
                 false,
                 &mut AllocLockedSemMem,
-            )
-        {
-            fired_any = true;
-            pass_fired = true;
+            );
+            fast_retry = retry;
+            if fast_wrote {
+                scan_filter = None;
+            }
+            if fast_fired {
+                fired_any = true;
+                pass_fired = true;
+            }
         }
         loop {
             let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
@@ -14297,11 +14396,19 @@ fn poll_semsurf_waiters_and_queue(
                 break;
             }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let n = node.classes.poll_semsurf_waiters(
-                gpu_filter,
+            let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
+                scan_filter,
                 &mut crate::rmapi_node::memory_os::KernelOs,
                 &mut batch[..cap],
             );
+            if rm_wrote {
+                // An RM waiter (including a silent value-only waiter with notify_handle == 0)
+                // wrote to backing memory that may be shared across GPUs; force another
+                // bounded pass and widen the scan (plus threshold rearm and deferred KCB
+                // check) to all GPUs so fast waiters on another GPU observe the write.
+                pass_fired = true;
+                scan_filter = None;
+            }
             if n == 0 {
                 break;
             }
@@ -14312,6 +14419,7 @@ fn poll_semsurf_waiters_and_queue(
                     let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
                     let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
+                    // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
@@ -14322,17 +14430,21 @@ fn poll_semsurf_waiters_and_queue(
         if !mm_sig && !pass_fired {
             break;
         }
+        if pass == 7 {
+            loop_capped = true;
+        }
     }
     if mm_pending {
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
-    rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
+    fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
         node.classes.has_semsurf_waiters()
-            || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+            || fast_retry
             || mm_pending
-            || has_any_deferred_kcbs(gpu_filter),
+            || loop_capped
+            || has_any_deferred_kcbs(scan_filter),
     )
 }
 
@@ -14341,7 +14453,7 @@ fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
     let mut pending = false;
     for i in 0..mem_mappers_hi() {
         let mm = mem_mappers()[i];
-        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+        if !mm.has_work() {
             continue;
         }
         if mm.queue.q_head == 0 {
@@ -21441,6 +21553,7 @@ mod tests {
                 client: 0x9999_0001,
                 parent: 0x9999_0002,
                 object: 0x9999_0003,
+                notification_pending: true,
                 ..EMPTY_MEM_MAPPER
             },
         );
@@ -21467,7 +21580,14 @@ mod tests {
         // Exercise the real C FFI fast-post + threaded `nv_rs_gpu_events` handoff end-to-end.
         sync_fast_nonstall_table(&node);
 
-        // 1) Desktop (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
+        // An idle mapper, as every Vulkan program has, needs no thread.
+        assert!(has_async_waiters(&node));
+        mem_mappers()[mm_idx].notification_pending = false;
+        assert!(!has_async_waiters(&node));
+        mem_mappers()[mm_idx].notification_pending = true;
+        assert!(has_async_waiters(&node));
+
+        // 1) A mapper with work (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
         //    immediately, wakes IRQ thread for async/KCB (`rem == gr0_bit`), and threaded
         //    `nv_rs_gpu_events` sees `take_unposted == 0` so it does NOT double-post `0x1001`.
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
@@ -21750,6 +21870,23 @@ mod tests {
     struct FastSemSurfTestGuard;
 
     impl FastSemSurfTestGuard {
+        fn reset_all() {
+            use core::sync::atomic::Ordering;
+            unpublish_fast_semsurf_matching(|_| true, false);
+            {
+                let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: protected by `FastSemSurfLockGuard` and `TEST_FAST_SEMSURF_SERIAL`.
+                let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+                for w in waiters.iter_mut() {
+                    if w.active {
+                        retire_fast_semsurf_waiter(w);
+                    }
+                }
+            }
+            HAS_RM_SEMSURF_OR_MM_WAITERS.store(false, Ordering::Release);
+            FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
+        }
+
         fn acquire() -> Self {
             use core::sync::atomic::Ordering;
             while TEST_FAST_SEMSURF_SERIAL
@@ -21759,9 +21896,7 @@ mod tests {
                 core::hint::spin_loop();
             }
             // Reset global fast-semsurf state cleanly before each serialized test.
-            unpublish_fast_semsurf_matching(|_| true, false);
-            HAS_RM_SEMSURF_OR_MM_WAITERS.store(false, Ordering::Release);
-            FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
+            Self::reset_all();
             TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
             TEST_QUEUED_KCBS.store(0, Ordering::Release);
             Self
@@ -21771,11 +21906,839 @@ mod tests {
     impl Drop for FastSemSurfTestGuard {
         fn drop(&mut self) {
             use core::sync::atomic::Ordering;
-            unpublish_fast_semsurf_matching(|_| true, false);
-            HAS_RM_SEMSURF_OR_MM_WAITERS.store(false, Ordering::Release);
-            FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
+            Self::reset_all();
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
             TEST_FAST_SEMSURF_SERIAL.store(false, Ordering::Release);
         }
+    }
+
+    struct SharedSemBackingGuard;
+
+    impl SharedSemBackingGuard {
+        fn new(token: u64) -> Self {
+            // SAFETY: enables the thread-local shared semaphore backing in the unit-test FFI fixture.
+            unsafe { nv_rs_test_shared_sem_backing(true, token) };
+            Self
+        }
+        fn wr64(&self, offset: u64, val: u64) {
+            // SAFETY: writes into the active thread-local shared semaphore backing.
+            unsafe { nv_rs_test_shared_sem_write_u64(offset, val) };
+        }
+        fn rd64(&self, offset: u64) -> u64 {
+            // SAFETY: reads from the active thread-local shared semaphore backing.
+            unsafe { nv_rs_test_shared_sem_read_u64(offset) }
+        }
+        fn set_busy(&self, read_busy: u32, cmpxchg_busy: u32) {
+            // SAFETY: configures transient BUSY_RETRY injection in the active thread-local fixture.
+            unsafe { nv_rs_test_shared_sem_busy(read_busy, cmpxchg_busy) };
+        }
+        fn advance_on_cmpxchg(&self, offset: u64, new_val: u64) {
+            // SAFETY: arms a one-shot value advance after the next successful CAS in the fixture.
+            unsafe { nv_rs_test_shared_sem_advance_on_cmpxchg(offset, new_val) };
+        }
+    }
+
+    impl Drop for SharedSemBackingGuard {
+        fn drop(&mut self) {
+            // SAFETY: disables the thread-local shared semaphore backing cleanly on exit or unwind.
+            unsafe { nv_rs_test_shared_sem_backing(false, 0) };
+        }
+    }
+
+    // SAFETY: declares host kernel-unit FFI test hooks defined in `tests/kernel-unit/ffi.c`
+    // with matching C ABI signatures (`bool`, `u32`, `u64` widths and calling convention).
+    unsafe extern "C" {
+        fn nv_rs_test_engine_events_later_calls() -> u32;
+        fn nv_rs_test_shared_sem_backing(on: bool, token: u64);
+        fn nv_rs_test_shared_sem_write_u64(offset: u64, val: u64);
+        fn nv_rs_test_shared_sem_read_u64(offset: u64) -> u64;
+        fn nv_rs_test_shared_sem_busy(read_busy: u32, cmpxchg_busy: u32);
+        fn nv_rs_test_shared_sem_advance_on_cmpxchg(offset: u64, new_val: u64);
+    }
+
+    fn install_fast_waiter_in_slot(
+        waiter_slot: usize,
+        surf_slot: u16,
+        entry: &FastSemSurf,
+        wait_val: u64,
+        threshold_pending: bool,
+        callback_fn: u64,
+    ) {
+        use core::sync::atomic::Ordering;
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+        let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+        waiters[waiter_slot] = FastSemWaiter::EMPTY;
+        waiters[waiter_slot].active = true;
+        waiters[waiter_slot].threshold_pending = threshold_pending;
+        waiters[waiter_slot].surf_slot = surf_slot;
+        waiters[waiter_slot].gpu = entry.gpu;
+        waiters[waiter_slot].client = entry.client;
+        waiters[waiter_slot].handle = entry.handle;
+        waiters[waiter_slot].semsurf_id = entry.semsurf_id;
+        waiters[waiter_slot].index = 0;
+        waiters[waiter_slot].wait_val = wait_val;
+        waiters[waiter_slot].callback_fn = callback_fn;
+        waiters[waiter_slot].order = (waiter_slot as u64) + 1;
+        FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn install_fast_waiter_slot0(
+        entry: &FastSemSurf,
+        wait_val: u64,
+        threshold_pending: bool,
+        callback_fn: u64,
+    ) {
+        install_fast_waiter_in_slot(0, 0, entry, wait_val, threshold_pending, callback_fn);
+    }
+
+    #[test]
+    fn shared_sem_backing_range_checks_reject_overrun_and_wrap() {
+        use crate::rmapi_node::memory_os::{
+            KernelOs, alloc_locked_cmpxchg_u32, alloc_locked_cmpxchg_u64, alloc_locked_kernel_read,
+            alloc_locked_kernel_write,
+        };
+        use nv_rs_core::rmapi::memory::OsMemory;
+        use nv_rs_core::rmapi::status;
+
+        let tok = 0x3001u64;
+        let backing = SharedSemBackingGuard::new(tok);
+        let mut os = KernelOs;
+
+        // 1) Last valid 64-bit word (248..256) and 32-bit word (252..256) succeed.
+        backing.wr64(0, 0x1122_3344_5566_7788);
+        assert_eq!(
+            alloc_locked_kernel_write(0, tok, 248, &0xaabb_ccdd_1122_3344u64.to_le_bytes()),
+            status::OK
+        );
+        assert_eq!(backing.rd64(248), 0xaabb_ccdd_1122_3344);
+        assert_eq!(os.kernel_read_u64_status(0, tok, 248), Ok(0xaabb_ccdd_1122_3344));
+        assert_eq!(os.kernel_read_u32_status(0, tok, 252), Ok(0xaabb_ccdd));
+        let mut tail = [0u8; 8];
+        assert_eq!(alloc_locked_kernel_read(0, tok, 248, &mut tail), status::OK);
+        assert_eq!(u64::from_le_bytes(tail), 0xaabb_ccdd_1122_3344);
+        assert_eq!(
+            alloc_locked_cmpxchg_u64(0, tok, 248, 0xaabb_ccdd_1122_3344, 0x5566_7788_99aa_bbcc),
+            Ok(0xaabb_ccdd_1122_3344)
+        );
+        assert_eq!(
+            alloc_locked_cmpxchg_u32(0, tok, 252, 0x5566_7788, 0x1234_5678),
+            Ok(0x5566_7788)
+        );
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
+
+        // 2) One-byte overruns are rejected without modifying the last valid word.
+        assert_eq!(os.kernel_read_u64_status(0, tok, 249), Err(status::INVALID_ARGUMENT));
+        assert_eq!(os.kernel_read_u32_status(0, tok, 253), Err(status::INVALID_ARGUMENT));
+        assert_eq!(alloc_locked_kernel_read(0, tok, 256, &mut tail[..1]), status::INVALID_ARGUMENT);
+        assert_eq!(alloc_locked_kernel_write(0, tok, 256, &[0xff]), status::INVALID_ARGUMENT);
+        assert_eq!(alloc_locked_cmpxchg_u64(0, tok, 249, 0, 1), Err(status::INVALID_ARGUMENT));
+        assert_eq!(alloc_locked_cmpxchg_u32(0, tok, 253, 0, 1), Err(status::INVALID_ARGUMENT));
+        backing.wr64(249, 0xdead_beef);
+        assert_eq!(backing.rd64(249), 0);
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
+
+        // 3) Wrapping offsets (UINT64_MAX / UINT64_MAX - 3 / UINT64_MAX - 7) are rejected
+        //    across read, write, CAS, and injected advance without corrupting byte 0.
+        for bad_off in [u64::MAX, u64::MAX - 3, u64::MAX - 7] {
+            assert_eq!(os.kernel_read_u64_status(0, tok, bad_off), Err(status::INVALID_ARGUMENT));
+            assert_eq!(os.kernel_read_u32_status(0, tok, bad_off), Err(status::INVALID_ARGUMENT));
+            assert_eq!(alloc_locked_kernel_read(0, tok, bad_off, &mut tail), status::INVALID_ARGUMENT);
+            assert_eq!(alloc_locked_kernel_write(0, tok, bad_off, &tail), status::INVALID_ARGUMENT);
+            assert_eq!(alloc_locked_cmpxchg_u64(0, tok, bad_off, 0, 1), Err(status::INVALID_ARGUMENT));
+            assert_eq!(alloc_locked_cmpxchg_u32(0, tok, bad_off, 0, 1), Err(status::INVALID_ARGUMENT));
+            backing.wr64(bad_off, 0xdead_beef);
+            assert_eq!(backing.rd64(bad_off), 0);
+        }
+        backing.advance_on_cmpxchg(u64::MAX - 7, 0xbad0_0000);
+        assert_eq!(
+            alloc_locked_cmpxchg_u64(0, tok, 0, 0x1122_3344_5566_7788, 0x2233_4455_6677_8899),
+            Ok(0x1122_3344_5566_7788)
+        );
+        assert_eq!(backing.rd64(0), 0x2233_4455_6677_8899);
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
+    }
+
+    static COUNTING_SEMSURF_CB_CALLS: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn counting_semsurf_waiter_cb(
+        _arg: *mut core::ffi::c_void,
+        _ev: *mut core::ffi::c_void,
+        _h: u32,
+        _d: u32,
+        _s: u32,
+    ) {
+        COUNTING_SEMSURF_CB_CALLS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn reset_counting_semsurf_cb(_serial: &FastSemSurfTestGuard) -> u64 {
+        COUNTING_SEMSURF_CB_CALLS.store(0, core::sync::atomic::Ordering::Release);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        counting_semsurf_waiter_cb as *const () as usize as u64
+    }
+
+    /// A submit to a memory mapper looks after real published fast waiters on shared backing
+    /// without starting a 1 ms retry loop for interrupt-armed waiters:
+    /// - Valid armed monitored waiter with raised threshold: submit lowers threshold to `wait_val`
+    ///   synchronously, clears `threshold_pending`, and schedules 0 delayed retries.
+    /// - Transient `BUSY_RETRY` on read/CAS: submit schedules 1 delayed retry and recovers cleanly
+    ///   to 0 retries on the next pass.
+    /// - Crossing during rearm (GPU advances `>= wait_val` as threshold lowers): schedules 1 retry.
+    /// - Satisfied callback waiter: submit pumps it, retires it, and delivers the callback once.
+    #[test]
+    fn a_mapper_submit_looks_after_the_fast_waiters() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let cb_fn = reset_counting_semsurf_cb(&_serial);
+
+        let (gpu, client, object, owner) = (0x206, 1, 2, 3);
+        let tok = 0x1001u64;
+        let backing = SharedSemBackingGuard::new(tok);
+        backing.wr64(0, 5);
+        backing.wr64(16, u64::MAX);
+
+        mem_mapper_set(
+            0,
+            MemMapper {
+                used: true,
+                gpu,
+                client,
+                object,
+                owner,
+                ..EMPTY_MEM_MAPPER
+            },
+        );
+        struct ClearSlot0;
+        impl Drop for ClearSlot0 {
+            fn drop(&mut self) {
+                mem_mapper_clear(0);
+            }
+        }
+        let _clear = ClearSlot0;
+
+        let entry = FastSemSurf {
+            active: true,
+            same_as_sem: false,
+            is_64bit: true,
+            monitored_fence: true,
+            atomic_pinned: false,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            parent: 0x80002,
+            device: 0x80001,
+            semsurf_id: 907,
+            gpu,
+            sem_pages: tok,
+            sem_size: 256,
+            max_pages: 0,
+            max_size: 0,
+            slots: 8,
+        };
+        assert!(publish_fast_semsurf_entry(&entry));
+
+        let mut node = Node::new();
+        let mut submit_nothing = || {
+            let mut params = std::vec![0u8; 0x3_8010];
+            // SAFETY: reads a counter of the fixture.
+            let later = || unsafe { nv_rs_test_engine_events_later_calls() };
+            let before = later();
+            let st = handle_mem_mapper_ctrl(
+                &mut node,
+                &mut NoEngine,
+                owner,
+                client,
+                object,
+                0x00fe_0101,
+                &mut params,
+            );
+            (st, later() - before)
+        };
+
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // 0) No fast waiters -> 0 retries.
+                assert_eq!(submit_nothing(), (Some(0), 0));
+
+                // 1) Valid published monitored waiter with raised threshold (u64::MAX) and
+                //    `threshold_pending = true`: submit lowers threshold synchronously to 10,
+                //    clears `threshold_pending`, and schedules 0 delayed retries.
+                install_fast_waiter_slot0(&entry, 10, true, cb_fn);
+                assert_eq!(submit_nothing(), (Some(0), 0));
+                assert_eq!(backing.rd64(16), 10);
+                {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+                    let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+                    assert!(!waiters[0].threshold_pending);
+                }
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
+
+                // 2) Transient BUSY_RETRY on read -> schedules 1 retry, then recovers cleanly.
+                backing.set_busy(1, 0);
+                assert_eq!(submit_nothing(), (Some(0), 1));
+                assert_eq!(submit_nothing(), (Some(0), 0));
+
+                // 3) Transient BUSY_RETRY on threshold CAS during rearm -> schedules 1 retry,
+                //    then recovers cleanly.
+                backing.wr64(16, u64::MAX);
+                backing.set_busy(0, 1);
+                assert_eq!(submit_nothing(), (Some(0), 1));
+                assert_eq!(submit_nothing(), (Some(0), 0));
+                assert_eq!(backing.rd64(16), 10);
+
+                // 4) Crossing during rearm: GPU advances value to 10 right as threshold lowers
+                //    during rearm -> lost-IRQ recheck schedules 1 delayed retry.
+                backing.wr64(0, 5);
+                backing.wr64(16, u64::MAX);
+                backing.advance_on_cmpxchg(0, 10);
+                assert_eq!(submit_nothing(), (Some(0), 1));
+                assert_eq!(backing.rd64(0), 10);
+                assert_eq!(backing.rd64(16), 10);
+                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+
+                // 5) Next submit sees cur == 10 >= wait_val == 10: pumps and retires waiter,
+                //    queues callback into `g.events()` (no timer needed), and dispatches once.
+                let (st, later_after_fire) = submit_nothing();
+                assert_eq!(st, Some(0));
+                assert_eq!(later_after_fire, 0);
+                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+                ga10x::get(gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+                assert_eq!(submit_nothing(), (Some(0), 0));
+            })
+        });
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+    }
+
+    struct RmTestOs {
+        next_tok: u64,
+        sem_buf: [u8; 4096],
+        shared_ffi: bool,
+    }
+    impl RmTestOs {
+        fn local(next_tok: u64) -> Self {
+            Self {
+                next_tok,
+                sem_buf: [0u8; 4096],
+                shared_ffi: false,
+            }
+        }
+        fn shared_ffi(tok: u64) -> Self {
+            Self {
+                next_tok: tok,
+                sem_buf: [0u8; 4096],
+                shared_ffi: true,
+            }
+        }
+    }
+    impl nv_rs_core::rmapi::memory::OsMemory for RmTestOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, nv_rs_abi::NvStatus> {
+            if self.shared_ffi {
+                Ok(self.next_tok)
+            } else {
+                self.next_tok += 1;
+                Ok(self.next_tok)
+            }
+        }
+        fn free_pages(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+            _: u32,
+        ) {
+        }
+        fn kernel_map(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: nv_rs_core::rmapi::memory::OsToken) {}
+        fn user_map(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {}
+        fn match_offset(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(
+            &mut self,
+            _: &nv_rs_core::rmapi::memory::MappingContext,
+        ) -> nv_rs_abi::NvStatus {
+            nv_rs_core::rmapi::status::OK
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, nv_rs_abi::NvStatus> {
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+        ) {
+        }
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            nv_rs_core::rmapi::status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, nv_rs_abi::NvStatus> {
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) {
+        }
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            nv_rs_core::rmapi::status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
+        fn map_video(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: i32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn map_register(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: i32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+        }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.shared_ffi {
+                // SAFETY: reads the active thread-local shared semaphore backing.
+                return Ok(unsafe { nv_rs_test_shared_sem_read_u64(offset) });
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+        ) -> Result<u32, nv_rs_abi::NvStatus> {
+            if self.shared_ffi {
+                // SAFETY: reads the active thread-local shared semaphore backing.
+                return Ok(unsafe { nv_rs_test_shared_sem_read_u64(offset) } as u32);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT)
+        }
+        fn kernel_write(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            bytes: &[u8],
+        ) -> nv_rs_abi::NvStatus {
+            if self.shared_ffi {
+                // SAFETY: reads the active thread-local shared semaphore backing.
+                let mut cur = unsafe { nv_rs_test_shared_sem_read_u64(offset) }.to_le_bytes();
+                let n = bytes.len().min(8);
+                cur[..n].copy_from_slice(&bytes[..n]);
+                // SAFETY: writes the active thread-local shared semaphore backing.
+                unsafe { nv_rs_test_shared_sem_write_u64(offset, u64::from_le_bytes(cur)) };
+                return nv_rs_core::rmapi::status::OK;
+            }
+            let off = offset as usize;
+            let Some(dst) = self.sem_buf.get_mut(off..off + bytes.len()) else {
+                return nv_rs_core::rmapi::status::INVALID_ARGUMENT;
+            };
+            dst.copy_from_slice(bytes);
+            nv_rs_core::rmapi::status::OK
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.shared_ffi {
+                // SAFETY: reads the active thread-local shared semaphore backing.
+                let cur = unsafe { nv_rs_test_shared_sem_read_u64(offset) };
+                if cur == expected {
+                    // SAFETY: writes the active thread-local shared semaphore backing on CAS match.
+                    unsafe { nv_rs_test_shared_sem_write_u64(offset, desired) };
+                }
+                return Ok(cur);
+            }
+            let off = offset as usize;
+            let Some(slot) = self.sem_buf.get_mut(off..off + 8) else {
+                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+            };
+            let cur = u64::from_le_bytes(slot.try_into().unwrap());
+            if cur == expected {
+                slot.copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(cur)
+        }
+    }
+
+    /// Adds a GPU with the supplied IDs/facts to `node`, opens it, and allocates root client
+    /// (verifying RM_ALLOC status 0), device `0x101`, subdevice `0x102`, system memory `0x103`,
+    /// and semaphore surface `0x104`. Returns `(client, rec, slots)`.
+    fn setup_rm_semsurf_on_node(
+        node: &mut Node,
+        rm_os: &mut RmTestOs,
+        engine: &mut nv_rs_core::rmapi::channel::NoEngine,
+        gpu_id: u32,
+        bus: u8,
+        device_id: u16,
+        pmc_boot0: u32,
+    ) -> (u32, nv_rs_core::rmapi::gpu::SemSurfEntry, u64) {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::escape;
+        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind};
+        use nv_rs_core::rmapi::memory;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::system::Gpu;
+
+        let pci_id = ((device_id as u32) << 16) | 0x10de;
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id,
+                    },
+                    gpu_id,
+                    interrupt_line: 0xd3,
+                    reg_address: 0xa900_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x3870_0000_0000,
+                    fb_size: 0x2_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(pmc_boot0, pci_id, pci_id, 0xa1)),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut writes = UserWrites::default();
+        let caller = Caller {
+            owner: KERNEL_MODESET_OWNER,
+            admin: true,
+            pid: 0,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let alloc_obj = |n: &mut Node,
+                         o: &mut RmTestOs,
+                         e: &mut nv_rs_core::rmapi::channel::NoEngine,
+                         cli: u32,
+                         par: u32,
+                         h: u32,
+                         cls: u32,
+                         p: &mut [u8],
+                         w: &mut UserWrites|
+         -> u32 {
+            let mut top = [0u8; 48];
+            top[0..4].copy_from_slice(&cli.to_le_bytes());
+            top[4..8].copy_from_slice(&par.to_le_bytes());
+            top[8..12].copy_from_slice(&h.to_le_bytes());
+            top[12..16].copy_from_slice(&cls.to_le_bytes());
+            if !p.is_empty() {
+                top[16..24].copy_from_slice(&1u64.to_le_bytes());
+                top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
+            }
+            let call = Call {
+                caller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(n.execute_full(o, e, &call, &mut top, p, &mut [], w), 0);
+            u32::from_le_bytes(top[40..44].try_into().unwrap())
+        };
+
+        let mut root_top = [0u8; 48];
+        let root_call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(rm_os, engine, &root_call, &mut root_top, &mut [], &mut [], &mut writes),
+            0
+        );
+        assert_eq!(u32::from_le_bytes(root_top[40..44].try_into().unwrap()), 0);
+        let client = u32::from_le_bytes(root_top[8..12].try_into().unwrap());
+        let mut dev_p = [0u8; 56];
+        dev_p[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_p[48] = 2;
+        assert_eq!(
+            alloc_obj(node, rm_os, engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
+            0
+        );
+        assert_eq!(
+            alloc_obj(node, rm_os, engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            alloc_obj(
+                node,
+                rm_os,
+                engine,
+                client,
+                0x101,
+                0x103,
+                memory::CLASS_SYSTEM,
+                &mut sys_p,
+                &mut writes
+            ),
+            0
+        );
+        let mut ss_p = [0u8; 16];
+        ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
+        ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+        assert_eq!(
+            alloc_obj(node, rm_os, engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
+            0
+        );
+        let entry = node.classes.find(client, 0x104).unwrap();
+        assert_eq!(entry.kind, Kind::SemaphoreSurface);
+        let rec = node.classes.find_semsurf(entry.instance).unwrap();
+        let slots = node.classes.semsurf_slot_count(&rec).unwrap();
+        (client, rec, slots)
+    }
+
+    /// Turing-style unmonitored semaphore surface (`semsurf_caps() == 0`, `monitored_fence == false`)
+    /// sharing backing memory between an RM value-only waiter (notify_handle == 0) and a fast
+    /// callback waiter: a silent RM write (5 -> 10) must trigger another bounded fast scan in the
+    /// same pass so the fast callback fires and is delivered once with no further interrupt and no
+    /// continuing timer.
+    #[test]
+    fn silent_rm_semsurf_update_wakes_unmonitored_fast_waiter() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::gpu::SemSurfWaiter;
+        use nv_rs_core::rmapi::memory::Backing;
+        use nv_rs_core::rmapi::status;
+
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let cb_fn = reset_counting_semsurf_cb(&_serial);
+
+        let tok = 0x2000u64;
+        let backing = SharedSemBackingGuard::new(tok);
+        backing.wr64(0, 5);
+        backing.wr64(FAST_SEMSURF_MAX_SUBMITTED_OFF, 10);
+
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this isolated node.
+        let node = unsafe { &mut *test_node.node };
+        let mut rm_os = RmTestOs::shared_ffi(tok);
+        let mut engine = NoEngine;
+        // Turing TU102 (arch 0x160): semsurf_caps() == 0 -> monitored_fence == false.
+        let (client, rec, slots) =
+            setup_rm_semsurf_on_node(node, &mut rm_os, &mut engine, 0x207, 0x03, 0x1e04, 0x1620_00a1);
+        assert!(!rec.monitored_fence);
+        let Backing::System { pages: sem_pages, .. } = node.classes.memory.find(0, rec.sem_pin).unwrap().backing else {
+            panic!("expected system backing");
+        };
+        assert_eq!(sem_pages, tok);
+
+        let fast_entry = FastSemSurf {
+            active: true,
+            same_as_sem: rec.same_as_sem,
+            is_64bit: rec.is_64bit,
+            monitored_fence: rec.monitored_fence,
+            atomic_pinned: false,
+            client,
+            handle: 0x104,
+            parent: 0x102,
+            device: 0x101,
+            semsurf_id: rec.id,
+            gpu: rec.gpu,
+            sem_pages: tok,
+            sem_size: 0x1000,
+            max_pages: 0,
+            max_size: 0,
+            slots,
+        };
+        assert!(publish_fast_semsurf_entry(&fast_entry));
+
+        // Register fast callback waiter waiting for 10 on slot 0 (value currently 5).
+        install_fast_waiter_slot0(&fast_entry, 10, false, cb_fn);
+
+        let cross_gpu = 0x208u32;
+        let cross_entry = FastSemSurf {
+            handle: 0x105,
+            semsurf_id: rec.id + 1,
+            gpu: cross_gpu,
+            ..fast_entry
+        };
+        assert!(publish_fast_semsurf_entry(&cross_entry));
+
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp_a| {
+            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp_b| {
+                ga10x::with_two_test_control_gpus_pair(rec.gpu, gsp_a, cross_gpu, gsp_b, || {
+                    // Unchanged armed waiter without RM progress -> (false, false), zero callbacks.
+                    let mut rem = 8usize;
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
+
+                    // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
+                    let rm_waiter = SemSurfWaiter {
+                        semsurf_id: rec.id,
+                        gpu: rec.gpu,
+                        client,
+                        handle: 0x104,
+                        index: 0,
+                        wait_val: 5,
+                        new_val: 10,
+                        notify_handle: 0,
+                        callback_fn: 0,
+                        callback_arg: 0,
+                        os_record: 0,
+                        order: 0,
+                        threshold_pending: false,
+                    };
+                    assert_eq!(
+                        node.classes.register_semsurf_waiter(&rec, rm_waiter, &mut rm_os),
+                        status::OK
+                    );
+
+                    // Single poll pass with NO subsequent GPU interrupt: RM silently writes 10 and
+                    // removes its waiter, the bounded next pass runs fast waiters, fires and retires
+                    // the fast callback waiter, queues and delivers its callback once, and leaves no
+                    // continuing timer.
+                    let (fired, more) =
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                    assert!(fired);
+                    assert!(!more);
+                    assert_eq!(backing.rd64(0) as u32, 10);
+                    assert!(!node.classes.has_semsurf_waiters());
+                    assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+
+                    // Follow-up poll + dispatch confirms no continuing timer and no duplicate callback.
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+
+                    // Cross-GPU shared backing memory: GPU A's silent RM write (10 -> 20) polled with
+                    // `Some(rec.gpu)` must widen the follow-up scan so GPU B's unmonitored fast waiter
+                    // (`wait_val = 20`) fires and delivers once while an unrelated armed fast waiter
+                    // (`wait_val = 99`) on GPU B remains armed without starting continuous polling.
+                    install_fast_waiter_in_slot(0, 1, &cross_entry, 20, false, cb_fn);
+                    install_fast_waiter_in_slot(1, 1, &cross_entry, 99, false, cb_fn);
+                    let cross_rm_waiter = SemSurfWaiter {
+                        wait_val: 10,
+                        new_val: 20,
+                        ..rm_waiter
+                    };
+                    assert_eq!(
+                        node.classes.register_semsurf_waiter(&rec, cross_rm_waiter, &mut rm_os),
+                        status::OK
+                    );
+                    let (fired_cross, more_cross) =
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                    assert!(fired_cross);
+                    assert!(!more_cross);
+                    assert_eq!(backing.rd64(0) as u32, 20);
+                    assert!(!node.classes.has_semsurf_waiters());
+                    assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+                    ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+
+                    // Unchanged armed fast waiter on GPU B does not spin retries or re-fire.
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+                })
+            })
+        });
     }
 
     #[test]
@@ -23197,255 +24160,18 @@ mod tests {
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use core::sync::atomic::Ordering;
-        use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
-        use nv_rs_core::rmapi::client::UserWrites;
-        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind, SemSurfWaiter};
-        use nv_rs_core::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
-        use nv_rs_core::rmapi::node::Call;
-        use nv_rs_core::rmapi::server::Caller;
-        use nv_rs_core::rmapi::system::Gpu;
-        use nv_rs_core::rmapi::{escape, status};
-
-        struct RmTestOs {
-            next_tok: u64,
-            sem_buf: [u8; 4096],
-        }
-        impl OsMemory for RmTestOs {
-            fn alloc_pages(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: u32,
-                _: i32,
-            ) -> Result<OsToken, NvStatus> {
-                self.next_tok += 1;
-                Ok(self.next_tok)
-            }
-            fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
-            fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
-                Ok(())
-            }
-            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
-            fn user_map(
-                &mut self,
-                _: OsToken,
-                _: u64,
-                _: u32,
-                _: u64,
-                _: u32,
-            ) -> Result<u64, NvStatus> {
-                Ok(0x1000)
-            }
-            fn user_unmap(&mut self, _: OsToken, _: u64) {}
-            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
-                Some(0)
-            }
-            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
-                status::OK
-            }
-            fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
-            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-                status::NOT_SUPPORTED
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-                status::OK
-            }
-            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> { Ok(()) }
-            fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn unmap_video(&mut self, _: u32, _: u64) {}
-            fn map_register(
-                &mut self,
-                _: u32,
-                _: u64,
-                _: u64,
-                _: bool,
-                _: i32,
-            ) -> Result<u64, NvStatus> {
-                Err(status::NOT_SUPPORTED)
-            }
-            fn kernel_read_u64_status(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                offset: u64,
-            ) -> Result<u64, NvStatus> {
-                let off = offset as usize;
-                self.sem_buf
-                    .get(off..off + 8)
-                    .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
-                    .ok_or(status::INVALID_ARGUMENT)
-            }
-            fn kernel_write(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                offset: u64,
-                bytes: &[u8],
-            ) -> NvStatus {
-                let off = offset as usize;
-                let Some(dst) = self.sem_buf.get_mut(off..off + bytes.len()) else {
-                    return status::INVALID_ARGUMENT;
-                };
-                dst.copy_from_slice(bytes);
-                status::OK
-            }
-        }
+        use nv_rs_core::rmapi::gpu::SemSurfWaiter;
+        use nv_rs_core::rmapi::status;
 
         let _test_guard = FastSemSurfTestGuard::acquire();
         let test_node = crate::rmapi_node::test_rmapi_node();
         // SAFETY: the test owns this node.
         let mut node = unsafe { &mut *test_node.node };
-        let pci_id = (0x2208u32 << 16) | 0x10de;
-        let gpu = Gpu {
-            card: CardInfo {
-                valid: 0,
-                pci_info: PciInfo {
-                    domain: 0,
-                    bus: 0x02,
-                    slot: 0,
-                    function: 0,
-                    vendor_id: 0x10de,
-                    device_id: 0x2208,
-                },
-                gpu_id: 0x206,
-                interrupt_line: 0xd3,
-                reg_address: 0xa900_0000,
-                reg_size: 0x100_0000,
-                fb_address: 0x3870_0000_0000,
-                fb_size: 0x6_0000_0000,
-                minor_number: 0,
-                dev_name: [0; 10],
-            },
-            extra: 0,
-            excluded: false,
-            attached: None,
-            facts: Some(GpuFacts::new(0x1720_00a1, pci_id, pci_id, 0xa1)),
-            opens: 0,
-        };
-        node.gpus.add(gpu).unwrap();
-        node.gpu_open(0).unwrap();
-
-        let mut rm_os = RmTestOs {
-            next_tok: 0x2000,
-            sem_buf: [0u8; 4096],
-        };
-        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
-        let mut writes = UserWrites::default();
         let owner = KERNEL_MODESET_OWNER;
-        let caller = Caller {
-            owner,
-            admin: true,
-            pid: 0,
-            gpu_access: 1,
-            pinned: false,
-        };
-        let alloc_obj = |n: &mut Node,
-                         o: &mut RmTestOs,
-                         e: &mut nv_rs_core::rmapi::channel::NoEngine,
-                         cli: u32,
-                         par: u32,
-                         h: u32,
-                         cls: u32,
-                         p: &mut [u8],
-                         w: &mut UserWrites|
-         -> u32 {
-            let mut top = [0u8; 48];
-            top[0..4].copy_from_slice(&cli.to_le_bytes());
-            top[4..8].copy_from_slice(&par.to_le_bytes());
-            top[8..12].copy_from_slice(&h.to_le_bytes());
-            top[12..16].copy_from_slice(&cls.to_le_bytes());
-            if !p.is_empty() {
-                top[16..24].copy_from_slice(&1u64.to_le_bytes());
-                top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
-            }
-            let call = Call {
-                caller,
-                escape: escape::RM_ALLOC,
-                control_node: true,
-            };
-            assert_eq!(n.execute_full(o, e, &call, &mut top, p, &mut [], w), 0);
-            u32::from_le_bytes(top[40..44].try_into().unwrap())
-        };
-
-        let mut root_top = [0u8; 48];
-        let root_call = Call {
-            caller,
-            escape: escape::RM_ALLOC,
-            control_node: true,
-        };
-        assert_eq!(
-            node.execute_full(
-                &mut rm_os,
-                &mut engine,
-                &root_call,
-                &mut root_top,
-                &mut [],
-                &mut [],
-                &mut writes
-            ),
-            0
-        );
-        assert_eq!(u32::from_le_bytes(root_top[40..44].try_into().unwrap()), 0);
-        let client = u32::from_le_bytes(root_top[8..12].try_into().unwrap());
-        let mut dev_p = [0u8; 56];
-        dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
-        dev_p[4..8].copy_from_slice(&client.to_le_bytes());
-        dev_p[48] = 2;
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
-            0
-        );
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
-            0
-        );
-        let mut sys_p = [0u8; memory::PARAMS];
-        sys_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
-        sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
-        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
-        assert_eq!(
-            alloc_obj(
-                &mut node,
-                &mut rm_os,
-                &mut engine,
-                client,
-                0x101,
-                0x103,
-                memory::CLASS_SYSTEM,
-                &mut sys_p,
-                &mut writes
-            ),
-            0
-        );
-        let mut ss_p = [0u8; 16];
-        ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-        ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
-            0
-        );
-
-        let entry = node.classes.find(client, 0x104).unwrap();
-        assert_eq!(entry.kind, Kind::SemaphoreSurface);
-        let rec = node.classes.find_semsurf(entry.instance).unwrap();
-        let slots = node.classes.semsurf_slot_count(&rec).unwrap();
+        let mut rm_os = RmTestOs::local(0x2000);
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let (client, rec, slots) =
+            setup_rm_semsurf_on_node(node, &mut rm_os, &mut engine, 0x206, 0x02, 0x2208, 0x1720_00a1);
 
         let mut fast_os = MockSemOs::new();
         assert!(publish_fast_semsurf_entry(&FastSemSurf {
