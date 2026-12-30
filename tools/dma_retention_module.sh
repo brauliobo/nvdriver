@@ -219,11 +219,17 @@ activation_configure_journal() {
 }
 
 activation_write_journal() (
+    case "$stage_dir" in
+        *[[:space:]]*|"")
+            echo "ABORT: invalid nvdriver stage directory." >&2
+            return 1
+            ;;
+    esac
     activation_root rm -f "$dependency_restore_pending" "$disk_rollback_done" \
         "$restored_core_snapshot" "$legacy_restore_pending" || return
     printf '%s\n' "$journal_version $journal_kind $stage_dir $staged_identity $previous_identity${1:+ $1}" |
         activation_root tee "$installation_snapshot" >/dev/null || return
-    if [ "$activation_owner" = install ]; then
+    if [ "$activation_owner" = install ] && [ "$restore_dir" = "$nvdriver_default_rollback_workspace" ]; then
         activation_root touch "$activation_pending"
     else
         process=$(activation_identity "$nvdriver_proc_root/$$") || return
@@ -303,5 +309,5 @@ acquire_dma_retention_lock() {
 
 with_dma_retention_lock() (
     acquire_dma_retention_lock || return 1
-    "$@"
+    "$@" 8<&-
 )
