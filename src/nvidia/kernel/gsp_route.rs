@@ -15031,7 +15031,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
 /// # Safety
 /// Caller MUST hold `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
+pub unsafe extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
     ga10x::acquire_pending_kcb_slot(start_slot)
 }
 

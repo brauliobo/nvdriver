@@ -12338,7 +12338,8 @@ static u32 nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(u32 start_slot)
     return mask;
 }
 
-static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
+/* Returns false only when `trylock` is true and nv_rs_rmapi_lock was contended between slots. */
+static bool nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask, bool trylock)
 {
     u32 mask = first_mask;
 
@@ -12346,10 +12347,18 @@ static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
         u32 next_start = (u32)__ffs((unsigned long)mask) + 1u;
 
         nv_rs_gpu_dispatch_pending_kcbs(mask);
-        mask = nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(next_start);
+        if (trylock) {
+            if (!mutex_trylock(&nv_rs_rmapi_lock))
+                return false;
+            mask = nv_rs_rmapi_acquire_pending_kcb_refs_locked(next_start);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        } else {
+            mask = nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(next_start);
+        }
     }
     /* Drain global SEMSURF_KCB once after all pinned GPU slots finish dispatching. */
     nv_rs_gpu_dispatch_pending_kcbs(0);
+    return true;
 }
 
 /* Caller holds nv_rs_rmapi_lock. Takes any cancellation joins so the caller can wait after unlock. */
@@ -13639,7 +13648,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             kcb_mask = nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(0);
         }
         if (kcb_mask)
-            nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+            nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask, false);
         else
             nv_rs_gpu_dispatch_pending_kcbs(0);
 #endif
@@ -16253,10 +16262,12 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
             schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         }
     }
-    if (kcb_mask)
-        nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
-    else
+    if (kcb_mask) {
+        if (!nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask, true))
+            schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+    } else {
         nv_rs_gpu_dispatch_pending_kcbs(0);
+    }
     if (count >= ARRAY_SIZE(pending))
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
