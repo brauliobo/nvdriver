@@ -48615,8 +48615,8 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
     // while a ready non-callback read-only waiter can still complete without HOL blocking.
     os.set(50, 0, 10);
     reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 1, 0));
-    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 0, 0, 0));
     reg(&mut c, &mut os, &s1, mk(s1.id, 3, 0x30, 0, 10, 12, 0, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 0, 0, 0));
     let (n_bp, wrote_bp) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,
