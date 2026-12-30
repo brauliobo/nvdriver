@@ -7648,12 +7648,19 @@ pub unsafe extern "C" fn nv_rs_ga10x_finish_pending_kcb_joins(batch: *const NvRs
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
 pub(crate) fn cancel_kernel_cb_for_gpu(gpu_id: u32, client: u32, handle: u32) -> bool {
+    cancel_kernel_cb_matching(client, handle, |s| s.gpu_id.load(Ordering::Acquire) == gpu_id)
+}
+
+/// Shared body of the cancel paths: visits every `ACTIVE`, `ENDING`, or `QUARANTINED` slot that
+/// passes `wanted`, cancels its queued callbacks, and records any executing join. Returns whether
+/// any slot passed `wanted`.
+///
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+fn cancel_kernel_cb_matching(client: u32, handle: u32, wanted: impl Fn(&Slot) -> bool) -> bool {
     let mut matched = false;
     for (i, s) in SLOTS.iter().enumerate() {
         let st = s.state.load(Ordering::Acquire);
-        if matches!(st, ACTIVE | ENDING | QUARANTINED)
-            && s.gpu_id.load(Ordering::Acquire) == gpu_id
-        {
+        if matches!(st, ACTIVE | ENDING | QUARANTINED) && wanted(s) {
             matched = true;
             let p = s.gpu.load(Ordering::Acquire);
             // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, keeping `p` and its `ev` alive
@@ -7677,19 +7684,7 @@ pub(crate) fn cancel_kernel_cb_for_gpu(gpu_id: u32, client: u32, handle: u32) ->
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
 pub(crate) fn cancel_kernel_cb_all(client: u32, handle: u32) {
-    for (i, s) in SLOTS.iter().enumerate() {
-        let st = s.state.load(Ordering::Acquire);
-        if matches!(st, ACTIVE | ENDING | QUARANTINED) {
-            let p = s.gpu.load(Ordering::Acquire);
-            // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, keeping `p` and its `ev` alive
-            // while `s.gpu` is published.
-            if let Some(ev) = unsafe { gpu_events(p) }
-                && let Some(seq) = ev.cancel_queued_kernel_cb(client, handle)
-            {
-                record_pending_kcb_join(i, seq);
-            }
-        }
-    }
+    cancel_kernel_cb_matching(client, handle, |_| true);
 }
 
 /// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
@@ -7751,12 +7746,7 @@ pub(crate) fn dispatch_pending_kcb_slots(mask: u32) {
             continue;
         }
         let _guard = DispatchRefGuard(s);
-        let p = s.gpu.load(Ordering::Acquire);
-        // SAFETY: `_guard` owns a `dispatch_refs` pin keeping `p` and its `ev` alive until
-        // `_guard` drops at the end of this iteration.
-        if let Some(ev) = unsafe { gpu_events(p) } {
-            ev.dispatch_kernel_cbs();
-        }
+        dispatch_slot_kcbs(s);
     }
 }
 
@@ -7768,13 +7758,18 @@ pub(crate) fn dispatch_pending_kcb_for_gpu(gpu_id: u32) {
         let Some(_guard) = s.try_pin_active_dispatch(gpu_id) else {
             continue;
         };
-        let p = s.gpu.load(Ordering::Acquire);
-        // SAFETY: `_guard` owns a `dispatch_refs` pin on an `ACTIVE` slot, keeping `p` and its
-        // `ev` alive until `_guard` drops.
-        if let Some(ev) = unsafe { gpu_events(p) } {
-            ev.dispatch_kernel_cbs();
-        }
+        dispatch_slot_kcbs(s);
         return;
+    }
+}
+
+/// Dispatches the pending kernel callbacks of `s`. Caller must hold a `dispatch_refs` pin on `s`
+/// (a [`DispatchRefGuard`]) for the whole call, which keeps `s.gpu` and its `ev` alive.
+fn dispatch_slot_kcbs(s: &Slot) {
+    let p = s.gpu.load(Ordering::Acquire);
+    // SAFETY: The caller's `dispatch_refs` pin on `s` keeps `p` and its `ev` alive.
+    if let Some(ev) = unsafe { gpu_events(p) } {
+        ev.dispatch_kernel_cbs();
     }
 }
 

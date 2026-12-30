@@ -16230,14 +16230,12 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
     u32 kcb_mask = 0;
-    bool active = false;
 
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         return;
     }
     if (nv_rs_rmapi_state) {
-        active = true;
         count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
         /* Do not pin a GPU slot's dispatch_refs across modeset dispatch. */
         if (count == 0)
@@ -16255,7 +16253,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     }
     if (kcb_mask)
         nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
-    else if (active)
+    else
         nv_rs_gpu_dispatch_pending_kcbs(0);
     if (count >= ARRAY_SIZE(pending))
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
