@@ -15,7 +15,7 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const ST_OBJECT_NOT_FOUND: u32 = nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0;
 const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
@@ -34,12 +34,12 @@ pub(crate) const PENDING_ROOTS_CAP: usize = MAX_PENDING_ROOTS_PER_GPU * crate::g
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct RetiredTree {
     pub(crate) gpu: u32,
-    pub(crate) generation: u32,
+    pub(crate) generation: u64,
 }
 
-static RETIRED_GENERATION: AtomicU32 = AtomicU32::new(1);
+static RETIRED_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-fn next_generation(counter: &AtomicU32) -> u32 {
+fn next_generation(counter: &AtomicU64) -> u64 {
     loop {
         let current = counter.load(Ordering::Relaxed);
         let generation = if current == 0 { 1 } else { current };
@@ -60,7 +60,7 @@ impl RetiredTree {
         Self::next_from(&RETIRED_GENERATION, gpu)
     }
 
-    fn next_from(counter: &AtomicU32, gpu: u32) -> Self {
+    fn next_from(counter: &AtomicU64, gpu: u32) -> Self {
         Self {
             gpu,
             generation: next_generation(counter),
@@ -100,6 +100,12 @@ pub(crate) const EMPTY_PENDING_ROOT: PendingRoot = PendingRoot {
     from_free: false,
     deferred_retries: 0,
 };
+
+enum SlotLookup {
+    Existing(usize),
+    Fresh(usize),
+    Full,
+}
 
 /// Fixed-capacity table of [`PendingRoot`] entries bounded per GPU by
 /// [`MAX_PENDING_ROOTS_PER_GPU`].
@@ -149,40 +155,37 @@ impl PendingRootTable {
             .position(|e| e.used && !e.orphaned && e.client == client && e.owner == owner)
     }
 
-    /// Returns `true` if `(gpu, client)` already has an entry or `gpu` has capacity for a
-    /// new pending-root slot.
-    pub(crate) fn has_slot(&self, gpu: u32, client: u32) -> bool {
+    /// Shared per-GPU occupancy and free-slot scan for `has_slot`, `has_fresh_slot`, and `record`.
+    fn lookup_slot(&self, gpu: u32, client: Option<u32>) -> SlotLookup {
         let mut gpu_used = 0usize;
-        let mut has_free = false;
-        for e in self.entries.iter() {
+        let mut free_idx = None;
+        for (idx, e) in self.entries.iter().enumerate() {
             if e.used {
                 if e.gpu == gpu {
-                    if e.client == client {
-                        return true;
+                    if client == Some(e.client) {
+                        return SlotLookup::Existing(idx);
                     }
                     gpu_used += 1;
                 }
-            } else {
-                has_free = true;
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
             }
         }
-        has_free && gpu_used < MAX_PENDING_ROOTS_PER_GPU
+        match free_idx {
+            Some(idx) if gpu_used < MAX_PENDING_ROOTS_PER_GPU => SlotLookup::Fresh(idx),
+            _ => SlotLookup::Full,
+        }
+    }
+
+    /// Returns `true` if `(gpu, client)` already has an entry or `gpu` has capacity for a
+    /// new pending-root slot.
+    pub(crate) fn has_slot(&self, gpu: u32, client: u32) -> bool {
+        !matches!(self.lookup_slot(gpu, Some(client)), SlotLookup::Full)
     }
 
     /// Returns `true` if `gpu` has capacity for a brand-new pending-root entry.
     pub(crate) fn has_fresh_slot(&self, gpu: u32) -> bool {
-        let mut gpu_used = 0usize;
-        let mut has_free = false;
-        for e in self.entries.iter() {
-            if e.used {
-                if e.gpu == gpu {
-                    gpu_used += 1;
-                }
-            } else {
-                has_free = true;
-            }
-        }
-        has_free && gpu_used < MAX_PENDING_ROOTS_PER_GPU
+        matches!(self.lookup_slot(gpu, None), SlotLookup::Fresh(_))
     }
 
     /// Records or updates a pending root for `(gpu, client)`.
@@ -191,37 +194,29 @@ impl PendingRootTable {
     /// `deferred_retries`, and preserves `from_free` once set (`entry.from_free |= from_free`).
     /// Returns `false` if the per-GPU or global table capacity is exhausted.
     pub(crate) fn record(&mut self, gpu: u32, client: u32, owner: u64, from_free: bool) -> bool {
-        let mut gpu_used = 0usize;
-        let mut free_idx = None;
-        for (idx, e) in self.entries.iter_mut().enumerate() {
-            if e.used {
-                if e.gpu == gpu {
-                    if e.client == client {
-                        e.owner = owner;
-                        e.orphaned = false;
-                        e.from_free |= from_free;
-                        e.deferred_retries = 0;
-                        return true;
-                    }
-                    gpu_used += 1;
-                }
-            } else if free_idx.is_none() {
-                free_idx = Some(idx);
+        match self.lookup_slot(gpu, Some(client)) {
+            SlotLookup::Existing(idx) => {
+                let e = &mut self.entries[idx];
+                e.owner = owner;
+                e.orphaned = false;
+                e.from_free |= from_free;
+                e.deferred_retries = 0;
+                true
             }
+            SlotLookup::Fresh(idx) => {
+                self.entries[idx] = PendingRoot {
+                    used: true,
+                    gpu,
+                    client,
+                    owner,
+                    orphaned: false,
+                    from_free,
+                    deferred_retries: 0,
+                };
+                true
+            }
+            SlotLookup::Full => false,
         }
-        if let Some(idx) = free_idx.filter(|_| gpu_used < MAX_PENDING_ROOTS_PER_GPU) {
-            self.entries[idx] = PendingRoot {
-                used: true,
-                gpu,
-                client,
-                owner,
-                orphaned: false,
-                from_free,
-                deferred_retries: 0,
-            };
-            return true;
-        }
-        false
     }
 
     /// Clears a single slot by index (no-op if out of bounds).
@@ -277,12 +272,12 @@ mod tests {
         assert_ne!(c.generation, 0);
         assert_ne!(a, b);
         assert_ne!(b, c);
-        assert!(b.generation > a.generation || a.generation == u32::MAX);
+        assert!(b.generation > a.generation || a.generation == u64::MAX);
     }
 
     #[test]
     fn retired_tree_generation_skips_zero_on_init_and_wrap() {
-        let zero_init = AtomicU32::new(0);
+        let zero_init = AtomicU64::new(0);
         let first = RetiredTree::next_from(&zero_init, 1);
         let second = RetiredTree::next_from(&zero_init, 1);
         assert_eq!(
@@ -300,7 +295,7 @@ mod tests {
             }
         );
 
-        let near_wrap = AtomicU32::new(u32::MAX - 1);
+        let near_wrap = AtomicU64::new(u64::MAX - 1);
         let t1 = RetiredTree::next_from(&near_wrap, 2);
         let t2 = RetiredTree::next_from(&near_wrap, 2);
         let t3 = RetiredTree::next_from(&near_wrap, 2);
@@ -309,14 +304,14 @@ mod tests {
             t1,
             RetiredTree {
                 gpu: 2,
-                generation: u32::MAX - 1,
+                generation: u64::MAX - 1,
             }
         );
         assert_eq!(
             t2,
             RetiredTree {
                 gpu: 2,
-                generation: u32::MAX,
+                generation: u64::MAX,
             }
         );
         assert_eq!(
