@@ -10748,7 +10748,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !self.pending_semsurf_thresholds.contains(key)
             && !self.pending_semsurf_thresholds.push(key)
         {
-            self.arm_semsurf_threshold_rescan_from(0, 0);
+            self.arm_semsurf_threshold_rescan_from(pages, slot_index);
         }
     }
     fn monitored_semsurf_backings(&self) -> impl Iterator<Item = (u64, memory::Object)> {

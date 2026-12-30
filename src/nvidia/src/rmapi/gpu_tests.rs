@@ -47262,10 +47262,7 @@ fn semsurf_pending_threshold_defer_and_rescan_progress() {
     c.flush_pending_semsurf_thresholds(&mut os);
     assert_eq!(c.pending_semsurf_threshold_count(), 2);
     os.err.insert(10, INVALID_ARGUMENT);
-    assert_eq!(
-        c.update_semsurf_threshold_or_defer(&r, 1, &mut os),
-        Err(INVALID_ARGUMENT)
-    );
+    assert!(c.update_semsurf_threshold_or_defer(&r, 1, &mut os) == Err(INVALID_ARGUMENT));
     c.flush_pending_semsurf_thresholds(&mut os);
     assert!(
         c.pending_semsurf_threshold_count() == 1 && c.has_pending_semsurf_threshold_entry(10, 0)
@@ -47301,15 +47298,20 @@ fn semsurf_pending_threshold_defer_and_rescan_progress() {
         } else {
             run(&mut g, &mut os);
         }
-        assert!(
-            !g.has_pending_semsurf_thresholds()
-                && (os.cnt[1], os.get(pages, off(slots - 1))) == (slots as usize, wait)
-        );
+        assert!(!g.has_pending_semsurf_thresholds() && os.cnt[1] == slots as usize);
+        assert_eq!(os.get(pages, off(slots - 1)), wait);
         if unbuf {
+            let s2 = g.insert_test_monitored_semsurf(3, pages + 10, 4);
+            reg(&mut g, &s2, 1, 77, &mut os);
+            os.set(pages + 10, off(1), 0);
             os.err.insert(pages, BUSY_RETRY);
-            g.arm_semsurf_threshold_rescan_from(pages, slots - 1);
-            g.flush_pending_semsurf_thresholds(&mut os);
-            assert!(g.pending_semsurf_threshold_rescan_armed());
+            crate::rmapi::slab::without_growth(|| {
+                g.record_pending_semsurf_threshold(s.id, 0);
+                g.record_pending_semsurf_threshold(s2.id, 1);
+                g.flush_pending_semsurf_thresholds(&mut os);
+                g.flush_pending_semsurf_thresholds(&mut os);
+            });
+            assert!(g.pending_semsurf_threshold_rescan_armed() && os.get(pages + 10, off(1)) == 77);
             g.clear_semsurf_threshold_rescan();
             assert!(!g.has_pending_semsurf_thresholds());
         }
