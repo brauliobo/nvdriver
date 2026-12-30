@@ -48625,7 +48625,9 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
         |_, _, _| {},
     );
     assert_eq!((n_bp, wrote_bp, os.get(50, 0)), (0, false, 10));
-    assert!(c.has_semsurf_waiters());
+    assert!(c.oldest_semsurf_waiter_order(2, s1.id, 0, 10, 0).is_none());
+    assert!(c.oldest_semsurf_waiter_order(1, s1.id, 0, 10, 0).is_some());
+    assert!(c.oldest_semsurf_waiter_order(3, s1.id, 0, 10, 0).is_some());
     let (n_cb, wrote_cb) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,

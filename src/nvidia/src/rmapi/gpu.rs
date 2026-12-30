@@ -12696,7 +12696,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Some(slot)
             } else {
                 if callback_blocked && w.new_val != 0 && w.new_val > cur {
-                    break;
+                    continue;
                 }
                 None
             };
