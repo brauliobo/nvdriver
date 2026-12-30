@@ -2261,16 +2261,22 @@ impl VgpuSession {
             return Ok(());
         };
         let mut reply = owed.reply;
+        let mut invalid = false;
         if let ReplyBody::Saved(_) = owed.body
             && reply.status == rpc_result::SUCCESS
-            && backend.channel_publication_pending()
-            && let Err(err) = backend.complete_control_publication()
         {
-            if err == CONTROL_PUBLICATION_INVALID_ADDRESS {
+            if backend.channel_publication_pending()
+                && let Err(err) = backend.complete_control_publication()
+            {
+                if err == CONTROL_PUBLICATION_INVALID_ADDRESS {
+                    invalid = true;
+                } else if backend.channel_publication_pending() {
+                    return Err(err);
+                }
+            }
+            if invalid || backend.take_retired_control_publication_invalid_address() {
                 self.rewrite_saved_control_reply_status(slot, rpc_result::INVALID_ADDRESS);
                 reply.status = rpc_result::INVALID_ADDRESS;
-            } else if backend.channel_publication_pending() {
-                return Err(err);
             }
         }
         let Some(owed) = self.replies.owed[slot].as_ref() else {
@@ -5944,32 +5950,30 @@ mod tests {
         struct PubBackend {
             inner: MockVgpuHostBackend,
             pub_pending: bool,
+            retired_invalid: bool,
             pub_err: i32,
             ctrl_calls: u32,
         }
+        macro_rules! fwd {
+            ($($f:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => { $(fn $f(&mut self $(, $a: $t)*) -> $r { self.inner.$f($($a),*) })* };
+        }
         impl VgpuHostBackend for PubBackend {
-            fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
-                self.inner.read_guest_mem(gpa, dst)
-            }
-            fn write_guest_mem(&mut self, gpa: u64, src: &[u8]) -> Result<(), i32> {
-                self.inner.write_guest_mem(gpa, src)
-            }
-            fn inject_irq(&mut self, vector: u32) {
-                self.inner.inject_irq(vector);
-            }
-            fn rm_alloc(&mut self, c: u32, p: u32, o: u32, cl: u32, d: &mut [u8]) -> u32 {
-                self.inner.rm_alloc(c, p, o, cl, d)
+            fwd! {
+                read_guest_mem(gpa: u64, dst: &mut [u8]) -> Result<(), i32>; write_guest_mem(gpa: u64, src: &[u8]) -> Result<(), i32>;
+                inject_irq(vector: u32) -> (); rm_alloc(c: u32, p: u32, o: u32, cl: u32, d: &mut [u8]) -> u32;
+                rm_dup_object(c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32;
             }
             fn rm_free(&mut self, c: u32, p: u32, o: u32) -> u32 {
+                if self.pub_pending {
+                    self.pub_pending = false;
+                    self.retired_invalid = true;
+                }
                 self.inner.rm_free(c, p, o)
             }
             fn rm_control(&mut self, c: u32, o: u32, cmd: u32, params: &mut [u8]) -> u32 {
                 self.ctrl_calls += 1;
                 self.pub_pending = true;
                 self.inner.rm_control(c, o, cmd, params)
-            }
-            fn rm_dup_object(&mut self, c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32 {
-                self.inner.rm_dup_object(c, p, o, cs, os, f)
             }
             fn control_publication_pending(&self) -> bool {
                 self.pub_pending
@@ -5981,6 +5985,9 @@ mod tests {
                 self.pub_pending = false;
                 Ok(())
             }
+            fn take_retired_control_publication_invalid_address(&mut self) -> bool {
+                core::mem::take(&mut self.retired_invalid)
+            }
         }
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut mock = MockVgpuHostBackend::new(BASE_GPA);
@@ -5991,6 +5998,7 @@ mod tests {
         let mut b = PubBackend {
             inner: mock,
             pub_pending: false,
+            retired_invalid: false,
             pub_err: -16,
             ctrl_calls: 0,
         };
@@ -6012,8 +6020,14 @@ mod tests {
         );
         assert_eq!(send(&mut session, &mut b, 91, &frame), Err(-16));
         assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
-        // Retry once publication discovers invalid USERD: rewrites saved reply to INVALID_ADDRESS.
-        b.pub_err = CONTROL_PUBLICATION_INVALID_ADDRESS;
+        // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
+        // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
+        let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, free_f.len() as u32, 8, 1)
+            .encode(&mut free_f[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
+        assert!(b.inner.free_count == 1 && !b.pub_pending && session.has_pending_rpc_reply());
         assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
         assert!(b.ctrl_calls == 1 && !session.has_pending_rpc_reply());
         let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
@@ -6029,17 +6043,7 @@ mod tests {
             (rd_u32(&out, RPC_HEADER_BYTES + 0x0c), rd_u32(&rid, 0)),
             (rpc_result::INVALID_ADDRESS, 91)
         );
-
-        // FREE must still reach rm_free while the fenced channel's publication stays pending.
-        let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
-        RpcHeader::request(vgpu_func::FREE, free_f.len() as u32, 8, 1)
-            .encode(&mut free_f[..RPC_HEADER_BYTES])
-            .unwrap();
-        assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
-        assert_eq!(b.inner.free_count, 1);
-
         // Resending a fragmented primary cleanly restarts an incomplete continuation.
-        b.pub_pending = false;
         let mut frag = [0u8; 4096];
         RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 4096, 9, 1)
             .encode(&mut frag[..RPC_HEADER_BYTES])
