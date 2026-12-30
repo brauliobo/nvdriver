@@ -2261,10 +2261,10 @@ impl VgpuSession {
             return Ok(());
         };
         let mut reply = owed.reply;
-        let mut invalid = false;
         if let ReplyBody::Saved(_) = owed.body
             && reply.status == rpc_result::SUCCESS
         {
+            let mut invalid = false;
             if backend.channel_publication_pending()
                 && let Err(err) = backend.complete_control_publication()
             {
@@ -2390,8 +2390,9 @@ impl VgpuSession {
             if !self.replies.has_room() {
                 return Err(-16);
             }
-        } else if self.replies.clear() {
-            self.had_abandoned_rpc_reply = true;
+        } else {
+            let _ = backend.take_retired_control_publication_invalid_address();
+            self.had_abandoned_rpc_reply |= self.replies.clear();
         }
         self.large_rpc_active = false;
         Ok(())
