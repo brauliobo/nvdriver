@@ -242,8 +242,10 @@ class LoadNvdriverModuleTests(unittest.TestCase):
 
             write_executable(
                 bin_dir / "modprobe",
-                f"#!/bin/sh\nprintf 'modprobe|locked=%s|snap=%s|%s\\n' "
-                f"\"${{NVDRIVER_MODPROBE_LOCKED:-}}\" \"${{NVDRIVER_ACTIVATION_SNAPSHOT:-}}\" \"$*\" >> '{log_file}'\n",
+                f"#!/bin/sh\nprintf 'modprobe|locked=%s|snap=%s' "
+                f"\"${{NVDRIVER_MODPROBE_LOCKED:-}}\" \"${{NVDRIVER_ACTIVATION_SNAPSHOT:-}}\" >> '{log_file}'\n"
+                f"for a in \"$@\"; do printf '|<%s>' \"$a\" >> '{log_file}'; done\n"
+                f"printf '\\n' >> '{log_file}'\n",
             )
             (tools_dir / "dma_retention_module.sh").write_text(
                 f"acquire_dma_retention_lock() {{ printf 'lock\\n' >> '{log_file}'; }}\n"
@@ -262,6 +264,20 @@ class LoadNvdriverModuleTests(unittest.TestCase):
             )
             self.assertEqual(bad.returncode, 2)
 
+            bad_unlocked = subprocess.run(
+                ["sh", str(loader_link), "--modprobe", "--rollback-snapshot", ""],
+                env=env, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(bad_unlocked.returncode, 2)
+            self.assertFalse(log_file.exists())
+
+            bad_quote = subprocess.run(
+                ["sh", str(loader_link), "--locked", "--modprobe", "--rollback-snapshot", "snap-1", 'note=two "words"'],
+                env=env, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
+            self.assertEqual(bad_quote.returncode, 2)
+            self.assertIn("ambiguous quotes", bad_quote.stderr)
+
             for argv in (
                 ["--modprobe", "--rollback-snapshot", "snap-1", "pci_target=0000:b3:00.0", "note=two words", 'keep="already quoted"'],
                 ["--locked", "--check-saved-core-options", "id1", "p=1", "q=2"],
@@ -278,9 +294,10 @@ class LoadNvdriverModuleTests(unittest.TestCase):
             self.assertEqual(
                 lines,
                 [
+                    f"verify:{tools_dir}",
                     "lock",
                     f"verify:{tools_dir}",
-                    'modprobe|locked=1|snap=snap-1|nvidia_rs pci_target=0000:b3:00.0 note="two words" keep="already quoted"',
+                    'modprobe|locked=1|snap=snap-1|<nvidia_rs>|<pci_target=0000:b3:00.0>|<note="two words">|<keep="already quoted">',
                     "saved:/snap/id1:nvidia_rs:p=1:q=2",
                     f"staged:{tools_dir}:--staged:extra",
                     "path:/kmods/nvidia_rs.ko:runtime_engines=1",
@@ -304,6 +321,26 @@ class LoadNvdriverModuleTests(unittest.TestCase):
                     node.mkdir()
                     (node / "device").symlink_to(dev)
                 with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "MISC", misc):
+                    with self.assertRaisesRegex(ValueError, "conflicting GPU misc nodes"):
+                        list(mod.binding_records())
+        # Legacy CARD_INFO conflicts (duplicate legacy minors for one BDF, or one minor for two BDFs) fail closed.
+        for cards in (
+            [("0000:07:00", 0), ("0000:07:00", 1)],
+            [("0000:07:00", 1), ("0000:07:00", 0)],
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                dev = td / "devices" / "0000:07:00.0"
+                driver, misc = td / "driver", td / "misc"
+                dev.mkdir(parents=True); driver.mkdir(); misc.mkdir()
+                (driver / "0000:07:00.0").symlink_to(dev)
+                (misc / "nvidia-rs-rmapi-gpu0").mkdir()
+                (misc / "nvidia-rs-rmapi-gpu1").mkdir()
+                with (
+                    mock.patch.object(mod, "DRIVER", driver),
+                    mock.patch.object(mod, "MISC", misc),
+                    mock.patch.object(mod, "legacy_minors", return_value=iter(cards)),
+                ):
                     with self.assertRaisesRegex(ValueError, "conflicting GPU misc nodes"):
                         list(mod.binding_records())
 

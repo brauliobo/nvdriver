@@ -58,6 +58,9 @@ case "${1:-}" in
         echo "ABORT: missing nvdriver loader mode or module path." >&2
         exit 2 ;;
     *)
+        if [ "$1" = --modprobe ]; then
+            [ "${2:-}" = --rollback-snapshot ] && [ "$#" -ge 3 ] && [ -n "$3" ] || exit 2
+        fi
         if [ "${NVDRIVER_MODPROBE_LOCKED:-0}" != 1 ]; then
             require_helper acquire_dma_retention_lock
             acquire_dma_retention_lock
@@ -84,8 +87,24 @@ case "$mode" in
             arg=$1
             shift
             case "$arg" in
-                *\"*) ;;
-                *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+                *=*)
+                    key=${arg%%=*}
+                    val=${arg#*=}
+                    case "$val" in
+                        \"*\")
+                            inner=${val#\"}
+                            inner=${inner%\"}
+                            case "$inner" in
+                                *\"*)
+                                    echo "ABORT: ambiguous quotes in module parameter $key." >&2
+                                    exit 2 ;;
+                            esac ;;
+                        *\"*)
+                            echo "ABORT: ambiguous quotes in module parameter $key." >&2
+                            exit 2 ;;
+                        *[[:space:]]*)
+                            arg="$key=\"$val\"" ;;
+                    esac ;;
             esac
             set -- "$@" "$arg"
             count=$((count - 1))

@@ -34,6 +34,7 @@ def binding_records():
     bindings = {entry.name: identity(entry) for entry in DRIVER.glob("????:*:*.*")}
     by_identity = {instance: bdf for bdf, instance in bindings.items()}
     records = {}
+    used_minors = {}
     legacy_nodes = {}
     for node in MISC.glob(f"{GPU_NODE_PREFIX}[0-9]*"):
         minor = int(node.name[len(GPU_NODE_PREFIX):])
@@ -44,8 +45,13 @@ def binding_records():
             if bdf is not None:
                 if bdf in records:
                     raise ValueError(f"conflicting GPU misc nodes for {bdf}: {records[bdf][1].name} and {node.name}")
+                if minor in used_minors and used_minors[minor] != bdf:
+                    raise ValueError(f"conflicting BDFs for GPU minor {minor}: {used_minors[minor]} and {bdf}")
                 records[bdf] = (minor, node, node_id, "pci")
+                used_minors[minor] = bdf
         else:
+            if minor in legacy_nodes:
+                raise ValueError(f"duplicate legacy GPU misc node minor {minor}")
             legacy_nodes[minor] = (node, node_id)
 
     if legacy_nodes:
@@ -55,7 +61,13 @@ def binding_records():
         for slot, minor in legacy_minors():
             matching = slots.get(slot, [])
             if len(matching) == 1 and minor in legacy_nodes:
-                records.setdefault(matching[0], (minor, *legacy_nodes[minor], "legacy"))
+                bdf = matching[0]
+                if bdf in records and (records[bdf][0] != minor or records[bdf][3] != "legacy"):
+                    raise ValueError(f"conflicting GPU misc nodes for {bdf}: minor {records[bdf][0]} and {minor}")
+                if minor in used_minors and used_minors[minor] != bdf:
+                    raise ValueError(f"conflicting BDFs for GPU minor {minor}: {used_minors[minor]} and {bdf}")
+                records[bdf] = (minor, *legacy_nodes[minor], "legacy")
+                used_minors[minor] = bdf
 
     for bdf, (minor, node, node_id, method) in records.items():
         pci_id = bindings[bdf]
