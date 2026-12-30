@@ -8414,13 +8414,11 @@ pub fn is_permanent_semsurf_waiter_error(st: NvStatus) -> bool {
 pub fn os_read_u32_mut(os: &mut dyn OsMemory, g: u32, p: u64, o: u64) -> Result<u32, NvStatus> {
     os.kernel_read_u32_status(g, p, o)
 }
-
 fn os_write_le(os: &mut dyn OsMemory, g: u32, p: u64, o: u64, v: u64, wide: bool) -> NvStatus {
     let mut b = [0u8; 8];
     crate::le::idx::put_u64(&mut b, 0, v);
     os.kernel_write(g, p, o, &b[..if wide { 8 } else { 4 }])
 }
-
 /// Addressing coordinates for a split 32-bit semaphore slot (`payload` + `maxSubmitted`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SplitSlot {
@@ -8430,7 +8428,6 @@ pub struct SplitSlot {
     pub max_pages: memory::OsToken,
     pub slot_off: u64,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitReadResult {
     Consistent(u64, u32),
@@ -8439,14 +8436,12 @@ pub enum SplitReadResult {
     Poisoned,
     Error(NvStatus),
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitMaxRollback {
     pub orig_max: u64,
     pub provisional_max: u64,
     pub bounced: bool,
 }
-
 impl SplitMaxRollback {
     pub const fn atomic(orig: u64, prov: u64) -> Self {
         Self {
@@ -8455,7 +8450,8 @@ impl SplitMaxRollback {
             bounced: false,
         }
     }
-
+    /// Restores `maxSubmitted` to `orig_max` on rollback. Callers must serialize bounced
+    /// (`read`-then-`write`) rollbacks under the RM node lock; atomic CAS tolerates concurrent writers.
     pub fn restore(self, os: &mut dyn OsMemory, g: u32, p: u64, o: u64) -> Result<(), NvStatus> {
         let obs = match (!self.bounced)
             .then(|| os.kernel_cmpxchg_u64(g, p, o, self.provisional_max, self.orig_max))
@@ -8485,42 +8481,42 @@ pub enum SplitSlotFailureKind {
     Poisoned,
 }
 
-/// Seqlock guard coordinating in-flight split 32-bit updates with concurrent readers.
-/// Words: `[0]=seq, [1]=sem_pages, [2]=max_pages, [3]=slot_off, [4]=prior_value`.
+/// Seqlock guard coordinating a single writer (`&mut self`, serialized by the RM node lock)
+/// with concurrent lockless readers. Words: `[0]=seq, [1..5]=[sem, max, off, prior]`.
 #[derive(Default)]
 pub struct InFlightSplitGuard([core::sync::atomic::AtomicU64; 5]);
-
 impl InFlightSplitGuard {
     pub const fn new() -> Self {
         Self([const { core::sync::atomic::AtomicU64::new(0) }; 5])
     }
-
     #[inline]
     pub fn seq_load(&self) -> u64 {
         self.0[0].load(core::sync::atomic::Ordering::Acquire)
     }
-
-    pub fn begin(&self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
+    pub fn begin(&mut self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
         use core::sync::atomic::Ordering::{Relaxed, SeqCst};
-        let v = [s.sem_pages, s.max_pages, s.slot_off, prior];
-        for (a, x) in self.0[1..].iter().zip(v) {
+        let vals = [s.sem_pages, s.max_pages, s.slot_off, prior];
+        for (a, x) in self.0[1..].iter().zip(vals) {
             a.store(x, Relaxed);
         }
         self.0[0].fetch_add(1, SeqCst);
         SplitGuardScope(self)
     }
-
     fn matching_at_seq(&self, seq1: u64, s: SplitSlot) -> Option<u64> {
         use core::sync::atomic::{fence, Ordering::*};
         let v = [1, 2, 3, 4].map(|i| self.0[i].load(Relaxed));
         fence(SeqCst);
-        (self.seq_load() == seq1 && v[..3] == [s.sem_pages, s.max_pages, s.slot_off])
-            .then_some(v[3])
+        let same = v[0] == s.sem_pages && v[1] == s.max_pages && v[2] == s.slot_off;
+        (self.seq_load() == seq1 && same).then_some(v[3])
     }
 }
-
-pub struct SplitGuardScope<'a>(&'a InFlightSplitGuard);
-
+pub struct SplitGuardScope<'a>(&'a mut InFlightSplitGuard);
+impl SplitGuardScope<'_> {
+    #[inline]
+    pub fn guard(&self) -> &InFlightSplitGuard {
+        self.0
+    }
+}
 impl Drop for SplitGuardScope<'_> {
     fn drop(&mut self) {
         self.0 .0[0].fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -8661,7 +8657,7 @@ pub fn atomic_set_u64(os: &mut dyn OsMemory, g: u32, p: u64, o: u64, desired: u6
 #[inline(never)]
 pub fn atomic_set_split_32(
     os: &mut dyn OsMemory,
-    in_flight: &InFlightSplitGuard,
+    in_flight: &mut InFlightSplitGuard,
     lookup: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
     mut on_rollback_failure: impl FnMut(SplitSlotFailureKind),
     s: SplitSlot,

@@ -46393,33 +46393,33 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
 
     let mut s = SplitSlot::default();
     (s.sem_pages, s.max_pages) = (1, 2);
-    let (g, no) = (InFlightSplitGuard::new(), |_, _| None);
-    let r = |o: &mut SplitOs| read_split_consistent(&g, no, o, s);
-    let rr = |o: &SplitOs| read_split_consistent_ref(&g, no, o, s);
+    let (mut g, no) = (InFlightSplitGuard::new(), |_, _| None);
+    let r = |g: &InFlightSplitGuard, o: &mut SplitOs| read_split_consistent(g, no, o, s);
+    let rr = |g: &InFlightSplitGuard, o: &SplitOs| read_split_consistent_ref(g, no, o, s);
     let s64 = |o: &mut SplitOs, v| (atomic_set_u64(o, 0, 3, 0, v), o.mem[2]);
-    let s32 = |o: &mut SplitOs, fb: &mut Option<FK>, v| {
-        atomic_set_split_32(o, &g, no, |k| *fb = Some(k), s, v)
-    };
     let mut os = SplitOs::default();
     (os.mem, os.cnt[3]) = ([0x20, 5, 100], 2);
-    assert!(r(&mut os) == SR::Consistent(5, 0x20) && reconstruct_split_64(5, 0x20) == 0x20);
-    assert!(rr(&os) == SR::Consistent(5, 0x20));
+    assert!(r(&g, &mut os) == SR::Consistent(5, 0x20) && reconstruct_split_64(5, 0x20) == 0x20);
+    assert!(rr(&g, &os) == SR::Consistent(5, 0x20));
     os.cnt[3] = 200;
-    assert!(r(&mut os) == SR::Retry);
+    assert!(r(&g, &mut os) == SR::Retry);
     os.cnt[3] = 0;
     for st in [BUSY_RETRY, NO_MEMORY, INVALID_ARGUMENT] {
         os.g_err[0] = Some(st);
-        assert!(r(&mut os) == SR::Error(st) && rr(&os) == SR::Poisoned);
+        assert!(r(&g, &mut os) == SR::Error(st) && rr(&g, &os) == SR::Poisoned);
     }
     os.g_err[0] = None;
     {
-        let _sc = g.begin(s, 0x1234);
-        assert!(r(&mut os) == SR::InFlightPrior(0x1234));
+        let sc = g.begin(s, 0x1234);
+        assert!(r(sc.guard(), &mut os) == SR::InFlightPrior(0x1234));
     }
     let pr = FK::PendingRollback(SplitMaxRollback::atomic(1, 2));
     for (fk, want) in [(FK::Poisoned, SR::Poisoned), (pr, SR::Retry)] {
         assert!(read_split_consistent(&g, |_, _| Some(fk), &mut os, s) == want);
     }
+    let mut s32 = |o: &mut SplitOs, fb: &mut Option<FK>, v| {
+        atomic_set_split_32(o, &mut g, no, |k| *fb = Some(k), s, v)
+    };
     for (cf, b, ce, v, want) in [
         (0, false, None, 200, (OK, 200)),
         (0, false, None, 150, (OK, 150)),
