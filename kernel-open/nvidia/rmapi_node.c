@@ -12415,7 +12415,7 @@ static u32 nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(u32 start_slot)
 
     nv_rs_rmapi_lock_acquire();
     mask = nv_rs_rmapi_acquire_pending_kcb_refs_locked(start_slot);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
     return mask;
 }
 
@@ -12432,7 +12432,7 @@ static bool nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask, bool tr
             if (!mutex_trylock(&nv_rs_rmapi_lock))
                 return false;
             mask = nv_rs_rmapi_acquire_pending_kcb_refs_locked(next_start);
-            mutex_unlock(&nv_rs_rmapi_lock);
+            nv_rs_rmapi_node_unlock();
         } else {
             mask = nv_rs_rmapi_acquire_pending_kcb_refs_unlocked(next_start);
         }
@@ -16430,7 +16430,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
         nv_rs_gpu_events_dispatch_modeset(pending, count);
         if (mutex_trylock(&nv_rs_rmapi_lock)) {
             kcb_mask = nv_rs_rmapi_acquire_pending_kcb_refs_locked(0);
-            mutex_unlock(&nv_rs_rmapi_lock);
+            nv_rs_rmapi_node_unlock();
         } else {
             schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         }
