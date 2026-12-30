@@ -46376,7 +46376,11 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
     }
     os.g_err[0] = None;
     let mut w = g.lock_writer();
-    assert!(g.try_lock_writer().is_none() && r(&mut os) == SR::Consistent(5, 0x20));
+    assert!(
+        g.try_lock_writer().is_none()
+            && g.try_lock_writer().is_none()
+            && r(&mut os) == SR::Consistent(5, 0x20)
+    );
     let p = w.publish(s, 0x1234);
     assert!(r(&mut os) == SR::InFlightPrior(0x1234));
     drop(p);

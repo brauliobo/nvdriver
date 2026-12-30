@@ -8500,7 +8500,7 @@ impl InFlightSplitGuard {
     }
     pub fn try_lock_writer(&self) -> Option<SplitWriterGuard<'_>> {
         use core::sync::atomic::Ordering::Acquire;
-        (!self.writing.swap(true, Acquire)).then_some(SplitWriterGuard(self))
+        (!self.writing.swap(true, Acquire)).then(|| SplitWriterGuard(self))
     }
     pub fn lock_writer(&self) -> SplitWriterGuard<'_> {
         while self
