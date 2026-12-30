@@ -1093,9 +1093,10 @@ impl RpcReplies {
         self.insert(reply, ReplyBody::ShortError, Some(bytes))
     }
 
-    /// The guest has the reply in `slot`: it goes, and so does every reply recorded before it, except that a FREE
-    /// runs behind the saved reply while that reply waits for its publication, so the FREE's reply leaves it. True
-    /// if any older reply was still owed.
+    /// The reply in `slot` was delivered to the guest: it goes, and so does every reply recorded before it, except
+    /// that a FREE runs behind the saved reply while that reply waits for its publication, so the FREE's reply leaves
+    /// it. True if any older reply was still owed, which the guest moved on from undelivered (the caller records it
+    /// as abandoned).
     fn acknowledged(&mut self, slot: usize) -> bool {
         let Some((age, free)) = self
             .owed
@@ -1279,7 +1280,7 @@ const fn min_payload_bytes(function: u32) -> usize {
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
-        vgpu_func::ALLOC_MEMORY => 0x3c,
+        vgpu_func::ALLOC_MEMORY => 0x40,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
@@ -5377,8 +5378,8 @@ mod tests {
         assert_eq!(rd_u32(&resp_id_out, 0), 56);
 
         // Separate case: submit a genuinely new request (request_id=58) IMMEDIATELY after
-        // request_id=57's error-ack responseId write fails (while pending_rpc_reply is STILL set).
-        // Request 58 must clear stale pending state, dispatch exactly once, and publish responseId=58.
+        // request_id=57's error-ack responseId write fails (while its owed reply is STILL held).
+        // Request 58 must clear that stale owed reply, dispatch exactly once, and publish responseId=58.
         wr_u32(&mut req_id, 0, 57);
         fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
         fb.write_guest_mem(MSG_GPA, &bad_hdr).unwrap();
@@ -5700,7 +5701,7 @@ mod tests {
             .unwrap();
 
         // 4a. Attempt 1 writes reply to msgBuf, fails responseId. Guest mutates msgBuf while
-        //     msgBuf writes also fail -> retry must reject ack and keep pending_rpc_reply.
+        //     msgBuf writes also fail -> retry must reject ack and keep the owed reply.
         let prev_free_calls = fb.free_calls;
         wr_u32(&mut req_id, 0, 85);
         fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
@@ -5919,6 +5920,7 @@ mod tests {
             (vf::CTRL_GPFIFO_SCHEDULE, 0x0d),
             (vf::FREE, FREE_PARAMS_BYTES),
             (vf::GSP_RM_CONTROL, 0x28),
+            (vf::ALLOC_MEMORY, 0x40),
             (vf::SET_PAGE_DIRECTORY, 0),
             (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 0),
             (vf::ALLOC_CHANNEL_DMA, 0xf4),
@@ -6030,7 +6032,8 @@ mod tests {
         assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
         assert!(b.inner.free_count == 1 && !b.pub_pending && session.has_pending_rpc_reply());
         assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
-        assert!(b.ctrl_calls == 1 && !session.has_pending_rpc_reply());
+        // Delivering 91 leaves the newer FREE reply 92 owed.
+        assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
         let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
         b.read_guest_mem(MSG_GPA, &mut out).unwrap();
         b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
@@ -6044,6 +6047,8 @@ mod tests {
             (rd_u32(&out, RPC_HEADER_BYTES + 0x0c), rd_u32(&rid, 0)),
             (rpc_result::INVALID_ADDRESS, 91)
         );
+        assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
+        assert!(!session.has_pending_rpc_reply());
         // Resending a fragmented primary cleanly restarts an incomplete continuation.
         let mut frag = [0u8; 4096];
         RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 4096, 9, 1)
@@ -6052,5 +6057,45 @@ mod tests {
         wr_u32(&mut frag, RPC_HEADER_BYTES + 0x10, 4600);
         assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
         assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
+    }
+
+    #[test]
+    fn unknown_and_short_requests_are_refused_unadmitted() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut fb = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut fb);
+        // Requests the dispatcher never runs: an unknown function, and ALLOC_MEMORY one byte short of its payload.
+        let cases = [
+            (60u32, 0xdead_beef, RPC_HEADER_BYTES, rpc_result::RPC_UNKNOWN_FUNCTION),
+            (
+                61,
+                vgpu_func::ALLOC_MEMORY,
+                RPC_HEADER_BYTES + 0x3f,
+                rpc_result::RPC_INVALID_MESSAGE_FORMAT,
+            ),
+        ];
+        for (id, function, len, status) in cases {
+            let mut frame = [0u8; RPC_HEADER_BYTES + 0x3f];
+            RpcHeader::request(function, len as u32, id, 1)
+                .encode(&mut frame[..RPC_HEADER_BYTES])
+                .unwrap();
+            let mut req_id = [0u8; 4];
+            wr_u32(&mut req_id, 0, id);
+            fb.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+            fb.write_guest_mem(MSG_GPA, &frame[..len]).unwrap();
+            session
+                .bar0_write32(
+                    bar0_reg::VF_DOORBELL,
+                    doorbell_handle::VF_RPC_MESSAGE,
+                    &mut fb,
+                )
+                .unwrap();
+            let mut resp_id = [0u8; 4];
+            fb.read_guest_mem(RESP_GPA, &mut resp_id).unwrap();
+            assert_eq!(rd_u32(&resp_id, 0), id);
+            assert_eq!(session.stats.last_rpc_result, status);
+            assert!(!session.has_pending_rpc_reply());
+        }
+        assert_eq!(fb.unload_calls, 0);
     }
 }
