@@ -58,6 +58,9 @@ pub(crate) struct GspVaSpace {
 }
 
 pub(crate) fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) -> bool {
+    if client == 0 {
+        return false;
+    }
     let Some(i) = spaces
         .iter()
         .position(|s| s.client == client && s.handle == handle)
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(overflow_calls, 0);
 
         let mut spaces = [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 2];
+        assert!(!record_vas(&mut spaces, 0, 2, 0xabcd));
         assert!(record_vas(&mut spaces, 1, 2, 0xabcd) && record_vas(&mut spaces, 1, 2, 0xef01));
         assert!(record_vas(&mut spaces, 2, 3, 0x1111) && !record_vas(&mut spaces, 3, 4, 0x2222));
         assert_eq!((spaces[0].pde3, spaces[1].client), (0xef01, 2));
