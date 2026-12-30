@@ -1155,7 +1155,9 @@ void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
-    if (p->claim->dma && !nv_rs_pci_confirm_removed_dma_locked(p))
+    /* Connected functions keep retained DMA pinned until disconnect or halt proof. */
+    if (p->claim->dma && pci_dev_is_disconnected(p->pdev) &&
+        !nv_rs_pci_confirm_removed_dma_locked(p))
         nvdriver_pci_reap_claim_dma(p->claim);
     mutex_unlock(&p->access);
 }
