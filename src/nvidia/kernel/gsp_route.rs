@@ -15021,16 +15021,6 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
-/// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
-/// pending without acquiring a slot reference.
-///
-/// # Safety
-/// Caller MUST hold `nv_rs_rmapi_lock`.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_has_pending_kcbs() -> bool {
-    ga10x::has_pending_kcb_slots() || crate::ga10x_events::SEMSURF_KCB.has_pending()
-}
-
 /// Acquires a per-GPU lifetime reference for the first active GA10x GPU at or after `start_slot`
 /// that has deferred `0x78`/`0x7e` kernel callbacks pending. Returns a single-bit mask of the
 /// acquired slot index (or `0` if none) that MUST be passed to [`nv_rs_gpu_dispatch_pending_kcbs`]

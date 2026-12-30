@@ -7693,7 +7693,9 @@ pub(crate) fn cancel_kernel_cb_all(client: u32, handle: u32) {
 }
 
 /// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
-/// pending. Caller must hold `nv_rs_rmapi_lock`.
+/// pending. Caller must hold `nv_rs_rmapi_lock`. Test-only: production uses
+/// [`acquire_pending_kcb_slot`] directly.
+#[cfg(test)]
 pub(crate) fn has_pending_kcb_slots() -> bool {
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) != ACTIVE {
@@ -7716,7 +7718,7 @@ pub(crate) fn has_pending_kcb_slots() -> bool {
 /// Acquiring one slot at a time avoids pinning unrelated GPU slots while an earlier GPU's
 /// callbacks are executing, so teardown on another GPU never spins behind unrelated callbacks.
 ///
-/// Caller must hold `nv_rs_rmapi_lock`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
 pub(crate) fn acquire_pending_kcb_slot(start_slot: u32) -> u32 {
     let start = start_slot as usize;
     if start >= SLOTS.len() {

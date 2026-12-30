@@ -2715,7 +2715,6 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_gpu_events(void *n, u32 g, u32 m) { (void)n; (void)g; (void)m; return 0; }
     u32 nv_rs_gpu_events_retry(void *n, void *out, u32 cap) { (void)n; (void)out; (void)cap; return 0; }
     void nv_rs_gpu_events_dispatch_modeset(const void *items, u32 count) { (void)items; (void)count; }
-    bool nv_rs_gpu_has_pending_kcbs(void) { return false; }
     u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot) { (void)start_slot; return 0; }
     void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask) { (void)slot_mask; }
     void nv_rs_ga10x_take_pending_kcb_joins(void *out) { if (out) memset(out, 0, 36); }
