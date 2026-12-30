@@ -80,6 +80,15 @@ pub(crate) struct VfChannelBacking {
     pub(crate) bytes: u64,
 }
 
+fn checked_spa_range(base: u64, limit: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if offset.checked_add(bytes)? > limit {
+        return None;
+    }
+    let spa = base.checked_add(offset)?;
+    spa.checked_add(bytes)?;
+    Some(spa)
+}
+
 impl VfChannelBacking {
     pub(crate) const EMPTY: Self = Self {
         gpa: 0,
@@ -88,12 +97,7 @@ impl VfChannelBacking {
     };
 
     pub(crate) fn address(self, offset: u64, bytes: u64) -> Option<u64> {
-        if offset.checked_add(bytes)? > self.bytes {
-            return None;
-        }
-        let spa = self.spa.checked_add(offset)?;
-        spa.checked_add(bytes)?;
-        Some(spa)
+        checked_spa_range(self.spa, self.bytes, offset, bytes)
     }
 
     pub(crate) fn guest_address(self) -> Option<u64> {
@@ -138,12 +142,10 @@ impl VfVmmuSlot {
     }
 
     pub(crate) fn spa(&self, gpa: u64, bytes: u64) -> Option<u64> {
-        if !self.ready || bytes == 0 || gpa.checked_add(bytes)? > self.bytes {
+        if !self.ready || bytes == 0 {
             return None;
         }
-        let spa = self.base.checked_add(gpa)?;
-        spa.checked_add(bytes)?;
-        Some(spa)
+        checked_spa_range(self.base, self.bytes, gpa, bytes)
     }
 
     /// The VF's TLB is tagged by the PDB address its instance blocks hold, a GPA, as when the
@@ -164,7 +166,7 @@ impl VfVmmuSlot {
         bytes: u64,
         block_bytes: u64,
     ) -> Option<VfChannelBacking> {
-        if bytes < block_bytes || !gpa.is_multiple_of(block_bytes) {
+        if block_bytes == 0 || bytes < block_bytes || !gpa.is_multiple_of(block_bytes) {
             return None;
         }
         Some(VfChannelBacking {
@@ -378,6 +380,8 @@ mod tests {
             assert_eq!(backing.address(block_bytes - 8, 8), Some(slot.base + slot.bytes - 8));
             assert_eq!(backing.address(block_bytes - 7, 8), None);
             assert_eq!(backing.address(u64::MAX, 8), None);
+            assert!(slot.channel_backing(0, block_bytes, 0).is_none());
+            assert!(slot.channel_backing(8, block_bytes, block_bytes).is_none());
             assert!(slot.channel_backing(at_end, block_bytes - 1, block_bytes).is_none());
             assert!(slot.channel_backing(at_end + 8, block_bytes, block_bytes).is_none());
             assert!(slot.channel_backing(at_end, block_bytes + 8, block_bytes).is_none());
