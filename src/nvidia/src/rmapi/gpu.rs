@@ -12076,8 +12076,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
     ) -> Result<u64, NvStatus> {
         let map_read_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
+            if is_transient_semsurf_status(st) {
+                st
             } else {
                 status::INVALID_STATE
             }
@@ -12152,8 +12152,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
     ) -> Result<(), NvStatus> {
         let map_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
+            if is_transient_semsurf_status(st) {
+                st
             } else {
                 status::INVALID_STATE
             }
