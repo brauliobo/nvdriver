@@ -70,3 +70,21 @@ KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB = (
     "static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool a) "
     "{ (void)d; (void)h; (void)dpy; (void)a; return 0; }"
 )
+KMS_FAIL_NOOP_STUB = (
+    "static inline int kms_fail_stub(int st) { return st; }\n"
+    "#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))"
+)
+KMS_HDMI_COMMIT_NOOP_STUBS = (
+    "static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) "
+    "{ (void)d; (void)dpy; (void)hz; return 0; }\n"
+    "static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) "
+    "{ (void)d; (void)dpy; }\n"
+    "static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *d, u32 dpy, const char *r, int rc) "
+    "{ (void)d; (void)dpy; (void)r; (void)rc; }\n"
+    "static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) "
+    "{ (void)d; (void)skip; return true; }\n"
+    "static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool *held) "
+    "{ (void)d; (void)dpy; (void)on; (void)hz; if (held) *held = false; return 0; }\n"
+    "static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) "
+    "{ (void)d; (void)dpy; (void)hz; return true; }"
+)
