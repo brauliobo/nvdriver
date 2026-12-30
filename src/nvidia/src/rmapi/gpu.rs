@@ -9635,6 +9635,11 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
+    semsurf_rescan: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_revisit_next: Option<PendingSemSurfThreshold>,
+    semsurf_rescan_retrying_backing: Option<memory::OsToken>,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -9797,6 +9802,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            pending_semsurf_thresholds: PendingSemSurfThresholds::new(),
+            semsurf_rescan: None,
+            semsurf_rescan_revisit: None,
+            semsurf_rescan_revisit_next: None,
+            semsurf_rescan_retrying_backing: None,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -10612,6 +10622,338 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
         }
+    }
+
+    fn monitored_semsurf_backing(&self, rec: &SemSurfEntry) -> Option<(u64, memory::Object)> {
+        let mem = rec
+            .monitored_fence
+            .then(|| self.memory.find(0, rec.sem_pin))??;
+        match mem.backing {
+            Backing::System { pages, .. } if pages != 0 => Some((pages, mem)),
+            _ => None,
+        }
+    }
+    fn find_monitored_semsurf_for_pages(&self, pages: u64) -> Option<SemSurfEntry> {
+        self.semsurfs
+            .iter()
+            .flatten()
+            .filter_map(|s| {
+                self.monitored_semsurf_backing(s)
+                    .filter(|&(p, _)| p == pages)
+                    .map(|(_, mem)| (*s, mem.size))
+            })
+            .max_by_key(|&(_, size)| size)
+            .map(|(s, _)| s)
+    }
+    fn monitored_threshold_surface(&self, surface: &SemSurfEntry) -> Option<SemSurfEntry> {
+        match self.memory.find(0, surface.sem_pin)?.backing {
+            Backing::System { pages, .. } => self.find_monitored_semsurf_for_pages(pages),
+            _ => None,
+        }
+    }
+    pub fn has_pending_semsurf_thresholds(&self) -> bool {
+        self.semsurf_rescan.is_some() || !self.pending_semsurf_thresholds.is_empty()
+    }
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_rescan_armed(&self) -> bool {
+        self.semsurf_rescan.is_some()
+    }
+    #[cfg(test)]
+    pub fn has_pending_semsurf_threshold_entry(&self, pages: u64, slot_index: u64) -> bool {
+        self.pending_semsurf_thresholds
+            .contains(PendingSemSurfThreshold { pages, slot_index })
+    }
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_count(&self) -> usize {
+        self.pending_semsurf_thresholds.len()
+    }
+    #[cfg(test)]
+    pub(super) fn insert_test_monitored_semsurf(
+        &mut self,
+        id: u32,
+        pages: u64,
+        slots: u64,
+    ) -> SemSurfEntry {
+        let sem_pin = 0x8000_0000 | id;
+        let backing = Backing::System {
+            pages,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: true,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let _ = self.memory.insert(memory::Object {
+            client: 0,
+            handle: sem_pin,
+            gpu: 1,
+            size: slots * SEMSURF_STRIDE,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        });
+        let rec = SemSurfEntry {
+            id,
+            memory_id: id,
+            refcount: 1,
+            gpu: 1,
+            sem_pin,
+            max_pin: 0,
+            same_as_sem: true,
+            is_64bit: true,
+            monitored_fence: true,
+        };
+        self.semsurfs.insert(rec).unwrap();
+        rec
+    }
+    pub fn arm_semsurf_threshold_rescan_from(&mut self, pages: u64, slot_index: u64) {
+        let start = PendingSemSurfThreshold { pages, slot_index };
+        if self.semsurf_rescan.is_some_and(|c| c != start) {
+            self.defer_semsurf_rescan(start);
+        } else {
+            self.semsurf_rescan = Some(start);
+        }
+    }
+    fn defer_semsurf_rescan(&mut self, start: PendingSemSurfThreshold) {
+        let earlier =
+            |o: PendingSemSurfThreshold| (start.pages, start.slot_index) < (o.pages, o.slot_index);
+        if self.semsurf_rescan_revisit.is_none_or(earlier) {
+            self.semsurf_rescan_revisit = Some(start);
+        }
+        if self
+            .semsurf_rescan_retrying_backing
+            .is_some_and(|a| start.pages > a)
+            && self.semsurf_rescan_revisit_next.is_none_or(earlier)
+        {
+            self.semsurf_rescan_revisit_next = Some(start);
+        }
+    }
+    pub fn clear_semsurf_threshold_rescan(&mut self) {
+        self.semsurf_rescan = None;
+        self.semsurf_rescan_revisit = None;
+        self.semsurf_rescan_revisit_next = None;
+        self.semsurf_rescan_retrying_backing = None;
+    }
+    pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, slot_index: u64) {
+        let Some((pages, _)) = self
+            .find_semsurf(semsurf_id)
+            .and_then(|rec| self.monitored_semsurf_backing(&rec))
+        else {
+            return;
+        };
+        let key = PendingSemSurfThreshold { pages, slot_index };
+        if !self.pending_semsurf_thresholds.contains(key)
+            && !self.pending_semsurf_thresholds.push(key)
+        {
+            self.arm_semsurf_threshold_rescan_from(0, 0);
+        }
+    }
+    fn monitored_semsurf_backings(&self) -> impl Iterator<Item = (u64, memory::Object)> {
+        self.semsurfs
+            .iter()
+            .flatten()
+            .filter_map(|r| self.monitored_semsurf_backing(r))
+    }
+
+    #[inline(never)]
+    fn collect_monitored_semsurf_backings(&self) -> Option<DynVec<(u64, u64), A>> {
+        let mut backings = DynVec::new();
+        for (pages, mem) in self.monitored_semsurf_backings() {
+            if !backings.try_push((pages, u64::from(mem.handle))) {
+                return None;
+            }
+        }
+        memory::heapsort_by_key(backings.as_mut_slice(), |&pair| pair);
+        Some(backings)
+    }
+    fn next_monitored_semsurf_backing(
+        &self,
+        from: u64,
+        ordered: Option<&[(u64, u64)]>,
+    ) -> Option<(u64, memory::Object)> {
+        if let Some(backings) = ordered {
+            let start = backings.partition_point(|&(p, _)| p < from);
+            let pages = backings.get(start)?.0;
+            let best = backings[start..]
+                .iter()
+                .take_while(|&&(key, _)| key == pages)
+                .filter_map(|&(_, h)| self.memory.find(0, h as u32))
+                .max_by_key(|m| m.size)?;
+            return Some((pages, best));
+        }
+        self.monitored_semsurf_backings()
+            .filter(|&(p, _)| p >= from)
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.size.cmp(&a.1.size)))
+    }
+    #[inline(never)]
+    fn rescan_semsurf_backing_thresholds(
+        &mut self,
+        mem: memory::Object,
+        pages: u64,
+        start_slot: u64,
+        os: &mut dyn OsMemory,
+        budget: &mut usize,
+        ordered: bool,
+    ) -> ThresholdRescanResult {
+        let slots = mem.size / SEMSURF_STRIDE;
+        let min_waits = ordered
+            .then(|| self.collect_backing_min_waits(mem.gpu, mem.backing, slots))
+            .flatten();
+        let cost = if min_waits.is_some() {
+            1
+        } else {
+            UNBUFFERED_THRESHOLD_COST
+        };
+        let mut mins = min_waits
+            .as_ref()
+            .map(|p| p.as_slice().iter().copied().peekable());
+        let (mut needs_revisit, mut backing_end) = (false, slots);
+        for slot_index in start_slot..slots {
+            if slot_index == backing_end {
+                return ThresholdRescanResult::Complete;
+            }
+            if *budget < cost {
+                return ThresholdRescanResult::Paused(slot_index);
+            }
+            *budget -= cost;
+            let min_wait = if let Some(pairs) = mins.as_mut() {
+                while pairs.next_if(|&(idx, _)| idx < slot_index).is_some() {}
+                pairs
+                    .next_if(|&(idx, _)| idx == slot_index)
+                    .map_or(u64::MAX, |(_, w)| w)
+            } else {
+                self.min_wait_val_for_backing(mem.gpu, mem.backing, slot_index)
+            };
+            let off = slot_index * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+            let st = write_semsurf_threshold(os, mem.gpu, pages, off, min_wait);
+            if !needs_revisit && semsurf_threshold_needs_retry(st, min_wait) {
+                needs_revisit = true;
+                self.defer_semsurf_rescan(PendingSemSurfThreshold { pages, slot_index });
+                if min_waits.is_none() && self.semsurf_rescan_retrying_backing != Some(pages) {
+                    backing_end = slots.min(slot_index + MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE);
+                }
+            }
+        }
+        ThresholdRescanResult::Complete
+    }
+    #[inline(never)]
+    fn flush_semsurf_threshold_rescan(&mut self, os: &mut dyn OsMemory, budget: &mut usize) {
+        let Some(mut cursor) = self.semsurf_rescan else {
+            return;
+        };
+        let ord = self.collect_monitored_semsurf_backings();
+        while let Some((pages, mem)) =
+            self.next_monitored_semsurf_backing(cursor.pages, ord.as_ref().map(|v| v.as_slice()))
+        {
+            let start = if pages == cursor.pages {
+                cursor.slot_index
+            } else {
+                0
+            };
+            let r = self.rescan_semsurf_backing_thresholds(
+                mem,
+                pages,
+                start,
+                os,
+                budget,
+                ord.is_some(),
+            );
+            if let ThresholdRescanResult::Paused(slot_index) = r {
+                self.semsurf_rescan = Some(PendingSemSurfThreshold { pages, slot_index });
+                if slot_index == 0 && self.semsurf_rescan_retrying_backing.is_some() {
+                    self.semsurf_rescan_retrying_backing = Some(pages);
+                }
+                return;
+            }
+            let Some(next) = pages.checked_add(1) else {
+                break;
+            };
+            cursor = PendingSemSurfThreshold {
+                pages: next,
+                slot_index: 0,
+            };
+        }
+        let next_rev = self.semsurf_rescan_revisit_next.take();
+        let low_rev = self.semsurf_rescan_revisit.take();
+        self.semsurf_rescan = next_rev.or(low_rev);
+        self.semsurf_rescan_retrying_backing = self
+            .semsurf_rescan
+            .filter(|c| c.pages != 0)
+            .map(|c| c.pages);
+        if self.semsurf_rescan.is_some() && low_rev.is_some() && self.semsurf_rescan != low_rev {
+            self.semsurf_rescan_revisit = low_rev;
+        }
+    }
+    #[inline(never)]
+    pub fn flush_pending_semsurf_thresholds(&mut self, os: &mut dyn OsMemory) {
+        let mut budget = MAX_BUFFERED_RESCAN_SLOTS;
+        let limit = if self.semsurf_rescan.is_some() {
+            MAX_UNBUFFERED_RESCAN_SLOTS / 2
+        } else {
+            MAX_UNBUFFERED_RESCAN_SLOTS
+        };
+        self.flush_recorded_semsurf_thresholds(os, limit, &mut budget);
+        self.flush_semsurf_threshold_rescan(os, &mut budget);
+    }
+    #[inline(never)]
+    fn flush_recorded_semsurf_thresholds(
+        &mut self,
+        os: &mut dyn OsMemory,
+        lim: usize,
+        b: &mut usize,
+    ) {
+        for _ in 0..self.pending_semsurf_thresholds.len().min(lim) {
+            let e = self.pending_semsurf_thresholds.front().unwrap();
+            *b -= UNBUFFERED_THRESHOLD_COST;
+            let r = self
+                .find_monitored_semsurf_for_pages(e.pages)
+                .map_or(Ok(()), |rec| {
+                    self.update_semsurf_threshold_status(&rec, e.slot_index, os)
+                });
+            let retry = matches!(r, Err((st, min)) if semsurf_threshold_needs_retry(st, min));
+            self.pending_semsurf_thresholds.finish_front(retry);
+        }
+    }
+    /// Updates the threshold, scheduling transient failures and returning permanent failures.
+    #[inline(never)]
+    pub fn update_semsurf_threshold_or_defer(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<(), NvStatus> {
+        let Some(target) = self.monitored_threshold_surface(rec) else {
+            return Ok(());
+        };
+        match self.update_semsurf_threshold_status(&target, index, os) {
+            Err((st, _)) if is_transient_semsurf_status(st) => {
+                self.defer_semsurf_threshold(target.id, index, os);
+                Ok(())
+            }
+            Err((st, _)) => Err(st),
+            Ok(()) => Ok(()),
+        }
+    }
+    #[inline(never)]
+    pub fn refresh_semsurf_threshold_after_removal(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        if let Some(target) = self.monitored_threshold_surface(rec)
+            && let Err((st, min_wait)) = self.update_semsurf_threshold_status(&target, index, os)
+            && semsurf_threshold_needs_retry(st, min_wait)
+        {
+            self.defer_semsurf_threshold(target.id, index, os);
+        }
+    }
+    fn defer_semsurf_threshold(&mut self, semsurf_id: u32, index: u64, os: &mut dyn OsMemory) {
+        self.record_pending_semsurf_threshold(semsurf_id, index);
+        os.schedule_semsurf_work();
     }
 
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
@@ -11759,6 +12101,65 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return None;
         }
         Some((sem_mem.gpu, pages, off))
+    }
+
+    fn waiter_shares_backing(&self, w: &SemSurfWaiter, gpu: u32, backing: Backing) -> bool {
+        self.find_semsurf(w.semsurf_id)
+            .and_then(|rec| self.memory.find(0, rec.sem_pin))
+            .is_some_and(|mem| memory::backing_shares_resource(mem.gpu, mem.backing, gpu, backing))
+    }
+    /// Collects `(slot_index, wait_val)` pairs for live waiters sharing `(gpu, backing)`, sorted ascending.
+    #[inline(never)]
+    pub fn collect_backing_min_waits(
+        &self,
+        gpu: u32,
+        backing: Backing,
+        slots: u64,
+    ) -> Option<DynVec<(u64, u64), A>> {
+        let mut pairs: DynVec<(u64, u64), A> = DynVec::new();
+        for w in self.semsurf_waiters.iter().flatten() {
+            if w.index < slots
+                && self.waiter_shares_backing(w, gpu, backing)
+                && !pairs.try_push((w.index, w.wait_val))
+            {
+                return None;
+            }
+        }
+        memory::heapsort_by_key(pairs.as_mut_slice(), |&pair| pair);
+        Some(pairs)
+    }
+    /// Minimum pending `wait_val` across live waiters at `index` sharing `(gpu, backing)`, or `u64::MAX`.
+    #[inline(never)]
+    pub fn min_wait_val_for_backing(&self, gpu: u32, backing: Backing, index: u64) -> u64 {
+        self.semsurf_waiters
+            .iter()
+            .flatten()
+            .filter(|w| w.index == index && self.waiter_shares_backing(w, gpu, backing))
+            .map(|w| w.wait_val)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+    #[inline(never)]
+    fn update_semsurf_threshold_status(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<(), (NvStatus, u64)> {
+        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
+        else {
+            return Ok(());
+        };
+        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+            return Ok(());
+        };
+        let min_wait = self.min_wait_val_for_backing(gpu, sem_mem.backing, index);
+        let st = write_semsurf_threshold(os, gpu, pages, off, min_wait);
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err((st, min_wait))
+        }
     }
 
     /// Updates `monitoredFenceThreshold` to the minimum pending wait for the slot.

@@ -47221,6 +47221,102 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
 }
 
 #[test]
+fn semsurf_pending_threshold_defer_and_rescan_progress() {
+    use super::gpu::*;
+    use super::status::{BUSY_RETRY, INVALID_ARGUMENT, OK};
+
+    let off = |s: u64| s * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+    let reg = |c: &mut GpuClasses<16>, r: &SemSurfEntry, i, v, os: &mut RollbackTestOs| {
+        let w = SemSurfWaiter {
+            semsurf_id: r.id,
+            gpu: 1,
+            client: 1,
+            handle: 1,
+            index: i,
+            wait_val: v,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        };
+        assert_eq!(c.register_semsurf_waiter(r, w, os), OK);
+    };
+
+    // 1. Deferred threshold recording, transient retry, permanent error, and flush completion.
+    let (mut c, mut os) = (GpuClasses::<16>::new(), RollbackTestOs::default());
+    let r = c.insert_test_monitored_semsurf(1, 10, 4);
+    for (i, v) in [(0, 7), (1, 11)] {
+        reg(&mut c, &r, i, v, &mut os);
+    }
+    for s in [0, 2] {
+        os.set(10, off(s), 0);
+    }
+    os.err.insert(10, BUSY_RETRY);
+    assert_eq!(c.update_semsurf_threshold_or_defer(&r, 0, &mut os), Ok(()));
+    assert!(c.has_pending_semsurf_thresholds() && c.has_pending_semsurf_threshold_entry(10, 0));
+    c.refresh_semsurf_threshold_after_removal(&r, 2, &mut os);
+    assert_eq!((c.pending_semsurf_threshold_count(), os.cnt[2]), (2, 2));
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert_eq!(c.pending_semsurf_threshold_count(), 2);
+    os.err.insert(10, INVALID_ARGUMENT);
+    assert_eq!(
+        c.update_semsurf_threshold_or_defer(&r, 1, &mut os),
+        Err(INVALID_ARGUMENT)
+    );
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert!(
+        c.pending_semsurf_threshold_count() == 1 && c.has_pending_semsurf_threshold_entry(10, 0)
+    );
+    os.err.remove(&10);
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert!(!c.has_pending_semsurf_thresholds() && os.get(10, off(0)) == 7);
+
+    // 2. Push OOM arms buffered rescan; without_growth exercises unbuffered fallback + revisit.
+    for (unbuf, id, pages, step, extra, wait) in [
+        (false, 1u32, 20u64, MAX_BUFFERED_RESCAN_SLOTS, 4u64, 99u64),
+        (true, 2, 30, MAX_UNBUFFERED_RESCAN_SLOTS, 2, 55),
+    ] {
+        let slots = step as u64 + extra;
+        let mut g = GpuClasses::<16>::new();
+        let s = g.insert_test_monitored_semsurf(id, pages, slots);
+        reg(&mut g, &s, slots - 1, wait, &mut os);
+        os.set(pages, off(slots - 1), 0);
+        if unbuf {
+            g.arm_semsurf_threshold_rescan_from(pages, 0);
+        } else {
+            crate::rmapi::slab::without_growth(|| g.record_pending_semsurf_threshold(s.id, 0));
+        }
+        os.cnt[1] = 0;
+        let run = |g: &mut GpuClasses<16>, os: &mut RollbackTestOs| {
+            g.flush_pending_semsurf_thresholds(os);
+            assert!(g.pending_semsurf_threshold_rescan_armed() && os.cnt[1] == step);
+            assert_eq!(os.get(pages, off(slots - 1)), 0);
+            g.flush_pending_semsurf_thresholds(os);
+        };
+        if unbuf {
+            crate::rmapi::slab::without_growth(|| run(&mut g, &mut os));
+        } else {
+            run(&mut g, &mut os);
+        }
+        assert!(
+            !g.has_pending_semsurf_thresholds()
+                && (os.cnt[1], os.get(pages, off(slots - 1))) == (slots as usize, wait)
+        );
+        if unbuf {
+            os.err.insert(pages, BUSY_RETRY);
+            g.arm_semsurf_threshold_rescan_from(pages, slots - 1);
+            g.flush_pending_semsurf_thresholds(&mut os);
+            assert!(g.pending_semsurf_threshold_rescan_armed());
+            g.clear_semsurf_threshold_rescan();
+            assert!(!g.has_pending_semsurf_thresholds());
+        }
+    }
+}
+
+#[test]
 fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
     use crate::le::idx::put_u32;
     use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;
