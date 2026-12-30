@@ -228,13 +228,13 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
+extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
 #ifndef NV_RS_PCI_TEST_EDU
 struct nv_rs_kcb_join_batch {
     u32 mask;
     u32 seq[8];
 };
-extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
-extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
 extern void nv_rs_ga10x_take_pending_kcb_joins(struct nv_rs_kcb_join_batch *out);
 extern void nv_rs_ga10x_finish_pending_kcb_joins(const struct nv_rs_kcb_join_batch *batch);
 #endif
@@ -12402,7 +12402,6 @@ static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
 #define NV_RS_IO_PAUSED 1 /* an access waits */
 #define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
 
-#ifndef NV_RS_PCI_TEST_EDU
 /* Caller holds nv_rs_rmapi_lock. */
 static u32 nv_rs_rmapi_acquire_pending_kcb_refs_locked(u32 start_slot)
 {
@@ -12443,6 +12442,7 @@ static bool nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask, bool tr
     return true;
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
 /* Caller holds nv_rs_rmapi_lock. Takes any cancellation joins so the caller can wait after unlock. */
 static void nv_rs_rmapi_take_kcb_joins_locked(struct nv_rs_kcb_join_batch *joins)
 {
