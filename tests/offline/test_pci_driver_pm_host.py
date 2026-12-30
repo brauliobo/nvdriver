@@ -898,6 +898,9 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable) {
         return -EACCES;
     return M.pci_bus_master_ret;
 }
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci) {
+    return nv_rs_pci_bus_master(pci, true);
+}
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci) {
     M.pci_revoke_calls++;
     pci->suspend_dma_revoked = true;
