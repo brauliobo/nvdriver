@@ -2462,14 +2462,18 @@ fn drop_tree(
 const MAX_SUBTREE_DEPTH: usize = 16;
 
 /// How many parent links lead from `e` up to `object`, when `e` is below it. Each parent is
-/// resolved in `e`'s own tree, so a handle another tree reuses never joins the chain.
+/// resolved on `e.gpu` in `e`'s own tree, so a handle reused on another GPU or in another tree
+/// never joins the chain.
 fn depth_below(client: u32, object: u32, e: &Mirror) -> Option<usize> {
     let mut parent = e.parent;
     for depth in 1..=MAX_SUBTREE_DEPTH {
         if parent == object {
             return Some(depth);
         }
-        parent = mirrors()[slot_of(client, parent, e.retired)?].parent;
+        parent = mirrors_of(client, parent)
+            .find(|(_, m)| m.gpu == e.gpu && m.retired == e.retired)?
+            .1
+            .parent;
     }
     None
 }
