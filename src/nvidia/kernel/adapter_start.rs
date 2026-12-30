@@ -6717,6 +6717,25 @@ mod pm_verify_tests {
             drop(guard);
             drop(lease);
             gpu::nv_rs_gpu_release_driver(raw);
+
+            // Cached nonzero probe DSN must not authorize reservation when live DSN drops to 0.
+            fixture_pci_set_dsn(pci, dsn);
+            assert_eq!(
+                gpu::nv_rs_gpu_prepare_owned(pci, &info, raw, pci, Some(done), Some(done), Some(lock), Some(done)),
+                0
+            );
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw, 5, 26, 4, 0, 0), 0);
+            let lease = GpuLease::acquire_pinned(raw).unwrap();
+            let guard = lease.lock_register_io().unwrap();
+            fixture_pci_set_dsn(pci, 0);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(None));
+            assert!(!guard.reserve_gp100_hbm_slot());
+            fixture_pci_set_dsn(pci, dsn);
+            assert!(guard.reserve_gp100_hbm_slot());
+            lease.release_unused_gp100_hbm_slot();
+            drop(guard);
+            drop(lease);
+            gpu::nv_rs_gpu_release_driver(raw);
             assert_eq!(fixture_pci_close(pci), 0);
         }
     }

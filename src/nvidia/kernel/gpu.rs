@@ -1179,12 +1179,11 @@ impl LockedGpuRegisters {
         // SAFETY: `self.registers.gpu` keeps `KernelGpu` alive; only immutable/atomic fields are read.
         let gpu = unsafe { self.registers.gpu.raw.as_ref() };
         let Some(id) = gpu.pci_identity else { return false };
-        let mut dsn = gpu.pci_dsn.load(Ordering::Acquire);
+        let dsn = gpu.read_pci_dsn();
         if dsn == 0 {
-            dsn = gpu.read_pci_dsn();
-            if dsn == 0 { return false; }
-            gpu.pci_dsn.store(dsn, Ordering::Release);
+            return false;
         }
+        gpu.pci_dsn.store(dsn, Ordering::Release);
         reserve_gp100_baseline_slot(id, dsn, gpu.boot.boot0)
     }
     #[cfg(not(nv_rs_edu_guest))]
