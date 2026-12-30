@@ -12603,9 +12603,37 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             waiter_mask_insert(visited_mask, slot_idx);
             waiter_mask_insert(&mut group_mask, slot_idx);
         }
-        let Ok(mut cur) = Self::read_semsurf_value_in(&self.memory, &anchor_rec, anchor_index, os)
-        else {
-            return;
+        // Try the anchor first; if its mapping returns an error (e.g. BUSY_RETRY on one GPU's
+        // alias while another GPU's alias of the same backing is readable), fall back to other
+        // eligible aliases in the group before giving up.
+        let mut cur = match Self::read_semsurf_value_in(&self.memory, &anchor_rec, anchor_index, os)
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let mut found = None;
+                for slot_idx in (anchor_idx + 1)..total {
+                    if !waiter_mask_contains(&group_mask, slot_idx) {
+                        continue;
+                    }
+                    let Some(w) = self.semsurf_waiters[slot_idx] else {
+                        continue;
+                    };
+                    if w.semsurf_id == anchor_semsurf_id {
+                        continue;
+                    }
+                    if let Some(rec) = self.find_semsurf(w.semsurf_id)
+                        && let Ok(v) =
+                            Self::read_semsurf_value_in(&self.memory, &rec, anchor_index, os)
+                    {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                let Some(v) = found else {
+                    return;
+                };
+                v
+            }
         };
         let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
         for slot_idx in anchor_idx..total {
@@ -12667,12 +12695,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 };
                 Some(slot)
             } else {
+                if callback_blocked && w.new_val != 0 && w.new_val > cur {
+                    break;
+                }
                 None
             };
             if w.new_val != 0 && w.new_val > cur {
                 if Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os).is_err()
                 {
-                    continue;
+                    break;
                 }
                 cur = w.new_val;
                 *wrote_new = true;

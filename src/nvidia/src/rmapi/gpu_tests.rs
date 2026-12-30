@@ -48611,10 +48611,12 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
         |_, f, _| fired.push(f.gpu as u64),
     );
     assert_eq!((n_g2, fired.as_slice()), (1, &[1, 2][..]));
-    // Backpressure: a blocked callback waiter must not head-of-line block a ready non-callback waiter.
+    // Backpressure: a blocked callback waiter must not allow a later new_val write to overtake it,
+    // while a ready non-callback read-only waiter can still complete without HOL blocking.
     os.set(50, 0, 10);
     reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 1, 0));
-    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 12, 0, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 0, 0, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 3, 0x30, 0, 10, 12, 0, 0));
     let (n_bp, wrote_bp) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,
@@ -48622,16 +48624,19 @@ fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
         |_| Option::<()>::None,
         |_, _, _| {},
     );
-    assert_eq!((n_bp, wrote_bp, os.get(50, 0)), (0, true, 12));
+    assert_eq!((n_bp, wrote_bp, os.get(50, 0)), (0, false, 10));
     assert!(c.has_semsurf_waiters());
-    let (n_cb, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+    let (n_cb, wrote_cb) = c.poll_ready_semsurf_waiters_with_callback_reservations(
         Some(1),
         &mut os,
         4,
         |_| Some(()),
         |_, _, _| {},
     );
-    assert_eq!((n_cb, c.has_semsurf_waiters()), (1, false));
+    assert_eq!(
+        (n_cb, wrote_cb, os.get(50, 0), c.has_semsurf_waiters()),
+        (1, true, 12, false)
+    );
     // Permanent read/write errors fail closed: retain waiter and emit no false-success callback.
     os.set(50, 0, 20);
     reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 20, 25, 1, 0));
