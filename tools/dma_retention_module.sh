@@ -70,7 +70,10 @@ saved_module_parameter_names() (
 saved_module_parameters_match() (
     names=$(saved_module_parameter_names "$1" "${3:-}" "${4:-}") || return
     for name in $names; do
-        cmp -s "$1/parameter.$name" "$nvdriver_sysfs_module_root/$2/parameters/$name" || return 1
+        read_module_parameter "$1/parameter.$name" || return 1
+        saved_value=$parameter_value
+        read_module_parameter "$nvdriver_sysfs_module_root/$2/parameters/$name" || return 1
+        [ "$saved_value" = "$parameter_value" ] || return 1
     done
     if [ -n "${4:-}" ]; then
         read_module_parameter "$nvdriver_sysfs_module_root/$2/parameters/${4%%=*}" || return
@@ -109,6 +112,13 @@ activation_modprobe_config() {
     fi
 }
 
+validate_retention_policy_value() {
+    if [ -n "$1" ] && { [ "${#1}" -ne 12 ] ||
+        ! printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$'; }; then
+        return 1
+    fi
+}
+
 configured_retention_policy() (
     config=$(activation_modprobe_config) || return
     options=$(printf '%s\n' "$config" | awk '
@@ -125,8 +135,7 @@ configured_retention_policy() (
             *) echo "ABORT: unsupported DMA retention option ${option%%=*}." >&2; return 1 ;;
         esac
         case "$value" in \"*\") value=${value#\"}; value=${value%\"} ;; esac
-        if [ -n "$value" ] && { [ "${#value}" -ne 12 ] ||
-            ! printf '%s\n' "$value" | LC_ALL=C grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'; }; then
+        if ! validate_retention_policy_value "$value"; then
             echo "ABORT: retained_dma_flr requires a PCI address or an empty value." >&2
             return 1
         fi
@@ -137,12 +146,22 @@ configured_retention_policy() (
 
 apply_retention_policy() (
     [ "$#" -gt 0 ] || return 0
-    if [ "$#" -ne 1 ] || [ "${1%%=*}" != retained_dma_flr ]; then
+    if [ "$#" -ne 1 ]; then
+        echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
+        return 1
+    fi
+    case "$1" in
+        retained_dma_flr=*) value=${1#*=} ;;
+        *)
+            echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
+            return 1
+            ;;
+    esac
+    if ! validate_retention_policy_value "$value"; then
         echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
         return 1
     fi
     parameter=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention/parameters/retained_dma_flr
-    value=${1#*=}
     read_module_parameter "$parameter" || return
     [ "$parameter_value" != "$value" ] || return 0
     printf '%s\000' "$value" | tee "$parameter" >/dev/null || return
@@ -159,7 +178,9 @@ activation_snapshot_root() {
 }
 
 activation_new_identity() {
-    activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
+    _raw_activation_id=$(od -An -N16 -tx1 /dev/urandom) || return
+    activation_id=$(printf '%s' "$_raw_activation_id" | tr -d ' \n') || return
+    [ "${#activation_id}" -eq 32 ] || return 1
     restore_activation_id=restore-$activation_id
 }
 
@@ -279,6 +300,9 @@ RECORD
         *) journal_version=unknown ;;
     esac
     if [ "$journal_version" = unknown ] || [ "$journal_kind" != activation ] ||
+        [ "${stage_dir#/}" = "$stage_dir" ] ||
+        ! printf '%s %s %s\n' "$staged_identity" "$previous_identity" "$previous_core_instance" |
+            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' ||
         [ "${#activation_id}" -ne 32 ] || [ "$restore_activation_id" != "restore-$activation_id" ] ||
         ! printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'; then
         echo "ABORT: unrecognized nvdriver activation journal." >&2

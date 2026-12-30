@@ -21,15 +21,12 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         for d in (self.sysfs, self.proc, self.run_dir, self.bin_dir):
             d.mkdir(parents=True)
         self.base_env = {
-            **os.environ,
-            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-            "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs),
-            "NVDRIVER_PROC_ROOT": str(self.proc),
+            **os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs), "NVDRIVER_PROC_ROOT": str(self.proc),
             "NVDRIVER_ACTIVATION_PENDING": str(self.run_dir / "activation.pending"),
             "NVDRIVER_DMA_RETENTION_LOCK": str(self.run_dir / "dma-retention.lock"),
             "NVDRIVER_DEFAULT_ROLLBACK_WORKSPACE": str(self.run_dir / "core-rollback"),
-            "NVDRIVER_LOCK_ATTEMPTS": "1",
-            "NVDRIVER_LOCK_RETRY_DELAY": "0",
+            "NVDRIVER_LOCK_ATTEMPTS": "1", "NVDRIVER_LOCK_RETRY_DELAY": "0",
         }
 
     def tearDown(self):
@@ -78,34 +75,26 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual(self.run_sh(f'desktop_boot_uses_module_payload "{payload}"').returncode, 0)
 
     def test_configured_and_apply_retention_policy(self):
-        self.write_stub(
-            "modprobe",
-            'echo "options nvidia-rs-dma-retention retained-dma-flr=\\"0000:b3:00.0\\""',
-        )
+        self.write_stub("modprobe", 'echo "options nvidia-rs-dma-retention retained-dma-flr=\\"0000:b3:00.0\\""')
         res = self.run_sh("configured_retention_policy")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "retained_dma_flr=0000:b3:00.0")
-
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "retained_dma_flr=0000:b3:00.0"), res.stderr)
         bad_bdf = self.run_sh('configured_retention_policy "retained_dma_flr=not-a-bdf"')
         self.assertNotEqual(bad_bdf.returncode, 0)
         self.assertIn("requires a PCI address", bad_bdf.stderr)
-
+        self.assertNotEqual(self.run_sh('configured_retention_policy "retained_dma_flr=0000:b3:20.0"').returncode, 0)
         bad_opt = self.run_sh('configured_retention_policy "unknown_opt=1"')
         self.assertNotEqual(bad_opt.returncode, 0)
         self.assertIn("unsupported DMA retention option", bad_opt.stderr)
-
         param = self.sysfs / "nvidia_rs_dma_retention" / "parameters" / "retained_dma_flr"
         param.parent.mkdir(parents=True)
         param.write_text("0000:b3:00.0\n")
-        noop = self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"')
-        self.assertEqual(noop.returncode, 0, noop.stderr)
-        bad_apply = self.run_sh('apply_retention_policy "other=1"')
-        self.assertNotEqual(bad_apply.returncode, 0)
+        self.assertEqual(self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"').returncode, 0)
+        for bad in ("other=1", "retained_dma_flr", "retained_dma_flr=invalid", "retained_dma_flr=0000:b3:20.0"):
+            self.assertNotEqual(self.run_sh(f'apply_retention_policy "{bad}"').returncode, 0, bad)
 
         param.write_text("0000:00:00.0\n")
         changed = self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"')
-        self.assertEqual(changed.returncode, 0, changed.stderr)
-        self.assertEqual(param.read_bytes().rstrip(b"\0"), b"0000:b3:00.0")
+        self.assertEqual((changed.returncode, param.read_bytes().rstrip(b"\0")), (0, b"0000:b3:00.0"), changed.stderr)
 
     def test_journal_roundtrip_and_pending_workspace(self):
         restore = self.tmp / "restore"
@@ -121,36 +110,33 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f'snap=$(activation_snapshot_root "{restore}") && '
             f'printf "%s|%s|%s|%s\\n" "$journal_version" "$journal_kind" "$ws" "$snap"'
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), f"v3|activation|{restore}|{restore / 'current'}")
-
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, f"v3|activation|{restore}|{restore / 'current'}"), res.stderr)
         wrong_owner = self.run_sh("activation_pending_workspace install")
         self.assertNotEqual(wrong_owner.returncode, 0)
         self.assertIn("interrupted development reload", wrong_owner.stderr)
-
         live_pid = self.proc / "99999"
         live_pid.mkdir()
         st = live_pid.stat()
-        (self.run_dir / "activation.pending").write_text(
-            f"dev-reload 99999 {st.st_dev}:{st.st_ino} {restore}\n"
-        )
+        (self.run_dir / "activation.pending").write_text(f"dev-reload 99999 {st.st_dev}:{st.st_ino} {restore}\n")
         running = self.run_sh("activation_pending_workspace dev-reload")
         self.assertNotEqual(running.returncode, 0)
         self.assertIn("still running", running.stderr)
-
         (restore / "module-installation").write_text("v3 disk /tmp/stage 1:2 -\n")
-        disk = self.run_sh(
-            f'activation_configure_journal "{restore}" && activation_read_journal && '
-            f'printf "%s|%s\\n" "$journal_kind" "$stage_dir"'
-        )
-        self.assertEqual(disk.returncode, 0, disk.stderr)
-        self.assertEqual(disk.stdout.strip(), "disk|/tmp/stage")
+        disk = self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal && printf "%s|%s\\n" "$journal_kind" "$stage_dir"')
+        self.assertEqual((disk.returncode, disk.stdout.strip()), (0, "disk|/tmp/stage"), disk.stderr)
+        aid = "a" * 32
+        for bad in (
+            f"v3 activation rel/stage 1:2 1:3 1:4 {aid} restore-{aid}\n",
+            f"v3 activation /tmp/stage bad 1:3 1:4 {aid} restore-{aid}\n",
+            f"v3 activation /tmp/stage 1:2 bad 1:4 {aid} restore-{aid}\n",
+            f"v3 activation /tmp/stage 1:2 1:3 bad {aid} restore-{aid}\n",
+        ):
+            (restore / "module-installation").write_text(bad)
+            self.assertNotEqual(self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal').returncode, 0, bad)
 
     def test_acquire_lock_contention_and_pending_block(self):
         ok = self.run_sh('with_dma_retention_lock printf "ran\\n"')
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertEqual(ok.stdout.strip(), "ran")
-
+        self.assertEqual((ok.returncode, ok.stdout.strip()), (0, "ran"), ok.stderr)
         lock_path = self.run_dir / "dma-retention.lock"
         with open(lock_path, "r") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
