@@ -10811,7 +10811,9 @@ fn has_async_waiters(node: &Node) -> bool {
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
+    let rm_async = rm_semsurf
+        || node.classes.has_pending_semsurf_thresholds()
+        || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -13336,7 +13338,7 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
     // the callbacks, and the normal poll for those that stay
-    if queued || node.classes.has_semsurf_waiters() {
+    if queued || node.classes.has_pending_semsurf_work() {
         schedule_engine_events_now();
     }
 }
@@ -14866,6 +14868,8 @@ fn poll_semsurf_waiters_and_queue(
                 pass_fired = true;
             }
         }
+        node.classes
+            .flush_pending_semsurf_thresholds(&mut crate::rmapi_node::memory_os::KernelOs);
         loop {
             let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
             if cap == 0 {
@@ -14916,7 +14920,7 @@ fn poll_semsurf_waiters_and_queue(
     fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
-        node.classes.has_semsurf_waiters()
+        node.classes.has_pending_semsurf_work()
             || fast_retry
             || mm_pending
             || loop_capped
