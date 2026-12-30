@@ -649,6 +649,9 @@ struct nv_rs_pci {
     bool pm_resume_caller;
     bool pm_resuming_current;
     bool suspend_revoked;
+    bool aer_recovering;
+    int retire_gsp_dma_calls;
+    int finish_remove_calls;
     int power_refs;
     int pm_hold_count;
 };
@@ -1191,17 +1194,32 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
         hold->active = false;
     }
 }
-int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx) {
-    if (pci->suspend_revoked)
-        return -EIO;
+int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx) {
     if (fn && M.aer_before_runtime_ready && mock_hwmon_state() == M.aer_hwmon_state) {
         nv_rs_gpu_owner_set_aer_recovering(M.aer_before_runtime_ready, true);
         assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
         M.aer_before_runtime_ready = NULL;
     }
+    if (pci->suspend_revoked || pci->aer_recovering)
+        return -EIO;
     if (fn)
         fn(ctx);
     return 0;
+}
+void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering) {
+    if (pci)
+        __atomic_store_n(&pci->aer_recovering, recovering, __ATOMIC_RELEASE);
+}
+bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci) {
+    return pci ? __atomic_load_n(&pci->aer_recovering, __ATOMIC_ACQUIRE) : false;
+}
+void nv_rs_pci_retire_gsp_dma(struct nv_rs_pci *pci) {
+    if (pci)
+        pci->retire_gsp_dma_calls++;
+}
+void nv_rs_pci_finish_remove(struct nv_rs_pci *pci) {
+    if (pci)
+        pci->finish_remove_calls++;
 }
 
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
@@ -1594,26 +1612,11 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.saved_lock(M.saved_owner_ctx) == 0);
     M.saved_unlock(M.saved_owner_ctx);
 
-    /* Remove with delayed DMA lease retry: first attempt schedules retry_worker,
-     * second retry completes retirement and frees owner + PCI ref. */
-    M.retry_dma_leases_ok = false;
+    /* Remove retires GSP DMA, finishes PCI removal, and releases the driver immediately. */
     nv_rs_gpu_owner_remove(owner);
     assert(M.hbm_restore_calls == 1 && M.p0_restore_calls == 1);
     assert(pci.removed == true);
-    assert(nv_rs_gpu_owner_pending() == 1);
-    assert(nv_rs_gpu_owner_retries() == 1);
-    assert(M.last_dwork != NULL);
-
-    /* Retry once while still busy -> reschedules */
-    struct delayed_work *rdw = M.last_dwork;
-    rdw->pending = false;
-    rdw->work.func(&rdw->work);
-    assert(nv_rs_gpu_owner_pending() == 1 && nv_rs_gpu_owner_retries() == 2);
-
-    /* DMA leases clear -> retry_worker releases driver and destroys owner */
-    M.retry_dma_leases_ok = true;
-    rdw->pending = false;
-    rdw->work.func(&rdw->work);
+    assert(pci.retire_gsp_dma_calls == 1 && pci.finish_remove_calls == 1);
     assert(nv_rs_gpu_owner_pending() == 0);
     assert(pci.refcount == 0);
     nv_rs_gpu_owner_queue_destroy();
@@ -1745,18 +1748,20 @@ static void test_runtime_kthread_and_requests(void)
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = true;
 
-    /* Inject AER before preparation and again between staging and readiness. */
+    /* Inject AER before preparation and again between staging and readiness.
+     * nv_rs_pci_call_while_operational rejects publication under AER containment
+     * with -EIO, leaving the worker stopped and hwmon retired. */
     const enum mock_hwmon_state aer_states[] = { MOCK_HWMON_RETIRED, MOCK_HWMON_STAGED };
     for (size_t i = 0; i < ARRAY_SIZE(aer_states); i++) {
         M.aer_hwmon_state = aer_states[i];
         M.aer_before_runtime_ready = owner;
-        assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+        assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
         assert(M.aer_before_runtime_ready == NULL);
-        assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
+        assert(!nv_rs_gpu_owner_runtime_active(owner));
+        assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
         assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
         assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
-        assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     }
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);
