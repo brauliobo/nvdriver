@@ -1,0 +1,468 @@
+//! Foundation types, VMMU/region/channel-memory layout helpers, and session-state
+//! primitives for per-VF GA10x GSP-RM sessions (`1280-C1`).
+//!
+//! Nothing calls this module in production at this layer; follow-up `1280-C*` slices
+//! wire the session container, runlists, VMMU provisioning/retirement, guest RM escapes,
+//! and VFIO-PCI mediator entry points on top of these primitives.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
+use core::sync::atomic::{AtomicU32, Ordering};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::{
+    gpu::sriov_vgpu::{Gfid, VmmuGeometry},
+    le::idx::{put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64},
+    rmapi::status,
+};
+
+pub(crate) const PF_CHIDS: u32 = 128;
+pub(crate) const VF_CHIDS: u32 = 256;
+pub(crate) const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
+pub(crate) const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+pub(crate) const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
+pub(crate) const VF_RESERVATION_NEW: u32 = 0;
+pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
+pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
+pub(crate) const VF_RESERVATION_RETIRED: u32 = 3;
+
+#[repr(transparent)]
+pub(crate) struct VfReservation(AtomicU32);
+
+impl VfReservation {
+    pub(crate) fn state(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_state(&self, state: u32) {
+        self.0.store(state, Ordering::Release);
+    }
+
+    pub(crate) fn released(&self) -> bool {
+        matches!(self.state(), VF_RESERVATION_NEW | VF_RESERVATION_RETIRED)
+    }
+}
+
+#[cfg(test)]
+impl VfReservation {
+    pub(crate) const fn new_for_test(state: u32) -> Self {
+        Self(AtomicU32::new(state))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GspVaSpace {
+    pub(crate) client: u32,
+    pub(crate) handle: u32,
+    pub(crate) pde3: u64,
+}
+
+pub(crate) fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) {
+    if let Some(i) = spaces
+        .iter()
+        .position(|s| s.client == client && s.handle == handle)
+        .or_else(|| spaces.iter().position(|s| s.client == 0))
+    {
+        spaces[i] = GspVaSpace {
+            client,
+            handle,
+            pde3,
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VfChannelBacking {
+    pub(crate) gpa: u64,
+    pub(crate) spa: u64,
+    pub(crate) bytes: u64,
+}
+
+impl VfChannelBacking {
+    pub(crate) const EMPTY: Self = Self {
+        gpa: 0,
+        spa: 0,
+        bytes: 0,
+    };
+
+    pub(crate) fn address(self, offset: u64, bytes: u64) -> Option<u64> {
+        (offset.checked_add(bytes)? <= self.bytes).then(|| self.spa + offset)
+    }
+
+    pub(crate) fn guest_address(self) -> Option<u64> {
+        (self.bytes != 0).then_some(self.gpa)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VfVmmuSlot {
+    pub(crate) geometry: VmmuGeometry,
+    pub(crate) base: u64,
+    pub(crate) bytes: u64,
+    pub(crate) heap: u64,
+    pub(crate) reservation: Option<&'static VfReservation>,
+    pub(crate) scrub_flush_pending: bool,
+    pub(crate) vmmu_started: bool,
+    pub(crate) ready: bool,
+    pub(crate) pdb_flush_pending: bool,
+    pub(crate) control_publication: Option<(u32, u32)>,
+    pub(crate) control_publication_invalid_address: bool,
+}
+
+impl VfVmmuSlot {
+    pub(crate) const fn empty(geometry: VmmuGeometry) -> Self {
+        Self {
+            geometry,
+            base: 0,
+            bytes: 0,
+            heap: 0,
+            reservation: None,
+            scrub_flush_pending: false,
+            vmmu_started: false,
+            ready: false,
+            pdb_flush_pending: false,
+            control_publication: None,
+            control_publication_invalid_address: false,
+        }
+    }
+
+    pub(crate) fn set_control_publication(&mut self, publication: Option<(u32, u32)>) {
+        self.control_publication = publication;
+        self.control_publication_invalid_address = false;
+    }
+
+    pub(crate) fn spa(self, gpa: u64, bytes: u64) -> Option<u64> {
+        if !self.ready || bytes == 0 || gpa.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        let spa = self.base.checked_add(gpa)?;
+        spa.checked_add(bytes)?;
+        Some(spa)
+    }
+
+    /// The VF's TLB is tagged by the PDB address its instance blocks hold, a GPA, as when the
+    /// guest writes `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` itself. `0` invalidates every
+    /// PDB of the GFID.
+    pub(crate) fn invalidate_pdb(self, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
+        const ALL_PDB: u32 = 1 << 1;
+        match (reg_val & ALL_PDB != 0 || pdb_gpa == 0, self.spa(pdb_gpa, 1)) {
+            (true, _) => Ok(0),
+            (false, Some(_)) => Ok(pdb_gpa),
+            (false, None) => Err(status::INVALID_ADDRESS),
+        }
+    }
+
+    pub(crate) fn channel_backing(
+        self,
+        gpa: u64,
+        bytes: u64,
+        block_bytes: u64,
+    ) -> Option<VfChannelBacking> {
+        if bytes < block_bytes || !gpa.is_multiple_of(block_bytes) {
+            return None;
+        }
+        Some(VfChannelBacking {
+            gpa,
+            spa: self.spa(gpa, bytes)?,
+            bytes,
+        })
+    }
+
+    pub(crate) fn scrubbing(self) -> bool {
+        self.reservation
+            .is_some_and(|r| r.state() == VF_RESERVATION_SCRUBBING)
+    }
+
+    pub(crate) fn finish_retirement(&mut self) {
+        let reservation = self.reservation;
+        *self = Self::empty(self.geometry);
+        if let Some(reservation) = reservation {
+            reservation.set_state(VF_RESERVATION_RETIRED);
+        }
+    }
+
+    pub(crate) fn complete_scrub_flush(
+        &mut self,
+        flush: impl FnOnce() -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if self.scrub_flush_pending {
+            flush()?;
+            self.scrub_flush_pending = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_pdb_flush(
+        &mut self,
+        publish: impl FnOnce() -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if self.pdb_flush_pending {
+            publish()?;
+            self.pdb_flush_pending = false;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn gfid_chid_start(gfid: Gfid) -> u32 {
+    PF_CHIDS + (gfid.get() - 1) * VF_CHIDS
+}
+
+/// The VF whose CHID range holds `chid`; the PF's own CHIDs belong to none.
+pub(crate) fn gfid_for_chid(chid: u32) -> Option<Gfid> {
+    Gfid::new(chid.checked_sub(PF_CHIDS)? / VF_CHIDS + 1)
+}
+
+pub(crate) fn vf_framebuffer_namespaces_disjoint(base: u64, bytes: u64) -> bool {
+    base >= bytes
+}
+
+/// The top of user video memory a VF takes, `(base, bytes, plugin heap)`, segment-aligned.
+/// The plugin heap below it must stay inside user video memory (`client_base` and up: below
+/// lie the internal pool and the RM heap), so the VF's framebuffer does too.
+pub(crate) fn vf_carve(
+    seg: u64,
+    vram_bytes: u64,
+    client_base: u64,
+    client_last: u64,
+    heap_base: u64,
+) -> Option<(u64, u64, u64)> {
+    let bytes = vram_bytes.div_ceil(seg).checked_mul(seg)?;
+    let base = (client_last + 1).checked_sub(bytes)? & !(seg - 1);
+    let heap = base.checked_sub(PLUGIN_HEAP_BYTES)? & !(seg - 1);
+    let inside = vf_framebuffer_namespaces_disjoint(base, bytes)
+        && heap >= 0x1000_0000
+        && heap >= client_base
+        && heap > heap_base + 0x20_0000;
+    inside.then_some((base, bytes, heap))
+}
+
+#[inline(never)]
+pub(crate) fn scrub_vf_framebuffer(
+    base: u64,
+    bytes: u64,
+    mut zero: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    const WINDOW_BYTES: u64 = 0x1_0000;
+    (0..bytes)
+        .step_by(WINDOW_BYTES as usize)
+        .all(|offset| zero(base + offset, (bytes - offset).min(WINDOW_BYTES)))
+}
+
+pub(crate) fn rm_status(rc: Result<u32, i32>) -> NvStatus {
+    match rc {
+        Ok(s) => NvStatus(s),
+        Err(ENOMEM) => status::NO_MEMORY,
+        Err(ETIMEDOUT) => status::TIMEOUT,
+        Err(EBUSY) => status::BUSY_RETRY,
+        Err(_) => status::INVALID_STATE,
+    }
+}
+
+/// Validates `NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS` (`0x0080_1813`) for a VF:
+/// when `flags.aperture == VIDMEM (0)`, verifies the guest-physical PDB address lies within
+/// the VF's VMMU partition (`slot.spa`), while keeping the GPA intact because hardware VMMU
+/// translates `NV_RAMIN_PAGE_DIR_BASE` (`inst+0x200`) for GFID!=0 channels.
+pub(crate) fn validate_set_page_directory(slot: VfVmmuSlot, params: &[u8]) -> Result<(), NvStatus> {
+    if params.len() < 32 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let aperture = rd32(params, 0x0c) & 0x3;
+    if aperture == 0 {
+        let gpa = rd64(params, 0x00);
+        slot.spa(gpa, 0x1000).ok_or(status::INVALID_ADDRESS)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelDescPlacement {
+    Skip,
+    Framebuffer,
+    Virtual,
+}
+
+/// Where a guest channel descriptor (instance, USERD, RAMFC, method buffer, error notifiers, in
+/// `NV_CHANNEL_ALLOC_PARAMS` order) lives. A full SR-IOV guest names its method buffer by its
+/// BAR2 VA (`kernel_channel.c` `_kchannelSendChannelAllocRpc`), which passes to GSP-RM unchanged.
+pub(crate) fn channel_desc_placement(
+    index: usize,
+    bytes: u64,
+    aperture: u32,
+) -> Result<ChannelDescPlacement, NvStatus> {
+    const ADDR_FBMEM: u32 = 2;
+    const ADDR_VIRTUAL: u32 = 4;
+    const MTHDBUF: usize = 3;
+    match (index, aperture) {
+        _ if bytes == 0 => Ok(ChannelDescPlacement::Skip),
+        (_, ADDR_FBMEM) => Ok(ChannelDescPlacement::Framebuffer),
+        (MTHDBUF, ADDR_VIRTUAL) => Ok(ChannelDescPlacement::Virtual),
+        (4.., _) => Ok(ChannelDescPlacement::Skip),
+        _ => Err(NvStatus::NOT_SUPPORTED),
+    }
+}
+
+pub(crate) fn write_channel_memdesc(
+    p: &mut [u8],
+    off: usize,
+    spa: u64,
+    bytes: u64,
+    aperture: u32,
+    cache: u32,
+) {
+    wr64(p, off, spa);
+    wr64(p, off + 8, bytes);
+    wr32(p, off + 16, aperture);
+    wr32(p, off + 20, cache);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_rs_core::gpu::{
+        chip_arch::ArchFamily, registers::RegisterIo, sriov_vgpu::MAX_VF_VMMU_GFIDS,
+    };
+
+    const G1: Gfid = Gfid::new(1).unwrap();
+    const G2: Gfid = Gfid::new(2).unwrap();
+
+    fn ready_slot() -> VfVmmuSlot {
+        struct GeometryRegisters;
+
+        impl RegisterIo for GeometryRegisters {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+                Ok((512 << 22) | 1)
+            }
+
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                unreachable!()
+            }
+        }
+
+        let geometry = VmmuGeometry::read(&mut GeometryRegisters, ArchFamily::Ampere).unwrap();
+        VfVmmuSlot {
+            base: 0x1000_0000,
+            bytes: 0x2000,
+            ready: true,
+            ..VfVmmuSlot::empty(geometry)
+        }
+    }
+
+    #[test]
+    fn channel_descriptors_and_accesses_fit_at_the_vf_boundary() {
+        let slot = ready_slot();
+        for (block_bytes, last_offset) in [
+            (VF_CHANNEL_INSTANCE_BYTES, 0x690),
+            (VF_CHANNEL_USERD_BYTES, 0x88),
+        ] {
+            let at_end = slot.bytes - block_bytes;
+            let backing = slot.channel_backing(at_end, block_bytes, block_bytes).unwrap();
+            assert_eq!(backing.guest_address(), Some(at_end));
+            assert_eq!(backing.address(last_offset, 8), Some(slot.base + at_end + last_offset));
+            assert_eq!(backing.address(block_bytes - 8, 8), Some(slot.base + slot.bytes - 8));
+            assert_eq!(backing.address(block_bytes - 7, 8), None);
+            assert_eq!(backing.address(u64::MAX, 8), None);
+            assert!(slot.channel_backing(at_end, block_bytes - 1, block_bytes).is_none());
+            assert!(slot.channel_backing(at_end + 8, block_bytes, block_bytes).is_none());
+            assert!(slot.channel_backing(at_end, block_bytes + 8, block_bytes).is_none());
+        }
+        assert_eq!(VfChannelBacking::EMPTY.guest_address(), None);
+        assert_eq!(VfChannelBacking::EMPTY.address(0, 8), None);
+    }
+
+    #[test]
+    fn chid_mapping_and_framebuffer_carve_enforce_bounds() {
+        assert_eq!(gfid_for_chid(PF_CHIDS - 1), None);
+        assert_eq!(gfid_for_chid(gfid_chid_start(G1)), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2) - 1), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2)), Some(G2));
+        assert_eq!(gfid_for_chid(PF_CHIDS + (MAX_VF_VMMU_GFIDS as u32 - 1) * VF_CHIDS), None);
+
+        assert!(vf_framebuffer_namespaces_disjoint(0x2000, 0x2000));
+        assert!(!vf_framebuffer_namespaces_disjoint(0x1000, 0x2000));
+
+        let seg = 0x1000_0000;
+        let (base, bytes, heap) =
+            vf_carve(seg, 0x3800_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).unwrap();
+        assert_eq!((base, bytes, heap), (0x1_c000_0000, 0x4000_0000, 0x1_b000_0000));
+        assert!(vf_carve(seg, 0x1_e000_0000, 0x2000_0000, 0x1_ffff_ffff, 0x0100_0000).is_none());
+    }
+
+    #[test]
+    fn slot_flushes_pdb_invalidation_and_retirement_state() {
+        static RES: VfReservation = VfReservation::new_for_test(VF_RESERVATION_SCRUBBING);
+        let mut slot = VfVmmuSlot {
+            heap: 0x0c00_0000,
+            reservation: Some(&RES),
+            scrub_flush_pending: true,
+            vmmu_started: true,
+            pdb_flush_pending: true,
+            control_publication_invalid_address: true,
+            ..ready_slot()
+        };
+        assert_eq!(slot.heap, 0x0c00_0000);
+        assert!(slot.vmmu_started && slot.scrubbing() && !RES.released());
+        slot.set_control_publication(Some((1, 2)));
+        assert_eq!(slot.control_publication, Some((1, 2)));
+        assert!(!slot.control_publication_invalid_address);
+
+        assert_eq!(slot.invalidate_pdb(0, 0), Ok(0));
+        assert_eq!(slot.invalidate_pdb(0x1000, 0), Ok(0x1000));
+        assert_eq!(slot.invalidate_pdb(0x3000, 0), Err(status::INVALID_ADDRESS));
+        assert_eq!(slot.invalidate_pdb(0x3000, 1 << 1), Ok(0));
+
+        assert_eq!(slot.complete_pdb_flush(|| Err(ETIMEDOUT)), Err(ETIMEDOUT));
+        assert!(slot.pdb_flush_pending);
+        assert_eq!(slot.complete_pdb_flush(|| Ok(())), Ok(()));
+        assert!(!slot.pdb_flush_pending);
+        assert_eq!(slot.complete_scrub_flush(|| Ok(())), Ok(()));
+        assert!(!slot.scrub_flush_pending);
+
+        RES.set_state(VF_RESERVATION_OWNED);
+        assert!(!slot.scrubbing() && !RES.released());
+        slot.finish_retirement();
+        assert!(!slot.ready && slot.bytes == 0 && slot.reservation.is_none());
+        assert!(RES.released());
+    }
+
+    #[test]
+    fn set_page_directory_channel_placement_memdesc_scrub_and_vas() {
+        let slot = VfVmmuSlot { base: 0x4000_0000, bytes: 0x8000_0000, ..ready_slot() };
+        let mut vid = [0u8; 32];
+        wr64(&mut vid, 0x00, 0x0012_3000);
+        wr32(&mut vid, 0x0c, 0);
+        assert_eq!(validate_set_page_directory(slot, &vid), Ok(()));
+        assert_eq!(validate_set_page_directory(slot, &vid[..16]), Err(status::INVALID_PARAM_STRUCT));
+        wr64(&mut vid, 0x00, 0x9000_0000);
+        assert_eq!(validate_set_page_directory(slot, &vid), Err(status::INVALID_ADDRESS));
+        wr32(&mut vid, 0x0c, 1);
+        assert_eq!(validate_set_page_directory(slot, &vid), Ok(()));
+
+        use ChannelDescPlacement::*;
+        assert_eq!(channel_desc_placement(3, 0x1000, 4), Ok(Virtual));
+        assert_eq!(channel_desc_placement(3, 0x1000, 2), Ok(Framebuffer));
+        assert_eq!(channel_desc_placement(3, 0, 4), Ok(Skip));
+        assert_eq!(channel_desc_placement(0, 0x1000, 4), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(channel_desc_placement(4, 0x1000, 1), Ok(Skip));
+
+        let mut buf = [0u8; 24];
+        write_channel_memdesc(&mut buf, 0, 0x1234, 0x1000, 2, 1);
+        assert_eq!((rd64(&buf, 0), rd64(&buf, 8), rd32(&buf, 16), rd32(&buf, 20)), (0x1234, 0x1000, 2, 1));
+
+        assert_eq!(rm_status(Ok(0)), NvStatus::OK);
+        assert_eq!(rm_status(Err(ENOMEM)), status::NO_MEMORY);
+        assert_eq!(rm_status(Err(ETIMEDOUT)), status::TIMEOUT);
+        assert_eq!(rm_status(Err(EBUSY)), status::BUSY_RETRY);
+        assert_eq!(rm_status(Err(-1)), status::INVALID_STATE);
+
+        let mut windows = 0usize;
+        assert!(scrub_vf_framebuffer(0x1000_0000, 0x2_4000, |_, _| { windows += 1; true }));
+        assert_eq!(windows, 3);
+
+        let mut spaces = [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 2];
+        record_vas(&mut spaces, 1, 2, 0xabcd);
+        record_vas(&mut spaces, 1, 2, 0xef01);
+        assert_eq!(spaces[0].pde3, 0xef01);
+        assert_eq!(spaces[1].client, 0);
+    }
+}
