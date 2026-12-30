@@ -337,5 +337,7 @@ acquire_dma_retention_lock() {
 
 with_dma_retention_lock() (
     acquire_dma_retention_lock || return 1
-    "$@" 8<&-
+    rc=0
+    "$@" 8<&- || rc=$?
+    return "$rc"
 )
