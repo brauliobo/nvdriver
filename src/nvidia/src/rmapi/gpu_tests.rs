@@ -46294,6 +46294,165 @@ fn semsurf_waiter_mask_pop_order_and_pending_thresholds() {
 }
 
 #[test]
+fn semsurf_split_read_and_atomic_cas_helpers() {
+    use super::gpu::{SplitReadResult as SR, SplitSlotFailureKind as FK, *};
+    use super::memory::{MappingContext, OsMemory, OsToken};
+    use super::status::*;
+    use crate::le::idx::{u32 as le_u32, u64 as le_u64};
+    use nv_rs_abi::NvStatus;
+
+    type R<T> = Result<T, NvStatus>;
+    #[derive(Default)]
+    struct SplitOs {
+        mem: [u64; 3], // [0]=sem_lo(p1), [1]=max(p2), [2]=u64_slot(p3)
+        bounced: [bool; 3],
+        g_err: [Option<NvStatus>; 2],    // [0]=read_err, [1]=rb_wr_err
+        err: [[Option<NvStatus>; 3]; 2], // [0]=write_err, [1]=cas_err
+        cnt: [usize; 5],                 // [max_cas, max_wr, sched, tear, cas_fail]
+    }
+    impl SplitOs {
+        fn cas(&mut self, p: OsToken, exp: u64, new: u64, m: u64) -> R<u64> {
+            let i = (p - 1) as usize;
+            self.cnt[0] += usize::from(i == 1);
+            if let Some(e) = self.err[1][i].or(self.bounced[i].then_some(NOT_SUPPORTED)) {
+                return Err(e);
+            }
+            let cur = self.mem[i] & m;
+            if self.cnt[4] > 0 {
+                self.cnt[4] -= 1;
+                self.mem[i] = cur.wrapping_add(1) & m;
+                return Ok(self.mem[i]);
+            }
+            if cur == exp {
+                self.mem[i] = new & m;
+            }
+            Ok(cur)
+        }
+    }
+    macro_rules! stub_os {
+        ($($f:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => { $(fn $f(&mut self $(, _: $a)*) -> $r { $e })* };
+    }
+    impl OsMemory for SplitOs {
+        stub_os! {
+            alloc_pages(u32, u64, u64, bool, u32, i32) -> R<OsToken> = Err(NOT_SUPPORTED);
+            free_pages(u32, OsToken, u64, bool, u32) -> () = ();
+            kernel_map(u32, OsToken, u64) -> R<()> = Err(NOT_SUPPORTED); kernel_unmap(u32, OsToken) -> () = ();
+            user_map(OsToken, u64, u32, u64, u32) -> R<u64> = Err(NOT_SUPPORTED); user_unmap(OsToken, u64) -> () = ();
+            match_offset(OsToken, u64) -> Option<u64> = None; add_context(&MappingContext) -> NvStatus = NOT_SUPPORTED;
+            lock_user_pages(u64, u64, bool) -> R<OsToken> = Err(NOT_SUPPORTED); unlock_user_pages(OsToken, u64, bool) -> () = ();
+            lookup_user_io(u64, u64) -> NvStatus = NOT_SUPPORTED; reserve_page_tables(u32, u64, u64) -> NvStatus = NOT_SUPPORTED;
+            register_user_pages(u32, OsToken, u64, bool) -> R<OsToken> = Err(NOT_SUPPORTED); unregister_user_pages(u32, OsToken, u64) -> () = ();
+            flush_gpu_cache(u32) -> R<()> = Ok(()); map_video(u32, u64, u64, i32) -> R<u64> = Err(NOT_SUPPORTED); unmap_video(u32, u64) -> () = ();
+        }
+        fn schedule_semsurf_work(&mut self) {
+            self.cnt[2] += 1;
+        }
+        fn check_atomic_backing(&self, _: u32, p: OsToken, _: u64, _: u64) -> R<()> {
+            (!self.bounced[(p - 1) as usize])
+                .then_some(())
+                .ok_or(NOT_SUPPORTED)
+        }
+        fn kernel_read_u64(&self, p: OsToken, _: u64) -> Option<u64> {
+            self.g_err[0]
+                .is_none()
+                .then_some(self.mem[(p - 1) as usize])
+        }
+        fn kernel_read_u64_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u64> {
+            if let Some(e) = self.g_err[0] {
+                return Err(e);
+            }
+            let i = (p - 1) as usize;
+            let t = usize::from(i == 1 && self.cnt[3] > 0);
+            self.cnt[3] -= t;
+            Ok(self.mem[i] ^ (t as u64 & self.cnt[3] as u64))
+        }
+        fn kernel_read_u32_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u32> {
+            self.g_err[0].map_or(Ok(self.mem[(p - 1) as usize] as u32), Err)
+        }
+        fn kernel_write(&mut self, _: u32, p: OsToken, _: u64, src: &[u8]) -> NvStatus {
+            let i = (p - 1) as usize;
+            self.cnt[1] += usize::from(i == 1);
+            let rb = self.g_err[1].filter(|_| i == 1 && self.cnt[1] == 2);
+            if let Some(e) = rb.or(self.err[0][i]) {
+                return e;
+            }
+            self.mem[i] = if src.len() == 8 {
+                le_u64(src, 0)
+            } else {
+                le_u32(src, 0).into()
+            };
+            OK
+        }
+        fn kernel_cmpxchg_u64(&mut self, _: u32, p: OsToken, _: u64, e: u64, n: u64) -> R<u64> {
+            self.cas(p, e, n, u64::MAX)
+        }
+        fn kernel_cmpxchg_u32(&mut self, _: u32, p: OsToken, _: u64, e: u32, n: u32) -> R<u32> {
+            Ok(self.cas(p, e.into(), n.into(), !0u32 as u64)? as u32)
+        }
+    }
+
+    let mut s = SplitSlot::default();
+    (s.sem_pages, s.max_pages) = (1, 2);
+    let (g, no) = (InFlightSplitGuard::new(), |_, _| None);
+    let r = |o: &mut SplitOs| read_split_consistent(&g, no, o, s);
+    let rr = |o: &SplitOs| read_split_consistent_ref(&g, no, o, s);
+    let s64 = |o: &mut SplitOs, v| (atomic_set_u64(o, 0, 3, 0, v), o.mem[2]);
+    let s32 = |o: &mut SplitOs, fb: &mut Option<FK>, v| {
+        atomic_set_split_32(o, &g, no, |k| *fb = Some(k), s, v)
+    };
+    let mut os = SplitOs::default();
+    (os.mem, os.cnt[3]) = ([0x20, 5, 100], 2);
+    assert!(r(&mut os) == SR::Consistent(5, 0x20) && reconstruct_split_64(5, 0x20) == 0x20);
+    assert!(rr(&os) == SR::Consistent(5, 0x20));
+    os.cnt[3] = 200;
+    assert!(r(&mut os) == SR::Retry);
+    os.cnt[3] = 0;
+    for st in [BUSY_RETRY, NO_MEMORY, INVALID_ARGUMENT] {
+        os.g_err[0] = Some(st);
+        assert!(r(&mut os) == SR::Error(st) && rr(&os) == SR::Poisoned);
+    }
+    os.g_err[0] = None;
+    {
+        let _sc = g.begin(s, 0x1234);
+        assert!(r(&mut os) == SR::InFlightPrior(0x1234));
+    }
+    let pr = FK::PendingRollback(SplitMaxRollback::atomic(1, 2));
+    for (fk, want) in [(FK::Poisoned, SR::Poisoned), (pr, SR::Retry)] {
+        assert!(read_split_consistent(&g, |_, _| Some(fk), &mut os, s) == want);
+    }
+    for (cf, b, ce, v, want) in [
+        (0, false, None, 200, (OK, 200)),
+        (0, false, None, 150, (OK, 150)),
+        (3, false, None, 250, (OK, 250)),
+        (100, false, None, 300, (BUSY_RETRY, 314)),
+        (0, true, None, 400, (OK, 400)),
+        (0, false, Some(NO_MEMORY), 500, (NO_MEMORY, 400)),
+        (0, false, Some(INVALID_ARGUMENT), 500, (INVALID_STATE, 400)),
+    ] {
+        (os.cnt[4], os.bounced[2], os.err[1][2]) = (cf, b, ce);
+        assert_eq!(s64(&mut os, v), want);
+    }
+    let (mut os, mut fb, hi) = (SplitOs::default(), None, 0x1_0000_0000u64);
+    os.mem = [0xffff_fffe, 0xffff_fffe, 0];
+    assert!(s32(&mut os, &mut fb, hi + 2) == Ok(hi + 2) && os.mem[..2] == [2, hi + 2]);
+    assert!(s32(&mut os, &mut fb, hi + 1) == Ok(hi + 1) && os.mem[..2] == [1, hi + 2]);
+    (os.bounced, os.err[0][0], os.cnt) = ([true, false, false], Some(BUSY_RETRY), [0; 5]);
+    assert!(s32(&mut os, &mut fb, hi + 0x10) == Err(BUSY_RETRY) && os.mem[1] == hi + 2);
+    assert!(os.cnt[..3] == [2, 0, 0] && fb.is_none());
+    (os.bounced, os.err[0][0], os.err[1][0], os.cnt) =
+        ([false, true, false], None, Some(BUSY_RETRY), [0; 5]);
+    assert!(s32(&mut os, &mut fb, hi + 0x20) == Err(BUSY_RETRY) && os.mem[1] == hi + 2);
+    assert!(os.cnt[..3] == [0, 2, 0] && fb.is_none());
+    (os.g_err[1], os.cnt, fb) = (Some(NO_MEMORY), [0; 5], None);
+    let mut rb = SplitMaxRollback::atomic(hi + 2, hi + 0x30);
+    rb.bounced = true;
+    assert!(s32(&mut os, &mut fb, hi + 0x30) == Err(BUSY_RETRY) && os.cnt[2] == 1);
+    assert!(fb == Some(FK::PendingRollback(rb)));
+    (os.mem[1], os.g_err[1], os.cnt, fb) = (hi + 2, Some(INVALID_ARGUMENT), [0; 5], None);
+    assert!(s32(&mut os, &mut fb, hi + 0x40) == Err(INVALID_STATE) && fb == Some(FK::Poisoned));
+}
+
+#[test]
 fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
     use crate::le::idx::put_u32;
     use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;

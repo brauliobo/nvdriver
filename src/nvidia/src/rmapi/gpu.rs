@@ -8410,6 +8410,345 @@ pub fn is_permanent_semsurf_waiter_error(st: NvStatus) -> bool {
     )
 }
 
+#[inline]
+pub fn os_read_u32_mut(os: &mut dyn OsMemory, g: u32, p: u64, o: u64) -> Result<u32, NvStatus> {
+    os.kernel_read_u32_status(g, p, o)
+}
+
+fn os_write_le(os: &mut dyn OsMemory, g: u32, p: u64, o: u64, v: u64, wide: bool) -> NvStatus {
+    let mut b = [0u8; 8];
+    crate::le::idx::put_u64(&mut b, 0, v);
+    os.kernel_write(g, p, o, &b[..if wide { 8 } else { 4 }])
+}
+
+/// Addressing coordinates for a split 32-bit semaphore slot (`payload` + `maxSubmitted`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitSlot {
+    pub sem_gpu: u32,
+    pub sem_pages: memory::OsToken,
+    pub max_gpu: u32,
+    pub max_pages: memory::OsToken,
+    pub slot_off: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitReadResult {
+    Consistent(u64, u32),
+    InFlightPrior(u64),
+    Retry,
+    Poisoned,
+    Error(NvStatus),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitMaxRollback {
+    pub orig_max: u64,
+    pub provisional_max: u64,
+    pub bounced: bool,
+}
+
+impl SplitMaxRollback {
+    pub const fn atomic(orig: u64, prov: u64) -> Self {
+        Self {
+            orig_max: orig,
+            provisional_max: prov,
+            bounced: false,
+        }
+    }
+
+    pub fn restore(self, os: &mut dyn OsMemory, g: u32, p: u64, o: u64) -> Result<(), NvStatus> {
+        let obs = match (!self.bounced)
+            .then(|| os.kernel_cmpxchg_u64(g, p, o, self.provisional_max, self.orig_max))
+        {
+            Some(res) if res != Err(status::NOT_SUPPORTED) => res?,
+            _ => {
+                let cur = os.kernel_read_u64_status(g, p, o)?;
+                if cur == self.provisional_max {
+                    let st = os_write_le(os, g, p, o, self.orig_max, true);
+                    if st != status::OK {
+                        return Err(st);
+                    }
+                }
+                cur
+            }
+        };
+        (obs >= self.provisional_max || obs <= self.orig_max)
+            .then_some(())
+            .ok_or(status::INVALID_STATE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitSlotFailureKind {
+    Reserved,
+    PendingRollback(SplitMaxRollback),
+    Poisoned,
+}
+
+/// Seqlock guard coordinating in-flight split 32-bit updates with concurrent readers.
+/// Words: `[0]=seq, [1]=sem_pages, [2]=max_pages, [3]=slot_off, [4]=prior_value`.
+#[derive(Default)]
+pub struct InFlightSplitGuard([core::sync::atomic::AtomicU64; 5]);
+
+impl InFlightSplitGuard {
+    pub const fn new() -> Self {
+        Self([const { core::sync::atomic::AtomicU64::new(0) }; 5])
+    }
+
+    #[inline]
+    pub fn seq_load(&self) -> u64 {
+        self.0[0].load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn begin(&self, s: SplitSlot, prior: u64) -> SplitGuardScope<'_> {
+        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let v = [s.sem_pages, s.max_pages, s.slot_off, prior];
+        for (a, x) in self.0[1..].iter().zip(v) {
+            a.store(x, Relaxed);
+        }
+        self.0[0].fetch_add(1, SeqCst);
+        SplitGuardScope(self)
+    }
+
+    fn matching_at_seq(&self, seq1: u64, s: SplitSlot) -> Option<u64> {
+        use core::sync::atomic::{fence, Ordering::*};
+        let v = [1, 2, 3, 4].map(|i| self.0[i].load(Relaxed));
+        fence(SeqCst);
+        (self.seq_load() == seq1 && v[..3] == [s.sem_pages, s.max_pages, s.slot_off])
+            .then_some(v[3])
+    }
+}
+
+pub struct SplitGuardScope<'a>(&'a InFlightSplitGuard);
+
+impl Drop for SplitGuardScope<'_> {
+    fn drop(&mut self) {
+        self.0 .0[0].fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[inline(never)]
+fn read_split_consistent_with(
+    g: &InFlightSplitGuard,
+    f: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
+    s: SplitSlot,
+    mut read_bracket: impl FnMut(u64) -> Result<(u64, u32, u64), SplitReadResult>,
+) -> SplitReadResult {
+    use SplitReadResult as SR;
+    use SplitSlotFailureKind as FK;
+    let mo = s.slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+    let check_fail = || match f(s.max_pages, s.slot_off) {
+        Some(FK::Poisoned) => Some(SR::Poisoned),
+        Some(FK::PendingRollback(_)) => Some(SR::Retry),
+        Some(FK::Reserved) | None => None,
+    };
+    for _ in 0..64 {
+        let seq1 = g.seq_load();
+        if let Some(res) = check_fail() {
+            return res;
+        }
+        if (seq1 & 1) != 0 {
+            if let Some(prior) = g.matching_at_seq(seq1, s) {
+                return SR::InFlightPrior(prior);
+            }
+            continue;
+        }
+        let (m1, lo, m2) = match read_bracket(mo) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+        if m1 != m2 {
+            continue;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if g.seq_load() == seq1 {
+            return check_fail().unwrap_or(SR::Consistent(m1, lo));
+        }
+    }
+    SR::Retry
+}
+
+/// Reads an epoch-consistent `(maxSubmitted, payload_lo)` pair for a split 32-bit slot.
+#[inline(never)]
+pub fn read_split_consistent(
+    g: &InFlightSplitGuard,
+    f: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
+    os: &mut dyn OsMemory,
+    s: SplitSlot,
+) -> SplitReadResult {
+    let e = SplitReadResult::Error;
+    read_split_consistent_with(g, f, s, |mo| {
+        let m1 = os
+            .kernel_read_u64_status(s.max_gpu, s.max_pages, mo)
+            .map_err(e)?;
+        let lo = os_read_u32_mut(os, s.sem_gpu, s.sem_pages, s.slot_off).map_err(e)?;
+        let m2 = os
+            .kernel_read_u64_status(s.max_gpu, s.max_pages, mo)
+            .map_err(e)?;
+        Ok((m1, lo, m2))
+    })
+}
+
+/// Immutable-OS variant of [`read_split_consistent`].
+#[inline(never)]
+pub fn read_split_consistent_ref(
+    g: &InFlightSplitGuard,
+    f: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
+    os: &dyn OsMemory,
+    s: SplitSlot,
+) -> SplitReadResult {
+    let p = SplitReadResult::Poisoned;
+    read_split_consistent_with(g, f, s, |mo| {
+        let m1 = os.kernel_read_u64(s.max_pages, mo).ok_or(p)?;
+        let lo = os.kernel_read_u64(s.sem_pages, s.slot_off).ok_or(p)? as u32;
+        let m2 = os.kernel_read_u64(s.max_pages, mo).ok_or(p)?;
+        Ok((m1, lo, m2))
+    })
+}
+
+fn semsurf_set_err(st: NvStatus) -> NvStatus {
+    if st == status::OK || st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
+        st
+    } else {
+        status::INVALID_STATE
+    }
+}
+
+fn check_bounced(
+    c: &mut Option<bool>,
+    os: &mut dyn OsMemory,
+    a: (u32, u64, u64, u64),
+) -> Result<bool, NvStatus> {
+    if let Some(b) = *c {
+        return Ok(b);
+    }
+    let b = match os.check_atomic_backing(a.0, a.1, a.2, a.3) {
+        Ok(()) => false,
+        Err(st) if st == status::NOT_SUPPORTED => true,
+        Err(st) => return Err(semsurf_set_err(st)),
+    };
+    *c = Some(b);
+    Ok(b)
+}
+
+/// Writes the 64-bit semaphore payload through host atomic CAS on coherent backings, falling back
+/// to `kernel_write` when `check_atomic_backing` or `kernel_cmpxchg_u64` returns `NOT_SUPPORTED`.
+#[inline(never)]
+pub fn atomic_set_u64(os: &mut dyn OsMemory, g: u32, p: u64, o: u64, desired: u64) -> NvStatus {
+    let wr = |os: &mut dyn OsMemory| semsurf_set_err(os_write_le(os, g, p, o, desired, true));
+    match check_bounced(&mut None, os, (g, p, o, 8)) {
+        Ok(true) => return wr(os),
+        Ok(false) => {}
+        Err(st) => return st,
+    }
+    let mut cur = match os.kernel_read_u64_status(g, p, o) {
+        Ok(v) => v,
+        Err(st) => return semsurf_set_err(st),
+    };
+    for _ in 0..64 {
+        match os.kernel_cmpxchg_u64(g, p, o, cur, desired) {
+            Ok(prev) if prev == cur => return status::OK,
+            Ok(prev) => cur = prev,
+            Err(st) if st == status::NOT_SUPPORTED => return wr(os),
+            Err(st) => return semsurf_set_err(st),
+        }
+    }
+    status::BUSY_RETRY
+}
+
+/// Raises `maxSubmitted` as needed before atomically writing the low 32-bit payload, keeping
+/// `payload_bounced` and `max_bounced` independent and rolling back provisional raises on failure.
+#[inline(never)]
+pub fn atomic_set_split_32(
+    os: &mut dyn OsMemory,
+    in_flight: &InFlightSplitGuard,
+    lookup: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
+    mut on_rollback_failure: impl FnMut(SplitSlotFailureKind),
+    s: SplitSlot,
+    desired: u64,
+) -> Result<u64, NvStatus> {
+    use SplitReadResult as SR;
+    use SplitSlotFailureKind as FK;
+    let (sg, sp, mg, mp, o) = (s.sem_gpu, s.sem_pages, s.max_gpu, s.max_pages, s.slot_off);
+    let (mo, desired_lo) = (o + SEMSURF_MAX_SUBMITTED_OFF, desired as u32);
+    let (mut payload_bounced, mut max_bounced) = (None, None);
+    for _ in 0..64 {
+        let (cur_max, mut exp_lo) = match read_split_consistent(in_flight, &lookup, os, s) {
+            SR::Consistent(m, lo) => (m, lo),
+            SR::Retry | SR::InFlightPrior(_) => return Err(status::BUSY_RETRY),
+            SR::Poisoned => return Err(status::INVALID_STATE),
+            SR::Error(st) => return Err(semsurf_set_err(st)),
+        };
+        let sem_b = check_bounced(&mut payload_bounced, os, (sg, sp, o, 4))?;
+        let max_b = check_bounced(&mut max_bounced, os, (mg, mp, mo, 8))?;
+        let needs_bump = desired > cur_max;
+        let stored = reconstruct_split_64(cur_max.max(desired), desired_lo);
+        let _guard = in_flight.begin(s, reconstruct_split_64(cur_max, exp_lo));
+        if needs_bump && max_b {
+            match os_write_le(os, mg, mp, mo, desired, true) {
+                status::OK => {}
+                st => return Err(semsurf_set_err(st)),
+            }
+        } else if needs_bump {
+            match os.kernel_cmpxchg_u64(mg, mp, mo, cur_max, desired) {
+                Ok(obs) if obs == cur_max => {}
+                Ok(_) => continue,
+                Err(st) if st == status::NOT_SUPPORTED => {
+                    max_bounced = Some(true);
+                    continue;
+                }
+                Err(st) => return Err(semsurf_set_err(st)),
+            }
+        }
+        let (mut fail, mut write_lo) = (status::BUSY_RETRY, sem_b);
+        if !write_lo {
+            for _ in 0..64 {
+                match os.kernel_cmpxchg_u32(sg, sp, o, exp_lo, desired_lo) {
+                    Ok(obs) if obs == exp_lo => return Ok(stored),
+                    Ok(obs) => exp_lo = obs,
+                    Err(st) if st == status::NOT_SUPPORTED => {
+                        write_lo = true;
+                        break;
+                    }
+                    Err(st) => {
+                        fail = semsurf_set_err(st);
+                        break;
+                    }
+                }
+            }
+        }
+        if write_lo {
+            fail = semsurf_set_err(os_write_le(os, sg, sp, o, u64::from(desired_lo), false));
+            if fail == status::OK {
+                return Ok(stored);
+            }
+        }
+        if needs_bump {
+            let (orig_max, provisional_max, bounced) = (cur_max, desired, max_b);
+            let rb = SplitMaxRollback {
+                orig_max,
+                provisional_max,
+                bounced,
+            };
+            match rb.restore(os, mg, mp, mo) {
+                Ok(()) => {}
+                Err(st) if is_transient_semsurf_status(st) => {
+                    on_rollback_failure(FK::PendingRollback(rb));
+                    os.schedule_semsurf_work();
+                }
+                Err(_) => {
+                    on_rollback_failure(FK::Poisoned);
+                    if is_transient_semsurf_status(fail) {
+                        return Err(status::INVALID_STATE);
+                    }
+                }
+            }
+        }
+        return Err(fail);
+    }
+    Err(status::BUSY_RETRY)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SemSurfEntry {
     pub id: u32,
