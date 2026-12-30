@@ -3011,6 +3011,42 @@ impl Ga10xGpu {
         }))
     }
 
+    /// [`Ga10xGsp::start_owed_rm_control`].
+    pub fn start_owed_rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        payload: &[u8],
+    ) -> Result<(u64, u64), (i32, bool)> {
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.start_owed_rm_control(client, object, cmd, payload)
+    }
+
+    /// [`Ga10xGsp::poll_owed_ctrl`].
+    pub fn poll_owed_ctrl(&mut self, ticket: u64) -> Option<Result<u32, i32>> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.poll_owed_ctrl(ticket)
+    }
+
+    /// [`Ga10xGsp::wait_owed_ctrl_ready`].
+    pub fn wait_owed_ctrl_ready(&mut self, ticket: u64) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.wait_owed_ctrl_ready(ticket)
+    }
+
+    /// [`Ga10xGsp::timeout_owed_ctrl`].
+    pub fn timeout_owed_ctrl(&mut self, ticket: u64) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.timeout_owed_ctrl(ticket)
+    }
+
+    /// [`Ga10xGsp::override_owed_ctrl_done`].
+    pub fn override_owed_ctrl_done(&mut self, ticket: u64, res: Result<u32, i32>) {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.override_owed_ctrl_done(ticket, res);
+    }
+
     #[inline(never)]
     fn rm_control_with_reply(
         &mut self,
@@ -8694,7 +8730,7 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
-fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+pub(crate) fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
         return Some(res);
     }
@@ -8727,11 +8763,16 @@ fn rm_control_reply(
     Ok((status, copied_back))
 }
 
+/// Installs a test [`Ga10xGpu`] backed by raw transport pointer `gsp` into `SLOTS[slot_idx]`.
+///
+/// # Safety
+/// `gsp` must point to a valid, live [`Ga10xGsp`] for the entire duration of `run`, and callers
+/// must not hold overlapping `&mut Ga10xGsp` borrows while `run` executes.
 #[cfg(test)]
-fn with_test_control_gpu_in_slot<T>(
+unsafe fn with_test_control_gpu_in_slot_raw<T>(
     slot_idx: usize,
     gpu_id: u32,
-    gsp: &mut Ga10xGsp,
+    gsp: *mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
     // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
@@ -8790,6 +8831,19 @@ pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
 }
 
 #[cfg(test)]
+fn with_test_control_gpu_in_slot<T>(
+    slot_idx: usize,
+    gpu_id: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the owning `&mut Ga10xGsp`, which stays live through
+    // `run`, and single-threaded test operations create short non-overlapping exclusive accesses.
+    unsafe { with_test_control_gpu_in_slot_raw(slot_idx, gpu_id, gsp_ptr, run) }
+}
+
+#[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
@@ -8817,10 +8871,15 @@ pub(crate) fn with_two_test_control_gpus<T>(
     run: impl FnOnce() -> T,
 ) -> T {
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
-    let gsp_ptr = gsp as *mut Ga10xGsp;
-    with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
-        with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
-    })
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the single owning `&mut Ga10xGsp`, which remains live
+    // across both slot guards; no second `&mut Ga10xGsp` is formed simultaneously, and single-
+    // threaded test operations only create short sequential exclusive accesses through `gpu.gsp`.
+    unsafe {
+        with_test_control_gpu_in_slot_raw(0, gpu_a, gsp_ptr, || {
+            with_test_control_gpu_in_slot_raw(1, gpu_b, gsp_ptr, run)
+        })
+    }
 }
 
 #[cfg(test)]

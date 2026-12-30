@@ -687,14 +687,20 @@ mod rmapi_node {
     pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
     }
+    pub fn invalidate_voltage_for_hwmon(gpu_id: u32) {
+        crate::PROVENANCE_VOLTAGE_INVALIDATED.set(Some((
+            gpu_id, crate::PROVENANCE_PUBLISHED_VOLTAGE.get().is_some(),
+        )));
+    }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
         _: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
         _: Option<u32>,
-        _: Option<u32>,
+        confirmed_uv: Option<u32>,
         _: bool,
     ) {
+        crate::PROVENANCE_PUBLISHED_VOLTAGE.set(Some(confirmed_uv));
     }
 }
 

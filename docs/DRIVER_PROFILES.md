@@ -58,6 +58,11 @@ files is selected without them too, with a warning that a GB20x GPU's first open
 (under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
 a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
+For RPC comparisons, use the exact release: `615.71.09`, `620.73.04`, `620.85.02`, and `621.73.03` each use
+their own `analysis/driver-profiles/<release>/rpc.json` via the compiled profile. The module parameter
+`ga10x_gsp_rm=620` currently selects `620.85.02`; use `ga10x_gsp_rm=620.73.04` to select the older profile.
+Without an active profile, the RPC interface comes from `analysis/gsp-rpc/580.178.04.json`.
+
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
 is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x only. A machine with other GPUs
 keeps `ga10x_gsp_rm=580`.
@@ -120,16 +125,19 @@ they are those of a completed `add` (the digests its `facts.json` generation rec
 interrupted one the inputs are needed again.
 `add` extracts every fact, runs the oracle tools into the profile's `vectors/`, renders the Rust (where the
 checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was left out), and writes the report
-`reports/driver-profiles/<release>.md` against the previous profile. A re-`add` whose publication fails part way
+`reports/driver-profiles/<release>.md` and `reports/driver-profiles/<release>.json` when there is a comparison base.
+Both `add` and `report` use the release selected by `--base`, or the previous profile when `--base` is omitted.
+Both write to the same release-named paths regardless of the base. A re-`add` whose publication fails part way
 puts the release's previous files back; concurrent `add` runs publish one at a time (a lock on
 `analysis/driver-profiles`), so a rollback never undoes another run's files. It stops with `MISSING ...` when the
 release changed a structure or a function a profile value is read from: that is code to port first.
 
 `add` does not look for GB20x boot files. For a release whose GSP-RM boots GB20x through the FMC, write
-`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`, with the two paths below `/lib/firmware`
-the boot requests: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
+`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`. Both paths are relative to the
+firmware search directories: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
 "nvidia/gb202/gsp/bootloader-<release>.bin"}` (620.73.04's is the example). Without it the profile names no GB20x
-files and GB20x boots with the 580 ones.
+files and requests the family-specific 580 paths instead. If the profile names a file and the firmware loader
+cannot find it, the driver does not retry the 580 path.
 
 The tree passed to `--ogkm` is trusted input: `add` compiles and runs probes and NVIDIA's reference functions
 from it as they are, so use a clean clone of NVIDIA's tag for the release (`git status` empty), not a working
@@ -252,7 +260,9 @@ when a step fails, the list stops there.
 
 1. **Extract.** `python3 tools/driver_profile.py add` from a clean clone of NVIDIA's tag for the release
    ([Adding a release](#adding-a-release)). Done when `add` ends without `MISSING` and has written
-   `reports/driver-profiles/<release>.md`. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
+   `reports/driver-profiles/<release>.md` when there is a comparison base. For the first profile without a base,
+   `add` prints `first profile: no report`; use `python3 tools/driver_profile.py report <release>` to list its
+   review items on stdout. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
 2. **GB20x boot files**, only when the release's GSP-RM boots GB20x through the FMC:
    `analysis/driver-profiles/<release>/gb20x-firmware.json`, before `generate`.
 3. **Close the report.** Every item of sections 2 to 8, the inherited ones included, is ported REA-first or found not
@@ -300,9 +310,13 @@ when a step fails, the list stops there.
 ```sh
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
 python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
-python3 tools/driver_profile.py report <release> [--base <release>]
-python3 tools/driver_profile.py r580-heap --ogkm <ogkm-580.178.04> [--check]
+python3 tools/driver_profile.py report 620.85.02 --base 615.71.09
+python3 tools/driver_profile.py r580-heap --ogkm "/path/to/ogkm-580.178.04"
 ```
+
+For `report`, omit `--base` to use the previous profile. Replace the example
+checkout path with your local 580.178.04 source tree. Add `--check` to the
+`r580-heap` command to compare against the existing JSON without rewriting it.
 
 `r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
 (`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.
