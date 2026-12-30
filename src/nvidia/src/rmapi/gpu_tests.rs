@@ -47147,9 +47147,10 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
     let rec = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, p, o| {
         recover_pending_split_rollback(f, &g, os, p, o)
     };
-    let do_rb = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, slot, p| {
-        let mut r = SplitFailureReservation::new(f, slot);
-        rollback_split_max(os, &mut r, 1, p, 0, rb)
+    let do_rb = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, slot| {
+        let _w = g.lock_writer();
+        let mut r = SplitFailureReservation::new(f, slot).unwrap();
+        rollback_split_max(os, &mut r, rb)
     };
     assert_eq!(find(&f, 1, 0), None);
     let r0 = resv(&mut f, &mut os, 1, 0).unwrap();
@@ -47157,13 +47158,14 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
     assert!(resv(&mut f, &mut os, 1, 0) == Err(INVALID_STATE));
     assert!(rec(&mut f, &mut os, 1, 0) == Ok(()));
     os.set(1, mo, 20);
-    assert!(do_rb(&mut f, &mut os, r0, 1) == Ok(()) && os.get(1, mo) == 10);
+    assert!(do_rb(&mut f, &mut os, r0) == Ok(()) && os.get(1, mo) == 10);
     assert_eq!(find(&f, 1, 0), None);
 
     let r1 = resv(&mut f, &mut os, 1, 0).unwrap();
     os.set(1, mo, 20);
     os.err.insert(1, NO_MEMORY);
-    assert!(do_rb(&mut f, &mut os, r1, 1) == Err(NO_MEMORY));
+    assert!(do_rb(&mut f, &mut os, r1) == Err(NO_MEMORY));
+    assert!(SplitFailureReservation::new(&mut f, r1).is_none());
     assert!(os.cnt[2] == 1 && find(&f, 1, 0) == Some(FK::PendingRollback(rb)));
     assert_eq!(resv(&mut f, &mut os, 1, 0), Err(BUSY_RETRY));
     let seq0 = g.seq_load();
@@ -47176,11 +47178,21 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
     os.set(2, mo, 15);
     assert!(try_complete_pending_split_rollback(&mut f, idx_p, &g, &mut os) == Err(INVALID_STATE));
     assert!(g.seq_load() == seq0 + 4 && find(&f, 2, 0) == Some(FK::Poisoned));
+    // Refuses Poisoned/vacant indices so dropping cannot clear permanent poison.
+    assert!(SplitFailureReservation::new(&mut f, idx_p).is_none());
+    assert!(SplitFailureReservation::new(&mut f, 999).is_none());
+    assert_eq!(find(&f, 2, 0), Some(FK::Poisoned));
     assert_eq!(rec(&mut f, &mut os, 2, 0), Err(INVALID_STATE));
 
     let r2 = resv(&mut f, &mut os, 3, 0).unwrap();
     os.err.insert(3, INVALID_ARGUMENT);
-    assert!(do_rb(&mut f, &mut os, r2, 3) == Err(INVALID_STATE));
+    {
+        let _w = g.lock_writer();
+        let mut r = SplitFailureReservation::new(&mut f, r2).unwrap();
+        assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
+        // Reusing an already-committed reservation fails closed without touching memory.
+        assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
+    }
     assert!(os.cnt[2] == 1 && find(&f, 3, 0) == Some(FK::Poisoned));
 
     for i in 0..MAX_SPLIT_FAILURES_PER_BACKING {
@@ -47201,7 +47213,7 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
     remove_split_failures_for_backing(&mut f, 10);
     assert!(find(&f, 10, 64).is_none() && find(&f, 10, 999) == Some(FK::Reserved));
     assert_eq!(find(&f, 2, 0), Some(FK::Poisoned));
-    drop(SplitFailureReservation::new(&mut f, r_new));
+    drop(SplitFailureReservation::new(&mut f, r_new).unwrap());
     assert_eq!(find(&f, 10, 999), None);
 }
 

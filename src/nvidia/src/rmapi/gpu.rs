@@ -8893,11 +8893,23 @@ pub struct SplitFailureReservation<'a, A: RmAlloc = DefaultAlloc> {
     slot: Option<usize>,
 }
 impl<'a, A: RmAlloc> SplitFailureReservation<'a, A> {
-    pub fn new(failures: &'a mut SplitSlotFailures<A>, slot: usize) -> Self {
-        Self {
+    pub fn new(failures: &'a mut SplitSlotFailures<A>, slot: usize) -> Option<Self> {
+        let reserved = matches!(
+            failures.slots.get(slot),
+            Some(entry) if entry.kind == SplitSlotFailureKind::Reserved
+        );
+        reserved.then(|| Self {
             failures,
             slot: Some(slot),
-        }
+        })
+    }
+    fn entry_coords(&self) -> Option<(u32, memory::OsToken, u64)> {
+        let entry = self.failures.slots.get(self.slot?)?;
+        (entry.kind == SplitSlotFailureKind::Reserved).then_some((
+            entry.max_gpu,
+            entry.max_pages,
+            entry.slot_off,
+        ))
     }
     pub fn commit_pending_rollback(&mut self, rollback: SplitMaxRollback) {
         self.commit_kind(SplitSlotFailureKind::PendingRollback(rollback));
@@ -8905,11 +8917,12 @@ impl<'a, A: RmAlloc> SplitFailureReservation<'a, A> {
     pub fn commit_poison(&mut self) {
         self.commit_kind(SplitSlotFailureKind::Poisoned);
     }
-    pub fn commit_kind(&mut self, kind: SplitSlotFailureKind) {
-        if let Some(idx) = self.slot.take() {
-            if let Some(Some(entry)) = self.failures.slots.get_mut(idx) {
-                entry.kind = kind;
-            }
+    fn commit_kind(&mut self, kind: SplitSlotFailureKind) {
+        debug_assert!(!matches!(kind, SplitSlotFailureKind::Reserved));
+        if let Some(idx) = self.slot.take()
+            && let Some(Some(entry)) = self.failures.slots.get_mut(idx)
+        {
+            entry.kind = kind;
         }
     }
 }
@@ -8923,18 +8936,24 @@ impl<A: RmAlloc> Drop for SplitFailureReservation<'_, A> {
     }
 }
 
+fn find_split_failure_index(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<(usize, SplitSlotFailureKind)> {
+    failures.iter().enumerate().find_map(|(idx, slot)| {
+        let entry = (*slot)?;
+        (entry.max_pages == max_pages && entry.slot_off == slot_off).then_some((idx, entry.kind))
+    })
+}
+
 /// Looks up the failure state for `(max_pages, slot_off)` in a split-failure slice.
 pub fn find_split_failure(
     failures: &[Option<SplitSlotFailure>],
     max_pages: memory::OsToken,
     slot_off: u64,
 ) -> Option<SplitSlotFailureKind> {
-    for entry in failures.iter().flatten() {
-        if entry.max_pages == max_pages && entry.slot_off == slot_off {
-            return Some(entry.kind);
-        }
-    }
-    None
+    find_split_failure_index(failures, max_pages, slot_off).map(|(_, kind)| kind)
 }
 
 /// Completes a `PendingRollback` entry at `idx`: clears on success, keeps `PendingRollback` on
@@ -9058,11 +9077,7 @@ pub fn recover_pending_split_rollback<A: RmAlloc>(
     max_pages: memory::OsToken,
     slot_off: u64,
 ) -> Result<(), NvStatus> {
-    let found = failures.slots.iter().enumerate().find_map(|(idx, slot)| {
-        let e = (*slot)?;
-        (e.max_pages == max_pages && e.slot_off == slot_off).then_some((idx, e.kind))
-    });
-    match found {
+    match find_split_failure_index(failures.as_slice(), max_pages, slot_off) {
         None | Some((_, SplitSlotFailureKind::Reserved)) => Ok(()),
         Some((_, SplitSlotFailureKind::Poisoned)) => Err(status::INVALID_STATE),
         Some((idx, SplitSlotFailureKind::PendingRollback(_))) => {
@@ -9071,18 +9086,19 @@ pub fn recover_pending_split_rollback<A: RmAlloc>(
     }
 }
 
-/// Rolls back a provisional `maxSubmitted` raise after a failed split payload write.
-/// Transient failures commit `PendingRollback` and schedule deferred work; permanent failures
-/// commit `Poisoned` and return `INVALID_STATE`. Callers must hold `InFlightSplitGuard::lock_writer()`.
+/// Rolls back a provisional `maxSubmitted` raise for `reservation`'s reserved slot after a failed
+/// split payload write. Transient failures commit `PendingRollback` and schedule deferred work;
+/// permanent failures commit `Poisoned` and return `INVALID_STATE`. Callers must hold
+/// `InFlightSplitGuard::lock_writer()`.
 #[inline(never)]
 pub fn rollback_split_max<A: RmAlloc>(
     os: &mut dyn OsMemory,
     reservation: &mut SplitFailureReservation<'_, A>,
-    max_gpu: u32,
-    max_pages: memory::OsToken,
-    slot_off: u64,
     rollback: SplitMaxRollback,
 ) -> Result<(), NvStatus> {
+    let Some((max_gpu, max_pages, slot_off)) = reservation.entry_coords() else {
+        return Err(status::INVALID_STATE);
+    };
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     match rollback.restore(os, max_gpu, max_pages, max_off) {
         Ok(()) => Ok(()),
