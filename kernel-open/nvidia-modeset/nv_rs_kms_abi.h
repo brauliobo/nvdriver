@@ -160,6 +160,7 @@ struct device;
 struct nv_rs_modeset_sysmem_park {
 	struct list_head link;
 	u32 gpu_id;
+	u64 session_id;
 	u32 h_client;
 	struct page **pages;
 	u32 page_count;
@@ -379,5 +380,7 @@ u16 nv_rs_device_file_initial_mode(void);
 bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 /* True while a GPU counts as ended without a confirmed stop of its firmware. */
 bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
+bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 session_id);
+u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

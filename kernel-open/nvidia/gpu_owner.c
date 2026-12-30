@@ -56,6 +56,7 @@ enum nv_rs_worker_state {
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
+    u64 session_id;
     struct delayed_work retry;
     struct mutex operation;
     struct mutex diagnostic_open;
@@ -2667,11 +2668,26 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     return retired;
 }
 
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped)
+{
+    bool retired = true, had_runtime;
+    int stop_err;
+
+    if (out_stopped) *out_stopped = false;
+    if (!owner) return 0;
+    mutex_lock(&owner->runtime_lock);
+    had_runtime = READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task);
+    stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired);
+    if (had_runtime && !retired && stop_err == 0)
+        stop_err = -EBUSY;
+    if (had_runtime && retired && out_stopped) *out_stopped = true;
+    mutex_unlock(&owner->runtime_lock);
+    return stop_err;
+}
+
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
-    int stop_err = 0;
-    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err);
-    return stop_err;
+    return nv_rs_gpu_owner_runtime_stop_detail(owner, NULL);
 }
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
@@ -2885,6 +2901,8 @@ void nv_rs_gpu_owner_queue_destroy(void)
         cleanup_queue = NULL;
     }
 }
+static atomic64_t next_owner_session_id = ATOMIC64_INIT(0);
+
 int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
         struct nv_rs_gpu_owner **result)
 {
@@ -2898,6 +2916,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->session_id = (u64)atomic64_inc_return(&next_owner_session_id);
     WRITE_ONCE(owner->rm_minor, -1);
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
@@ -2938,6 +2957,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *owner) { return owner ? owner->session_id : 0; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !owner->pci)

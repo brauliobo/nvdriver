@@ -685,7 +685,9 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned in
     assert(!mock_reading_status);
     return mock_wait_diag_ok;
 }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *o) { return o ? 1ULL : 0ULL; }
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
 static struct pci_dev *mock_worker_stop_reenable_bm_pdev = NULL;
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
 {
@@ -747,8 +749,10 @@ bool nv_rs_modeset_unregister_gpu(u32 gpu_id)
     mock_modeset_unreg_seq = ++mock_event_seq;
     return true;
 }
-bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool q)
-{ (void)gpu_id; mock_modeset_quiesce_calls++; mock_modeset_last_quiescent = q; return mock_modeset_quiesce_ret; }
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *p, u32 gpu_id, u64 s) { (void)p; (void)gpu_id; (void)s; }
+void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 s) { (void)gpu_id; (void)s; }
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 s, bool q)
+{ (void)gpu_id; (void)s; mock_modeset_quiesce_calls++; mock_modeset_last_quiescent = q; return mock_modeset_quiesce_ret; }
 void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 
 static void (*mock_reader_release)(void *) = NULL;
@@ -779,8 +783,9 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o)
     assert(o && o->lease && o->lease->pdev == p);
     return 0;
 }
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *p, bool *stopped)
 {
+    if (stopped) *stopped = false;
     mock_rmapi_gpu_remove_calls++;
     if (mock_reader_release) {
         assert(mock_reader_cookie && ((struct nv_rs_pci *)mock_reader_cookie)->pdev == p);
@@ -788,6 +793,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
         mock_reader_release = NULL;
         mock_reader_cookie = NULL;
     }
+    return 0;
 }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_stop_backing_reclaim(void) { mock_rmapi_stop_reclaim_calls++; }

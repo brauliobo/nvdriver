@@ -320,6 +320,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
+    nv_rs_modeset_dma_note_gpu_probe(pdev, nv_rs_pdev_gpu_id(pdev),
+                                     nv_rs_gpu_owner_session_id(owner));
 #ifdef CONFIG_PM_SLEEP
     /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
      * failed system resume can disable direct_complete while cleanly
@@ -423,6 +425,8 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    int rmapi_stop_err = 0;
+    bool rmapi_runtime_stopped = false;
 
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
@@ -475,7 +479,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
-    nv_rs_rmapi_node_gpu_remove(pdev);
+    rmapi_stop_err = nv_rs_rmapi_node_gpu_remove(pdev, &rmapi_runtime_stopped);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
     {
@@ -493,7 +497,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        u64 session_id = nv_rs_gpu_owner_session_id(owner);
+        bool runtime_stopped = false;
+        int stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, &runtime_stopped);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
@@ -501,14 +507,22 @@ static void nv_rs_remove(struct pci_dev *pdev)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
+        if (rmapi_stop_err != 0 && stop_err == 0)
+            stop_err = rmapi_stop_err;
+        runtime_stopped = runtime_stopped || rmapi_runtime_stopped;
+        (void)runtime_stopped;
         if (clean_err)
             dev_warn(&pdev->dev,
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
         /* A teardown that failed may have left the firmware able to keep writing through the
-         * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
-         * the allocator, including by the drain that runs when this module unloads. */
-        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+         * ctxdmas it still owns.  Parked display buffers of this PCI session must then not be
+         * returned to the allocator, including by the drain that runs when this module unloads. */
+        if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id,
+                                                   stop_err == 0 && clean_err == 0))
+            dev_warn(&pdev->dev,
+                     "modeset DMA quiescence verdict table full during remove for GPU 0x%x\n",
+                     gpu_id);
         nv_rs_modeset_clear_disp_instmem(gpu_id);
     }
 #ifndef NV_RS_PCI_TEST_EDU
@@ -2204,7 +2218,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
         error = nv_rs_has_retained(dev) ? nv_rs_pci_flr_unbound(pdev) : -ENOENT;
     /* The display buffers parked for this GPU go back when the module unloads, as after a confirmed stop. Recorded
      * before anything is freed, because a second write finds nothing kept and could not make up for it. */
-    if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
+    if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), 0, true))
         error = -ENOSPC;
     if (!error) {
         flr_done = true;

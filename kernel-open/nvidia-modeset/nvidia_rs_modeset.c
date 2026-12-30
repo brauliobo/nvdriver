@@ -115,7 +115,7 @@ extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 /* Settles the buffers parked for a client whose free was confirmed by another path, so they are
  * released with their retention slots instead of waiting for a second free that handle cannot
  * answer. */
-extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u64 session_id, u32 h_client);
 /* Hands the host backing of a retained scanout entry to the core module at unload; its free follows
  * the same evidence as a parked buffer's. */
 extern void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id,
@@ -1025,6 +1025,7 @@ struct nv_rs_kms_retained_session {
 	bool retiring;
 	u64 seq;
 	u32 gpu_id;
+	u64 dma_session_id;
 	u32 h_client;
 	u32 unquiesced_sink_mask;
 	u32 unquiesced_fec_mask;
@@ -1040,6 +1041,7 @@ struct nv_rs_kms_device {
 	struct list_head closing_link;
 	u32 refcount;
 	u32 gpu_id;
+	u64 dma_session_id;
 	u32 h_client;
 	bool perm_rm_inst_latched;
 	u32 perm_rm_inst;
@@ -2988,7 +2990,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	/* One free covers the whole client, so any buffer the core module still holds
 	 * for it is free too: a second free of the same handle would only come back
 	 * invalid and leave those buffers parked. */
-	nv_rs_modeset_dma_release_client(s->gpu_id, s->h_client);
+	nv_rs_modeset_dma_release_client(s->gpu_id, s->dma_session_id, s->h_client);
 	kfree(s);
 }
 
@@ -3010,9 +3012,14 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
  * second opener retire the old records, consume the verdict itself, open, close and publish a fresh
  * record while the first opener was paused -- and that fresh record was then released with DMA
  * buffers its own firmware still owned. */
+static bool kms_retained_session_stop_confirmed(u32 gpu_id, u64 dma_session_id)
+{
+	return nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu_id, dma_session_id);
+}
+
 static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 {
-	if (gpu_id == 0U || !nv_rs_modeset_dma_gpu_stop_confirmed(gpu_id))
+	if (gpu_id == 0U)
 		return true;
 
 	for (;;) {
@@ -3026,7 +3033,8 @@ static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 			 * retiring_link a second time.  The skip is reported to the caller,
 			 * which waits for that retry and scans again before the verdict can be
 			 * spent. */
-			if (s->gpu_id == gpu_id && !s->retiring) {
+			if (s->gpu_id == gpu_id && !s->retiring &&
+			    kms_retained_session_stop_confirmed(gpu_id, s->dma_session_id)) {
 				victim = s;
 				break;
 			}
@@ -3046,7 +3054,8 @@ static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 			 * while such a record can come back into the scan. */
 			mutex_lock(&nv_rs_kms_lock);
 			list_for_each_entry(s, &nv_rs_retained_session_list, link) {
-				if (s->gpu_id == gpu_id && s->retiring) {
+				if (s->gpu_id == gpu_id && s->retiring &&
+				    kms_retained_session_stop_confirmed(gpu_id, s->dma_session_id)) {
 					mutex_unlock(&nv_rs_kms_lock);
 					return false;
 				}
@@ -3377,6 +3386,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			}
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
+				dev->dma_session_id = nv_rs_modeset_dma_gpu_current_session(gpu_id);
 				/* A teardown whose client free GSP-RM refused parked its
 				 * buffers in the core module.  Retry that free here: the RM
 				 * path is alive again, and no client of this open exists yet,
@@ -3794,7 +3804,8 @@ static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id)
  * here: nvidia_rs_drm links against this module, so it is gone and its last kms_free_memory() has
  * cleared `consumer_held`.  An entry that still claims a consumer is left alone; it leaks, but
  * nothing is freed under a holder. */
-static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client)
+static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client,
+				       u64 dma_session_id)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 
@@ -3826,6 +3837,7 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 		entry->sysmem_dma_sgt = NULL;
 		entry->sysmem_dma_dev = NULL;
 		kms_destroy_mem_entry_sync(entry);
+		p->session_id = dma_session_id;
 		nv_rs_modeset_sysmem_park(p, gpu_id, h_client);
 	}
 }
@@ -4421,6 +4433,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					list_splice_init(&retained_mem, &ret->retained_mem_list);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
+					ret->dma_session_id = dev->dma_session_id;
 					ret->h_client = h_client;
 					ret->unquiesced_sink_mask =
 						dev->dsc_teardown_sink_mask & unquiesced_mask;
@@ -18393,7 +18406,8 @@ static void __exit nv_rs_modeset_exit(void)
 		}
 		/* The scanout backings the session retained go the same way: freeing the session
 		 * without them would leave their DMA mappings and pages unreachable. */
-		kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);
+		kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client,
+					   s->dma_session_id);
 		kfree(s);
 	}
 	if (nv_rs_modeset_compat_registered) {

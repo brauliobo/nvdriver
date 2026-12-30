@@ -95,7 +95,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        void (*release)(void *cookie), void *cookie);
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_runtime_stopped);
 struct nv_rs_client_vram_snapshot {
     u64 revision;
     u64 effective_total;

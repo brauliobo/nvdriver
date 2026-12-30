@@ -2381,7 +2381,8 @@ static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struc
     abort();
 }
 static u32 released_client;
-static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
+static void nv_rs_modeset_dma_release_client(u32 gpu, u64 session_id, u32 client) {
+    (void)session_id;
     assert(gpu == 0x10U);
     released_client = client;
 }
@@ -2984,6 +2985,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3016,6 +3018,7 @@ struct nv_rs_kms_device {{
     struct list_head closing_link;
     u32 refcount;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready, dp_manual_enabled;
@@ -3748,6 +3751,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3782,6 +3786,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
+    u64 dma_session_id;
     bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
@@ -4019,7 +4024,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {adopt_fn}
 {has_closing_fn}
 #define nv_rs_modeset_dma_gpu_stop_confirmed(gpu) false
+#define nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu, sid) false
+#define nv_rs_modeset_dma_gpu_current_session(gpu) 0ULL
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
+{extract_function(source, "static bool kms_retained_session_stop_confirmed(")}
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
 {extract_function(source, "static void kms_unmap_disp_bar0(")}

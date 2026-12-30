@@ -20,7 +20,7 @@ class PowerSlotRemovalTests(unittest.TestCase):
         self.assertIn("if (!pdev)\n        " + release, remove)
         self.assertEqual(remove.count(release), 1)
         drain = remove.index("nv_rs_rmapi_drain_starts(minor);")
-        join = remove.index("nv_rs_gpu_owner_runtime_stop(owner);")
+        join = remove.index("nv_rs_gpu_owner_runtime_stop_detail(owner,")
         reacquire = remove.rindex("nv_rs_rmapi_lock_acquire();", 0, remove.index(release))
         unlock = remove.index("nv_rs_rmapi_node_unlock();", reacquire)
         self.assertLess(drain, join)
@@ -32,8 +32,8 @@ class PowerSlotRemovalTests(unittest.TestCase):
         remove = function("pci_driver.c", "nv_rs_remove")
         release = "nv_rs_rmapi_node_release_power_slot(gpu_id);"
         self.assertEqual(remove.count(release), 1)
-        self.assertLess(remove.index("nv_rs_rmapi_node_gpu_remove(pdev);"), remove.index(release))
-        self.assertLess(remove.index("nv_rs_gpu_owner_runtime_stop(owner);"), remove.index(release))
+        self.assertLess(remove.index("nv_rs_rmapi_node_gpu_remove(pdev,"), remove.index(release))
+        self.assertLess(remove.index("nv_rs_gpu_owner_runtime_stop_detail(owner,"), remove.index(release))
         self.assertLess(remove.index(release), remove.index("if (stop_err)"))
         release_slot = function("rmapi_node.c", "nv_rs_rmapi_node_release_power_slot")
         parts = ("nv_rs_rmapi_lock_acquire();", "nv_rs_rmapi_gpu_release_power_slot(gpu_id);",
@@ -113,7 +113,7 @@ class PowerSlotRemovalTests(unittest.TestCase):
         self.assertLess(remove.index(reserve), first_unlock)
         for step in (
             "nv_rs_rmapi_drain_starts(minor);",
-            "nv_rs_gpu_owner_runtime_stop(owner);",
+            "nv_rs_gpu_owner_runtime_stop_detail(owner,",
             "proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);",
             "device_destroy(nv_rs_compat_class,",
             "misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);",
