@@ -41,7 +41,9 @@ pub struct NvkmsModeTiming {
     pub refresh_mhz: u32,
     pub preferred: u8,
     pub source: u8,
-    pub pad: [u8; 2],
+    /// CTA Short Video Descriptor code for the indexed mode description, or zero.
+    pub cta_vic: u8,
+    pub pad: u8,
 }
 
 // NvKmsValidateModeIndexReply::NvKmsModeSource in the public 580 NVKMS ABI.
@@ -67,7 +69,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 74_250,
@@ -86,7 +89,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 65_000,
@@ -105,7 +109,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_004,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 40_000,
@@ -124,7 +129,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_317,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 25_175,
@@ -143,7 +149,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 59_940,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
 ];
 
@@ -175,7 +182,8 @@ const fn edid_raster(
         refresh_mhz: compute_refresh_mhz(pixel_clock_khz * fields, htotal, vtotal),
         preferred: 0,
         source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     }
 }
 
@@ -902,7 +910,8 @@ fn cta_vic_table(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         refresh_mhz,
         preferred: 0,
         source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     })
 }
 
@@ -1391,6 +1400,30 @@ pub fn validate_mode_index_from_edid(
     mode_index: u32,
     out: &mut NvkmsModeTiming,
 ) -> i32 {
+    select_edid_mode(edid, mode_index, out, Preference::Monitor)
+}
+
+/// Like [`validate_mode_index_from_edid`], with the command 7 `preferredMode` flag.
+pub fn validate_mode_index_for_reply(
+    edid: &[u8],
+    mode_index: u32,
+    out: &mut NvkmsModeTiming,
+) -> i32 {
+    select_edid_mode(edid, mode_index, out, Preference::Indexed)
+}
+
+#[derive(Clone, Copy)]
+enum Preference {
+    Monitor,
+    Indexed,
+}
+
+fn select_edid_mode(
+    edid: &[u8],
+    mode_index: u32,
+    out: &mut NvkmsModeTiming,
+    preference: Preference,
+) -> i32 {
     // The fallback list is fixed and its five timings are distinct.
     fn fallback(index: u32, out: &mut NvkmsModeTiming) -> i32 {
         if let Some(mode) = FALLBACK_MODES.get(index as usize) {
@@ -1414,11 +1447,11 @@ pub fn validate_mode_index_from_edid(
     }
     // A target in the first batch can never require a second pass.
     let count = if mode_index < MODE_BATCH as u32 {
-        timings.select::<MODE_BATCH, 0>(mode_index, out, &mut [], &mut [])
+        timings.select::<MODE_BATCH, 0>(mode_index, out, preference, &mut [], &mut [])
     } else {
         let mut duplicates = [core::hint::black_box(0u64); MAX_OFFERS.div_ceil(64)];
         let mut clocks = [core::hint::black_box(0u32); MODE_BATCH];
-        timings.select::<MODE_BATCH, _>(mode_index, out, &mut duplicates, &mut clocks)
+        timings.select::<MODE_BATCH, _>(mode_index, out, preference, &mut duplicates, &mut clocks)
     };
     if count == 0 {
         return fallback(mode_index, out);
@@ -1467,6 +1500,10 @@ impl EdidTimings<'_> {
         upper + video_bytes.min(MAX_VIDEO_CODES as u32)
     }
 
+    fn visit(&self, emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+        self.visit_with_preference(Preference::Monitor, emit)
+    }
+
     // Each pass consumes 48 distinct timings or finishes the lookup. Mark
     // later occurrences of that batch by ordinal so subsequent passes can
     // skip them. At the kernel entry (2,048 bytes, 15 extensions), at most
@@ -1477,6 +1514,7 @@ impl EdidTimings<'_> {
         &self,
         target: u32,
         out: &mut NvkmsModeTiming,
+        preference: Preference,
         duplicates: &mut [u64; WORDS],
         clocks: &mut [u32],
     ) -> u32 {
@@ -1488,7 +1526,7 @@ impl EdidTimings<'_> {
             let mut used = 0;
             let mut ordinal = 0;
             let mut next = None;
-            if self.visit(|mode| {
+            let consider = |mode: NvkmsModeTiming| {
                 let i = ordinal;
                 ordinal += 1;
                 let bit = 1u64 << (i % 64);
@@ -1522,7 +1560,12 @@ impl EdidTimings<'_> {
                     return true;
                 }
                 false
-            }) {
+            };
+            let found = match preference {
+                Preference::Monitor => self.visit(consider),
+                Preference::Indexed => self.visit_with_preference(Preference::Indexed, consider),
+            };
+            if found {
                 return count;
             }
             let Some(first_remaining) = next else {
@@ -1536,17 +1579,28 @@ impl EdidTimings<'_> {
     // video code always decodes to the same timing for this monitor.
     // Keep the extension parser's scratch space out of select's 48-entry key array frame.
     #[inline(never)]
-    fn visit(&self, mut emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+    fn visit_with_preference(
+        &self,
+        preference: Preference,
+        mut emit: impl FnMut(NvkmsModeTiming) -> bool,
+    ) -> bool {
         #[cfg(test)]
         tests::TIMING_VISITS.set(tests::TIMING_VISITS.get() + 1);
         let mut ordinary = false;
-        let mut offer = |mut mode: NvkmsModeTiming| {
+        let edid = self.base;
+        let preferred_feature = edid[24] & 0x02 != 0;
+        let mut offer_edid = |mut mode: NvkmsModeTiming, first_base_dtd: bool| {
             ordinary = true;
             // Established timings may reuse a VESA raster from FALLBACK_MODES.
             mode.source = MODE_SOURCE_EDID;
+            // 580 _nv003280kms and 620 nvValidateModeIndex check the physical
+            // DTD sequence and feature bit even on EDID 1.4. DisplayID's own
+            // preference is separate from preferredMode in command 7.
+            if matches!(preference, Preference::Indexed) {
+                mode.preferred = u8::from(first_base_dtd && preferred_feature);
+            }
             emit(mode)
         };
-        let edid = self.base;
         // E-EDID 1.4 Table 3.12: a single nonzero byte encodes an aspect ratio.
         let (w_mm, h_mm) = match (edid[21], edid[22]) {
             (0, _) | (_, 0) => (0, 0),
@@ -1556,18 +1610,19 @@ impl EdidTimings<'_> {
         // 1. Base-block Detailed Timing Descriptors (4 slots at bytes 54..126).
         // Before EDID 1.4, feature byte bit 1 marked the first DTD as preferred.
         // In 1.4 the first DTD is preferred and the bit describes its native format.
-        let preferred_dtd = edid[19] >= 4 || edid[24] & 0x02 != 0;
+        let preferred_dtd = edid[19] >= 4 || preferred_feature;
         let mut slot = 0usize;
         while slot < 4 {
             let off = 54 + slot * 18;
-            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0 && preferred_dtd)
+            let first = slot == 0;
+            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, first && preferred_dtd)
+                && offer_edid(m, first)
             {
-                if offer(m) {
-                    return true;
-                }
+                return true;
             }
             slot += 1;
         }
+        let mut offer = |mode| offer_edid(mode, false);
 
         // 2. CTA or DisplayID timings in extension order.
         let mut seen_vics = [0u64; 4];
@@ -1601,10 +1656,12 @@ impl EdidTimings<'_> {
                             let bit = 1u64 << (vic % 64);
                             if *word & bit == 0 {
                                 *word |= bit;
-                                if let Some(m) = cta_vic_timing(vic, w_mm, h_mm)
-                                    && offer(m)
-                                {
-                                    return true;
+                                if let Some(mut mode) = cta_vic_timing(vic, w_mm, h_mm) {
+                                    // HDMI vendor codes reuse these rasters without a CTA description.
+                                    mode.cta_vic = vic;
+                                    if offer(mode) {
+                                        return true;
+                                    }
                                 }
                             }
                         }
@@ -2738,6 +2795,19 @@ mod tests {
             let mut mode = NvkmsModeTiming::default();
             assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
             assert_eq!((mode.pixel_clock_khz, mode.preferred), (clock, preferred));
+            let mut reply = NvkmsModeTiming::default();
+            assert_eq!(validate_mode_index_for_reply(&edid, 0, &mut reply), 0);
+            let mut expected = mode;
+            expected.preferred = 0;
+            assert_eq!(reply, expected);
+
+            // A clock without a usable raster does not promote DisplayID to base DTD 1.
+            let mut invalid = edid;
+            invalid[24] |= 2;
+            invalid[54] = 1;
+            invalid[127] = checksum(&invalid[..127]);
+            assert_eq!(validate_mode_index_for_reply(&invalid, 0, &mut reply), 0);
+            assert_eq!(reply, expected);
             assert_eq!(
                 (mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal),
                 (3440, 3488, 3520, 3680)
@@ -2811,7 +2881,10 @@ mod tests {
             edid[19] = revision;
             edid[24] = feature;
             update_block_checksum(&mut edid);
-            for (index, refresh_mhz, preferred) in [(0, 60_000, first_preferred), (1, 120_000, 0)] {
+            for (index, refresh_mhz, preferred, reply_preferred) in [
+                (0, 60_000, first_preferred, u8::from(feature & 2 != 0)),
+                (1, 120_000, 0, 0),
+            ] {
                 let mut mode = NvkmsModeTiming::default();
                 assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
                 assert_eq!(
@@ -2822,6 +2895,50 @@ mod tests {
                     mode.preferred, preferred,
                     "EDID 1.{revision}, feature {feature:#04x}, mode index {index}"
                 );
+                let mut reply = NvkmsModeTiming::default();
+                assert_eq!(validate_mode_index_for_reply(&edid, index, &mut reply), 0);
+                mode.preferred = reply_preferred;
+                assert_eq!(reply, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_preference_follows_the_base_dtd_slot() {
+        let mut base = virtual_edid();
+        base[24] |= 2;
+        base[35..54].fill(0);
+        let dtd: [u8; 18] = base[54..72].try_into().unwrap();
+        // HDMI VIC 1 precedes base DTDs on stock. Check the actual timing,
+        // independent of whether the selector places the vendor mode first.
+        for vendor in [false, true] {
+            for slot in 0..4 {
+                base[54..126].fill(0);
+                base[54 + slot * 18..72 + slot * 18].copy_from_slice(&dtd);
+                update_block_checksum(&mut base);
+                let mut edid = base.to_vec();
+                if vendor {
+                    let block = [0x6b, 3, 0x0c, 0, 0x10, 0, 0, 0x3c, 0x20, 0, 0x20, 1];
+                    edid = with_cta_data(edid, &block);
+                }
+                let mut mode = NvkmsModeTiming::default();
+                let mut seen = 0;
+                let count = 1 + u32::from(vendor);
+                for i in 0..count {
+                    assert_eq!(validate_mode_index_for_reply(&edid, i, &mut mode), 0);
+                    match mode.pixel_clock_khz {
+                        148_500 => {
+                            assert_eq!(mode.preferred, u8::from(slot == 0));
+                            seen += 1;
+                        }
+                        296_700 => assert_eq!(mode.preferred, 0),
+                        _ => panic!("unexpected mode {mode:?}"),
+                    }
+                }
+                assert_eq!(seen, 1);
+                let last = mode;
+                assert_eq!(validate_mode_index_for_reply(&edid, count, &mut mode), 1);
+                assert_eq!(mode, last);
             }
         }
     }
@@ -3591,7 +3708,13 @@ mod tests {
         let mut third = NvkmsModeTiming::default();
         TIMING_VISITS.set(0);
         assert_eq!(
-            timings.select::<24, _>(52, &mut third, &mut duplicates, &mut clocks),
+            timings.select::<24, _>(
+                52,
+                &mut third,
+                Preference::Monitor,
+                &mut duplicates,
+                &mut clocks
+            ),
             53
         );
         assert_eq!(third, last);

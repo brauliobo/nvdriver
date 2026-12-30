@@ -64,6 +64,38 @@ keeps `ga10x_gsp_rm=580`.
 With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
 the firmware names and the RM API all follow it.
 
+### Driver status in sysfs
+
+The following read-only files under `/sys/bus/pci/drivers/nvidia_rs/` report saved driver state before the first GPU
+open. Each read returns one newline-terminated value and does not access the GPU or firmware.
+
+| File | Value |
+|---|---|
+| `selected_profile` | The selected profile release, for example `615.71.09`, or `r580` for the built-in path. Selection can succeed before firmware is installed or booted. |
+| `configured_major_supported` | `1` if the configured userspace major passes the version check used by RM opens, otherwise `0`. Check the installed libraries separately. |
+| `standard_nodes_registered` | `1` if nvdriver registered both the control and GPU ranges on major 195 through either registration path, otherwise `0`. Check device files and permissions separately. |
+| `owns_nvidia_procfs` | `1` if nvdriver created `/proc/driver/nvidia`, otherwise `0`. For example, stock may own this directory on a mixed-driver host. |
+
+### PCI binding status in sysfs
+
+The read-only files under `/sys/bus/pci/devices/<BDF>/nvdriver/` report saved state on a bound GPU, including
+before its first open. Each file returns one newline-terminated value. Rediscover the binding after removal or
+rebind. Reads of separate files can straddle a transition.
+
+| File | Value |
+|---|---|
+| `chip_id` | Hexadecimal chip identifier from the probe's saved architecture and implementation, such as `0x140` for GV100. |
+| `diagnostic_only` | `1` for bindings limited to diagnostics, otherwise `0`. |
+| `rtd3_armed` | `1` if the driver armed runtime autosuspend at probe, otherwise `0`. Use Linux `power/runtime_status` for current runtime power state. |
+| `system_resume_failed` | `1` while the PM state records an unresolved failure to restore D0 during system resume, otherwise `0`. |
+| `resume_count` | Decimal count of system and runtime resume transitions committed by `PmState` since bind. It excludes GA10x saved-session sleep restores that bypass `PmState`. The counter wraps at 32 bits. |
+| `aer_recovering` | `1` while the driver holds its PCI error recovery gate closed, otherwise `0`. |
+| `worker_state` | `stopped` before startup or after retirement, `starting` while startup is in progress, `started` after the worker reports readiness, or `stopping` while retirement is pending. An unknown saved state returns `ENODATA`. |
+
+Reading `worker_state` uses a saved software snapshot. It can report `started` while the worker is parked.
+Use `system_resume_failed` and `aer_recovering` for their respective recovery flags. Firmware health and
+telemetry freshness need separate evidence.
+
 ## Adding a release
 
 On a machine that has the release's `.run` and network access to GitHub, with `gcc`, `gdb` (UVM struct layouts),

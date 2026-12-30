@@ -825,12 +825,57 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_detail_units_are_part_of_the_signature(self) -> None:
         ok = {"state": "passed", "passed": True}
         tele = self._smi_tele()
-        for a, b in (("5 ms", "5 us"), ("12 W", "12 MHz"), ("1 C", "1 W")):
+        for a, b in (("5 ms", "5 us"), ("5 us", "5 ns"), ("5 ms", "5 s"), ("12 W", "12 MHz"), ("1 C", "1 W")):
             res = _compare(ok, f"PASS t took {a}\n" + tele, ok, f"PASS t took {b}\n" + tele)
             self.assertFalse(res["passed"], (a, b))
-        res = _compare(ok, "PASS t took 5 ms\n" + tele, ok, "PASS t took 9 ms\n" + tele)
-        self.assertTrue(res["passed"])
-        self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
+        for a, b in (("5 ms", "9 ms"), ("450 ns", "620 ns"), ("1.2 s", "1.8 s")):
+            res = _compare(ok, f"PASS t took {a}\n" + tele, ok, f"PASS t took {b}\n" + tele)
+            self.assertTrue(res["passed"], (a, b))
+            self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
+        # Non-unit words starting with 's' must stay strict.
+        res = _compare(ok, "PASS t 5 samples\n" + tele, ok, "PASS t 9 samples\n" + tele)
+        self.assertFalse(res["passed"])
+
+    def test_mixed_case_named_fail_line_is_counted_and_fails_parity(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        tele = self._smi_tele()
+        wl = vdiff.parse_workload_summary("custom_check-1: FAIL bad checksum\n")
+        self.assertEqual(wl["counts"]["fail"], 1)
+        self.assertEqual(wl["checks"]["custom_check-1"], {"status": "FAIL", "detail": "bad checksum"})
+        res = _compare(ok, "PASS a\n" + tele, ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele)
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        both_fail = _compare(
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+        )
+        self.assertFalse(both_fail["passed"])
+        self.assertEqual(both_fail["stock"]["metrics"]["workload_counts"]["fail"], 1)
+        self.assertEqual(both_fail["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        meta = vdiff.parse_workload_summary(
+            "DEVICE: NVIDIA Tesla V100: FAIL-safe\n"
+            "GPU-UUID: 0000:b3:00.0: FAIL closed\n"
+            "read-mode: FAIL-safe enabled\n"
+        )
+        self.assertEqual(meta["counts"]["fail"], 0)
+        self.assertEqual(meta["checks"]["DEVICE"], {"status": "INFO", "detail": "NVIDIA Tesla V100: FAIL-safe"})
+        self.assertNotIn("GPU-UUID: 0000:b3:00.0", meta["checks"])
+        self.assertNotIn("read-mode", meta["checks"])
+        failsafe_parity = _compare(
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+        )
+        self.assertTrue(failsafe_parity["passed"])
+        self.assertEqual(failsafe_parity["stock"]["metrics"]["workload_counts"]["fail"], 0)
+        self.assertEqual(failsafe_parity["rust"]["metrics"]["workload_counts"]["fail"], 0)
+        for line, expected_detail in (
+            ("read-mode: FAIL reason\n", "reason"),
+            ("read-mode: FAIL\n", ""),
+        ):
+            with self.subTest(line=line):
+                parsed = vdiff.parse_workload_summary(line)
+                self.assertEqual(parsed["counts"]["fail"], 1)
+                self.assertEqual(parsed["checks"]["read-mode"], {"status": "FAIL", "detail": expected_detail})
 
     def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
         self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
@@ -878,13 +923,27 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
             return _ca({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
-        suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
+        default_cmd = vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd())  # as recorded
+        suite = run({"uvm_loaded": False}, cmd=default_cmd)
         custom = run({"uvm_loaded": False})
         for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
             self.assertFalse(res["passed"])
             self.assertIs(res["stock_uvm_loaded"], False)
             self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
-        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+        for res, extra in (
+            (run({"uvm_staged": True, "uvm_loaded": False}), "custom command"),
+            (run({"uvm_staged": True, "uvm_loaded": False}, cmd=default_cmd), "default suite"),
+        ):
+            self.assertFalse(res["passed"])
+            self.assertIs(res["stock_uvm_loaded"], False)
+            self.assertTrue(any(
+                d["field"] == "stock.uvm_loaded"
+                and extra in d["problem"]
+                and "did not confirm loading" in d["problem"]
+                and "WITHOUT UVM" not in d["problem"]
+                for d in res["strict_diffs"]
+            ), res["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_staged": True, "uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
             res = run(rec)
             self.assertFalse(res["passed"], rec)
             self.assertIsNone(res["stock_uvm_loaded"])

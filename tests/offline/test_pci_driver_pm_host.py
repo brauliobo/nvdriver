@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Host C unit tests for kernel-open/nvidia/pci_driver.c power management paths.
 
 Compiles the real, unmodified kernel-open/nvidia/pci_driver.c with
@@ -37,8 +36,14 @@ NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
 
 sys.path.insert(0, str(ROOT / "tests" / "vm"))
 sys.path.insert(0, str(ROOT / "tests" / "offline"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
-from pci_driver_param_mocks import MOCK_CTYPE_H, MOCK_KERNEL_H, MOCK_PARAM_CB  # noqa: E402
+from cc_helper import cc_cmd, run_probe
+from pci_driver_param_mocks import (
+    MOCK_BINDING_STATUS_H,
+    MOCK_CTYPE_H,
+    MOCK_KERNEL_H,
+    MOCK_PARAM_CB,
+    MOCK_SYSFS_H,
+)
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -116,6 +121,17 @@ static inline void mutex_unlock(struct mutex *m) { m->locked--; }
 #endif
 """
 
+MOCK_SPINLOCK_H = """\
+#ifndef _MOCK_LINUX_SPINLOCK_H
+#define _MOCK_LINUX_SPINLOCK_H
+typedef struct { int locked; } spinlock_t;
+#define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+#define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
+#endif
+"""
+
 MOCK_WAIT_H = """\
 #ifndef _MOCK_LINUX_WAIT_H
 #define _MOCK_LINUX_WAIT_H
@@ -147,12 +163,8 @@ static inline struct delayed_work *to_delayed_work(struct work_struct *w) {
 static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
     dw->work.func = fn;
 }
-static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
-    (void)wq; (void)w; return true;
-}
-static inline bool cancel_work_sync(struct work_struct *w) {
-    (void)w; return false;
-}
+bool queue_work(struct workqueue_struct *wq, struct work_struct *w);
+bool cancel_work_sync(struct work_struct *w);
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
@@ -292,6 +304,7 @@ MOCK_PCI_H = """\
 #include <linux/types.h>
 #include <linux/pm.h>
 #include <linux/limits.h>
+#include <linux/sysfs.h>
 
 #define PCI_ANY_ID (~0u)
 #define PCI_BASE_CLASS_DISPLAY 0x03u
@@ -310,22 +323,11 @@ MOCK_PCI_H = """\
 #define PCI_ERS_RESULT_DISCONNECT   4u
 #define PCI_ERS_RESULT_RECOVERED    5u
 
-struct attribute { const char *name; };
-struct attribute_group { struct attribute **attrs; };
 struct device_driver {
     const char *name;
     const struct dev_pm_ops *pm;
+    const struct attribute_group **dev_groups;
 };
-struct driver_attribute {
-    struct attribute attr;
-    ssize_t (*store)(struct device_driver *drv, const char *buf, size_t count);
-};
-#define DRIVER_ATTR_WO(_name) \
-    struct driver_attribute driver_attr_##_name = { .attr = { .name = #_name }, .store = _name##_store }
-#define ATTRIBUTE_GROUPS(_name) \
-    static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
-    static const struct attribute_group *_name##_groups[] = { &_name##_group, NULL }
-
 struct bus_type { const char *name; };
 extern struct bus_type pci_bus_type;
 
@@ -357,6 +359,7 @@ struct pci_driver {
     void (*shutdown)(struct pci_dev *dev);
     const struct pci_error_handlers *err_handler;
     const struct attribute_group **groups;
+    const struct attribute_group **dev_groups;
     struct device_driver driver;
 };
 struct pci_dev {
@@ -492,8 +495,12 @@ struct nv_rs_pci {
 
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
+    const char *worker_state;
     int gpu_state_token;
+    bool aer_recovering;
 };
+
+#include "binding_status.h"
 
 struct bus_type pci_bus_type = { .name = "pci" };
 static struct workqueue_struct g_freezable_wq = { .id = 1 };
@@ -508,7 +515,9 @@ struct mock_state {
 
     struct pci_dev *iter_dev;
     struct delayed_work *queued_dwork;
+    struct delayed_work *last_dwork;
     unsigned long queued_delay;
+    int queue_work_calls;
     int queue_dwork_calls;
     int cancel_dwork_calls;
 
@@ -549,6 +558,10 @@ struct mock_state {
     bool dmabuf_live;
 
     /* Gate mock */
+    int event_seq;
+    int pci_unreg_seq;
+    int cancel_dwork_seq;
+    int cancel_work_seq;
     int gate_close_calls;
     int gate_close_ret;
     int gate_open_calls;
@@ -645,10 +658,12 @@ static void reset_mock(void)
     struct pci_driver *drv = M.registered_drv;
     struct notifier_block *nb = M.registered_pm_nb;
     struct pci_dev *iter = M.iter_dev;
+    struct delayed_work *last_dw = M.last_dwork;
     memset(&M, 0, sizeof(M));
     M.registered_drv = drv;
     M.registered_pm_nb = nb;
     M.iter_dev = iter;
+    M.last_dwork = last_dw;
     M.power_supplied = 1;
     M.runtime_engines_on = true;
     M.runtime_active = true;
@@ -702,14 +717,23 @@ void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; M.pm_rt_mark_las
 void pm_runtime_allow(struct device *dev) { (void)dev; M.pm_rt_allow_calls++; }
 void pm_runtime_forbid(struct device *dev) { (void)dev; M.pm_rt_forbid_calls++; }
 int pm_runtime_put_autosuspend(struct device *dev) { (void)dev; M.pm_rt_put_autosuspend_calls++; return 0; }
-int pm_runtime_get_sync(struct device *dev) { (void)dev; M.pm_rt_get_sync_calls++; return 0; }
-int pm_runtime_resume_and_get(struct device *dev) { (void)dev; return 0; }
+int pm_runtime_get_sync(struct device *dev)
+{
+    assert(!mock_reading_status);
+    M.pm_rt_get_sync_calls++;
+    return 0;
+}
 void pm_runtime_put_noidle(struct device *dev) { (void)dev; }
 void pm_runtime_disable(struct device *dev) { (void)dev; M.pm_rt_disable_calls++; }
 void pm_runtime_enable(struct device *dev) { (void)dev; M.pm_rt_enable_calls++; }
 int pm_runtime_set_suspended(struct device *dev) { (void)dev; M.pm_rt_set_suspended_calls++; return 0; }
 int pm_runtime_set_active(struct device *dev) { (void)dev; M.pm_rt_set_active_calls++; return 0; }
-int pm_runtime_barrier(struct device *dev) { (void)dev; M.pm_rt_barrier_calls++; return 0; }
+int pm_runtime_barrier(struct device *dev)
+{
+    assert(!mock_reading_status);
+    M.pm_rt_barrier_calls++;
+    return 0;
+}
 int power_supply_is_system_supplied(void) { return M.power_supplied; }
 
 int register_pm_notifier(struct notifier_block *nb) {
@@ -731,22 +755,34 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
 
+bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+    (void)wq; (void)w;
+    M.queue_work_calls++;
+    return true;
+}
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
     (void)wq;
     M.queued_dwork = dw;
+    M.last_dwork = dw;
     M.queued_delay = delay;
     M.queue_dwork_calls++;
     return true;
 }
+bool cancel_work_sync(struct work_struct *w) {
+    (void)w;
+    M.cancel_work_seq = ++M.event_seq;
+    return false;
+}
 bool cancel_delayed_work_sync(struct delayed_work *dw) {
     (void)dw;
     M.cancel_dwork_calls++;
+    M.cancel_dwork_seq = ++M.event_seq;
     M.queued_dwork = NULL;
     return true;
 }
 
-void device_lock(struct device *dev) { dev->lock_held++; }
-int device_trylock(struct device *dev) { dev->lock_held++; return 1; }
+void device_lock(struct device *dev) { assert(!mock_reading_status); dev->lock_held++; }
+int device_trylock(struct device *dev) { device_lock(dev); return 1; }
 void device_unlock(struct device *dev) { dev->lock_held--; }
 struct device *bus_find_device_by_name(const struct bus_type *bus, struct device *start, const char *name) {
     (void)bus; (void)start; (void)name;
@@ -761,8 +797,16 @@ int driver_for_each_device(struct device_driver *drv, struct device *start, void
     return fn(&M.iter_dev->dev, data);
 }
 
-int pci_register_driver(struct pci_driver *drv) { M.registered_drv = drv; return 0; }
-void pci_unregister_driver(struct pci_driver *drv) { (void)drv; }
+int pci_register_driver(struct pci_driver *drv)
+{
+    M.registered_drv = drv;
+    drv->driver.dev_groups = drv->dev_groups;
+    return 0;
+}
+void pci_unregister_driver(struct pci_driver *drv) {
+    (void)drv;
+    M.pci_unreg_seq = ++M.event_seq;
+}
 struct pci_dev *pci_dev_get(struct pci_dev *pdev) { return pdev; }
 void pci_dev_put(struct pci_dev *pdev) { (void)pdev; }
 int pci_num_vf(struct pci_dev *pdev) { (void)pdev; return 0; }
@@ -790,6 +834,7 @@ void pci_restore_state(struct pci_dev *pdev) {
     pdev->state_saved = false;
 }
 int pci_set_power_state(struct pci_dev *pdev, pci_power_t state) {
+    assert(!mock_reading_status);
     M.set_power_state_calls++;
     M.last_power_state = state;
     if (M.set_power_state_ret)
@@ -803,6 +848,7 @@ int pci_set_power_state(struct pci_dev *pdev, pci_power_t state) {
     return 0;
 }
 int pci_read_config_word(const struct pci_dev *pdev, int where, u16 *val) {
+    assert(!mock_reading_status);
     (void)pdev; (void)where;
     *val = 0;
     return 0;
@@ -818,6 +864,7 @@ bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
     return true;
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out) {
+    assert(!mock_reading_status);
     (void)pdev;
     M.lease_obj.refcount = 1;
     *out = &M.lease_obj;
@@ -827,6 +874,7 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
+    assert(!mock_reading_status);
     (void)pci;
     *value = (offset == 0) ? 0x192000a1u : 0x00000001u;
     return 0;
@@ -879,6 +927,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
                            struct nv_rs_gpu_owner **out) {
     (void)info;
     M.owner_obj.lease = pci;
+    M.owner_obj.worker_state = "stopped";
     *out = &M.owner_obj;
     return 0;
 }
@@ -887,6 +936,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; 
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return &owner->gpu_state_token; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner) {
+    assert(!mock_reading_status);
     if (!owner->lease)
         return NULL;
     nv_rs_pci_get(owner->lease);
@@ -901,6 +951,7 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner) {
     M.diag_unlock_calls++;
 }
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms) {
+    assert(!mock_reading_status);
     (void)owner; (void)timeout_ms;
     return M.diag_wait_ok;
 }
@@ -924,14 +975,12 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return M.runtime_stop_bounded_ok;
 }
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner) {
+    assert(!mock_reading_status);
     (void)owner;
     M.runtime_start_calls++;
     if (M.runtime_start_ret == 0)
         M.runtime_active = true;
     return M.runtime_start_ret;
-}
-void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering) {
-    (void)owner; (void)recovering;
 }
 bool nv_rs_runtime_engines(void) { return M.runtime_engines_on; }
 void nv_rs_open_trace(const char *stage) { (void)stage; }
@@ -980,6 +1029,10 @@ void nv_rs_rmapi_engine_events_later(void) { M.engine_events_later_calls++; }
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci) { (void)pci; return false; }
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_rmapi_stop_backing_reclaim(void) {}
+const char *nv_rs_rmapi_selected_profile(void) { return "r580"; }
+bool nv_rs_rmapi_driver_version_supported(void) { return true; }
+bool nv_rs_rmapi_owns_standard_nodes(void) { return false; }
+bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
@@ -1055,12 +1108,23 @@ void nv_rs_gpu_pm_resume_finish(void *storage) {
     M.resume_finish_calls++;
     M.is_suspended = false;
     M.is_runtime_suspended = false;
+    M.has_resume_failed = false;
 }
-void nv_rs_gpu_pm_resume_fail(void *storage) { (void)storage; M.resume_fail_calls++; }
+void nv_rs_gpu_pm_resume_fail(void *storage) {
+    M.resume_fail_calls++;
+    if (M.is_suspended)
+        M.has_resume_failed = true;
+}
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.has_resume_failed; }
 bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return M.diagnostic_only; }
+u32 nv_rs_gpu_pm_resume_count(const void *storage)
+{
+    assert(storage == &M.owner_obj.gpu_state_token);
+    return (u32)M.resume_finish_calls + (u32)M.runtime_resume_finish_calls;
+}
+u32 nv_rs_gpu_chip_id(const void *storage) { return 0x192u; }
 int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active, const bool *worker_parked) {
     (void)storage; (void)runtime_was_active; (void)worker_parked;
     if (M.runtime_suspend_decision == 1)
@@ -1076,8 +1140,11 @@ void nv_rs_gpu_pm_runtime_resume_finish(void *storage) {
     (void)storage;
     M.runtime_resume_finish_calls++;
     M.is_runtime_suspended = false;
+    M.has_resume_failed = false;
+    M.is_suspended = false;
 }
 int nv_rs_gpu_pm_verify_alive(void *storage) {
+    assert(!mock_reading_status);
     (void)storage;
     M.verify_alive_calls++;
     if (M.verify_alive_fail_on_call > 0 && M.verify_alive_calls == M.verify_alive_fail_on_call)
@@ -1158,8 +1225,11 @@ static void test_rtd3_probe_and_remove(void)
     assert(M.pm_rt_mark_last_busy_calls == 1);
     assert(M.pm_rt_allow_calls == 1);
     assert(M.pm_rt_put_autosuspend_calls == 1);
+    assert_binding_attr(&pdev, M.registered_drv, "rtd3_armed", "1\n");
+    assert_binding_attr(&pdev, M.registered_drv, "worker_state", "stopped\n");
 
     M.registered_drv->remove(&pdev);
+    assert_binding_attr(&pdev, M.registered_drv, "rtd3_armed", NULL);
     assert(M.pm_rt_get_sync_calls == 1);
     assert(M.pm_rt_forbid_calls == 1);
     assert(M.pm_rt_dont_use_autosuspend_calls == 1);
@@ -1174,6 +1244,7 @@ static void test_rtd3_probe_and_remove(void)
     assert(M.registered_drv->probe(&pdev, NULL) == 0);
     assert(M.rtd3_enabled_calls == 0);
     assert(M.pm_rt_allow_calls == 0);
+    assert_binding_attr(&pdev, M.registered_drv, "rtd3_armed", "0\n");
     M.registered_drv->remove(&pdev);
     assert(M.pm_rt_get_sync_calls == 0);
     assert(M.pm_rt_forbid_calls == 0);
@@ -1272,6 +1343,8 @@ static void test_system_suspend_resume_and_errors(void)
     assert(pdev.current_state == PCI_D3hot);
     assert(M.diag_unlock_calls == 1);
     assert(M.is_suspended == true && M.runtime_active == false);
+    assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
 
     assert(pm->resume(&pdev.dev) == 0);
     assert(M.perf_boosts_calls == 0); /* stayed_on must be false on normal S3 resume */
@@ -1284,6 +1357,7 @@ static void test_system_suspend_resume_and_errors(void)
     assert(M.pci_pm_resume_enter_calls == 1 && M.pci_pm_resume_leave_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
     assert(M.is_suspended == false && M.runtime_active == true);
     assert(M.pm_rt_set_active_calls == 1);
     assert(M.modeset_resume_calls == 1);
@@ -1310,6 +1384,8 @@ static void test_system_suspend_resume_and_errors(void)
     assert(M.resume_fail_calls == 1);
     assert(M.pm_rt_set_suspended_calls == 1);
     assert(M.lease_obj.suspend_dma_revoked == true);
+    assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "1\n");
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
 
     /* Resume 2: permanent quarantine -> retry_retained_cleanup, no RPM_SUSPENDED reconcile. */
     M.runtime_stop_bounded_ok = true;
@@ -1334,6 +1410,8 @@ static void test_system_suspend_resume_and_errors(void)
     assert(M.engine_events_later_calls == 1);
     assert(M.resume_finish_calls == 1);
     assert(M.modeset_resume_calls == 1);
+    assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
 }
 
 static void test_s2idle_keep_gpu(void)
@@ -1600,6 +1678,8 @@ static void test_runtime_pm_suspend_resume(void)
     assert(pm->runtime_resume(&pdev.dev) == -EIO);
     assert(M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry != NULL);
+    assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
     M.is_runtime_suspended = true;
     assert(M.pci_pm_err_can_retry(&pdev) == true);
     M.quarantine_state = 2u;
@@ -1613,11 +1693,15 @@ static void test_runtime_pm_suspend_resume(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.runtime_resume_flags = (1u << 1) | (1u << 2);
+    M.is_suspended = true;
+    M.has_resume_failed = true;
     assert(pm->runtime_resume(&pdev.dev) == 0);
     assert(M.userd_ready_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.runtime_resume_finish_calls == 1);
     assert(M.modeset_resume_calls == 1);
+    assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
+    assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
 }
 
 int main(void)
@@ -1637,9 +1721,48 @@ int main(void)
     test_sleep_save_vram_and_hibernate();
     test_runtime_pm_suspend_resume();
 
+    struct notifier_block *saved_nb = M.registered_pm_nb;
+    struct delayed_work *saved_dw = M.last_dwork;
+    assert(saved_nb != NULL);
+    assert(saved_dw != NULL);
+
+    M.event_seq = 0;
+    M.pci_unreg_seq = 0;
+    M.cancel_dwork_seq = 0;
+    M.cancel_work_seq = 0;
     nv_rs_pci_driver_unregister();
     assert(M.pm_notifier_unreg_calls == 1);
     assert(M.cancel_dwork_calls >= 1);
+    assert(M.pci_unreg_seq > 0);
+    assert(M.cancel_dwork_seq > 0 && M.cancel_dwork_seq < M.pci_unreg_seq);
+    assert(M.cancel_work_seq > 0 && M.cancel_work_seq < M.pci_unreg_seq);
+
+    /* Post-unregister attempts to queue either PM worker must be suppressed. */
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev pdev;
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.iter_dev = &pdev;
+    M.queue_work_calls = 0;
+    M.queue_dwork_calls = 0;
+    M.queued_dwork = NULL;
+    assert(saved_nb->notifier_call(saved_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+    assert(M.queue_work_calls == 0);
+    M.ga10x_asleep = true;
+    M.ga10x_saved_image = true;
+    M.enable_mem_ret = -EIO;
+    saved_dw->work.func(&saved_dw->work);
+    assert(M.queue_dwork_calls == 0 && M.queued_dwork == NULL);
+
+    /* Re-registering re-enables PM queueing. */
+    M.enable_mem_ret = 0;
+    M.ga10x_asleep = false;
+    M.ga10x_saved_image = false;
+    assert(nv_rs_pci_driver_register() == 0);
+    assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+    assert(M.queue_work_calls == 1);
+    nv_rs_pci_driver_unregister();
+
     printf("pci_driver_pm_host: PASS\n");
     return 0;
 }
@@ -1665,6 +1788,7 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "limits.h": MOCK_LIMITS_H,
                 "list.h": MOCK_LIST_H,
                 "mutex.h": MOCK_MUTEX_H,
+                "spinlock.h": MOCK_SPINLOCK_H,
                 "wait.h": MOCK_WAIT_H,
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "jiffies.h": MOCK_JIFFIES_H,
@@ -1678,6 +1802,7 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "pm_runtime.h": MOCK_PM_RUNTIME_H,
                 "power_supply.h": MOCK_POWER_SUPPLY_H,
                 "suspend.h": MOCK_SUSPEND_H,
+                "sysfs.h": MOCK_SYSFS_H,
                 "pci.h": MOCK_PCI_H,
                 "fs.h": MOCK_FS_H,
                 "dma-buf.h": MOCK_DMA_BUF_H,
@@ -1686,6 +1811,7 @@ class PciDriverPmHostTests(unittest.TestCase):
             }
             for name, content in headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
+            (root / "inc" / "binding_status.h").write_text(MOCK_BINDING_STATUS_H, encoding="utf-8")
 
             harness = root / "harness.c"
             harness.write_text(HARNESS_C, encoding="utf-8")

@@ -3342,7 +3342,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(phys_backing),
             pending_cleanup: true,
             hw_mapped: false,
-            mem_mapper_cleanup: true,
+            mem_mapper: true,
             dma_sparse: false,
             made: None,
         };
@@ -3350,7 +3350,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .reserve_unconfirmed_dma_map(record)
             .ok_or(status::NO_MEMORY)?;
-        if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
+        if !self.classes.memory.pin_bind(phys_gpu, phys_backing) {
             self.classes.discard_unconfirmed_dma_map(slot);
             // The discarded cleanup record can be the last reference to a deferred native root.
             self.classes.retry_pending_native_root_releases(engine);
@@ -3374,7 +3374,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes.retry_pending_native_root_releases(engine);
     }
 
-    /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
+    /// Completes a checked MAP: the reserved record, with its pin, becomes that of the bind, or of what a rollback left.
     #[inline(never)]
     pub fn complete_mem_mapper_dma_map(
         &mut self,
@@ -3382,21 +3382,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         pin: MemMapperMapPin,
         dma_sparse: bool,
-        outcome: Result<(), (NvStatus, u64, bool)>,
+        outcome: Result<crate::rmapi::gpu::BoundMemory, (NvStatus, u64, bool)>,
     ) -> Result<bool, u32> {
-        if let Err((_, touched, false)) = outcome {
-            self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
-        } else {
-            if outcome.is_ok() {
-                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
-                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
-                self.classes.memory.keep_in_place(gpu, backing);
+        match outcome {
+            Ok(bound) => self.classes.commit_bind(pin.slot, bound, dma_sparse),
+            Err((_, touched, false)) => {
+                self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
             }
-            self.release_mem_mapper_map_pin(os, engine, pin);
+            Err(_) => self.release_mem_mapper_map_pin(os, engine, pin),
         }
         super::mem_mapper::classify_mm_map_result(
-            outcome.map_err(|(st, _, confirmed)| (st, confirmed)),
+            outcome
+                .map(|_| ())
+                .map_err(|(st, _, confirmed)| (st, confirmed)),
         )
+    }
+
+    /// A memory mapper's unmap of `range` in the virtual `object`, (client, handle): `unmap` clears the entries and invalidates the TLB. If it fails the
+    /// binds stay on record, and hold their memory.
+    #[inline(never)]
+    pub fn unbind_mem_mapper(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        object: (u32, u32),
+        space: (u32, u64, u64),
+        range: core::ops::Range<u64>,
+        unmap: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let (va, end) = (range.start, range.end);
+        let split = self
+            .classes
+            .split_bind(object, space, va, end)
+            .map_err(|st| st.0)?;
+        if let Err(st) = unmap() {
+            if let Some(split) = split {
+                self.classes.join_bind(split);
+            }
+            return Err(st);
+        }
+        self.classes.cut_binds(os, engine, space, va, end);
+        Ok(())
     }
 
     /// Transfers the pre-acquired pin to the part of the reserved range touched by a failed MAP.
@@ -3903,7 +3929,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(plan.mem.backing),
             pending_cleanup: true,
             hw_mapped: engine.has_engine(),
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: plan.dma_sparse,
             made: None,
         }
@@ -3984,9 +4010,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_backing: Some(backing),
                     pending_cleanup: false,
                     hw_mapped: engine.has_engine(),
-                    mem_mapper_cleanup: false,
+                    mem_mapper: false,
                     dma_sparse: plan.dma_sparse,
-                    made: crate::rmapi::gpu::DmaMapMade::new(plan.mem_off_aligned, plan.flags),
+                    made: crate::rmapi::gpu::DmaMapMade::new(
+                        plan.mem_off_aligned,
+                        plan.flags,
+                        plan.kind_override,
+                    ),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -4577,37 +4607,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             word(top, 12),
             word(top, 16),
         );
-        // `_rmAllocMemoryLocalPrivileged` (`0x3f`): requires `NVOS02_FLAGS_ALLOC_NONE`
-        // (`(flags >> 16) & 3 == 1`), writes `limit = 0xffff_ffff`, allocates class `0x3f`.
-        if class == 0x3f {
-            if ((flags >> 16) & 3) != 1 {
-                return status::INVALID_FLAGS;
-            }
-            crate::le::idx::zero(&mut top[24..32]);
-            set_quad(top, 32, 0xffff_ffff);
-            let mut alloc = Alloc {
-                root,
-                parent,
-                new,
-                class: 0x3f,
-                flags: 0,
-            };
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os,
-                engine,
-                nested: &mut [],
-            };
-            let rc = self
-                .server
-                .alloc(caller, &mut alloc, false, &mut [], &mut bound);
-            if rc == status::OK {
-                set_word(top, 8, alloc.new);
-            }
-            return rc;
-        }
         // `_rmAllocMemoryLocalUser` (`0x40` with `NVOS02_FLAGS_ALLOC_NONE`, REA `0x133050`):
         // tries `0xc2` (24-byte params) first; on `NV_ERR_INSUFFICIENT_PERMISSIONS` (`0x1b`,
         // non-admin caller), falls back to `_rmAllocGetHeapSize` + class `0x70`
@@ -5586,10 +5585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rc
             }
             escape::RM_ALLOC_MEMORY
-                if matches!(
-                    word(top, 12),
-                    memory::CLASS_SYSTEM | 0x3f | memory::CLASS_VIDEO
-                ) =>
+                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 let st = self.alloc_legacy_memory(os, engine, caller, top);
                 if st == status::OK {
@@ -7890,6 +7886,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
 #[cfg(test)]
 mod version_negotiation_tests {
+    extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
@@ -7901,6 +7898,12 @@ mod version_negotiation_tests {
             gpu_access: 0,
             pinned: false,
         }
+    }
+
+    /// A node made in a frame of its own: three do not fit on the stack of a test thread.
+    #[inline(never)]
+    fn boxed_node() -> std::boxed::Box<ControlNode<0, 0>> {
+        std::boxed::Box::new(ControlNode::new())
     }
 
     fn read_cstr(bytes: &[u8]) -> &[u8] {
@@ -8564,7 +8567,7 @@ mod version_negotiation_tests {
         // non-negotiating R620 and R580 libcuda processes probing 0x101 against the
         // same loaded driver each receive their own build version and channel layout
         // (376 vs 368 bytes), without mutating the global fallback or breaking #1581.
-        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut node = boxed_node();
         node.configure_version_for_test(false, true, b"580.178.04");
         let mut ga102 = ga102_gpu();
         ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
@@ -8753,7 +8756,7 @@ mod version_negotiation_tests {
         node.close(explicit_620_fd);
 
         // 8. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
-        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        let mut pinned = boxed_node();
         pinned.configure_version_for_test(false, false, b"580.178.04");
         assert_eq!(
             pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"),
@@ -8761,7 +8764,7 @@ mod version_negotiation_tests {
         );
         assert_eq!(pinned.negotiated_major(0x9601), Some(580));
 
-        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        let mut strict = boxed_node();
         strict.configure_version_for_test(true, true, b"580.178.04");
         assert_eq!(
             strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"),

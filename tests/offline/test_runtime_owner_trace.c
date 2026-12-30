@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "worker_state.inc"
+
 #ifdef NDEBUG
 #error "Worker trace requires active assertions"
 #endif
@@ -27,6 +29,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_pending_cfg[4], runtime_hshub_cfg[4];
     unsigned runtime_gr_reset_done, runtime_hshub_done;
     int runtime_starting;
+    enum nv_rs_worker_state worker_state;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
     bool runtime_lock, runtime_pm_parked, runtime_short_wait;

@@ -281,9 +281,18 @@ u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
-    *cpu = calloc(1, 4096);
-    *phys = (uintptr_t)*cpu;
-    return *cpu ? 0 : -ENOMEM;
+    void *p = NULL;
+    if (!phys || !cpu)
+        return -EINVAL;
+    if (posix_memalign(&p, 4096, 4096) != 0 || !p) {
+        *cpu = NULL;
+        *phys = 0;
+        return -ENOMEM;
+    }
+    memset(p, 0, 4096);
+    *cpu = p;
+    *phys = (uintptr_t)p;
+    return 0;
 }
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *coherent)
 {
@@ -321,6 +330,13 @@ void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32
     if (dev || dma != (uintptr_t)cpu || coherent || offset > 4096 - sizeof(val))
         abort();
     *(u64 *)((unsigned char *)cpu + offset) = val;
+}
+void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, bool coherent, u32 offset, u32 bytes)
+{
+    (void)dma;
+    (void)coherent;
+    if (dev || offset > 4096 || bytes > 4096 - offset)
+        abort();
 }
 static void nv_rs_uvm_store64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
                                             u32 first_offset, const u64 *vals, u32 count)
@@ -1201,7 +1217,65 @@ CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
 CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
 void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
+struct test_gsp_free_log {
+    void *handles[8];
+    u32 count;
+};
+
+static bool test_gsp_free_armed = false;
+static struct test_gsp_free_log test_gsp_radix3_frees;
+static struct test_gsp_free_log test_gsp_queue_frees;
+
+static void test_gsp_free_record(
+    const char *name,
+    struct test_gsp_free_log *log,
+    void *handle)
+{
+    if (!test_gsp_free_armed) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+    if (log->count < 8)
+        log->handles[log->count] = handle;
+    log->count++;
+}
+
+static u32 test_gsp_free_hits(const struct test_gsp_free_log *log, void *handle)
+{
+    u32 hits = 0;
+    u32 n = log->count < 8 ? log->count : 8;
+    for (u32 i = 0; i < n; i++) {
+        if (log->handles[i] == handle)
+            hits++;
+    }
+    return hits;
+}
+
+void nv_rs_test_gsp_free_arm(bool armed)
+{
+    test_gsp_free_armed = armed;
+    test_gsp_radix3_frees.count = 0;
+    test_gsp_queue_frees.count = 0;
+}
+
+u32 nv_rs_test_gsp_radix3_free_hits(void *handle)
+{
+    return test_gsp_free_hits(&test_gsp_radix3_frees, handle);
+}
+
+u32 nv_rs_test_gsp_radix3_free_total(void) { return test_gsp_radix3_frees.count; }
+
+u32 nv_rs_test_gsp_queue_free_hits(void *handle)
+{
+    return test_gsp_free_hits(&test_gsp_queue_frees, handle);
+}
+
+u32 nv_rs_test_gsp_queue_free_total(void) { return test_gsp_queue_frees.count; }
+
+void nv_rs_gsp_radix3_free(void *handle)
+{
+    test_gsp_free_record("nv_rs_gsp_radix3_free", &test_gsp_radix3_frees, handle);
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
 /* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
@@ -1236,7 +1310,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_write_range, void *, size_t, s
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_page, void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read_range, void *, size_t, size_t)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_free, void *)
+void nv_rs_gsp_queue_free(void *handle)
+{
+    test_gsp_free_record("nv_rs_gsp_queue_free", &test_gsp_queue_frees, handle);
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
@@ -1496,8 +1573,33 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
  * first-mask disarm -> `-EIO`, rollback unmask failures, `top_lock` serialization
  * on matching temporary unmask callbacks, and `all_bank_fail_closed`).
  */
+static bool test_irq_ctl_armed = false;
+static int test_irq_quiesce_rc = 0;
+static int test_irq_arm_rc = 0;
+static u32 test_irq_quiesce_calls = 0;
+static u32 test_irq_arm_calls = 0;
+static bool test_irq_all_bank_fail_closed = false;
+void nv_rs_test_irq_ctl_arm(bool armed, int quiesce_rc, int arm_rc)
+{
+    test_irq_ctl_armed = armed;
+    test_irq_quiesce_rc = quiesce_rc;
+    test_irq_arm_rc = arm_rc;
+    test_irq_quiesce_calls = 0;
+    test_irq_arm_calls = 0;
+    test_irq_all_bank_fail_closed = false;
+}
+u32 nv_rs_test_irq_quiesce_calls(void) { return test_irq_quiesce_calls; }
+u32 nv_rs_test_irq_arm_calls(void) { return test_irq_arm_calls; }
+
 int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        (void)bound;
+        (void)unmask;
+        test_irq_arm_calls++;
+        return test_irq_arm_rc;
+    }
     if (irq_regs) {
         if (unmask && bound == irq_ops->unmask) {
             size_t flags = nv_rs_irq_top_lock(ptr);
@@ -1566,6 +1668,11 @@ int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
 
 int nv_rs_irq_quiesce(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        test_irq_quiesce_calls++;
+        return test_irq_quiesce_rc;
+    }
     if (irq_regs) {
         (void)ptr;
         return irq_ops->mask(irq_ctx);
@@ -1637,6 +1744,11 @@ int nv_rs_irq_quiesce(void *ptr)
 int nv_rs_irq_arm(void *ptr) { return nv_rs_irq_arm_with(ptr, NULL, NULL); }
 int nv_rs_irq_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        test_irq_all_bank_fail_closed = true;
+        return -EIO;
+    }
     if (irq_regs) {
         (void)ptr;
         return -EIO;
@@ -1652,6 +1764,11 @@ int nv_rs_irq_fail_closed(void *ptr)
 
 void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        test_irq_all_bank_fail_closed = false;
+        return;
+    }
     if (irq_regs) {
         (void)ptr;
         return;
@@ -1662,6 +1779,10 @@ void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
 
 bool nv_rs_irq_is_all_bank_fail_closed(void *ptr)
 {
+    if (test_irq_ctl_armed) {
+        (void)ptr;
+        return test_irq_all_bank_fail_closed;
+    }
     if (irq_regs) {
         (void)ptr;
         return false;
@@ -2359,6 +2480,9 @@ u32 nv_rs_gm107_cg(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+bool nv_rs_unlock_ada_tpc(void) { return false; }
+u32 nv_rs_ada_tpc_drop_ms(void) { return 335; }
+void nv_rs_ada_tpc_unlock_log(u32, uint8_t, u32, u32, u32, u32) {}
 static char fixture_legacy_fw_log[512];
 /* The log lines since the last call, one after the other, cut at the end. */
 const char *fixture_legacy_fw_log_take(void)

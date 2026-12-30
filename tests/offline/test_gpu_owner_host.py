@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Host C unit tests for kernel-open/nvidia/gpu_owner.c.
 
 Compiles the real, unmodified kernel-open/nvidia/gpu_owner.c against the real
@@ -38,7 +37,7 @@ NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
 COMMON_INC = ROOT / "kernel-open" / "common"
 
 sys.path.insert(0, str(ROOT / "tests" / "vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import cc_cmd, run_probe
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -714,6 +713,7 @@ static struct {
     int (*saved_lock)(void *);
     void (*saved_unlock)(void *);
     struct nv_rs_pci *active_pci;
+    struct nv_rs_gpu_owner *worker_state_owner;
 } M;
 
 static void reset_mock(void)
@@ -756,6 +756,7 @@ static void reset_mock(void)
     M.misc_reg_calls = 0;
     M.misc_dereg_calls = 0;
     M.pm_hold_acquire_ret = 0;
+    M.worker_state_owner = NULL;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -1215,6 +1216,8 @@ int nv_rs_gpu_retry_gv100_p0_restore(void *storage) { (void)storage; M.p0_restor
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     (void)key;
     __atomic_add_fetch(&M.first_open_calls, 1, __ATOMIC_SEQ_CST);
+    if (M.worker_state_owner)
+        assert(strcmp(nv_rs_gpu_owner_worker_state(M.worker_state_owner), "starting") == 0);
     if (!M.first_open_runs_runtime_loop)
         return M.first_open_ret;
 
@@ -1568,9 +1571,14 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_queue_init() == 0);
     assert(nv_rs_gpu_owner_create(&pci, &info, &owner) == 0);
     M.active_pci = &pci;
+    M.worker_state_owner = owner;
     init_completion(&M.worker_gr_claimed);
     init_completion(&M.worker_allow_gr_done);
     init_completion(&M.worker_allow_exit);
+
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(!nv_rs_gpu_owner_aer_recovering(NULL));
+    assert(M.first_open_calls == 0 && pci.power_refs == 0);
 
     /* AER recovering blocks runtime_start with -EAGAIN; suspended blocks with -EIO. */
     nv_rs_gpu_owner_set_aer_recovering(owner, true);
@@ -1579,6 +1587,7 @@ static void test_runtime_kthread_and_requests(void)
     pci.suspended = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
     pci.suspended = false;
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
 
     /* Requests fail with -ENODEV before runtime worker is parked. */
     assert(nv_rs_runtime_request_gr_reset(&pci) == -ENODEV);
@@ -1587,6 +1596,7 @@ static void test_runtime_kthread_and_requests(void)
     /* Start live runtime worker thread */
     M.first_open_runs_runtime_loop = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_is_runtime_kthread() == false);
 
@@ -1618,8 +1628,10 @@ static void test_runtime_kthread_and_requests(void)
      * until worker exits, then reclaims cleanly and restarts! */
     __atomic_store_n(&M.first_open_ignore_stop_once, true, __ATOMIC_RELEASE);
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
 
     /* Allow deferred worker to exit, wait briefly, then start reclaims and spawns fresh worker. */
     complete(&M.worker_allow_exit);
@@ -1631,8 +1643,10 @@ static void test_runtime_kthread_and_requests(void)
         usleep(5000);
     }
     assert(restart_rc == 0);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == false);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
     nv_rs_gpu_owner_remove(owner);

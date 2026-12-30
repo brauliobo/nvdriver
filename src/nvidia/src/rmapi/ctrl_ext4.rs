@@ -25,8 +25,6 @@ pub const CMD_SMC_4201: u32 = 0x2080_4201;
 pub const CMD_THERM_8501: u32 = 0x2080_8501;
 /// `_nv058656rm` (1432 B): GV100 REA-verified (`st0=0x3a`, `stA=0x3a`).
 pub const CMD_THERM_8513: u32 = 0x2080_8513;
-/// `_nv058654rm` (2836 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
-pub const CMD_THERM_852B: u32 = 0x2080_852b;
 /// `_nv057638rm` (528 B): GV100 REA-verified (`st0=0x0`, `stA=0x0`).
 pub const CMD_THERM_852E: u32 = 0x2080_852e;
 /// `_nv057637rm` (912 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
@@ -515,7 +513,7 @@ fn check_le1_ok_inv(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080852b` / `0x2080c52d`: `u32@0 == 0` -> `INVALID_STATE`, else `INVALID_ARGUMENT`.
+/// `0x2080c52d`: `u32@0 == 0` -> `INVALID_STATE`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn therm_zero_invstate_else_invarg(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
@@ -730,7 +728,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_PMGR_A638 => pmgr_a638(params),
         CMD_PMGR_E6_E61E => pmgr_e61e_ms(params),
         CMD_PMGR_E6_E62A => pmgr_e62a_ms(params),
-        CMD_THERM_852B | CMD_THERM_C5_C52D => therm_zero_invstate_else_invarg(params),
+        CMD_THERM_C5_C52D => therm_zero_invstate_else_invarg(params),
         CMD_THERM_853E => zero_and_return(params, 4, status::OK),
         CMD_THERM_8545 => therm_8545_ms(params),
         CMD_CLK_9005 | CMD_CLK_9006 | CMD_CLK_9018 => clk_1unsup_else_inv(params),
@@ -772,3 +770,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext4_tests.rs"]
+mod tests;

@@ -1,13 +1,15 @@
 """Deterministic host C tests for runtime HSHUB serialization, snapshots, and queued ordering."""
 from __future__ import annotations
 
-import os
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/kernel-module-gate"))
+from c_fixture import compiled_c_harness
+
 HARNESS = """#include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -124,15 +126,13 @@ int main(int argc, char **argv) {
 class GpuOwnerHshubRaceTests(unittest.TestCase):
     def _run_mode(self, mode: str) -> None:
         owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
-        i, fn_s = owner.index("struct nv_rs_gpu_owner {"), owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
+        i = owner.index("enum nv_rs_worker_state {")
+        fn_s = owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
         s_end = owner.index("\n", owner.index("NV_RS_RUNTIME_FAST_TICK_MS", i))
         fn_e = owner.index("\n}\n", owner.index("int nv_rs_runtime_request_gr_reset(", fn_s)) + 3
         c_src = HARNESS.replace("/*STRUCT*/", owner[i:s_end]).replace("/*FUNCS*/", owner[fn_s:fn_e])
-        with tempfile.TemporaryDirectory() as tmp:
-            src, exe = Path(tmp) / "hshub_race.c", Path(tmp) / "hshub_race"
-            src.write_text(c_src, encoding="utf-8")
-            cc = [*os.environ.get("CC", "cc").split(), "-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"]
-            subprocess.run([*cc, str(src), "-o", str(exe)], check=True)
+        flags = ("-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-std=c11", "-pthread")
+        with compiled_c_harness("hshub_race", c_src, flags) as exe:
             subprocess.run([str(exe), mode], check=True, timeout=5)
 
     def test_timeouts_and_ordering_preserve_claimed_and_latest_words(self) -> None: self._run_mode("timeout")
