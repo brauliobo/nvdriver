@@ -26,10 +26,14 @@ save_module_parameters() (
     params_dir=$nvdriver_sysfs_module_root/$1/parameters
     [ -d "$2" ] || return 1
     entries=$(activation_root sh -c 'test -d "$1" && test -r "$1" && test -x "$1" && ls -1A -- "$1"' _ "$params_dir") || return 1
+    stage=$(mktemp -d "$2/.parameter.stage.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
     printf '%s\n' "$entries" | while IFS= read -r name; do
         [ -n "$name" ] || continue
-        activation_root test -r "$params_dir/$name" && activation_root cat -- "$params_dir/$name" > "$2/parameter.$name" || exit 1
-    done
+        activation_root test -r "$params_dir/$name" && activation_root cat -- "$params_dir/$name" > "$stage/parameter.$name" || exit 1
+    done || return 1
+    rm -f -- "$2"/parameter.* || return 1
+    for f in "$stage"/parameter.*; do [ -f "$f" ] || continue; mv -f -- "$f" "$2/" || return 1; done
 )
 
 saved_module_parameter_names() (
@@ -45,6 +49,7 @@ saved_module_parameter_names() (
 )
 
 saved_module_parameters_match() (
+    activation_root test -d "$nvdriver_sysfs_module_root/$2/parameters" || return 1
     names=$(saved_module_parameter_names "$1" "${3:-}" "${4:-}") || return
     for name in $names; do
         read_module_parameter "$1/parameter.$name" || return 1
@@ -127,21 +132,13 @@ configured_retention_policy() (
 
 apply_retention_policy() (
     [ "$#" -gt 0 ] || return 0
-    if [ "$#" -ne 1 ]; then
-        echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
-        return 1
-    fi
-    case "$1" in
-        retained_dma_flr=*) value=${1#*=} ;;
-        *)
-            echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
-            return 1
-            ;;
+    case "$#:$1" in
+        1:retained_dma_flr=*) value=${1#*=} ;;
+        *) echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2; return 1 ;;
     esac
-    if ! validate_retention_policy_value "$value"; then
-        echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2
-        return 1
-    fi
+    validate_retention_policy_value "$value" || {
+        echo "ABORT: cannot apply the saved DMA retention policy to the running module." >&2; return 1
+    }
     parameter=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention/parameters/retained_dma_flr
     read_module_parameter "$parameter" || return
     [ "$parameter_value" != "$value" ] || return 0

@@ -45,6 +45,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
 
         snap = self.tmp / "snap"
         snap.mkdir()
+        (snap / "parameter.stale").write_text("old\n")
         res = self.run_sh(
             f'retention_has_refcount 0 && activation_core_has_id deadbeef && '
             f'save_module_parameters nvidia_rs_dma_retention "{snap}" && '
@@ -52,6 +53,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f'with_saved_module_parameters "{snap}" "" "extra=1" printf "%s\\n"'
         )
         self.assertEqual((res.returncode, res.stdout.splitlines()), (0, ["retained_dma_flr=0000:b3:00.0", "extra=1"]), res.stderr)
+        self.assertFalse((snap / "parameter.stale").exists())
+        empty = self.tmp / "empty"; empty.mkdir()
+        self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{empty}" unloaded_mod').returncode, 0)
         self.assertNotEqual(self.run_sh(f'save_module_parameters missing_mod "{snap}"').returncode, 0)
         self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{self.tmp}/no-snap" nvidia_rs_dma_retention').returncode, 0)
         self.assertEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:b3:00.0"').returncode, 0)
