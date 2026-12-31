@@ -2874,6 +2874,7 @@ impl VgpuSession {
             }
             if chunk_len == remaining {
                 self.admit_request(self.large_rpc_hdr.function, backend)?;
+                self.large_rpc_active = false;
             }
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
@@ -6629,7 +6630,12 @@ mod tests {
             .encode(&mut cont[..RPC_HEADER_BYTES])
             .unwrap();
         assert_eq!(send(&mut session, &mut b, 100, &cont), Ok(()));
-        assert!(b.ctrl_calls == 5 && b.pub_pending && session.replies.find(91).is_some());
+        assert!(
+            b.ctrl_calls == 5
+                && b.pub_pending
+                && !session.large_rpc_active
+                && session.replies.find(91).is_some()
+        );
         // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
         // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
         let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
