@@ -2088,10 +2088,14 @@ impl VgpuSession {
         let mut ctrl_hdr = [0u8; 0x80];
         backend.read_guest_mem(ctrl_gpa, &mut ctrl_hdr)?;
         let ctrl = VgpuGspCtrlBuf::decode(&ctrl_hdr).map_err(|_| -22)?;
-        if self
-            .pending_setup
-            .is_some_and(|p| p.0 == ctrl_gpa && p.2.request_id == ctrl.request_id)
-        {
+        if self.pending_setup.is_some_and(|p| {
+            p.0 == ctrl_gpa
+                && p.2.request_id == ctrl.request_id
+                && p.2.response_buf == ctrl.response_buf
+                && p.2.msg_buf == ctrl.msg_buf
+                && p.2.shared_mem == ctrl.shared_mem
+                && p.2.event_buf == ctrl.event_buf
+        }) {
             return self.publish_setup_ack(backend);
         }
         self.pending_setup = None;
@@ -5811,12 +5815,32 @@ mod tests {
         assert!(s.setup_complete && s.pending_setup.is_none() && fb.finish == (1, 1));
         assert!(fb.retire == (false, 1, (1, true)) && s.response_buf_gpa == Some(resp_b_gpa));
         assert_eq!(rd(&mut fb, resp_b_gpa), 99);
-        let stale = BASE_GPA + 0x5000;
-        s.pending_setup = Some(PendingSetup(CTRL_GPA, stale, VgpuGspCtrlBuf::default()));
+        let mut ctrl_c = VgpuGspCtrlBuf::decode(&ctrl_b).unwrap();
+        ctrl_c.version = VGPU_GSP_CTRL_BUF_V2_VERSION;
+        let (stale, resp_c_gpa) = (BASE_GPA + 0x5000, BASE_GPA + 0x7000);
+        for (g, fail) in [(stale, true), (resp_c_gpa, false)] {
+            ctrl_c.response_buf.raw_addr = VgpuGspBufAddr::encode_sysmem(g, VgpuBufSize::Size4K);
+            ctrl_c.encode(&mut ctrl_b).unwrap();
+            fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+            if fail {
+                fb.fail_write_gpa = Some(stale);
+                assert_eq!(s.handle_doorbell(db, &mut fb), Err(-5));
+                assert!(s.pending_setup.is_some() && s.response_buf_gpa == Some(resp_b_gpa));
+            } else {
+                // Same request_id with updated response_buf revalidates and commits the new buffer.
+                s.handle_doorbell(db, &mut fb).unwrap();
+            }
+        }
+        assert!(
+            rd(&mut fb, stale) == 0
+                && rd(&mut fb, resp_c_gpa) == 99
+                && s.response_buf_gpa == Some(resp_c_gpa)
+                && fb.retire == (false, 2, (1, false))
+        );
+        fb.fail_write_gpa = None;
         fb.write_guest_mem(CTRL_GPA, &ctrl_a).unwrap();
         s.handle_doorbell(db, &mut fb).unwrap();
-        assert!(rd(&mut fb, stale) == 0 && s.response_buf_gpa == Some(RESP_GPA));
-        assert_eq!(fb.retire, (false, 2, (1, false)));
+        assert!(s.response_buf_gpa == Some(RESP_GPA) && fb.retire == (false, 3, (1, false)));
 
         // Teardown with failing response write returns Err and keeps ctrl/resp GPAs for retry.
         let mut ctrl_td = [0u8; 0x80];
