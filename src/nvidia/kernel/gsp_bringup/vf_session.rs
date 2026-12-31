@@ -1028,11 +1028,15 @@ pub(crate) fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
 
 pub(crate) fn allocates_root(top: &[u8]) -> bool { matches!(le_get::u32(top, 12), Some(0 | 1 | 0x41)) }
 
-/// A root allocation names its new client as both `hClient` (`+0`) and `hObjectNew` (`+8`).
-pub(crate) fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
-    let client = le_get::u32(top, 0).ok_or(status::INVALID_PARAM_STRUCT)?;
-    let object = le_get::u32(top, 8).ok_or(status::INVALID_PARAM_STRUCT)?;
-    if object == client { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
+/// Matches 580 `serverAllocClient` (`rm.rs:233-246`, `server.rs:2352`): requires a non-zero
+/// `hClient` (`+0`) and normalizes `hObjectNew` (`+8`) to `hClient`, ignoring the caller's
+/// requested `hObjectNew` value so reply restoration returns `hObjectNew == hClient`.
+pub(crate) fn check_root_shape(top: &mut [u8]) -> Result<(), NvStatus> {
+    if top.len() < 12 { return Err(status::INVALID_PARAM_STRUCT); }
+    let client = rd32(top, 0);
+    if client == 0 { return Err(status::INVALID_CLIENT); }
+    wr32(top, 8, client);
+    Ok(())
 }
 
 /// 580 `serverAllocClient` ordering: duplicate client handle is `INSERT_DUPLICATE_NAME`,
@@ -1661,11 +1665,16 @@ mod tests {
         let mut vf = empty_session();
         assert_eq!(vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), Ok(0));
         assert!(!allocates_root(&top) && !allocates_root(&top[..12]));
-        for class in [0, 1, 0x41] { wr32(&mut top, 12, class); assert!(allocates_root(&top)); }
-        for (off, v) in [(0, 0x20), (4, 0), (8, 0x20)] { wr32(&mut top, off, v); }
-        assert_eq!((check_root_shape(&top), check_root_shape(&top[..8])), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
-        wr32(&mut top, 8, 0x21);
-        assert_eq!(check_root_shape(&top), Err(status::INVALID_OBJECT_HANDLE));
+        for class in [0, 1, 0x41] {
+            for (off, v) in [(0, 0x20), (4, 0), (8, 0), (12, class)] { wr32(&mut top, off, v); }
+            assert!(allocates_root(&top));
+            assert_eq!(check_root_shape(&mut top), Ok(()));
+            assert_eq!(rd32(&top, 8), 0x20);
+        }
+        assert_eq!(check_root_shape(&mut top[..8]), Err(status::INVALID_PARAM_STRUCT));
+        wr32(&mut top, 0, 0);
+        assert_eq!(check_root_shape(&mut top), Err(status::INVALID_CLIENT));
+        wr32(&mut top, 0, 0x20);
         assert_eq!((check_new_root(&vf, G1, &top), check_new_root(&vf, G1, &top[..4])), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
         wr32(&mut top, 4, 0x55);
         assert_eq!(check_new_root(&vf, G1, &top), Err(status::OBJECT_NOT_FOUND));
