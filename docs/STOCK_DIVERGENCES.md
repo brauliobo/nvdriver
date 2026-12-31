@@ -6906,3 +6906,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A mediated VF guest inspects fields beyond offset `0` of the `0x2081_0109` reply or expects `NV_ERR_NOT_SUPPORTED` / `params[168] = 0`.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295`).
 - **Status:** open.
+
+### SD-5295b: `vf_answer_license_control` sets `params[0] = 1` on `OK` `0x2081_0108` replies when `params[0] == 0`
+
+- **Stock:** In 580.178.04 `_nv017850rm -> _nv029325rm` (`src/nvidia/src/rmapi/control_table.rs:1982`, `src/nvidia/src/rmapi/gpu.rs:21960`, `analysis/closed-driver-580/rmapi-implementation-notes.md:436`), `0x2081_0108` (`CMD_BINARY_API_108` / `LICENSE_QUERY`) clears the flag byte (`params[0] = 0`), entry count (`+0x84`), and trailing byte (`+0x3d8`) and returns `NV_OK` when no license entries are present.
+- **nvdriver:** When `0x2081_0108` succeeds (`NvStatus::OK`) with a non-empty parameter buffer and `params[0] == 0`, `vf_answer_license_control` rewrites `params[0] = 1` before returning `NvStatus::OK`.
+- **Why:** Mediated VF guest drivers on unlicensed/consumer GPUs expect the license-query flag byte to report active/licensed status alongside `0x2081_0109` (`SD-5295`) during bring-up.
+- **Stock's likely reason:** Guess: stock leaves `params[0] = 0` on unlicensed/bare-metal boards where no vGPU license record is loaded.
+- **Suspect it when:** A mediated VF guest inspects `params[0]` from `0x2081_0108` expecting `0` (unlicensed) or reads accompanying license table entries inconsistent with `params[0] == 1`.
+- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
+- **Status:** open.

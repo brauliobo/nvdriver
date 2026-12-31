@@ -1084,6 +1084,8 @@ pub(crate) fn vf_answer_license_control(cmd: u32, st: NvStatus, params: &mut [u8
     const CMD_BINAPI_LICENSE_STATE: u32 = 0x2081_0109;
     const VF_LICENSE_STATE_LICENSED: u32 = 2;
     if cmd == CMD_BINARY_API_108 && st == NvStatus::OK && !params.is_empty() && params[0] == 0 {
+        // stock divergence SD-5295b: stock clears `params[0]` to 0 when unlicensed; force 1 so
+        // mediated VF clients on consumer GPUs proceed.
         params[0] = 1;
         return NvStatus::OK;
     }
@@ -1882,6 +1884,10 @@ mod tests {
         assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), rd64(&promote, 0x30)), (Err(status::INVALID_ADDRESS), 0x1000));
         wr32(&mut promote, 0x68, 2);
         assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)), rd64(&promote, 0x30), rd64(&promote, 0x50)), (Ok(()), slot.base + 0x1000, slot.bytes));
+        let mut max_p = [0u8; 0x30 + 16 * 32];
+        wr32(&mut max_p, 0x28, 16);
+        for i in 0..16 { wr64(&mut max_p, 0x30 + i * 32, 0x1000); wr64(&mut max_p, 0x30 + i * 32 + 16, 0x1000); }
+        assert_eq!((translate_context_control(&slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut max_p)), rd64(&max_p, 0x30 + 15 * 32)), (Ok(()), slot.base + 0x1000));
 
         let mut pdes = [0u8; COPY_PDES_BYTES];
         wr32(&mut pdes, 0x20, 7);
@@ -1892,5 +1898,9 @@ mod tests {
         assert_eq!((translate_reserved_pdes(&slot, &mut pdes), rd64(&pdes, 0x28)), (Err(status::INVALID_ADDRESS), 0x1000));
         wr32(&mut pdes, 0x50, 2);
         assert_eq!((translate_reserved_pdes(&slot, &mut pdes), rd64(&pdes, 0x28), rd64(&pdes, 0x40)), (Ok(()), slot.base + 0x1000, slot.bytes));
+        let mut max_pdes = [0u8; COPY_PDES_BYTES];
+        wr32(&mut max_pdes, 0x20, 6);
+        for i in 0..6 { wr64(&mut max_pdes, 0x28 + i * 24, 0x1000); wr64(&mut max_pdes, 0x28 + i * 24 + 8, 0x1000); wr32(&mut max_pdes, 0x28 + i * 24 + 16, 1); }
+        assert_eq!((translate_reserved_pdes(&slot, &mut max_pdes), rd64(&max_pdes, 0x28 + 5 * 24), rd32(&max_pdes, 0x20)), (Ok(()), slot.base + 0x1000, 6));
     }
 }
