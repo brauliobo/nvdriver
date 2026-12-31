@@ -37,7 +37,7 @@ const _: () = {
     assert!(SEGMENT_ADDR + MAX_GUEST_FB_SEGMENTS * 8 == SEGMENT_LEN);
     assert!(SEGMENT_LEN + MAX_GUEST_FB_SEGMENTS * 8 == HEAP_ADDR);
     assert!(LOGS + 3 * 16 <= PROFILING);
-    assert!(PROFILING + 1 <= BOOTLOAD_PARAMS_BYTES);
+    assert!(PROFILING < BOOTLOAD_PARAMS_BYTES);
 };
 
 /// A range inside the plugin heap, as an offset from the heap base.
