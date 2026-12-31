@@ -7028,6 +7028,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 sem.max_gpu,
                 sem.max_backing,
             ) {
+                if let Some((c, h)) = rusd_ref {
+                    self.classes.rusd.remove_object(c, h);
+                }
+                if let Some(mem_obj) = mem {
+                    self.classes
+                        .memory
+                        .unpin_export(mem_obj.gpu, mem_obj.backing);
+                }
                 return status::INSUFFICIENT_RESOURCES;
             }
         }

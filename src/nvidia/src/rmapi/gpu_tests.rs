@@ -39753,6 +39753,13 @@ mod pr10_tests {
         for (o, v) in [(0, 1u32), (4, 0x101), (12, 0x104), (16, 7)] {
             p32(&mut exp, o, v);
         }
+        r.0.classes.fail_sem_surf_pin = true;
+        assert_eq!(
+            r.call(c1, CT, &[cl1, cl1, 0x0000_3d05, 0], &mut exp),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        r.0.classes.fail_sem_surf_pin = false;
         r.ok(c1, CT, &[cl1, cl1, 0x0000_3d05, 0], &mut exp);
         r.ok(c1, FR, &[cl1, cl1, cl1], &mut []);
         assert!(!r.0.classes.has_semsurf_waiters() && r.1.freed_pages.is_empty());

@@ -9916,6 +9916,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector: [`Self::insert_sem_surf_copy_for`] fails with `INSUFFICIENT_RESOURCES`.
     #[cfg(test)]
     pub fail_sem_surf_copy: bool,
+    /// Test-only fault injector: [`Self::pin_semsurf_backings`] fails, so the pin is refused.
+    #[cfg(test)]
+    pub fail_sem_surf_pin: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -10078,6 +10081,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             fail_entry_insert: false,
             #[cfg(test)]
             fail_sem_surf_copy: false,
+            #[cfg(test)]
+            fail_sem_surf_pin: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -10888,6 +10893,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         max_gpu: u32,
         max_backing: Option<Backing>,
     ) -> bool {
+        #[cfg(test)]
+        if self.fail_sem_surf_pin {
+            return false;
+        }
         if !self.memory.pin_export(sem_gpu, sem_backing) {
             return false;
         }
