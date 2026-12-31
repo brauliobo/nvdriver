@@ -397,6 +397,96 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             self.assertEqual((kept.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", "uvm_sysfs_compat=1", "uvm-sysfs-compat", "uvm_sysfs-compat=1", 'msg="x y"']), kept.stderr)
         self.assertNotEqual(self.run_sh('insmod_with_supported_nvdriver_args ""').returncode, 0)
 
+    def test_stage_and_verify_dma_retention_pair(self):
+        src, dst, victim = self.tmp / "pair_src", self.tmp / "pair_dst", self.tmp / "victim"
+        src.mkdir(); dst.mkdir(); victim.write_bytes(b"KEEP")
+        (src / "nvidia_rs.ko").write_bytes(b"CORE-PAIR"); (src / "nvidia_rs_dma_retention.ko").write_bytes(b"RET-PAIR")
+        os.symlink(victim, dst / "nvidia_rs.ko"); os.symlink(victim, dst / "dma-retention-pair.sha256")
+        wrap_log = self.tmp / "stage_wrap.log"
+        self.write_stub("sudo", f'printf "%s\\n" "$1" >> "{wrap_log}"; exec "$@"')
+        st = self.run_sh(f'stage_dma_retention_pair "{src}" "{dst}" sudo && verify_dma_retention_pair "{dst}"')
+        self.assertEqual((st.returncode, victim.read_bytes(), (dst / "nvidia_rs.ko").is_symlink()), (0, b"KEEP", False), st.stderr)
+        self.assertEqual(((dst / "dma-retention-install.paired").is_file(), (dst / "dma-retention-pair.sha256").stat().st_mode & 0o777, list(dst.glob(".dma-retention-pair.sha256.*"))), (True, 0o644, []))
+        self.assertTrue({"install", "mv"}.issubset(wrap_log.read_text().splitlines()))
+
+        sha_path = dst / "dma-retention-pair.sha256"; good_sha = sha_path.read_bytes()
+        for bad_sha in (good_sha + b"\n", good_sha.rstrip(b"\n")):
+            sha_path.write_bytes(bad_sha)
+            v = self.run_sh(f'verify_dma_retention_pair "{dst}"')
+            self.assertNotEqual(v.returncode, 0); self.assertIn("do not match the staged pair", v.stderr)
+        sha_path.unlink(); ext_sha = self.tmp / "ext.sha256"; ext_sha.write_bytes(good_sha); os.symlink(ext_sha, sha_path)
+        self.assertNotEqual(self.run_sh(f'verify_dma_retention_pair "{dst}"').returncode, 0)
+        sha_path.unlink(); sha_path.write_bytes(good_sha); (dst / "nvidia_rs.ko").write_bytes(b"TAMPERED")
+        self.assertNotEqual(self.run_sh(f'verify_dma_retention_pair "{dst}"').returncode, 0)
+
+        dir_dst = self.tmp / "pair_dir_sha"; (dir_dst / "dma-retention-pair.sha256").mkdir(parents=True)
+        self.assertNotEqual(self.run_sh(f'stage_dma_retention_pair "{src}" "{dir_dst}"').returncode, 0)
+        self.assertEqual(list(dir_dst.glob(".dma-retention-pair.sha256.*")), [])
+        for bad in (f'stage_dma_retention_pair "{src}" "{src}"', "verify_dma_retention_pair"):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+    def test_stage_companions_and_copy_verified_pair(self):
+        src1, src2, dst = self.tmp / "c1", self.tmp / "c2", self.tmp / "c_dst"
+        for d in (src1, src2, dst): d.mkdir()
+        a, b, dup = src1 / "nvidia_rs_drm.ko", src1 / "nvidia_rs_modeset.ko", src2 / "nvidia_rs_drm.ko"
+        a.write_bytes(b"DRM"); b.write_bytes(b"MODESET"); dup.write_bytes(b"DUP")
+        ok = self.run_sh(f'stage_nvdriver_companions "{dst}" "{a}" "{b}"')
+        self.assertEqual((ok.returncode, (dst / "nvidia_rs_drm.ko").read_bytes(), (dst / "nvidia_rs_modeset.ko").read_bytes()), (0, b"DRM", b"MODESET"), ok.stderr)
+        sym = src2 / "sym.ko"; os.symlink(a, sym); (dst / "isdir.ko").mkdir(); isdir_src = src2 / "isdir.ko"; isdir_src.write_bytes(b"X")
+        for bad in (f'stage_nvdriver_companions "{dst}"', f'stage_nvdriver_companions "{dst}" "{sym}"', f'stage_nvdriver_companions "{dst}" "{a}" "{dup}"', f'stage_nvdriver_companions "{dst}" "{isdir_src}"', f'stage_nvdriver_companions "{dst}" "{src1}/"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        psrc, pdst, pout = self.tmp / "cp_src", self.tmp / "cp_dst", self.tmp / "cp_out"
+        for d in (psrc, pdst, pout): d.mkdir()
+        (psrc / "nvidia_rs.ko").write_bytes(b"CORE1"); (psrc / "nvidia_rs_dma_retention.ko").write_bytes(b"RET1")
+        self.assertEqual(self.run_sh(f'stage_dma_retention_pair "{psrc}" "{pdst}" && copy_verified_dma_retention_pair "{pdst}" "{pout}"').returncode, 0)
+        self.assertEqual(((pout / "nvidia_rs.ko").read_bytes(), (pout / "nvidia_rs_dma_retention.ko").read_bytes()), (b"CORE1", b"RET1"))
+
+        zsrc, zdst, bad_out = self.tmp / "z_src", self.tmp / "z_dst", self.tmp / "cp_bad"
+        for d in (zsrc, zdst, bad_out): d.mkdir()
+        (zsrc / "nvidia_rs.ko.zst").write_bytes(b"ZST-CORE"); (zsrc / "nvidia_rs_dma_retention.ko.zst").write_bytes(b"ZST-RET")
+        (zsrc / "dma-retention-pair.sha256").write_text(self.run_sh(f'dma_retention_pair_hashes "{zsrc}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst').stdout)
+        z_ok = self.run_sh(f'copy_verified_dma_retention_pair "{zsrc}" "{zdst}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst')
+        self.assertEqual((z_ok.returncode, (zdst / "nvidia_rs.ko.zst").read_bytes()), (0, b"ZST-CORE"), z_ok.stderr)
+        (pdst / "nvidia_rs.ko").write_bytes(b"CORRUPT"); os.symlink(psrc / "nvidia_rs.ko", zsrc / "sym.ko")
+        for bad in (
+            f'copy_verified_dma_retention_pair "{zsrc}" "{zsrc}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst',
+            f'copy_verified_dma_retention_pair "{zsrc}" "{bad_out}" ../nvidia_rs.ko nvidia_rs_dma_retention.ko.zst',
+            f'copy_verified_dma_retention_pair "{zsrc}" "{bad_out}" missing.ko nvidia_rs_dma_retention.ko.zst',
+            f'copy_verified_dma_retention_pair "{zsrc}" "{bad_out}" sym.ko nvidia_rs_dma_retention.ko.zst',
+            f'copy_verified_dma_retention_pair "{pdst}" "{bad_out}"',
+        ):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertEqual(list(bad_out.iterdir()), [])
+
+    def test_restore_saved_module_and_remove_introduced_retention(self):
+        snap = self.tmp / "restore_snap"; snap.mkdir()
+        (snap / "nvidia_rs.ko").write_bytes(b"MOD"); (snap / "parameter.debug").write_text("1\n")
+        (snap / "parameter.override_me").write_text("old\n"); (snap / "parameter.sriov_reveal_armed").write_text("1\n")
+        ins_log = self.tmp / "restore_insmod.log"
+        self.write_stub("modinfo", 'printf "debug:d\\noverride_me:o\\ntarget_p:t\\n"')
+        self.write_stub("insmod", f': > "{ins_log}"; for a in "$@"; do printf "%s\\n" "$a" >> "{ins_log}"; done')
+        r_ok = self.run_sh(f'restore_saved_module "{snap}" nvidia_rs "override_me=new" "target_p=val"')
+        self.assertEqual((r_ok.returncode, ins_log.read_text().splitlines()), (0, [str(snap / "nvidia_rs.ko"), "debug=1", "override_me=new", "target_p=val"]), r_ok.stderr)
+        os.symlink(snap / "nvidia_rs.ko", snap / "sym_mod.ko")
+        for bad in (f'restore_saved_module "{snap}" nvidia_rs', f'restore_saved_module "{snap}" "../bad" ""', f'restore_saved_module "{snap}" sym_mod ""', f'restore_saved_module "{snap}" missing ""'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        rm_log = self.tmp / "rmmod.log"; self.write_stub("rmmod", f'printf "%s\\n" "$*" > "{rm_log}"')
+        ret_dir = self.sysfs / "nvidia_rs_dma_retention"; (ret_dir / "notes").mkdir(parents=True)
+        (ret_dir / "notes" / ".note.gnu.build-id").write_bytes(b"RET-ID"); (ret_dir / "refcnt").write_text("1\n")
+        good_img, bad_img = self.tmp / "ret_good.ko", self.tmp / "ret_bad.ko"
+        good_img.write_bytes(b"RET-ID"); bad_img.write_bytes(b"OTHER-ID")
+        m_fail = self.run_sh(f'remove_introduced_retention "{bad_img}"')
+        self.assertNotEqual(m_fail.returncode, 0); self.assertIn("does not match the replacement image", m_fail.stderr); self.assertFalse(rm_log.exists())
+        r_fail = self.run_sh(f'remove_introduced_retention "{good_img}"')
+        self.assertNotEqual(r_fail.returncode, 0); self.assertIn("zero reference count", r_fail.stderr); self.assertFalse(rm_log.exists())
+        self.assertNotEqual(self.run_sh("remove_introduced_retention").returncode, 0)
+        (ret_dir / "refcnt").write_text("0\n")
+        rm_ok = self.run_sh(f'remove_introduced_retention "{good_img}"')
+        self.assertEqual((rm_ok.returncode, rm_log.read_text().strip()), (0, "nvidia_rs_dma_retention"), rm_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

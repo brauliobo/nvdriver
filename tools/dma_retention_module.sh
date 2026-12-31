@@ -445,3 +445,87 @@ insmod_with_supported_nvdriver_args() (
     done
     insmod "$module" "$@"
 )
+
+restore_saved_module() {
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" &&
+        [ ! -L "$1/$2.ko" ] && [ -f "$1/$2.ko" ] || return 1
+    with_saved_module_parameters "$1" "$3" "${4:-}" insmod_with_supported_nvdriver_args "$1/$2.ko"
+}
+
+stage_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2; shift 2
+    [ "$(stat -L -c '%d:%i' -- "$source")" != "$(stat -L -c '%d:%i' -- "$dest")" ] || return 1
+    hashes=$(dma_retention_pair_hashes "$source") || return 1
+    record_dma_retention_install "$dest" "$@" || return 1
+    "$@" install -m 0644 -T -- "$source/nvidia_rs.ko" "$dest/nvidia_rs.ko" || return 1
+    "$@" install -m 0644 -T -- "$source/nvidia_rs_dma_retention.ko" "$dest/nvidia_rs_dma_retention.ko" || return 1
+    installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
+    if [ "$hashes" != "$installed_hashes" ]; then
+        echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2; return 1
+    fi
+    tmp=$dest/.dma-retention-pair.sha256.$$
+    if ! "$@" rm -f -- "$tmp" || ! printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null ||
+        ! "$@" chmod 0644 -- "$tmp" || ! "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256"; then
+        "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :; return 1
+    fi
+)
+
+stage_nvdriver_companions() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
+    dest=$1; shift
+    nl='
+'
+    seen=$nl
+    for file do
+        base=${file##*/}
+        case "$base" in ''|.|..|*"$nl"*) return 1 ;; esac
+        case "$seen" in *"$nl$base$nl"*) return 1 ;; esac
+        seen="$seen$base$nl"
+        [ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$dest/$base" ] || return 1
+    done
+    for file do
+        base=${file##*/}
+        install -m 0644 -T -- "$file" "$dest/$base" && cmp -s -- "$file" "$dest/$base" || return 1
+    done
+)
+
+verify_dma_retention_pair() (
+    if [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] && [ -d "$1" ] &&
+        [ ! -L "$1/dma-retention-pair.sha256" ] && [ -f "$1/dma-retention-pair.sha256" ] &&
+        hashes=$(dma_retention_pair_hashes "$@") &&
+        printf '%s\n' "$hashes" | cmp -s -- "$1/dma-retention-pair.sha256" -; then
+        return 0
+    fi
+    echo "ABORT: nvidia_rs and nvidia_rs_dma_retention do not match the staged pair in ${1:-}; restage both modules." >&2
+    return 1
+)
+
+copy_verified_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2 module=${3:-nvidia_rs.ko} retention=${4:-nvidia_rs_dma_retention.ko}
+    for f in "$module" "$retention"; do case "$f" in ''|.|..|*/*) return 1 ;; esac; done
+    [ ! -L "$source/dma-retention-pair.sha256" ] && [ -f "$source/dma-retention-pair.sha256" ] || return 1
+    verify_dma_retention_pair "$source" "$module" "$retention" || return 1
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        [ ! -d "$dest/$f" ] || return 1
+        [ ! -e "$dest/$f" ] || [ "$(stat -L -c '%d:%i' -- "$source/$f")" != "$(stat -L -c '%d:%i' -- "$dest/$f")" ] || return 1
+    done
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        tmp=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+        if ! cp -f -- "$source/$f" "$tmp" || ! chmod 0644 -- "$tmp" || ! mv -fT -- "$tmp" "$dest/$f"; then
+            rm -f -- "$tmp" >/dev/null 2>&1 || :; return 1
+        fi
+    done
+    verify_dma_retention_pair "$dest" "$module" "$retention"
+)
+
+remove_introduced_retention() {
+    if [ "$#" -ne 1 ] || [ -z "$1" ] || ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
+        echo "ABORT: loaded DMA retention module does not match the replacement image." >&2; return 1
+    fi
+    if ! retention_has_refcount 0; then
+        echo "ABORT: cannot remove DMA retention without a zero reference count." >&2; return 1
+    fi
+    rmmod nvidia_rs_dma_retention
+}
