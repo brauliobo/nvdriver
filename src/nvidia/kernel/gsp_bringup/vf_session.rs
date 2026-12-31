@@ -1228,8 +1228,11 @@ pub(crate) fn floorsweeping_gpcs(stride: usize) -> Option<usize> {
 /// Re-lays one engine's floorsweeping block from `gpcs` GPCs to the guest's 64, zero-filling.
 pub(crate) fn encode_floorsweeping(src: &[u8], gpcs: usize, dst: &mut [u8]) {
     const TPC_PER_GPC: usize = 32;
+    let Some(dst) = dst.get_mut(..FLOORSWEEPING_GUEST_STRIDE) else {
+        return;
+    };
     zero(dst);
-    if gpcs == 0 || gpcs > 64 || src.len() < (34 + 5 * gpcs) * 4 || dst.len() < FLOORSWEEPING_GUEST_STRIDE {
+    if gpcs == 0 || gpcs > 64 || src.len() < (34 + 5 * gpcs) * 4 {
         return;
     }
     let (mut from, mut to) = (0, 0);
@@ -2042,13 +2045,17 @@ mod tests {
         let w = |off| rd32(&guest, off);
         assert_eq!([w(0), w(4), w(48), w(52), w(260), w(516), w(520), w(776), w(900), w(904), w(1160), w(1204), w(1412)], [1, 2, 13, 0, 14, 26, 27, 39, 70, 71, 83, 94, 0]);
         let sdk = [7u8; 1424];
-        encode_floorsweeping(&sdk, 64, &mut guest);
-        assert_eq!(&guest[..], &sdk[..FLOORSWEEPING_GUEST_STRIDE]);
-        for (src, gpcs, len) in [(&r580[..372], 12, FLOORSWEEPING_GUEST_STRIDE), (&r580[..], 0, FLOORSWEEPING_GUEST_STRIDE), (&sdk[..], 65, FLOORSWEEPING_GUEST_STRIDE), (&r580[..], 12, 64)] {
-            let mut dst = [0xeeu8; FLOORSWEEPING_GUEST_STRIDE];
-            encode_floorsweeping(src, gpcs, &mut dst[..len]);
-            assert!(dst[..len].iter().all(|&b| b == 0));
+        let mut wide = [0xa5u8; 1424];
+        encode_floorsweeping(&sdk, 64, &mut wide);
+        assert_eq!((&wide[..FLOORSWEEPING_GUEST_STRIDE], &wide[FLOORSWEEPING_GUEST_STRIDE..]), (&sdk[..FLOORSWEEPING_GUEST_STRIDE], &[0xa5u8; 8][..]));
+        for (src, gpcs) in [(&r580[..372], 12), (&r580[..], 0), (&sdk[..], 65)] {
+            let mut dst = [0xeeu8; 1424];
+            encode_floorsweeping(src, gpcs, &mut dst);
+            assert!(dst[..FLOORSWEEPING_GUEST_STRIDE].iter().all(|&b| b == 0) && dst[FLOORSWEEPING_GUEST_STRIDE..].iter().all(|&b| b == 0xee));
         }
+        let mut short = [0xeeu8; 64];
+        encode_floorsweeping(&r580, 12, &mut short);
+        assert!(short.iter().all(|&b| b == 0xee));
     }
 
     #[test]
