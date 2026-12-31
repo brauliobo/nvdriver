@@ -981,6 +981,10 @@ struct nv_rs_rmapi_file {
     struct list_head semsurf_events;
     refcount_t semsurf_event_refs;
     unsigned int semsurf_event_count;
+    /* Updated with smp_store_release under nv_rs_rmapi_lock so nv_rs_rmapi_poll() and the
+     * unlocked fast path of nv_rs_rmapi_get_event_data() can check readiness via READ_ONCE(). */
+    u32 semsurf_events_queued;
+    bool semsurf_events_closed;
     /* FIFO of data-bearing OS events (`NV_ESC_RM_GET_EVENT_DATA` -> `NvUnixEvent`). */
     spinlock_t event_lock;
     struct list_head event_queue;
@@ -12532,8 +12536,11 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    context->semsurf_events_closed = true;
     list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
         list_del(&event->link);
+        if (context->semsurf_events_queued > 0)
+            smp_store_release(&context->semsurf_events_queued, context->semsurf_events_queued - 1);
         nv_rs_semsurf_event_free(event);
     }
     nv_rs_rmapi_take_kcb_joins_locked(&kcb_joins);
@@ -13441,7 +13448,7 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
             more_ev = !list_empty(&context->event_queue);
         }
         spin_unlock_irqrestore(&context->event_lock, flags);
-        if (ev_node || locked || list_empty(&context->semsurf_events))
+        if (ev_node || locked || READ_ONCE(context->semsurf_events_queued) == 0)
             break;
         /* Only this path takes the RM lock: an ordinary drain must not wait behind an RM call. */
         if (nv_rs_rmapi_lock_acquire_interruptible())
@@ -13455,13 +13462,14 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
         data.info16 = ev_node->info16;
         kfree(ev_node);
         queued = true;
-        /* Unlocked hint when !locked, as in nv_rs_rmapi_poll(): semsurf_events is only changed under nv_rs_rmapi_lock. */
-        more = (more_ev || !list_empty(&context->semsurf_events)) ? 1u : 0u;
+        more = (more_ev || READ_ONCE(context->semsurf_events_queued) != 0) ? 1u : 0u;
     } else if (locked) {
         event = list_first_entry_or_null(&context->semsurf_events, struct nv_rs_semsurf_event, link);
         if (event) {
             data = event->data;
             list_del(&event->link);
+            if (context->semsurf_events_queued > 0)
+                smp_store_release(&context->semsurf_events_queued, context->semsurf_events_queued - 1);
             nv_rs_semsurf_event_free(event);
             queued = true;
             more = !list_empty(&context->semsurf_events) ? 1u : 0u;
@@ -16419,7 +16427,7 @@ u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
     kuid_t uid = current_uid();
 
     lockdep_assert_held(&nv_rs_rmapi_lock);
-    if (!context)
+    if (!context || context->semsurf_events_closed)
         return 0;
     if (nv_rs_semsurf_events_outstanding >= NV_RS_SEMSURF_EVENTS_MAX ||
         context->semsurf_event_count >= NV_RS_SEMSURF_EVENTS_PER_FILE)
@@ -16463,9 +16471,14 @@ void nv_rs_rmapi_semsurf_event_post(u64 reservation, u32 handle, u64 serial, u32
     if (!event)
         return;
     context = event->context;
+    if (context->semsurf_events_closed) {
+        nv_rs_semsurf_event_free(event);
+        return;
+    }
     event->data = (struct nv_rs_unix_event){ .h_object = handle, .info32 = status };
     event->serial = serial;
     list_add_tail(&event->link, &context->semsurf_events);
+    smp_store_release(&context->semsurf_events_queued, context->semsurf_events_queued + 1);
     wake_up_interruptible(&context->wait);
 }
 
@@ -16481,6 +16494,8 @@ void nv_rs_rmapi_semsurf_event_purge(u64 owner, u64 serial)
         if (event->serial != serial)
             continue;
         list_del(&event->link);
+        if (context->semsurf_events_queued > 0)
+            smp_store_release(&context->semsurf_events_queued, context->semsurf_events_queued - 1);
         nv_rs_semsurf_event_free(event);
     }
 }
@@ -16852,13 +16867,13 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
         clear_bit(0, &context->events);
         return EPOLLPRI | EPOLLIN;
     }
-    if (!list_empty(&context->semsurf_events))
+    if (READ_ONCE(context->semsurf_events_queued) != 0)
         return EPOLLPRI | EPOLLIN;
     /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
     if (!test_bit(0, &context->events))
         return 0;
     /* Report a posted dataless event once, matching stock `nvidia_poll`. */
-    if (test_and_clear_bit(0, &context->events) || !list_empty(&context->semsurf_events))
+    if (test_and_clear_bit(0, &context->events) || READ_ONCE(context->semsurf_events_queued) != 0)
         return EPOLLPRI | EPOLLIN;
     return 0;
 }

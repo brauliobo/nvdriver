@@ -19,15 +19,9 @@ FIXTURE = r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef unsigned refcount_t;
-typedef int wait_queue_head_t;
-typedef int spinlock_t;
-typedef unsigned kuid_t;
+#define READ_ONCE(x) (x)
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef unsigned refcount_t; typedef int wait_queue_head_t; typedef int spinlock_t; typedef unsigned kuid_t;
 static kuid_t test_uid;
 struct list_head { struct list_head *next, *prev; };
 struct nv_rs_rmapi_event_node {
@@ -41,6 +35,8 @@ struct nv_rs_rmapi_file {
     struct list_head semsurf_events;
     refcount_t semsurf_event_refs;
     unsigned int semsurf_event_count;
+    u32 semsurf_events_queued;
+    bool semsurf_events_closed;
     unsigned long events;
     wait_queue_head_t wait;
     spinlock_t event_lock;
@@ -186,8 +182,20 @@ int main(void)
     assert(nv_rs_rmapi_get_event_data(&files[0], (u8 *)&request, sizeof(request)) == 0);
     assert(request.status == 0 && request.more == 0);
     assert(record.h_object == 17 && record.info32 == error + 1);
-    assert(files[0].semsurf_event_refs == 1);
+    assert(files[0].semsurf_event_refs == 1 && files[0].semsurf_events_queued == 0);
     assert(nv_rs_semsurf_events_outstanding == 0);
+    assert(list_empty(&nv_rs_semsurf_event_credits));
+
+    /* Post-after-close frees outstanding reservation instead of leaking context and credits. */
+    assert(nv_rs_rmapi_lock_acquire_interruptible() == 0);
+    u64 late = nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[0]);
+    assert(late && files[0].semsurf_event_refs == 2 && nv_rs_semsurf_events_outstanding == 1);
+    files[0].semsurf_events_closed = true;
+    assert(nv_rs_rmapi_semsurf_event_reserve((uintptr_t)&files[0]) == 0);
+    nv_rs_rmapi_semsurf_event_post(late, 19, 4, error);
+    nv_rs_rmapi_node_unlock();
+    assert(files[0].semsurf_event_refs == 1 && files[0].semsurf_events_queued == 0);
+    assert(list_empty(&files[0].semsurf_events) && nv_rs_semsurf_events_outstanding == 0);
     assert(list_empty(&nv_rs_semsurf_event_credits));
     return 0;
 }
