@@ -980,6 +980,7 @@ struct nv_rs_rmapi_file {
     unsigned long events;
     struct list_head semsurf_events;
     refcount_t semsurf_event_refs;
+    unsigned int semsurf_event_count;
     /* FIFO of data-bearing OS events (`NV_ESC_RM_GET_EVENT_DATA` -> `NvUnixEvent`). */
     spinlock_t event_lock;
     struct list_head event_queue;
@@ -1133,6 +1134,7 @@ static void nv_rs_semsurf_event_free(struct nv_rs_semsurf_event *event)
     lockdep_assert_held(&nv_rs_rmapi_lock);
     list_del(&event->credit);
     nv_rs_semsurf_events_outstanding--;
+    event->context->semsurf_event_count--;
     nv_rs_rmapi_context_put(event->context);
     kfree(event);
 }
@@ -13427,8 +13429,6 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
     BUILD_BUG_ON(sizeof(data) != 16);
     if (size != 16)
         return -EINVAL;
-    if (nv_rs_rmapi_lock_acquire_interruptible())
-        return -ERESTARTSYS;
     spin_lock_irqsave(&context->event_lock, flags);
     if (!list_empty(&context->event_queue)) {
         ev_node = list_first_entry(&context->event_queue,
@@ -13446,9 +13446,12 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
         data.info16 = ev_node->info16;
         kfree(ev_node);
         queued = true;
+        /* Unlocked hint, as in nv_rs_rmapi_poll(): semsurf_events is only changed under nv_rs_rmapi_lock. */
         more = (more_ev || !list_empty(&context->semsurf_events)) ? 1u : 0u;
-        status = 0u;
-    } else {
+    } else if (!list_empty(&context->semsurf_events)) {
+        /* Only this path takes the RM lock: an ordinary drain must not wait behind an RM call. */
+        if (nv_rs_rmapi_lock_acquire_interruptible())
+            return -ERESTARTSYS;
         event = list_first_entry_or_null(&context->semsurf_events, struct nv_rs_semsurf_event, link);
         if (event) {
             data = event->data;
@@ -13456,12 +13459,13 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
             nv_rs_semsurf_event_free(event);
             queued = true;
             more = !list_empty(&context->semsurf_events) ? 1u : 0u;
-            status = 0u;
-        } else {
-            status = test_and_clear_bit(0, &context->events) ? 0u : NV_RS_STATUS_OBJECT_NOT_FOUND;
         }
+        nv_rs_rmapi_node_unlock();
     }
-    nv_rs_rmapi_node_unlock();
+    if (queued)
+        status = 0u;
+    else
+        status = test_and_clear_bit(0, &context->events) ? 0u : NV_RS_STATUS_OBJECT_NOT_FOUND;
     if (queued) {
         u64 address = 0;
 
@@ -16411,7 +16415,7 @@ u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
     if (!context)
         return 0;
     if (nv_rs_semsurf_events_outstanding >= NV_RS_SEMSURF_EVENTS_MAX ||
-        refcount_read(&context->semsurf_event_refs) > NV_RS_SEMSURF_EVENTS_PER_FILE)
+        context->semsurf_event_count >= NV_RS_SEMSURF_EVENTS_PER_FILE)
         return 0;
 
     list_for_each_entry(event, &nv_rs_semsurf_event_credits, credit) {
@@ -16429,6 +16433,7 @@ u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
     INIT_LIST_HEAD(&event->link);
     list_add(&event->credit, &nv_rs_semsurf_event_credits);
     refcount_inc(&context->semsurf_event_refs);
+    context->semsurf_event_count++;
     nv_rs_semsurf_events_outstanding++;
     return (u64)(unsigned long)event;
 }

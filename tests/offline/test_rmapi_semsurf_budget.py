@@ -1,9 +1,13 @@
-import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+try:
+    from ._compiler import cc_cmd
+except ImportError:
+    from _compiler import cc_cmd
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +40,7 @@ struct nv_rs_rmapi_event_node {
 struct nv_rs_rmapi_file {
     struct list_head semsurf_events;
     refcount_t semsurf_event_refs;
+    unsigned int semsurf_event_count;
     unsigned long events;
     wait_queue_head_t wait;
     spinlock_t event_lock;
@@ -218,7 +223,7 @@ class RmapiSemsurfBudgetTests(unittest.TestCase):
             binary = Path(work) / "events"
             fixture.write_text("\n".join([FIXTURE, structures, *statuses, *functions, CHECK]))
             subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", fixture, "-o", binary],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror", fixture, "-o", binary],
                 check=True,
             )
             subprocess.run([binary], check=True, timeout=5)
