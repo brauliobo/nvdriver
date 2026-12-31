@@ -2092,6 +2092,7 @@ impl VgpuSession {
             p.0 == ctrl_gpa
                 && p.3 == ctrl_info.raw_addr
                 && p.2.request_id == ctrl.request_id
+                && p.2.guest_os_type == ctrl.guest_os_type
                 && p.2.response_buf == ctrl.response_buf
                 && p.2.msg_buf == ctrl.msg_buf
                 && p.2.shared_mem == ctrl.shared_mem
@@ -5880,10 +5881,21 @@ mod tests {
             &mut fb,
         )
         .unwrap();
+        // A same-ID retry changing only `guest_os_type` must commit the updated OS type.
+        fb.fail_write_gpa = Some(stale);
+        ctrl_c.guest_os_type = 1;
+        ctrl_c.encode(&mut ctrl_b).unwrap();
+        fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        assert_eq!(s.handle_doorbell(db, &mut fb), Err(-5));
         fb.fail_write_gpa = None;
+        ctrl_c.guest_os_type = 2;
+        ctrl_c.encode(&mut ctrl_b).unwrap();
+        fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        s.handle_doorbell(db, &mut fb).unwrap();
+        assert_eq!(s.guest_os_type, 2);
         fb.write_guest_mem(CTRL_GPA, &ctrl_a).unwrap();
         s.handle_doorbell(db, &mut fb).unwrap();
-        assert!(s.response_buf_gpa == Some(RESP_GPA) && fb.retire == (false, 3, (1, false)));
+        assert!(s.response_buf_gpa == Some(RESP_GPA) && fb.retire == (false, 4, (1, false)));
 
         // Teardown with failing response write returns Err and keeps ctrl/resp GPAs for retry.
         let mut ctrl_td = [0u8; 0x80];
