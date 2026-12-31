@@ -583,6 +583,11 @@ impl Regs {
         v
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
+        self.try_rd(a)
+    }
+
     pub fn try_rd(&self, a: u32) -> Result<u32, i32> {
         let mut v = u32::MAX;
         let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
@@ -590,7 +595,11 @@ impl Regs {
     }
 
     pub fn wr(&self, a: u32, v: u32) {
-        unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        let _ = self.wr_checked(a, v);
+    }
+
+    pub fn wr_checked(&self, a: u32, v: u32) -> Result<(), i32> {
+        self.try_wr(a, v)
     }
 
     pub fn try_wr(&self, a: u32, v: u32) -> Result<(), i32> {
@@ -1191,6 +1200,13 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    /// Requests a caller keeps waiting on after the transport gave up on their reply: `(function, sequence)`.
+    /// Unlike the stale ring, an entry stays recognized when its reply arrives even if later stale records wrap.
+    watched: [(u32, u32); LATE_REPLY_WATCHES],
+    watched_next: usize,
+    /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
+    /// has been processed.
+    answered: Option<u32>,
     parked: fw::Parked,
     /// The parked request's reply; allocated by the first one.
     park_buf: Option<Bytes>,
@@ -2996,6 +3012,68 @@ impl Ga10xGsp {
         self.stale_next = self.stale_next.wrapping_add(1);
     }
 
+    /// The record of the latest request, when the transport gave up on its reply; the caller now waits on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn watch_last_request(&mut self) -> Option<StaleMark> {
+        let index = self.stale_next.checked_sub(1)?;
+        let (function, seq) = self.stale[index % self.stale.len()];
+        if function == 0 || seq != self.rpc_seq.wrapping_sub(1) {
+            return None;
+        }
+        if self.watched.iter().any(|&w| w == (function, seq)) {
+            return Some(StaleMark { function, seq });
+        }
+        let slot = self
+            .watched
+            .iter()
+            .position(|w| w.0 == 0)
+            .unwrap_or(self.watched_next % self.watched.len());
+        self.watched_next = slot + 1;
+        self.watched[slot] = (function, seq);
+        Some(StaleMark { function, seq })
+    }
+
+    /// Whether `mark`'s reply has yet to come. GSP-RM answers its command queue in order, so a request is settled once
+    /// GSP-RM has answered it or any later request, whether its reply was dropped or its watch and stale record are
+    /// still held or not.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
+        !self.answered_since(mark.seq)
+    }
+
+    /// The caller no longer waits on `mark`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
+        if let Some(watch) = self
+            .watched
+            .iter_mut()
+            .find(|w| w.0 == mark.function && w.1 == mark.seq)
+        {
+            *watch = (0, 0);
+        }
+    }
+
+    /// Whether `(function, seq)` is a reply to a request this transport sent, recorded or not.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn issued_reply(&self, function: u32, seq: u32) -> bool {
+        let issued = self.rpc_seq.wrapping_sub(seq).wrapping_sub(1) < 1 << 31;
+        function != 0 && function < nv_rs_core::gpu::gsp_rpc::event::FIRST_EVENT && issued
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn note_answered(&mut self, seq: u32) {
+        if !self.answered_since(seq) {
+            self.answered = Some(seq);
+        }
+    }
+
+    /// Whether GSP-RM has answered `seq` or a later request.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn answered_since(&self, seq: u32) -> bool {
+        self.answered
+            .is_some_and(|answered| answered.wrapping_sub(seq) < 1 << 31)
+    }
+
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
         for s in self.stale.iter_mut() {
             if s.0 == function && s.0 != 0 && s.1 == seq {
@@ -3110,6 +3188,17 @@ impl Ga10xGsp {
             self.flush_ecc_acks_in_poll();
         }
     }
+}
+
+/// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
+const LATE_REPLY_WATCHES: usize = 4;
+
+/// A request whose reply the transport gave up on.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleMark {
+    function: u32,
+    seq: u32,
 }
 
 /// A header that does not parse is no post: `recv` drops the message.
@@ -8494,8 +8583,9 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
         return None;
     }
     // SAFETY: `p` is a zeroed allocation of the state's size. All-zero is valid for its fields (integers, bools, raw
-    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these three, written before any reference exists.
+    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these four, written before any reference exists.
     unsafe {
+        ptr::addr_of_mut!((*p).answered).write(None);
         ptr::addr_of_mut!((*p).parked).write(fw::Parked::Free);
         ptr::addr_of_mut!((*p).park_buf).write(None);
         ptr::addr_of_mut!((*p).owed_ctrl).write(OwedReply::None);
@@ -8907,6 +8997,8 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
 #[cfg(test)]
 unsafe extern "C" {
     fn fixture_gsp_regs(on: bool);
+    fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+    fn fixture_gsp_regs_of(pci: *mut c_void);
     fn fixture_clock_advance(ns: u64);
     fn fixture_ga10x_errors() -> core::ffi::c_ulong;
     fn fixture_access_reset();
@@ -9002,7 +9094,6 @@ pub(crate) fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mu
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     struct RegsOff;
     impl Drop for RegsOff {
@@ -11795,5 +11886,132 @@ mod tests {
                 assert_owed_ctrl_failed_stale(gsp, 0);
             });
         }
+    }
+
+    #[test]
+    fn regs_rd_checked_and_wr_checked_propagate_values_and_errors() {
+        use super::{
+            fixture_gsp_read_fails_once, fixture_gsp_regs, fixture_gsp_regs_of, test_pci_remove,
+            with_test_pci, Regs, EIO, ENODEV,
+        };
+        use core::ptr;
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: resets single-threaded test register fixture state even on panic.
+                unsafe {
+                    fixture_gsp_read_fails_once(0, 0);
+                    fixture_gsp_regs_of(ptr::null_mut());
+                    fixture_gsp_regs(false);
+                }
+            }
+        }
+        // SAFETY: single-threaded kernel-unit register fixture.
+        unsafe { fixture_gsp_regs(true) };
+        let _guard = RegsReset;
+
+        let regs = Regs(ptr::null_mut());
+        assert_eq!(regs.wr_checked(0x0010_0400, 0xdead_beef), Ok(()));
+        assert_eq!(regs.rd_checked(0x0010_0400), Ok(0xdead_beef));
+        regs.wr(0x0010_0404, 0xcafe_babe);
+        assert_eq!(regs.rd_checked(0x0010_0404), Ok(0xcafe_babe));
+
+        // SAFETY: single-threaded test fixture hook for a single failing read.
+        unsafe { fixture_gsp_read_fails_once(0x0010_0400, EIO) };
+        assert_eq!(regs.rd_checked(0x0010_0400), Err(EIO));
+        assert_eq!(regs.rd_checked(0x0010_0400), Ok(0xdead_beef));
+
+        with_test_pci(|pci| {
+            // SAFETY: binds the register fixture to `pci` for this closure.
+            unsafe { fixture_gsp_regs_of(pci) };
+            let pci_regs = Regs(pci);
+            assert_eq!(pci_regs.wr_checked(0x0010_0408, 0x1234_5678), Ok(()));
+            assert_eq!(pci_regs.rd_checked(0x0010_0408), Ok(0x1234_5678));
+            test_pci_remove(pci);
+            assert_eq!(pci_regs.rd_checked(0x0010_0408), Err(ENODEV));
+            assert_eq!(pci_regs.wr_checked(0x0010_0408, 0x8765_4321), Err(ENODEV));
+            // SAFETY: detach `pci` before `with_test_pci` closes it.
+            unsafe { fixture_gsp_regs_of(ptr::null_mut()) };
+        });
+    }
+
+    #[test]
+    fn late_reply_watch_lifecycle_slot_reuse_and_eviction() {
+        use super::{alloc_state, LATE_REPLY_WATCHES};
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        let function = 0x4c;
+
+        // Guards: empty stale ring, zero function, and non-latest sequence all return None.
+        assert_eq!(gsp.watch_last_request(), None);
+        gsp.rpc_seq = 1;
+        gsp.mark_stale(0, 0);
+        assert_eq!(gsp.watch_last_request(), None);
+        gsp.rpc_seq = 5;
+        gsp.mark_stale(function, 3);
+        assert_eq!(gsp.watch_last_request(), None);
+
+        // Fill table with dedup checks, release a middle slot, and verify reuse + ring eviction.
+        let mut marks = std::vec::Vec::new();
+        for i in 0..LATE_REPLY_WATCHES as u32 {
+            let seq = 10 + i;
+            gsp.rpc_seq = seq + 1;
+            gsp.mark_stale(function, seq);
+            let m = gsp.watch_last_request().unwrap();
+            assert_eq!(gsp.watch_last_request(), Some(m));
+            assert!(gsp.awaits_late_reply(m));
+            marks.push(m);
+        }
+        assert_eq!(gsp.watched.iter().filter(|w| w.0 != 0).count(), LATE_REPLY_WATCHES);
+        gsp.release_late_reply(marks[1]);
+        assert!(gsp.awaits_late_reply(marks[1]));
+        gsp.rpc_seq = 21;
+        gsp.mark_stale(function, 20);
+        let reused = gsp.watch_last_request().unwrap();
+        assert_eq!(gsp.watched[1], (function, 20));
+        // Next watch on a full table evicts watched_next % len (slot 2).
+        gsp.rpc_seq = 22;
+        gsp.mark_stale(function, 21);
+        let evicted_in = gsp.watch_last_request().unwrap();
+        assert_eq!(gsp.watched[2], (function, 21));
+        assert!(!gsp.watched.contains(&(function, 12)));
+
+        // Ordered answering settles exact/older marks regardless of release or eviction; never regresses.
+        gsp.note_answered(12);
+        assert!(!gsp.awaits_late_reply(marks[0]) && !gsp.awaits_late_reply(marks[1]));
+        assert!(!gsp.awaits_late_reply(marks[2]) && gsp.awaits_late_reply(marks[3]));
+        assert!(gsp.awaits_late_reply(reused) && gsp.awaits_late_reply(evicted_in));
+        gsp.note_answered(10);
+        assert_eq!(gsp.answered, Some(12));
+        gsp.note_answered(21);
+        assert!(!gsp.awaits_late_reply(reused) && !gsp.awaits_late_reply(evicted_in));
+    }
+
+    #[test]
+    fn late_reply_issued_reply_and_u32_wraparound() {
+        use super::alloc_state;
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        let function = 0x4c;
+
+        gsp.rpc_seq = 0;
+        gsp.mark_stale(function, u32::MAX);
+        let max_mark = gsp.watch_last_request().unwrap();
+        assert!(gsp.issued_reply(function, u32::MAX) && !gsp.issued_reply(function, 0));
+        assert!(!gsp.issued_reply(0, u32::MAX) && !gsp.issued_reply(0x1000, u32::MAX));
+        assert!(gsp.awaits_late_reply(max_mark));
+
+        gsp.rpc_seq = 2;
+        gsp.mark_stale(function, 1);
+        let after_wrap = gsp.watch_last_request().unwrap();
+        assert!(gsp.issued_reply(function, 0) && gsp.issued_reply(function, 1));
+        assert!(!gsp.issued_reply(function, 2));
+
+        gsp.note_answered(0);
+        assert!(!gsp.awaits_late_reply(max_mark) && gsp.awaits_late_reply(after_wrap));
+        gsp.note_answered(u32::MAX);
+        assert_eq!(gsp.answered, Some(0));
+        gsp.note_answered(1);
+        assert!(!gsp.awaits_late_reply(after_wrap));
     }
 }
