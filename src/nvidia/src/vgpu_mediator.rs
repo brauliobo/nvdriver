@@ -2337,9 +2337,7 @@ impl VgpuSession {
             ReplyBody::Saved(frame)
             | ReplyBody::Free(frame)
             | ReplyBody::Recovery(frame)
-            | ReplyBody::FrameError(frame) => {
-                &self.frames[*frame][..reply.reply_len]
-            }
+            | ReplyBody::FrameError(frame) => &self.frames[*frame][..reply.reply_len],
             ReplyBody::Error(header) => &header[..],
             ReplyBody::ShortError => &self.replies.short_errors[slot][..reply.reply_len],
         };
@@ -2400,9 +2398,10 @@ impl VgpuSession {
             status,
         };
         let recovery = self.request_may_settle_publication(hdr.function);
-        let slot = self
-            .replies
-            .record(reply, ReplyBody::dispatched(hdr.function, staging, recovery))?;
+        let slot = self.replies.record(
+            reply,
+            ReplyBody::dispatched(hdr.function, staging, recovery),
+        )?;
         self.publish_owed_reply(
             slot,
             backend,
