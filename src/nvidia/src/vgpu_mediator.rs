@@ -998,22 +998,27 @@ struct OwedReply {
 const SHORT_ERROR_INLINE_BYTES: usize = RPC_HEADER_BYTES + 0x28 + 32;
 
 /// Where an owed reply's bytes live: a dispatched reply and an executed FREE keep their whole frame, an error reply is
-/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, so its reply goes
-/// at once whatever publication is still pending, which keeps fencing the next request's admission.
+/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, and neither does a
+/// page-directory recovery control, so their replies go at once whatever publication is still pending, which keeps
+/// fencing the next request's admission. A recovery reply is never the saved reply, so acknowledging it keeps the
+/// older saved reply owed.
 #[derive(Clone, Copy)]
 enum ReplyBody {
     Saved(usize),
     Free(usize),
+    Recovery(usize),
     Error([u8; RPC_HEADER_BYTES]),
     ShortError,
     FrameError(usize),
 }
 
 impl ReplyBody {
-    /// The reply to a request the dispatcher ran in `frame`.
-    const fn dispatched(function: u32, frame: usize) -> Self {
+    /// The reply to a request the dispatcher ran in `frame`; `recovery` marks a page-directory control.
+    const fn dispatched(function: u32, frame: usize, recovery: bool) -> Self {
         if function == vgpu_func::FREE {
             Self::Free(frame)
+        } else if recovery {
+            Self::Recovery(frame)
         } else {
             Self::Saved(frame)
         }
@@ -1021,7 +1026,10 @@ impl ReplyBody {
 
     const fn frame(&self) -> Option<usize> {
         match *self {
-            Self::Saved(frame) | Self::Free(frame) | Self::FrameError(frame) => Some(frame),
+            Self::Saved(frame)
+            | Self::Free(frame)
+            | Self::Recovery(frame)
+            | Self::FrameError(frame) => Some(frame),
             Self::Error(_) | Self::ShortError => None,
         }
     }
@@ -1090,7 +1098,8 @@ impl RpcReplies {
     }
 
     /// The reply in `slot` was delivered to the guest: it goes, and so does every reply recorded before it, except
-    /// that a `FREE` or an unadmitted error reply runs behind a saved reply while that reply waits for publication,
+    /// that a `FREE`, a page-directory recovery control or an unadmitted error reply runs behind a saved reply while
+    /// that reply waits for publication,
     /// so acknowledging it leaves the older `Saved` reply intact. True if any older reply was still owed and dropped
     /// (which the caller records as abandoned).
     fn acknowledged(&mut self, slot: usize) -> bool {
@@ -2325,7 +2334,10 @@ impl VgpuSession {
             return Ok(());
         };
         let bytes = match &owed.body {
-            ReplyBody::Saved(frame) | ReplyBody::Free(frame) | ReplyBody::FrameError(frame) => {
+            ReplyBody::Saved(frame)
+            | ReplyBody::Free(frame)
+            | ReplyBody::Recovery(frame)
+            | ReplyBody::FrameError(frame) => {
                 &self.frames[*frame][..reply.reply_len]
             }
             ReplyBody::Error(header) => &header[..],
@@ -2387,9 +2399,10 @@ impl VgpuSession {
             stat_seq: hdr.sequence,
             status,
         };
+        let recovery = self.request_may_settle_publication(hdr.function);
         let slot = self
             .replies
-            .record(reply, ReplyBody::dispatched(hdr.function, staging))?;
+            .record(reply, ReplyBody::dispatched(hdr.function, staging, recovery))?;
         self.publish_owed_reply(
             slot,
             backend,
@@ -3182,14 +3195,20 @@ impl VgpuSession {
                 if payload.len() < 8 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                if (rd_u32(payload, 0), rd_u32(payload, 4))
+                let guest_major = rd_u32(payload, 0);
+                let guest_minor = rd_u32(payload, 4);
+                if (guest_major, guest_minor)
                     < (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
                 {
                     rpc.rpc_result_private = rpc_result::NOT_SUPPORTED;
                     return rpc_result::NOT_SUPPORTED;
                 }
-                self.negotiated_vgx_major = VGX_MAJOR_VERSION_NUMBER_620;
-                self.negotiated_vgx_minor = VGX_MINOR_VERSION_NUMBER_620;
+                self.negotiated_vgx_major = guest_major.min(VGX_MAJOR_VERSION_NUMBER_620);
+                self.negotiated_vgx_minor = if guest_major <= VGX_MAJOR_VERSION_NUMBER_620 {
+                    guest_minor
+                } else {
+                    VGX_MINOR_VERSION_NUMBER_620
+                };
                 wr_u32(payload, 0, self.negotiated_vgx_major);
                 wr_u32(payload, 4, self.negotiated_vgx_minor);
                 let st = backend.set_guest_system_info(
@@ -6316,9 +6335,12 @@ mod tests {
         assert!(!r.holds(0) && !r.clear() && !r.acknowledged(0) && !r.acknowledged(99));
         assert!(r.spare_frames().eq([0, 1, 2]));
 
-        let saved = ReplyBody::dispatched(vf::GSP_RM_CONTROL, 0);
-        let free = ReplyBody::dispatched(vf::FREE, 1);
+        let saved = ReplyBody::dispatched(vf::GSP_RM_CONTROL, 0, false);
+        let free = ReplyBody::dispatched(vf::FREE, 1, true);
+        let recovery = ReplyBody::dispatched(vf::RM_API_CONTROL, 3, true);
         assert_eq!((saved.frame(), free.frame()), (Some(0), Some(1)));
+        assert!(matches!(free, ReplyBody::Free(1)) && matches!(recovery, ReplyBody::Recovery(3)));
+        assert_eq!(recovery.frame(), Some(3));
         assert_eq!((err.frame(), ReplyBody::ShortError.frame()), (None, None));
         assert_eq!(ReplyBody::FrameError(2).frame(), Some(2));
 
@@ -6567,6 +6589,44 @@ mod tests {
         wr_u32(&mut rm_unset, RPC_HEADER_BYTES + 0x18, 4);
         assert_eq!(send(&mut session, &mut b, 89, &rm_unset), Ok(()));
         assert!(b.pub_pending && session.replies.saved().is_some());
+        // A full-size SET_PAGE_DIRECTORY control, past the inline error buffer, is a recovery reply: it is
+        // published at once and acknowledging it leaves `91` owed.
+        let mut full_pd = [0u8; RPC_HEADER_BYTES + 0x28 + 0x40];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 0x40, 98, 1)
+            .encode(&mut full_pd[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut full_pd,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut full_pd, RPC_HEADER_BYTES + 0x10, 0x40);
+        assert_eq!(send(&mut session, &mut b, 98, &full_pd), Ok(()));
+        assert!(b.ctrl_calls == 4 && b.pub_pending && session.replies.find(91).is_some());
+        // The same recovery control reassembled from a fragmented primary and a continuation is also
+        // published at once, and `91` stays owed.
+        let mut frag_pd = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (VGPU_MAX_SINGLE_RPC_BYTES - RPC_HEADER_BYTES) as u32,
+            20,
+            1,
+        )
+        .encode(&mut frag_pd[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(
+            &mut frag_pd,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut frag_pd, RPC_HEADER_BYTES + 0x10, 4200);
+        assert_eq!(send(&mut session, &mut b, 99, &frag_pd), Ok(()));
+        let mut cont = [0u8; RPC_HEADER_BYTES + 160];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 160, 21, 1)
+            .encode(&mut cont[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 100, &cont), Ok(()));
+        assert!(b.ctrl_calls == 5 && b.pub_pending && session.replies.find(91).is_some());
         // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
         // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
         let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
@@ -6576,7 +6636,7 @@ mod tests {
         assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
         assert!(b.inner.free_count == 1 && !b.pub_pending && session.has_pending_rpc_reply());
         assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
-        assert!(b.ctrl_calls == 3 && !session.has_pending_rpc_reply());
+        assert!(b.ctrl_calls == 5 && !session.has_pending_rpc_reply());
         let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
         b.read_guest_mem(MSG_GPA, &mut out).unwrap();
         b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
@@ -6648,6 +6708,32 @@ mod tests {
         wr_u32(&mut old_large, RPC_HEADER_BYTES + 4, 0xff);
         assert_eq!(send(&mut session, &mut b, 97, &old_large), Ok(()));
         assert_eq!(session.stats.last_rpc_result, rpc_result::NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn set_guest_system_info_negotiates_guest_minor_at_major_620() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut b);
+        let mut negotiate = |id: u32, major: u32, minor: u32| {
+            let mut f = [0u8; RPC_HEADER_BYTES + 0x10];
+            RpcHeader::request(vgpu_func::SET_GUEST_SYSTEM_INFO, 0x10, id, 1)
+                .encode(&mut f[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut f, RPC_HEADER_BYTES, major);
+            wr_u32(&mut f, RPC_HEADER_BYTES + 4, minor);
+            let mut rid = [0u8; 4];
+            wr_u32(&mut rid, 0, id);
+            b.write_guest_mem(CTRL_GPA + 4, &rid).unwrap();
+            b.write_guest_mem(MSG_GPA, &f).unwrap();
+            session
+                .handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, &mut b)
+                .unwrap();
+            (session.negotiated_vgx_major, session.negotiated_vgx_minor)
+        };
+        // A guest at major 620 keeps its own minor; a newer major is clamped to 620 with the 620 minor.
+        assert_eq!(negotiate(1, 620, 0x20), (620, 0x20));
+        assert_eq!(negotiate(2, 621, 0x01), (620, VGX_MINOR_VERSION_NUMBER_620));
     }
 
     #[test]
