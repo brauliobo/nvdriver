@@ -140,7 +140,7 @@ apply_retention_policy() (
     parameter=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention/parameters/retained_dma_flr
     read_module_parameter "$parameter" || return
     [ "$parameter_value" != "$value" ] || return 0
-    printf '%s\000' "$value" | tee "$parameter" >/dev/null || return
+    printf '%s\000' "$value" | activation_root tee "$parameter" >/dev/null || return
     read_module_parameter "$parameter" || return
     [ "$parameter_value" = "$value" ]
 )
