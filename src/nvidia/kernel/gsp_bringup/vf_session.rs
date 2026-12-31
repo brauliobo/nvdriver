@@ -577,7 +577,11 @@ impl VfSession {
             if r.pri != pri && (r.configured_gfids != 0 || r.config_reg != 0) {
                 return;
             }
+            let added = r.pri == 0;
             (r.pri, r.chram) = (pri, chram);
+            if added {
+                for (_, slot) in self.slots.iter_mut() { slot.ready = false; }
+            }
         }
     }
 
@@ -631,9 +635,14 @@ impl VfSession {
     ) -> Result<usize, NvStatus> {
         if guest == 0 || handle == 0 { return Err(status::INVALID_CLIENT); }
         if !Self::client_partition(gfid).contains(&index) { return Err(status::INVALID_ARGUMENT); }
-        let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
         let st = rm_status(reply.map_err(|(err, _)| err));
         if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
+            if self.clients.iter().enumerate().any(|(i, c)| {
+                i != index && c.handle != 0 && (c.handle == handle || (c.gfid == gfid && c.guest == guest))
+            }) {
+                return Err(status::INVALID_STATE);
+            }
+            let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
             let retry_same = slot.handle == handle
                 && slot.guest == guest
                 && slot.root_lifetime == RmObjectLifetime::AllocUnconfirmed;
@@ -704,6 +713,11 @@ impl VfSession {
         };
         if ch.client == 0 || ch.handle == 0 || !VfChannels::partition(ch.gfid).contains(&slot) {
             return Err(status::INVALID_ARGUMENT);
+        }
+        if lifetime == RmObjectLifetime::Live
+            && self.channel_for_doorbell(ch.gfid, ch.runlist, ch.guest_chid).is_some()
+        {
+            return Err(status::INVALID_STATE);
         }
         let Some(dst) = self.channels.get_mut(slot) else {
             return Err(status::INVALID_ARGUMENT);
@@ -1318,6 +1332,8 @@ mod tests {
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Ok(0));
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Err(status::INVALID_STATE));
         assert_eq!(vf.record_client_alloc(0, G1, 8, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 7, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
         assert!(vf.owns_client_handle(0x100) && !vf.owns_client_handle(0x101) && vf.active_client(G1, 0x100) == Ok(0));
         assert_eq!((vf.firmware_client(G1, 7), vf.firmware_client(G1, 0)), (Ok(0x100), Err(status::INVALID_CLIENT)));
         assert_eq!((vf.guest_client(G1, 0x100), vf.guest_client(G2, 0x100)), (7, 0));
@@ -1378,6 +1394,8 @@ mod tests {
         let slot4 = vf.free_channel_slot(G1).unwrap();
         assert_eq!(vf.record_channel_alloc(slot4, mk_ch(5, 1, 5, 0xa000), Ok(0), |_, _| panic!("must retain")), Ok(()));
         assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 5);
+        let slot5 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot5, mk_ch(6, 1, 5, 0xb000), Ok(0), |_, _| panic!("must retain")), Err(status::INVALID_STATE));
         assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(vf.channel_for_token(G1, tok).is_none());
 
@@ -1456,6 +1474,7 @@ mod tests {
                 vf.record_runlist(0, 0x3000, 0);
                 assert_eq!(vf.runlists[0].pri, 0x1000);
                 vf.record_runlist(1, 0x2000, 0);
+                assert!(vf.slot(G1).is_none());
                 vio.fail_write = Some(0x2304);
                 assert!(!vf.publish_vmmu(&mut vio, G1, || Ok(()), || Ok(())));
                 assert!(vf.slot(G1).is_none());
