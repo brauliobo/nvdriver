@@ -2088,9 +2088,15 @@ impl VgpuSession {
         let mut ctrl_hdr = [0u8; 0x80];
         backend.read_guest_mem(ctrl_gpa, &mut ctrl_hdr)?;
         let ctrl = VgpuGspCtrlBuf::decode(&ctrl_hdr).map_err(|_| -22)?;
+        if ctrl.version != VGPU_GSP_CTRL_BUF_V1_VERSION
+            && ctrl.version != VGPU_GSP_CTRL_BUF_V2_VERSION
+        {
+            return Err(-22);
+        }
         if self.pending_setup.is_some_and(|p| {
             p.0 == ctrl_gpa
                 && p.3 == ctrl_info.raw_addr
+                && p.2.version == ctrl.version
                 && p.2.request_id == ctrl.request_id
                 && p.2.guest_os_type == ctrl.guest_os_type
                 && p.2.response_buf == ctrl.response_buf
@@ -2101,12 +2107,6 @@ impl VgpuSession {
             return self.publish_setup_ack(backend);
         }
         self.pending_setup = None;
-
-        if ctrl.version != VGPU_GSP_CTRL_BUF_V1_VERSION
-            && ctrl.version != VGPU_GSP_CTRL_BUF_V2_VERSION
-        {
-            return Err(-22);
-        }
 
         let Some(resp_gpa) = ctrl.response_buf.gpa() else {
             return Err(-22);
@@ -5825,9 +5825,18 @@ mod tests {
         assert_eq!(s.handle_doorbell(db, &mut fb), Err(-16));
         assert!(!s.setup_complete && fb.finish == (0, 1) && s.retirement_pending == Some(true));
         assert_eq!(rd(&mut fb, resp_b_gpa), 0);
+        let saved_ver = [ctrl_b[0], ctrl_b[1], ctrl_b[2], ctrl_b[3]];
         ctrl_b[..4].fill(0);
         fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
         fb.retire.0 = false;
+        assert_eq!(s.handle_doorbell(db, &mut fb), Err(-22));
+        assert!(
+            rd(&mut fb, resp_b_gpa) == 0
+                && fb.finish == (0, 1)
+                && s.retirement_pending == Some(true)
+        );
+        ctrl_b[..4].copy_from_slice(&saved_ver);
+        fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
         s.handle_doorbell(db, &mut fb).unwrap();
         assert!(s.setup_complete && s.pending_setup.is_none() && fb.finish == (1, 1));
         assert!(fb.retire == (false, 1, (1, true)) && s.response_buf_gpa == Some(resp_b_gpa));
