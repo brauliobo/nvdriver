@@ -53,6 +53,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         )
         self.assertEqual((res.returncode, res.stdout.splitlines()), (0, ["retained_dma_flr=0000:b3:00.0", "extra=1"]), res.stderr)
         self.assertNotEqual(self.run_sh(f'save_module_parameters missing_mod "{snap}"').returncode, 0)
+        self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{self.tmp}/no-snap" nvidia_rs_dma_retention').returncode, 0)
         self.assertEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:b3:00.0"').returncode, 0)
         self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:00:00.0"').returncode, 0)
         self.assertEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:00:00.0" "retained_dma_flr=0000:b3:00.0"').returncode, 0)

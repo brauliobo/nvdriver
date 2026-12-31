@@ -24,20 +24,18 @@ read_module_parameter() {
 
 save_module_parameters() (
     params_dir=$nvdriver_sysfs_module_root/$1/parameters
-    activation_root test -d "$params_dir" && activation_root test -r "$params_dir" &&
-        activation_root test -x "$params_dir" && [ -d "$2" ] || return 1
-    for parameter in "$params_dir"/*; do
-        [ -e "$parameter" ] || continue
-        activation_root test -r "$parameter" || return 1
-        activation_root cat -- "$parameter" > "$2/parameter.${parameter##*/}" || return 1
+    [ -d "$2" ] || return 1
+    entries=$(activation_root sh -c 'test -d "$1" && test -r "$1" && test -x "$1" && ls -1A -- "$1"' _ "$params_dir") || return 1
+    printf '%s\n' "$entries" | while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        activation_root test -r "$params_dir/$name" && activation_root cat -- "$params_dir/$name" > "$2/parameter.$name" || exit 1
     done
 )
 
 saved_module_parameter_names() (
-    skip_override=${2:-}
-    skip_override=${skip_override%%=*}
-    skip_target=${3:-}
-    skip_target=${skip_target%%=*}
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || return 1
+    skip_override=${2:-}; skip_override=${skip_override%%=*}
+    skip_target=${3:-}; skip_target=${skip_target%%=*}
     for parameter in "$1"/parameter.*; do
         [ -f "$parameter" ] || continue
         name=${parameter##*/parameter.}
