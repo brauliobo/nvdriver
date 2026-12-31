@@ -52,6 +52,12 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f'with_saved_module_parameters "{snap}" "" "extra=1" printf "%s\\n"'
         )
         self.assertEqual((res.returncode, res.stdout.splitlines()), (0, ["retained_dma_flr=0000:b3:00.0", "extra=1"]), res.stderr)
+        self.assertNotEqual(self.run_sh(f'save_module_parameters missing_mod "{snap}"').returncode, 0)
+        self.assertEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:b3:00.0"').returncode, 0)
+        self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:00:00.0"').returncode, 0)
+        self.assertEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention "retained_dma_flr=0000:00:00.0" "retained_dma_flr=0000:b3:00.0"').returncode, 0)
+        (ret_mod / "parameters" / "retained_dma_flr").write_text("0000:00:00.0\n")
+        self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{snap}" nvidia_rs_dma_retention').returncode, 0)
         self.write_stub("sudo", 'case "$*" in *secret*) exit 1;; esac; exec "$@"')
         (ret_mod / "parameters" / "secret").write_text("1\n")
         self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 save_module_parameters nvidia_rs_dma_retention "{snap}"').returncode, 0)
@@ -65,26 +71,24 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("modprobe", 'echo "options nvidia-rs-dma-retention retained-dma-flr=\\"0000:b3:00.0\\""')
         res = self.run_sh("configured_retention_policy")
         self.assertEqual((res.returncode, res.stdout.strip()), (0, "retained_dma_flr=0000:b3:00.0"), res.stderr)
-        bad_bdf = self.run_sh('configured_retention_policy "retained_dma_flr=not-a-bdf"')
-        self.assertNotEqual(bad_bdf.returncode, 0)
-        self.assertIn("requires a PCI address", bad_bdf.stderr)
-        self.assertNotEqual(self.run_sh('configured_retention_policy "retained_dma_flr=0000:b3:20.0"').returncode, 0)
-        bad_opt = self.run_sh('configured_retention_policy "unknown_opt=1"')
-        self.assertNotEqual(bad_opt.returncode, 0)
-        self.assertIn("unsupported DMA retention option", bad_opt.stderr)
+        for bad, msg in (("retained_dma_flr=not-a-bdf", "requires a PCI address"), ("retained_dma_flr=0000:b3:20.0", "requires a PCI address"), ("unknown_opt=1", "unsupported DMA retention option")):
+            r = self.run_sh(f'configured_retention_policy "{bad}"')
+            self.assertNotEqual(r.returncode, 0, bad); self.assertIn(msg, r.stderr)
         param = self.sysfs / "nvidia_rs_dma_retention" / "parameters" / "retained_dma_flr"
         param.parent.mkdir(parents=True)
         param.write_text("0000:b3:00.0\n")
         self.assertEqual(self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"').returncode, 0)
         for bad in ("other=1", "retained_dma_flr", "retained_dma_flr=invalid", "retained_dma_flr=0000:b3:20.0"):
             self.assertNotEqual(self.run_sh(f'apply_retention_policy "{bad}"').returncode, 0, bad)
-
         param.write_text("0000:00:00.0\n")
         sudo_log = self.tmp / "sudo.log"
         self.write_stub("sudo", f'printf "%s\\n" "$*" >> "{sudo_log}"; exec "$@"')
         changed = self.run_sh('activation_via_sudo=1 apply_retention_policy "retained_dma_flr=0000:b3:00.0"')
         self.assertEqual((changed.returncode, param.read_bytes().rstrip(b"\0")), (0, b"0000:b3:00.0"), changed.stderr)
         self.assertIn(f"tee {param}", sudo_log.read_text())
+        param.write_text("0000:00:00.0\n")
+        self.write_stub("tee", "cat >/dev/null")
+        self.assertNotEqual(self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"').returncode, 0)
 
 
 if __name__ == "__main__":

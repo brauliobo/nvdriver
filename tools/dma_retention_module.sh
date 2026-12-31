@@ -23,7 +23,10 @@ read_module_parameter() {
 }
 
 save_module_parameters() (
-    for parameter in "$nvdriver_sysfs_module_root/$1"/parameters/*; do
+    params_dir=$nvdriver_sysfs_module_root/$1/parameters
+    activation_root test -d "$params_dir" && activation_root test -r "$params_dir" &&
+        activation_root test -x "$params_dir" && [ -d "$2" ] || return 1
+    for parameter in "$params_dir"/*; do
         [ -e "$parameter" ] || continue
         activation_root test -r "$parameter" || return 1
         activation_root cat -- "$parameter" > "$2/parameter.${parameter##*/}" || return 1
@@ -51,6 +54,10 @@ saved_module_parameters_match() (
         read_module_parameter "$nvdriver_sysfs_module_root/$2/parameters/$name" || return 1
         [ "$saved_value" = "$parameter_value" ] || return 1
     done
+    if [ -n "${3:-}" ] && [ "${3%%=*}" != "${4:+${4%%=*}}" ]; then
+        read_module_parameter "$nvdriver_sysfs_module_root/$2/parameters/${3%%=*}" || return
+        [ "$parameter_value" = "${3#*=}" ] || return 1
+    fi
     if [ -n "${4:-}" ]; then
         read_module_parameter "$nvdriver_sysfs_module_root/$2/parameters/${4%%=*}" || return
         [ "$parameter_value" = "${4#*=}" ] || return 1
