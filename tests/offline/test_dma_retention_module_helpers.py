@@ -302,12 +302,15 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         dst_sym = img_dir / "dst_sym.ko"; os.symlink(other, dst_sym)
         r_sym = self.run_sh(f'copy_module_image "{raw}" "{dst_sym}"')
         self.assertEqual((r_sym.returncode, dst_sym.is_symlink(), dst_sym.read_bytes(), other.read_bytes()), (0, False, b"ELF-KO-DATA", b"OTHER-TARGET"), r_sym.stderr)
-        cp_stub = self.write_stub("cp", 'while [ "$#" -gt 1 ]; do shift; done; printf PARTIAL > "$1"; exit 1')
+        cp_ran = self.tmp / "cp.ran"
+        cp_stub = self.write_stub("cp", f': > "{cp_ran}"; while [ "$#" -gt 1 ]; do shift; done; printf PARTIAL > "$1"; exit 1')
         try:
             self.assertNotEqual(self.run_sh(f'copy_module_image "{raw}" "{keep_out}"').returncode, 0)
-            self.assertEqual((keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (b"KEEP-EXISTING", []))
+            self.assertEqual((cp_ran.exists(), keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (True, b"KEEP-EXISTING", []))
         finally:
             cp_stub.unlink()
+        r_rep = self.run_sh(f'copy_module_image "{raw}" "{keep_out}"')
+        self.assertEqual((r_rep.returncode, keep_out.read_bytes()), (0, b"ELF-KO-DATA"), r_rep.stderr)
         gz_orig = gz.read_bytes(); gz_link = img_dir / "link.ko.gz"; os.symlink(gz, gz_link)
         for alias in (gz, gz_link):
             self.assertNotEqual(self.run_sh(f'copy_module_image "{gz}" "{alias}"').returncode, 0, alias)
