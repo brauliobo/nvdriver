@@ -3574,14 +3574,16 @@ impl Ga10xGsp {
         {
             return;
         }
-        let slot = self.watched_malformed
-            .iter()
-            .position(|w| w.0 == 0 || self.answered_since(w.1))
-            .unwrap_or_else(|| {
+        let slot = match self.watched_malformed.iter().position(|w| w.0 == 0 || self.answered_since(w.1)) {
+            Some(slot) => slot,
+            // An unwatched record must not evict a settlement whose mark a caller still awaits.
+            None if record_unwatched => return,
+            None => {
                 let s = self.watched_malformed_next % LATE_REPLY_WATCHES;
                 self.watched_malformed_next = self.watched_malformed_next.wrapping_add(1);
                 s
-            });
+            }
+        };
         self.watched_malformed[slot] = (function, seq);
     }
 
@@ -8928,10 +8930,7 @@ impl Ga10xGsp {
                 self.step_ada_tpc_ovr();
             }
             match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end) {
-                Ok(true) => {
-                    self.note_answered(seq);
-                    return Ok(());
-                }
+                Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => {
                     self.running = false;
@@ -9049,6 +9048,7 @@ impl Ga10xGsp {
             );
             EIO
         })?;
+        self.note_answered(seq);
         self.note(
             b"gmc: GSP_INIT answered (ms after booter-load, NV_STATUS, static info bytes)\0",
             (now_ns() - t0) / 1_000_000,
@@ -13167,6 +13167,25 @@ mod tests {
             let m1b = watch(g, 1);
             assert!(g.drain_events() == 0 && g.answered.is_none() && g.awaits_late_reply(m0) && !g.awaits_late_reply(m1b));
             (g.release_late_reply(m0), g.release_late_reply(m1b));
+        });
+    }
+
+    #[test]
+    fn unwatched_malformed_keeps_unreleased_settlements() {
+        use super::{function, test_rm_ctrl_reply_hdr, with_test_rm_replies};
+        let (f, ok_buf) = (function::GSP_RM_CONTROL, test_rm_ctrl_reply_hdr(0));
+        let ok = ok_buf.as_slice();
+        let watch = |g: &mut super::Ga10xGsp, seq: u32| {
+            (g.rpc_seq = seq.wrapping_add(1), g.mark_stale(f, seq));
+            g.watch_last_request().unwrap()
+        };
+        with_test_rm_replies(&[(f, ok); 1], |g| {
+            let ms = [0, 1, 2, 3].map(|s| watch(g, s));
+            (0..4).for_each(|s| g.settle_malformed_watch(f, s, false));
+            assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)));
+            g.settle_malformed_watch(f, 99, true);
+            assert!(!g.watched_malformed.contains(&(f, 99)));
+            assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)));
         });
     }
 }
