@@ -1240,25 +1240,53 @@ impl nvlink_gsp::ProbeLog for NvlinkLog {
     }
 }
 
-/// Allocates a heap-backed [`Ga10xGpu`] without staging it on the stack, then initializes
-/// Rust-repr enum fields in [`Ga10xGpu::vf`] whose `None`/default tags may be non-zero.
+/// Allocates a heap-backed [`Ga10xGpu`] without staging it on the stack, initializing all
+/// non-zero-valid fields of [`Ga10xGpu::vf`] via raw pointer writes before constructing `Heap`.
 #[inline(never)]
 fn alloc_ga10x_gpu() -> Option<Heap<Ga10xGpu>> {
-    // SAFETY: Every field of `Ga10xGpu` (including `VfSession`) accepts all-zero as a valid bit
-    // pattern (`Option<&T>` uses 0 for `None`, `#[repr(u8)]` enums start at 0, and Rust-repr
-    // enums here hold only primitive payloads where tag 0 is valid).
-    let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }?;
-    let vf = &mut h.get().vf;
-    for (_, slot) in vf.slots.iter_mut() {
-        slot.control_publication = None;
-        slot.page_directory_hold = None;
+    use crate::gsp_bringup::vf_session::{
+        RmObjectLifetime, UserdHold, UserdUpdate, VfChannel, VfChannelPhase, VfClient, VfVmmuSlot,
+        VF_CHANNELS_PER_GFID, VF_CLIENTS_PER_GFID,
+    };
+    use nv_rs_core::gpu::sriov_vgpu::{Gfid, MAX_VF_VMMU_GFIDS};
+    let p = crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Ga10xGpu>()).cast::<Ga10xGpu>();
+    if p.is_null() {
+        return None;
     }
-    for gfid in nv_rs_core::gpu::sriov_vgpu::Gfid::all() {
-        for ch in vf.channels.of_mut(gfid) {
-            ch.userd_update = crate::gsp_bringup::vf_session::UserdUpdate::Followed;
+    let g1 = Gfid::new(1).unwrap();
+    // SAFETY: `p` is a zeroed heap allocation for `Ga10xGpu`. Every field outside `vf` is valid
+    // all-zero; inside `vf`, every field with non-zero-valid or Rust-repr enum/Option layout is
+    // initialized via raw `ptr::addr_of_mut!` + `.write` before `Heap::from_raw(p)` creates any
+    // `Ga10xGpu` value. `PerGfid` and `VfChannels` are `#[repr(transparent)]` over their arrays.
+    unsafe {
+        let vf = ptr::addr_of_mut!((*p).vf);
+        let slots = ptr::addr_of_mut!((*vf).slots).cast::<VfVmmuSlot>();
+        for i in 0..MAX_VF_VMMU_GFIDS {
+            let s = slots.add(i);
+            ptr::addr_of_mut!((*s).reservation).write(None);
+            ptr::addr_of_mut!((*s).control_publication).write(None);
+            ptr::addr_of_mut!((*s).page_directory_hold).write(None);
         }
+        let clients = ptr::addr_of_mut!((*vf).clients).cast::<VfClient>();
+        for i in 0..VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1) {
+            let c = clients.add(i);
+            ptr::addr_of_mut!((*c).gfid).write(g1);
+            ptr::addr_of_mut!((*c).root_lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).device_lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).pending_device.lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).temporary_vas.lifetime).write(RmObjectLifetime::Live);
+        }
+        let channels = ptr::addr_of_mut!((*vf).channels).cast::<VfChannel>();
+        for i in 0..VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1) {
+            let ch = channels.add(i);
+            ptr::addr_of_mut!((*ch).gfid).write(g1);
+            ptr::addr_of_mut!((*ch).userd_update).write(UserdUpdate::Followed);
+            ptr::addr_of_mut!((*ch).userd_hold).write(UserdHold::Open);
+            ptr::addr_of_mut!((*ch).phase).write(VfChannelPhase::Allocated);
+            ptr::addr_of_mut!((*ch).lifetime).write(RmObjectLifetime::Live);
+        }
+        Heap::from_raw(p)
     }
-    Some(h)
 }
 
 /// One GA10x GPU. Allocated on the heap via [`alloc_ga10x_gpu`] (zeroed plus in-place `vf` init).

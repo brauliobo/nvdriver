@@ -43,6 +43,7 @@ impl Gfid {
 }
 
 /// One entry per VF GFID, indexed only by [`Gfid`].
+#[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct PerGfid<T>([T; MAX_VF_VMMU_GFIDS]);
 
