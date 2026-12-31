@@ -2078,13 +2078,22 @@ pub(crate) fn tsg_alloc(
     }
     let reply = g.rm_alloc_staged(client, parent, object, 0xa06c, params);
     let result = reply.map_err(|(error, _)| error);
-    crate::gsp_route::trace(
-        b"tsg: GSP-RM alloc (object, status, params bytes, engineType)\0",
-        object,
-        result.unwrap_or(0),
-        params.len() as u32,
-        fw::rd32(params, 12).unwrap_or(0),
-    );
+    match reply {
+        Ok(st) => crate::gsp_route::trace(
+            b"tsg: GSP-RM alloc (object, status, params bytes, engineType)\0",
+            object,
+            st,
+            params.len() as u32,
+            fw::rd32(params, 12).unwrap_or(0),
+        ),
+        Err((err, published)) => crate::gsp_route::trace(
+            b"tsg: GSP-RM alloc transport error (object, errno, published, engineType)\0",
+            object,
+            err as u32,
+            u32::from(published),
+            fw::rd32(params, 12).unwrap_or(0),
+        ),
+    }
     let Some(lifetime) = TsgLifetime::after_alloc(reply) else {
         return result;
     };
