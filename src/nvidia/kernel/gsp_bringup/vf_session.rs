@@ -670,7 +670,19 @@ impl VfSession {
         {
             channel_retry = ch.lifetime.observe_free(ambiguous);
         }
-        self.clients[index].free_status(object, reply, channel_retry)
+        let st = self.clients[index].free_status(object, reply, channel_retry);
+        if st == NvStatus::OK
+            && object != 0
+            && owner_handle != 0
+            && let Some(ch) = self
+                .channels
+                .of_mut(owner_gfid)
+                .iter_mut()
+                .find(|ch| ch.client == owner_handle && ch.handle == object)
+        {
+            ch.phase = VfChannelPhase::Retiring;
+        }
+        st
     }
 
     /// A free channel record in `gfid`'s own partition; a retiring or unconfirmed one keeps its record.
@@ -1351,6 +1363,12 @@ mod tests {
         assert_eq!(vf.confirm_free(999, 0x100, Ok(0)), status::INVALID_CLIENT);
         assert_eq!(vf.confirm_free(0, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert_eq!(vf.confirm_free(0, 3, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
+        let slot3 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot3, mk_ch(4, 1, 5, 0x9000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        let tok3 = vf.channels[slot3].work_submit_token();
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 4);
+        assert_eq!(vf.confirm_free(0, 4, Ok(0)), NvStatus::OK);
+        assert!(vf.channel_for_token(G1, tok3).is_none());
         assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(vf.channel_for_token(G1, tok).is_none());
 
