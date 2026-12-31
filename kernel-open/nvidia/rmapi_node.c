@@ -13425,20 +13425,29 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
     u32 more = 0, status;
     bool queued = false;
     bool more_ev = false;
+    bool locked = false;
 
     BUILD_BUG_ON(sizeof(data) != 16);
     if (size != 16)
         return -EINVAL;
-    spin_lock_irqsave(&context->event_lock, flags);
-    if (!list_empty(&context->event_queue)) {
-        ev_node = list_first_entry(&context->event_queue,
-                                   struct nv_rs_rmapi_event_node, list);
-        list_del(&ev_node->list);
-        if (context->event_queue_len > 0)
-            smp_store_release(&context->event_queue_len, context->event_queue_len - 1);
-        more_ev = !list_empty(&context->event_queue);
+    for (;;) {
+        spin_lock_irqsave(&context->event_lock, flags);
+        if (!list_empty(&context->event_queue)) {
+            ev_node = list_first_entry(&context->event_queue,
+                                       struct nv_rs_rmapi_event_node, list);
+            list_del(&ev_node->list);
+            if (context->event_queue_len > 0)
+                smp_store_release(&context->event_queue_len, context->event_queue_len - 1);
+            more_ev = !list_empty(&context->event_queue);
+        }
+        spin_unlock_irqrestore(&context->event_lock, flags);
+        if (ev_node || locked || list_empty(&context->semsurf_events))
+            break;
+        /* Only this path takes the RM lock: an ordinary drain must not wait behind an RM call. */
+        if (nv_rs_rmapi_lock_acquire_interruptible())
+            return -ERESTARTSYS;
+        locked = true;
     }
-    spin_unlock_irqrestore(&context->event_lock, flags);
     if (ev_node) {
         data.h_object = ev_node->h_object;
         data.notify_index = ev_node->notify_index;
@@ -13446,12 +13455,9 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
         data.info16 = ev_node->info16;
         kfree(ev_node);
         queued = true;
-        /* Unlocked hint, as in nv_rs_rmapi_poll(): semsurf_events is only changed under nv_rs_rmapi_lock. */
+        /* Unlocked hint when !locked, as in nv_rs_rmapi_poll(): semsurf_events is only changed under nv_rs_rmapi_lock. */
         more = (more_ev || !list_empty(&context->semsurf_events)) ? 1u : 0u;
-    } else if (!list_empty(&context->semsurf_events)) {
-        /* Only this path takes the RM lock: an ordinary drain must not wait behind an RM call. */
-        if (nv_rs_rmapi_lock_acquire_interruptible())
-            return -ERESTARTSYS;
+    } else if (locked) {
         event = list_first_entry_or_null(&context->semsurf_events, struct nv_rs_semsurf_event, link);
         if (event) {
             data = event->data;
@@ -13460,8 +13466,9 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
             queued = true;
             more = !list_empty(&context->semsurf_events) ? 1u : 0u;
         }
-        nv_rs_rmapi_node_unlock();
     }
+    if (locked)
+        nv_rs_rmapi_node_unlock();
     if (queued)
         status = 0u;
     else
