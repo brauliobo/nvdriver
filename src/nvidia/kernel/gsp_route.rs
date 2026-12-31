@@ -1180,6 +1180,16 @@ impl Mirror {
             && device.is_none_or(|d| self.object == d)
             && self.needs_cuda_limit_disable()
     }
+    /// True if this mirror is an unorphaned retired `CLASS_ROOT` owned by `owner`
+    /// (optionally matching `client`).
+    fn is_owned_retired_root(&self, client: Option<u32>, owner: u64) -> bool {
+        self.used
+            && self.class == CLASS_ROOT
+            && self.retired.is_some()
+            && !self.root_orphaned
+            && self.owner == owner
+            && client.is_none_or(|c| self.client == c)
+    }
     /// Clears this mirror's tracked CUDA-limit state once its disable obligation has been
     /// satisfied, consumed as ambiguous, or stashed into `Ga10xGpu::cuda_limit_pending_disables`.
     fn clear_cuda_limit(&mut self) {
@@ -2155,14 +2165,9 @@ fn find_retired_root(gpu: u32, client: u32) -> Option<usize> {
 }
 
 fn find_owned_retired_root_any(client: u32, owner: u64) -> Option<usize> {
-    mirrors()[..mirror_hi()].iter().position(|m| {
-        m.used
-            && m.class == CLASS_ROOT
-            && m.retired.is_some()
-            && !m.root_orphaned
-            && m.client == client
-            && m.owner == owner
-    })
+    mirrors()[..mirror_hi()]
+        .iter()
+        .position(|m| m.is_owned_retired_root(Some(client), owner))
 }
 
 fn has_retired_trees_of(gpu: u32, client: u32) -> bool {
@@ -12987,13 +12992,7 @@ fn free_client(
     }
     for i in 0..mirror_hi() {
         let rr = table()[i];
-        if !rr.used
-            || rr.class != CLASS_ROOT
-            || rr.retired.is_none()
-            || rr.root_orphaned
-            || rr.client != client
-            || rr.owner != owner
-        {
+        if !rr.is_owned_retired_root(Some(client), owner) {
             continue;
         }
         if authorized.contains(&rr.gpu) {
@@ -13270,13 +13269,7 @@ fn next_owned_client_to_close(owner: u64) -> Option<u32> {
     }
     mirrors()[..mirror_hi()]
         .iter()
-        .find(|m| {
-            m.used
-                && m.class == CLASS_ROOT
-                && m.retired.is_some()
-                && !m.root_orphaned
-                && m.owner == owner
-        })
+        .find(|m| m.is_owned_retired_root(None, owner))
         .map(|m| m.client)
 }
 
@@ -13319,21 +13312,19 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
                     if pr.used && !pr.orphaned && pr.client == c && pr.owner == owner {
                         let gpu = pr.gpu;
                         pr.orphaned = true;
-                        gpu_nice.remove_client_scoped(c, Some(&[gpu]));
+                        if !has_live_root_of(gpu, c) {
+                            gpu_nice.remove_client_scoped(c, Some(&[gpu]));
+                        }
                     }
                 }
             }
             for i in 0..mirror_hi() {
                 let rr = table()[i];
-                if rr.used
-                    && rr.class == CLASS_ROOT
-                    && rr.retired.is_some()
-                    && !rr.root_orphaned
-                    && rr.client == c
-                    && rr.owner == owner
-                {
+                if rr.is_owned_retired_root(Some(c), owner) {
                     table()[i].root_orphaned = true;
-                    gpu_nice.remove_client_scoped(c, Some(&[rr.gpu]));
+                    if !has_live_root_of(rr.gpu, c) {
+                        gpu_nice.remove_client_scoped(c, Some(&[rr.gpu]));
+                    }
                 }
             }
         }
@@ -22655,6 +22646,15 @@ mod tests {
                 assert_eq!(rd(&top_ok, 12), ST_BUSY_RETRY);
                 assert!(find_owned_pending_root_any(client, orig_owner).is_some());
                 assert!(find_owned_root_any(client, reuse_owner).is_some());
+                // Closing `orig_owner` exhausts retries and orphans its pending root, but must
+                // preserve `reuse_owner`'s live root and scheduler record for `(gpu, client)`.
+                node.gpu_nice
+                    .register_tsg(6, 7, 1000, b"reuse", false, 0, gpu, client, 0x5001, 0x2080, 1)
+                    .unwrap();
+                close(&mut node.gpu_nice, orig_owner);
+                assert!(find_owned_pending_root_any(client, orig_owner).is_none());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+                assert!(node.gpu_nice.pop_next_sync().is_some());
                 clear_pending_roots_gpu(gpu);
                 drop_client(gpu, client);
             });
