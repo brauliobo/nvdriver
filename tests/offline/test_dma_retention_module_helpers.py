@@ -52,6 +52,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             f'with_saved_module_parameters "{snap}" "" "extra=1" printf "%s\\n"'
         )
         self.assertEqual((res.returncode, res.stdout.splitlines()), (0, ["retained_dma_flr=0000:b3:00.0", "extra=1"]), res.stderr)
+        self.write_stub("sudo", 'case "$*" in *secret*) exit 1;; esac; exec "$@"')
+        (ret_mod / "parameters" / "secret").write_text("1\n")
+        self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 save_module_parameters nvidia_rs_dma_retention "{snap}"').returncode, 0)
         self.assertEqual(self.run_sh("retention_has_refcount 1").returncode, 2)
         self.assertEqual(self.run_sh("require_loaded_module_build_id nvidia_rs").returncode, 2)
         payload = self.tmp / "boot-payload"

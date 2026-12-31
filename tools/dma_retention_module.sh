@@ -16,7 +16,7 @@ require_loaded_module_build_id() {
 }
 
 read_module_parameter() {
-    parameter_value=$(cat "$1" && printf '.') || return
+    parameter_value=$(activation_root cat -- "$1" && printf '.') || return
     parameter_value=${parameter_value%.}
     parameter_value=${parameter_value%'
 '}
@@ -24,8 +24,9 @@ read_module_parameter() {
 
 save_module_parameters() (
     for parameter in "$nvdriver_sysfs_module_root/$1"/parameters/*; do
-        [ -r "$parameter" ] || continue
-        cp -- "$parameter" "$2/parameter.${parameter##*/}" || return 1
+        [ -e "$parameter" ] || continue
+        activation_root test -r "$parameter" || return 1
+        activation_root cat -- "$parameter" > "$2/parameter.${parameter##*/}" || return 1
     done
 )
 
