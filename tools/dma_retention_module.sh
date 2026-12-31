@@ -399,7 +399,8 @@ running_module_matches_build() {
 dma_retention_pair_member() (
     [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" || return 1
     dir=$1 name=$2
-    module=$(find -H -- "$dir" -mindepth 1 -maxdepth 1 \
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    module=$(find -H "$dir" -mindepth 1 -maxdepth 1 \
         \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) || return 1
     case "$module" in ''|*'
 '*) echo "Expected one installed $name module in $dir." >&2; return 1 ;; esac
@@ -409,7 +410,9 @@ dma_retention_pair_member() (
 
 dma_retention_pair_hashes() (
     [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
-    CDPATH='' cd -- "$1" || exit 1
+    dir=$1
+    case "$dir" in /*) ;; *) dir=./$dir ;; esac
+    CDPATH='' cd -- "$dir" || exit 1
     sha256sum -- "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
 )
 
@@ -430,7 +433,10 @@ insmod_with_supported_nvdriver_args() (
         shift
         arg_name=$(printf '%s\n' "${arg%%=*}" | tr '-' '_')
         [ "$arg_name" != uvm_sysfs_compat ] || [ "$compat" = 1 ] || continue
-        case "$arg" in *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;; esac
+        case "$arg" in
+            *=\"*\") ;;
+            *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+        esac
         set -- "$@" "$arg"
     done
     insmod "$module" "$@"
