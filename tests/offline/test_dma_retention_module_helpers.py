@@ -581,6 +581,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("modprobe", 'if [ "$1" = -c ]; then :; else printf "install /bin/false\\n"; fi')
         r_no = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
         self.assertEqual((r_no.returncode, "does not plan to insert nvidia_rs" in r_no.stderr), (1, True))
+        for plan_out in (f"install /bin/true\\ninsmod {pdir}/nvidia_rs.ko\\n", f"insmod {pdir}/nvidia_rs.ko\\n"):
+            self.write_stub("modprobe", f'if [ "$1" = -c ]; then :; else printf "{plan_out}"; fi')
+            r_nr = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
+            self.assertEqual((r_nr.returncode, "does not plan to insert nvidia_rs_dma_retention" in r_nr.stderr), (1, True), plan_out)
         for bad in ("activation_verify_kmod_selection", 'activation_verify_kmod_selection ""', f'activation_verify_kmod_selection "{self.tmp}/absent"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 

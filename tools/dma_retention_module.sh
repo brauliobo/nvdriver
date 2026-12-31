@@ -627,12 +627,12 @@ CONFIG
         fi
     done
     plan=$(modprobe --show-depends nvidia_rs) || return
-    seen_core=0
+    seen_core=0 seen_retention=0
     while read -r action path _rest; do
         [ "$action" = insmod ] || continue
         case "${path##*/}" in
             nvidia_rs.ko|nvidia_rs.ko.*) member=nvidia_rs; seen_core=1 ;;
-            nvidia_rs_dma_retention.ko|nvidia_rs_dma_retention.ko.*) member=nvidia_rs_dma_retention ;;
+            nvidia_rs_dma_retention.ko|nvidia_rs_dma_retention.ko.*) member=nvidia_rs_dma_retention; seen_retention=1 ;;
             *) continue ;;
         esac
         expected=$(dma_retention_pair_member "$1" "$member") || return
@@ -643,4 +643,5 @@ CONFIG
 $plan
 PLAN
     if [ "$seen_core" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs." >&2; return 1; fi
+    if [ "$seen_retention" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs_dma_retention." >&2; return 1; fi
 )
