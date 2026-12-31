@@ -155,6 +155,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         probe = f'sh -c \'! (true <&8) 2>/dev/null && ! flock -x -n "{lock_path}" true && printf "held\\n"\''
         ok = self.run_sh(f"with_dma_retention_lock {probe}")
         self.assertEqual((ok.returncode, ok.stdout.strip()), (0, "held"), ok.stderr)
+        exec_ok = self.run_sh(f'cb() {{ exec {probe}; }}; with_dma_retention_lock cb')
+        self.assertEqual((exec_ok.returncode, exec_ok.stdout.strip()), (0, "held"), exec_ok.stderr)
+        self.assertEqual(self.run_sh("cb() { rc=9; return 0; }; with_dma_retention_lock cb").returncode, 0)
         self.assertEqual(self.run_sh("with_dma_retention_lock sh -c 'exit 7'").returncode, 7)
         self.assertNotEqual(self.run_sh("with_dma_retention_lock").returncode, 0)
         with open(lock_path, "r") as fh:
@@ -167,6 +170,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         sym_lock = self.run_dir / "sym.lock"; os.symlink(lock_path, sym_lock)
         for cmd, env in (
             ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "-1"}),
+            ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "08"}),
             ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_RETRY_DELAY": "abc"}),
             ("acquire_dma_retention_lock --bogus", None),
             ("acquire_dma_retention_lock", {"NVDRIVER_DMA_RETENTION_LOCK": str(sym_lock)}),

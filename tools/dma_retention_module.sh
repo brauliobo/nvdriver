@@ -210,7 +210,7 @@ RECORD
 acquire_dma_retention_lock() {
     case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
     _lock_attempts=$nvdriver_lock_attempts
-    case "$_lock_attempts" in ''|*[!0-9]*) echo "ABORT: invalid nvdriver lock attempts." >&2; return 1 ;; esac
+    case "$_lock_attempts" in ''|*[!0-9]*|0?*) echo "ABORT: invalid nvdriver lock attempts." >&2; return 1 ;; esac
     case "$nvdriver_lock_retry_delay" in ''|*[!0-9.]*|*.*.*|.*|*.) echo "ABORT: invalid nvdriver lock retry delay." >&2; return 1 ;; esac
     _lock_path=$nvdriver_dma_retention_lock
     [ -n "$_lock_path" ] && [ ! -L "$_lock_path" ] || { echo "ABORT: invalid nvdriver lock path." >&2; return 1; }
@@ -230,5 +230,5 @@ acquire_dma_retention_lock() {
 with_dma_retention_lock() (
     [ "$#" -gt 0 ] || return 1
     acquire_dma_retention_lock "" || return 1
-    rc=0; "$@" 8<&- || rc=$?; return "$rc"
+    if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
