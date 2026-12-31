@@ -106,17 +106,18 @@ int main(void)
 	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE && fences == 4);
 
 	/* Type1 (no retained IOMMUFD binding) must still confirm hardware DMA containment before
-	 * settling or clearing the pending retirement action; otherwise retry stays queued. */
+	 * settling or clearing the pending retirement action; otherwise returns -EBUSY and queues retry. */
 	owner.action = NV_RS_VFIO_RETIRE_MEDIATOR;
 	fence_fails = true;
 	mutex_lock(&lock);
+	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == -EBUSY);
+	mutex_unlock(&lock);
+	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && detaches == 3 && settles == 2 && fences == 5);
+	fence_fails = false;
+	mutex_lock(&lock);
 	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == 0);
 	mutex_unlock(&lock);
-	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && settles == 2 && fences == 5);
-	fence_fails = false;
-	owner.work.queued = false;
-	owner.work.fn(&owner.work.work);
-	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 3 && fences == 6);
+	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && detaches == 4 && settles == 3 && fences == 6);
 
 	/* IOMMUFD binding unbind waits for DMA fence and does not double-unbind if settle_vf retries. */
 	owner.binding = &binding;
@@ -156,6 +157,7 @@ int main(void)
 	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | trigger | VFIO_IRQ_SET_ACTION_MASK, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
 	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_UNMASK, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
 	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
+	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | trigger | (1u << 31), 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
 	CHECK(nv_rs_vfio_irq_op(trigger, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
 	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_DATA_NONE | trigger, 1) == NV_RS_VFIO_IRQ_UNSUPPORTED);
 	CHECK(nv_rs_vfio_irq_op(VFIO_IRQ_SET_DATA_EVENTFD | trigger, 1) == NV_RS_VFIO_IRQ_EVENTFDS);

@@ -44,6 +44,8 @@ static inline struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retire
 #endif
 }
 
+/* Calls the idempotent PF detach hook (`nv_rs_vgpu_detach_vf` must be a no-op returning 0
+ * once PF retirement has already succeeded on a mediator across subsequent retries). */
 static inline int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 {
 	int ret;
@@ -95,7 +97,9 @@ static inline void nv_rs_vfio_queue_retirement_locked(struct nv_rs_vfio_retireme
 	schedule_delayed_work(&owner->work, msecs_to_jiffies(NV_RS_VFIO_RETIRE_RETRY_MS));
 }
 
-/* One attempt at every step still left; anything left queues the retry. */
+/* One attempt at every step still left. Returns 0 only when retirement completes
+ * (`owner->action == NV_RS_VFIO_RETIRE_NONE`); returns a negative errno (including -EBUSY when
+ * DMA fencing or settlement is still pending) after queuing a retry. */
 static inline int nv_rs_vfio_retire_steps_locked(struct nv_rs_vfio_retirement *owner)
 {
 	int ret;
@@ -112,8 +116,10 @@ static inline int nv_rs_vfio_retire_steps_locked(struct nv_rs_vfio_retirement *o
 		nv_rs_vfio_queue_retirement_locked(owner);
 		return ret;
 	}
-	if (!nv_rs_vfio_finish_retirement_locked(owner))
+	if (!nv_rs_vfio_finish_retirement_locked(owner)) {
 		nv_rs_vfio_queue_retirement_locked(owner);
+		return -EBUSY;
+	}
 	return 0;
 }
 

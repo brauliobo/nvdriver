@@ -32,6 +32,7 @@ struct nv_rs_vgpu *nv_rs_vgpu_register_vf(u32 pf_gpu_id, u32 gfid);
 int nv_rs_vgpu_unregister_vf(struct nv_rs_vgpu *vf);
 int nv_rs_vgpu_attach_vf(struct nv_rs_vgpu *vf, const struct nv_rs_vgpu_profile *profile,
 			 const struct nv_rs_vgpu_host_callbacks *cbs, void *opaque, bool *retire);
+/* Must be idempotent across retirement retries: a no-op returning 0 once PF detach succeeded. */
 int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf);
 int nv_rs_vgpu_settle_vf(struct nv_rs_vgpu *vf);
 int nv_rs_vgpu_handoff_vf(struct nv_rs_vgpu *vf, struct pci_dev *pdev, const u8 *reset_methods, bool no_flr_reset,

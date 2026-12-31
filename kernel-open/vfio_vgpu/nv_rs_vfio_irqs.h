@@ -14,6 +14,8 @@ static inline enum nv_rs_vfio_irq_op nv_rs_vfio_irq_op(u32 flags, u32 count)
 {
 	u32 data_flags = flags & VFIO_IRQ_SET_DATA_TYPE_MASK;
 
+	if (flags & ~(VFIO_IRQ_SET_DATA_TYPE_MASK | VFIO_IRQ_SET_ACTION_TYPE_MASK))
+		return NV_RS_VFIO_IRQ_UNSUPPORTED;
 	if ((flags & VFIO_IRQ_SET_ACTION_TYPE_MASK) != VFIO_IRQ_SET_ACTION_TRIGGER)
 		return NV_RS_VFIO_IRQ_UNSUPPORTED;
 	if (data_flags == VFIO_IRQ_SET_DATA_EVENTFD)
