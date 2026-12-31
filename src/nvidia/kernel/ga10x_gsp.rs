@@ -3026,10 +3026,14 @@ impl Ga10xGsp {
         Ok(MsgRead::Dropped)
     }
 
-    fn mark_stale(&mut self, function: u32, seq: u32) {
+    fn mark_stale_async(&mut self, function: u32, seq: u32) {
         self.stale[self.stale_next % self.stale.len()] = (function, seq);
         self.stale_next = self.stale_next.wrapping_add(1);
-        self.last_failed = if function != 0 && seq == self.rpc_seq.wrapping_sub(1) {
+    }
+
+    fn mark_stale(&mut self, function: u32, seq: u32) {
+        self.mark_stale_async(function, seq);
+        self.last_failed = if self.issued_reply(function, seq) {
             (function, seq)
         } else {
             (0, 0)
@@ -3811,7 +3815,6 @@ impl Ga10xGsp {
             self.ecc_acks_owed = 0;
             return;
         };
-        let saved_last_failed = self.last_failed;
         while self.ecc_ack_owed() {
             let sent = if Self::bar2_guard() && !self.cmdq_has_spare(no_wait) {
                 Err((ETIMEDOUT, false))
@@ -3819,14 +3822,12 @@ impl Ga10xGsp {
                 self.send_async(f, &[], no_wait)
             };
             let Err((e, published)) = sent else {
-                self.last_failed = saved_last_failed;
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
                 self.deferred_ack_logged = false;
                 self.ecc_ack_failed = false;
                 continue;
             };
-            self.last_failed = saved_last_failed;
             if !no_wait {
                 self.note_rpc_outcome(Some(e)); // it waited for room as an RPC does
             }
@@ -3924,7 +3925,7 @@ impl Ga10xGsp {
         } else {
             self.push_with(function, tx, seq, no_wait).map_err(|e| (e, false))?;
         }
-        self.mark_stale(function, seq);
+        self.mark_stale_async(function, seq);
         Ok(())
     }
 
@@ -5455,7 +5456,7 @@ impl Ga10xGsp {
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, tx, seq)?;
-        self.mark_stale(function, seq);
+        self.mark_stale_async(function, seq);
         Ok(())
     }
 
@@ -12190,14 +12191,21 @@ mod tests {
         let gsp = state.get();
         let function = 0x4c;
 
-        // Guards: empty stale ring, zero function, and non-latest sequence all return None.
+        // Guards: empty stale ring, zero function, and unissued sequence all return None.
         assert_eq!(gsp.watch_last_request(), None);
         gsp.rpc_seq = 1;
         gsp.mark_stale(0, 0);
         assert_eq!(gsp.watch_last_request(), None);
-        gsp.rpc_seq = 5;
+        gsp.rpc_seq = 3;
         gsp.mark_stale(function, 3);
         assert_eq!(gsp.watch_last_request(), None);
+        // An in-poll async ACK sent before timeout advances rpc_seq and calls mark_stale_async,
+        // yet the timed-out synchronous request still records and exposes its watch.
+        gsp.rpc_seq = 5;
+        gsp.mark_stale_async(0x10, 4);
+        gsp.mark_stale(function, 3);
+        assert_eq!(gsp.watch_last_request(), Some(super::StaleMark { function, seq: 3 }));
+        gsp.release_late_reply(super::StaleMark { function, seq: 3 });
 
         // Fill table with dedup checks, release a middle slot, and verify reuse + ring eviction.
         let mut marks = std::vec::Vec::new();
