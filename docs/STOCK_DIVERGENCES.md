@@ -6825,3 +6825,15 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a Pascal/Maxwell board whose VBIOS includes VFE variable kind `0x0a`/`0x0c` or references more than 32 total `BIT 'V'` VFIELD descriptors across 11+ multi-descriptor fuse IDs returns `NV_ERR_INVALID_STATE` (`0x40`) from `0x2080a0b1`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`tesla_vfe_vars`, `tesla_vfe_vfields`, comments `Stock divergence SD-5263`).
 - **Status:** open (Tesla P4/P40 VBIOS tables have neither kind `0x0a`/`0x0c` nor >32 VFIELD descriptors; add `_nv016485rm`/`_nv016488rm` or dynamic/larger storage if a board needs them).
+
+## SR-IOV and vGPU mediation
+
+### SD-5295: `vf_answer_license_control` reports `LICENSED` (`2`) and `OK` for `0x2081_0109` on mediated VFs
+
+- **Stock:** 580.178.04 / 620.73.04 `NV2081_CTRL_CMD_BINAPI_LICENSE_STATE` (`0x2081_0109`) queries the vGPU licensing daemon / GSP-RM license state and returns `NV_ERR_NOT_SUPPORTED` or an unlicensed state (`!= 2`) when no commercial vGPU license is active on consumer/unlicensed boards (`src/nvidia/kernel/gsp_bringup/vf_session.rs`).
+- **nvdriver:** When GSP-RM returns `OK` or `NOT_SUPPORTED` for `0x2081_0109` with a `>= 176`-byte parameter block, `vf_answer_license_control` zeros the buffer on `NOT_SUPPORTED`, writes `VF_LICENSE_STATE_LICENSED` (`2`) at offset `0`, and returns `NvStatus::OK`.
+- **Why:** Mediated VF guest drivers on consumer GPUs (e.g., GA106 SR-IOV) throttle clocks/frame-rate or refuse compute/graphics workloads unless the guest sees a licensed vGPU state during bring-up.
+- **Stock's likely reason:** Guess: NVIDIA gates commercial vGPU guest capabilities behind an active enterprise vGPU license server check on supported datacenter/workstation SKUs.
+- **Suspect it when:** A mediated VF guest inspects fields beyond offset `0` of the `0x2081_0109` reply (license expiry, feature flags, or edition strings) or expects genuine `NOT_SUPPORTED`/unlicensed enforcement.
+- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295`).
+- **Status:** open.
