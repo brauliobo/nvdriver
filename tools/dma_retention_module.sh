@@ -338,3 +338,93 @@ with_dma_retention_lock() (
     acquire_dma_retention_lock "" || return 1
     if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
+
+exchange_module_directories() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    source=$1 destination=$2; shift 2
+    "$@" python3 - "$source" "$destination" <<'PYTHON'
+import ctypes, os, sys
+source, destination = map(os.fsencode, sys.argv[1:])
+if os.path.lexists(destination):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    libc.renameat2.restype = ctypes.c_int
+    if libc.renameat2(-100, source, -100, destination, 2) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"could not exchange installed module directories: {os.strerror(err)}")
+else:
+    os.rename(source, destination)
+PYTHON
+)
+
+copy_module_image() {
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -n "$2" ] && [ ! -d "$2" ] || return 1
+    case "$1" in
+        *.ko.gz)  gzip -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
+        *.ko.xz)  xz -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
+        *.ko.zst) zstd -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
+        *)        cp -f -- "$1" "$2" ;;
+    esac
+}
+
+module_matches_build_id() (
+    [ "$#" -eq 2 ] && [ -f "$1" ] && [ -r "$1" ] && [ -r "$2" ] && [ ! -d "$2" ] || return 2
+    work=$(mktemp -d) || return 2
+    trap 'rm -rf -- "$work"' EXIT
+    module=$1
+    case "$module" in
+        *.ko.gz|*.ko.xz|*.ko.zst) copy_module_image "$module" "$work/module.ko" || return 2; module=$work/module.ko ;;
+    esac
+    objcopy --only-section=.note.gnu.build-id -O binary -- "$module" "$work/note" || return 2
+    [ -s "$work/note" ] || return 2
+    cmp -s -- "$work/note" "$2"
+)
+
+running_module_matches_build() {
+    [ "$#" -eq 2 ] && [ -n "$2" ] || return 2
+    case "$1" in ''|.|..|*[!_[:alnum:].-]*) return 2 ;; esac
+    require_loaded_module_build_id "$1" || return 2
+    module_matches_build_id "$2" "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id"
+}
+
+dma_retention_pair_member() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
+    case "$2" in ''|.|..|*[!_[:alnum:].-]*) return 1 ;; esac
+    dir=$1 name=$2
+    module=$(find -H -- "$dir" -mindepth 1 -maxdepth 1 \
+        \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) || return 1
+    case "$module" in ''|*'
+'*) echo "Expected one installed $name module in $dir." >&2; return 1 ;; esac
+    [ -f "$module" ] || { echo "Expected one installed $name module in $dir." >&2; return 1; }
+    printf '%s\n' "$module"
+)
+
+dma_retention_pair_hashes() (
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
+    cd -- "$1" || exit 1
+    sha256sum -- "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
+)
+
+record_dma_retention_install() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    entry_dir=$1; shift
+    "$@" install -D -m 0644 -- /dev/null "$entry_dir/dma-retention-install.paired"
+)
+
+insmod_with_supported_nvdriver_args() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    module=$1; shift
+    if [ "$#" -eq 0 ]; then insmod "$module"; return; fi
+    parameters=$(modinfo -p -- "$module") || return 1
+    compat=0
+    if printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then compat=1; fi
+    for arg do
+        shift
+        case "$arg" in
+            uvm_sysfs_compat|uvm-sysfs-compat|uvm_sysfs_compat=*|uvm-sysfs-compat=*) [ "$compat" = 1 ] || continue ;;
+        esac
+        case "$arg" in *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;; esac
+        set -- "$@" "$arg"
+    done
+    insmod "$module" "$@"
+)
