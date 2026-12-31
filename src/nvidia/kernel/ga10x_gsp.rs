@@ -3505,6 +3505,14 @@ impl Ga10xGsp {
         });
         if let Some((f, s)) = ident {
             self.fail_matching_owed(f, s, EIO);
+            if let fw::Parked::Sent { ticket, function, seq, .. } = self.parked
+                && (function, seq) == (f, s)
+            {
+                self.parked = fw::Parked::Failed { ticket, errno: EIO };
+                if self.last_failed == (f, s) {
+                    (self.last_failed, self.last_failed_malformed) = ((0, 0), (0, 0));
+                }
+            }
             self.settle_malformed_watch(f, s, self.awaited == (f, s));
         }
         Ok(MsgRead::Dropped)
@@ -3632,18 +3640,11 @@ impl Ga10xGsp {
             self.record_malformed_watch(function, seq);
             return Some(StaleMark { function, seq });
         }
-        let needed = (len + 1).min(self.watched.len());
-        if needed > free {
+        if len >= self.watched.len() || len + 1 > free {
             return None;
         }
-        let slot = if len < self.watched.len() {
-            self.watched_len = len + 1;
-            len
-        } else {
-            self.shift_watched_left(0, self.watched.len());
-            self.watched.len() - 1
-        };
-        self.watched[slot] = (function, seq);
+        self.watched_len = len + 1;
+        self.watched[len] = (function, seq);
         Some(StaleMark { function, seq })
     }
 
@@ -3816,7 +3817,8 @@ impl Ga10xGsp {
     }
 }
 
-/// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
+/// Requests whose late reply callers can wait on at once; once full, new watch requests return `None`
+/// until an active watch is released or answered, so accepted watches are never silently evicted.
 const LATE_REPLY_WATCHES: usize = 4;
 /// Unreleased malformed-reply settlements retained until released or superseded by `answered` (one per VF slot).
 const MALFORMED_SETTLED_SLOTS: usize = nv_rs_core::gpu::sriov_vgpu::MAX_VF_VMMU_GFIDS;
@@ -13097,7 +13099,10 @@ mod tests {
         let reused = gsp.watch_last_request().unwrap();
         assert_eq!(gsp.watched[LATE_REPLY_WATCHES - 1], (f, 20));
         (gsp.rpc_seq = 22, gsp.mark_stale(f, 21), gsp.rpc_seq = 23);
-        let evicted = gsp.watch_last_request().unwrap();
+        assert_eq!(gsp.watch_last_request(), None);
+        assert!(gsp.watched.contains(&(f, 10)) && gsp.watched.contains(&(f, 12)));
+        gsp.release_late_reply(marks[0]);
+        let fifth = gsp.watch_last_request().unwrap();
         assert!(
             gsp.watched[LATE_REPLY_WATCHES - 1] == (f, 21)
                 && !gsp.watched.contains(&(f, 10))
@@ -13113,7 +13118,7 @@ mod tests {
         assert!(
             gsp.answered == Some(21)
                 && !gsp.awaits_late_reply(reused)
-                && !gsp.awaits_late_reply(evicted)
+                && !gsp.awaits_late_reply(fifth)
         );
 
         let mut s2 = alloc_state().unwrap();
@@ -13181,6 +13186,16 @@ mod tests {
             g.release_late_reply(m);
             let (owed, _) = g.start_owed_rm_control(1, 2, 0x2080_0100, &[]).unwrap();
             assert_eq!((g.drain_events(), g.answered, g.poll_owed_ctrl(owed)), (0, Some(1), Some(Ok(0))));
+        });
+        // Parked 580 request whose malformed reply is dropped fails promptly with EIO and creates no pending watch.
+        with_test_rm_replies(&[(f, ok); 1], |g| {
+            let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+            let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
+            let (_c, mut rx) = (TestClockGuard::set(1_000_000_000), [0u8; 32]);
+            g.shm_wr32(g.queues.msgq_entry(0) + hdr + 8, bad).unwrap();
+            let t = g.park_send(f, &[0u8; 8]).unwrap();
+            assert!(g.park_over(t) && g.park_collect(t, &mut rx) == Some(Err(EIO)));
+            assert!(g.answered.is_none() && g.watch_last_request().is_none());
         });
         with_test_rm_replies(&[(f, ok); 2], |g| {
             let hdr = fw::element_header_bytes(RPC_ABI) as u64;
