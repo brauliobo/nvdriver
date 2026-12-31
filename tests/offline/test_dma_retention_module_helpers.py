@@ -80,9 +80,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             self.assertNotEqual(self.run_sh(f'apply_retention_policy "{bad}"').returncode, 0, bad)
 
         param.write_text("0000:00:00.0\n")
-        self.write_stub("sudo", 'exec "$@"')
+        sudo_log = self.tmp / "sudo.log"
+        self.write_stub("sudo", f'printf "%s\\n" "$*" >> "{sudo_log}"; exec "$@"')
         changed = self.run_sh('activation_via_sudo=1 apply_retention_policy "retained_dma_flr=0000:b3:00.0"')
         self.assertEqual((changed.returncode, param.read_bytes().rstrip(b"\0")), (0, b"0000:b3:00.0"), changed.stderr)
+        self.assertIn(f"tee {param}", sudo_log.read_text())
 
 
 if __name__ == "__main__":
