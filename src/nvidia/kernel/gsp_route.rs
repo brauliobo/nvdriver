@@ -10467,7 +10467,7 @@ fn rm_free_object(
         return None;
     };
     if m.is_device() {
-        return Some(free_device(gpu_nice, g, m));
+        return Some(free_device(gpu_nice, g, m, drop_on_failure));
     }
     let r = g.rm_free(root, parent, object);
     trace(
@@ -10523,7 +10523,16 @@ fn free_device(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: &mut Ga10xGpu,
     m: Mirror,
+    drop_on_failure: bool,
 ) -> Result<u32, i32> {
+    // Never send a retired-device `RM_FREE` retry while a live mirror on the same `(gpu, client,
+    // object)` exists: GSP-RM has no host `RetiredTree` ID, so the RPC would free the live
+    // replacement device in firmware.
+    if m.retired.is_some()
+        && mirrors_of(m.client, m.object).any(|(_, e)| e.gpu == m.gpu && e.retired.is_none())
+    {
+        return Ok(ST_BUSY_RETRY);
+    }
     if m.retired.is_none() {
         disable_cuda_limit_for_teardown(g, m.gpu, m.client, Some(m.object));
     }
@@ -10543,7 +10552,7 @@ fn free_device(
         release_freed(gpu_nice, g, m);
     } else if leaves_retired(r) {
         mark_retiring(gpu_nice, Some(g), m);
-    } else {
+    } else if drop_on_failure {
         drop_tree(gpu_nice, Some(g), false, m);
     }
     r
@@ -36275,7 +36284,17 @@ mod tests {
                     }
                     assert_eq!(subdevice_of(client, gpu), Some(sub));
 
-                    // Definite non-gone refusal drops the live device tree instead of retiring it.
+                    // Retrying the retired device while a live replacement holds `(gpu, client, dev)`
+                    // must return ST_BUSY_RETRY without sending an RPC or disturbing the live tree.
+                    let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
+                    let g = ga10x::get(gpu).unwrap();
+                    assert_eq!(
+                        free_device(&mut node.gpu_nice, g, retired_dev, true),
+                        Ok(ST_BUSY_RETRY)
+                    );
+                    assert!(find(client, dev).is_some() && subdevice_of(client, gpu) == Some(sub));
+
+                    // Definite non-gone refusal drops the live device tree when drop_on_failure=true.
                     assert_eq!(
                         rm_free_object(&mut node.gpu_nice, client, client, dev, true),
                         Some(Ok(ST_BUSY_RETRY))
@@ -36284,10 +36303,8 @@ mod tests {
                     assert_eq!(mirrors_of(client, dev).count(), 1);
 
                     // Confirmed gone answer (OBJECT_NOT_FOUND) releases the retired device tree.
-                    let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
-                    let g = ga10x::get(gpu).unwrap();
                     assert_eq!(
-                        free_device(&mut node.gpu_nice, g, retired_dev),
+                        free_device(&mut node.gpu_nice, g, retired_dev, true),
                         Ok(ST_OBJECT_NOT_FOUND)
                     );
                     assert!(!has_retired_trees_of(gpu, client));
