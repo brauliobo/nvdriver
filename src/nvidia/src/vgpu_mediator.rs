@@ -1393,6 +1393,7 @@ pub struct VgpuSession {
     /// so session retirement still reports `had_unpublished_reply = true` to the backend.
     had_abandoned_rpc_reply: bool,
     large_rpc_active: bool,
+    large_rpc_request_id: u32,
     large_rpc_hdr: RpcHeader,
     large_rpc_expected: usize,
     large_rpc_received: usize,
@@ -1486,6 +1487,7 @@ impl VgpuSession {
             replies: RpcReplies::NONE,
             had_abandoned_rpc_reply: false,
             large_rpc_active: false,
+            large_rpc_request_id: 0,
             large_rpc_hdr: RpcHeader::request(0, 0, 0, gfid),
             large_rpc_expected: 0,
             large_rpc_received: 0,
@@ -2482,7 +2484,6 @@ impl VgpuSession {
             RPC_HEADER_BYTES as u64,
             &mut self.frames[frame][RPC_HEADER_BYTES..reply_len],
         )?;
-        self.large_rpc_active = false;
         let channel_pub_was_pending = backend.channel_publication_pending();
         let params = &mut self.frames[frame][RPC_HEADER_BYTES..];
         let status = backend.rm_free(rd_u32(params, 0), rd_u32(params, 4), rd_u32(params, 8));
@@ -2701,8 +2702,8 @@ impl VgpuSession {
         } else {
             let _ = backend.take_retired_control_publication_invalid_address();
             self.had_abandoned_rpc_reply |= self.replies.clear();
+            self.large_rpc_active = false;
         }
-        self.large_rpc_active = false;
         Ok(())
     }
 
@@ -3029,10 +3030,11 @@ impl VgpuSession {
                         VGPU_MAX_RPC_FRAME_BYTES
                     };
                     if total <= max_allowed {
-                        if self.large_rpc_active {
+                        if self.large_rpc_active && self.large_rpc_request_id != request_id {
                             return Err(-16);
                         }
                         self.large_rpc_active = true;
+                        self.large_rpc_request_id = request_id;
                         self.large_rpc_frame = staging;
                         self.large_rpc_hdr = rpc;
                         self.large_rpc_expected = total;
@@ -3083,7 +3085,9 @@ impl VgpuSession {
             if !self.replies.has_room() {
                 return Err(-16);
             }
-            self.large_rpc_active = false;
+            if !backend.control_publication_pending() {
+                self.large_rpc_active = false;
+            }
             let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
             rpc.length = reply_len as u32;
             rpc.rpc_result = status;
@@ -6620,8 +6624,8 @@ mod tests {
         );
         wr_u32(&mut frag_pd, RPC_HEADER_BYTES + 0x10, 4200);
         assert_eq!(send(&mut session, &mut b, 99, &frag_pd), Ok(()));
-        let mut cont = [0u8; RPC_HEADER_BYTES + 160];
-        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 160, 21, 1)
+        let mut cont = [0u8; RPC_HEADER_BYTES + 176];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 176, 21, 1)
             .encode(&mut cont[..RPC_HEADER_BYTES])
             .unwrap();
         assert_eq!(send(&mut session, &mut b, 100, &cont), Ok(()));
@@ -6731,8 +6735,14 @@ mod tests {
             (session.negotiated_vgx_major, session.negotiated_vgx_minor)
         };
         // A guest at major 620 keeps its own minor; a newer major is clamped to 620 with the 620 minor.
-        assert_eq!(negotiate(1, 620, 0x20), (620, 0x20));
-        assert_eq!(negotiate(2, 621, 0x01), (620, VGX_MINOR_VERSION_NUMBER_620));
+        assert_eq!(
+            negotiate(1, VGX_MAJOR_VERSION_NUMBER_620, 0x20),
+            (VGX_MAJOR_VERSION_NUMBER_620, 0x20)
+        );
+        assert_eq!(
+            negotiate(2, VGX_MAJOR_VERSION_NUMBER_620 + 1, 0x01),
+            (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+        );
     }
 
     #[test]
