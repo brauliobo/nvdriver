@@ -661,26 +661,25 @@ impl VfSession {
         &mut self, index: usize, object: u32, reply: Result<u32, (i32, bool)>,
     ) -> NvStatus {
         let Some(owner) = self.clients.get(index) else { return status::INVALID_CLIENT; };
-        let (owner_gfid, owner_handle) = (owner.gfid, owner.handle);
+        let owner_gfid = owner.gfid;
         let mut channel_retry = false;
+        let mut owned_mask = 0u64;
         let ambiguous = is_ga10x_ambiguous_staged(reply);
-        if object != 0 && owner_handle != 0
-            && let Some(ch) = self.channels.of_mut(owner_gfid).iter_mut()
-                .find(|ch| ch.client == owner_handle && ch.handle == object)
-        {
-            channel_retry = ch.lifetime.observe_free(ambiguous);
+        if object != 0 && owner.handle != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owner.owns_channel(object, ch) {
+                    owned_mask |= 1u64 << i;
+                    channel_retry |= ch.lifetime.observe_free(ambiguous);
+                }
+            }
         }
         let st = self.clients[index].free_status(object, reply, channel_retry);
-        if st == NvStatus::OK
-            && object != 0
-            && owner_handle != 0
-            && let Some(ch) = self
-                .channels
-                .of_mut(owner_gfid)
-                .iter_mut()
-                .find(|ch| ch.client == owner_handle && ch.handle == object)
-        {
-            ch.phase = VfChannelPhase::Retiring;
+        if st == NvStatus::OK && owned_mask != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owned_mask & (1u64 << i) != 0 {
+                    ch.phase = VfChannelPhase::Retiring;
+                }
+            }
         }
         st
     }
@@ -1364,10 +1363,12 @@ mod tests {
         assert_eq!(vf.confirm_free(0, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert_eq!(vf.confirm_free(0, 3, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
         let slot3 = vf.free_channel_slot(G1).unwrap();
-        assert_eq!(vf.record_channel_alloc(slot3, mk_ch(4, 1, 5, 0x9000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        let mut ch4 = mk_ch(4, 1, 5, 0x9000);
+        ch4.parent = 0x40;
+        assert_eq!(vf.record_channel_alloc(slot3, ch4, Ok(0), |_, _| panic!("must retain")), Ok(()));
         let tok3 = vf.channels[slot3].work_submit_token();
         assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 4);
-        assert_eq!(vf.confirm_free(0, 4, Ok(0)), NvStatus::OK);
+        assert_eq!(vf.confirm_free(0, 0x40, Ok(0)), NvStatus::OK);
         assert!(vf.channel_for_token(G1, tok3).is_none());
         assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(vf.channel_for_token(G1, tok).is_none());
