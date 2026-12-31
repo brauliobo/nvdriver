@@ -1987,8 +1987,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease) {
         pci_clear_master(pdev);
-        if (pci_is_enabled(pdev))
-            pci_disable_device(pdev);
         dev_err(&pdev->dev,
                 "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                 gpu_id);

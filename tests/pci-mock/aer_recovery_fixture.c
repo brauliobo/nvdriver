@@ -136,13 +136,13 @@ static void test_aer_callbacks(void)
            lease_puts == 1 && userd_ready_calls == 1);
     puts("PCI AER slot reset: boot-in-progress wait enforces deadline and recovers on wakeup");
 
-    /* Lease-unavailable path clears Bus Master and disables the enabled device, like the other disconnects. */
+    /* Pre-enable !lease path clears Bus Master without dropping probe's pci_enable_device_mem ref. */
     lease_available = false;
     recovery_device.enabled = true;
     recovery_device.owner.bus_master = true;
     lease_puts = master_restores = 0;
     assert(nv_rs_aer_slot_reset(&recovery_device) == PCI_ERS_RESULT_DISCONNECT);
-    assert(!recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
+    assert(recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
     lease_available = true;
 }
 
