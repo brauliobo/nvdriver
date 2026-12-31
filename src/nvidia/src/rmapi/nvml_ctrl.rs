@@ -8,7 +8,7 @@ use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
 use crate::gpu::pstate40_table;
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::gpu::vbios_image::{
-    if_present, if_usable, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
+    if_present, if_usable, ImageChain, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
 };
 use crate::gpu::vbios_vdt50::{vdt50, vdt50_mode, vdt50_pwm};
 use crate::rmapi::ctrl_common::zero_slice;
@@ -702,65 +702,10 @@ fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
     ])
 }
 
-/// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain (`_nv060069rm`:
-/// BIT pointers past `image0_end` are shifted by the total UEFI/expansion image length).
-fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
-    let mut off = 0u32;
-    let mut image0_end = 0u32;
-    let mut expansion_delta = 0u32;
-    let mut idx = 0u32;
-    while idx < 4 && off + 0x1c <= PROM_BYTES {
-        if prom_u8(rd32, off) != 0x55 || prom_u8(rd32, off + 1) != 0xaa {
-            break;
-        }
-        let pcir_off = u32::from(prom_u16(rd32, off + 0x18));
-        let Some(pcir) = off.checked_add(pcir_off) else {
-            break;
-        };
-        if pcir + 0x18 > PROM_BYTES {
-            break;
-        }
-        if prom_u8(rd32, pcir) != b'P'
-            || prom_u8(rd32, pcir + 1) != b'C'
-            || prom_u8(rd32, pcir + 2) != b'I'
-            || prom_u8(rd32, pcir + 3) != b'R'
-        {
-            break;
-        }
-        let img_len = u32::from(prom_u16(rd32, pcir + 0x10)).saturating_mul(512);
-        if img_len == 0 {
-            break;
-        }
-        let code_type = prom_u8(rd32, pcir + 0x14);
-        let indicator = prom_u8(rd32, pcir + 0x15);
-        if off == 0 {
-            image0_end = img_len;
-        } else if code_type == 0x03 {
-            expansion_delta = expansion_delta.saturating_add(img_len);
-        }
-        if (indicator & 0x80) != 0 {
-            break;
-        }
-        let Some(next) = off.checked_add(img_len) else {
-            break;
-        };
-        off = next;
-        idx += 1;
-    }
-    (image0_end, expansion_delta)
-}
-
-#[inline(always)]
-fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
-    if raw_ptr == 0 {
-        return None;
-    }
-    let ptr = if image0_end != 0 && raw_ptr >= image0_end {
-        raw_ptr.checked_add(expansion_delta)?
-    } else {
-        raw_ptr
-    };
-    (ptr < PROM_BYTES).then_some(ptr)
+/// The chain of PCI images, for the readers that do not use [`VbiosImage`] yet.
+#[inline(never)]
+fn prom_image_chain(rd32: &mut impl FnMut(u64) -> u32) -> ImageChain {
+    ImageChain::read(&mut |at| prom_byte_opt(rd32, at))
 }
 
 /// One clock (kHz) of virtual P-state `0x200` or `0x400` from the VBIOS Virtual P-state Table
@@ -2810,8 +2755,7 @@ pub fn try_read_prom_vbios_fan_policies_into(
             return Some(());
         };
         out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
-        let (end, delta) = prom_expansion_rom_delta(&mut rd);
-        let loc = (dptr, end, delta);
+        let loc = (dptr, prom_image_chain(&mut rd));
         let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
             return Some(());
         };
@@ -12037,12 +11981,12 @@ fn decode_volt_legacy_block(
     const FIELD_SPEEDO: u8 = 7;
     const FIELD_SPEEDO_VERSION: u8 = 8;
 
-    let (token, image0_end, delta) = prom_bit_perf_v2_token(&mut rd32, VOLTAGE_MAP_SLOT + 4)?;
+    let (token, chain) = prom_bit_perf_v2_token(&mut rd32, VOLTAGE_MAP_SLOT + 4)?;
     let raw = prom_u32(&mut rd32, token + VOLTAGE_MAP_SLOT);
-    let map = crate::gpu::vbios_voltage_map::voltage_map20_header(
-        adjust_prom_ptr(raw, image0_end, delta)?,
-        |at| (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at)),
-    )?;
+    let map =
+        crate::gpu::vbios_voltage_map::voltage_map20_header(chain.relocate(raw).ok()?, |at| {
+            (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at))
+        })?;
 
     // BIT 'V' version 1 (`3w`): word 0 the field table, word 1 the register table.
     let header = prom_bit_scan(&mut rd32, true)?;
@@ -12167,7 +12111,7 @@ const PERF_V2: (BitTokenId, u8) = (BitTokenId::Perf, 2);
 fn prom_bit_perf_v2_token(
     rd32: &mut impl FnMut(u64) -> u32,
     min_size: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, ImageChain)> {
     let header = prom_bit_scan(rd32, true)?;
     prom_perf_token_location(rd32, header, min_size)
 }
@@ -12176,17 +12120,16 @@ fn prom_perf_token_location(
     rd32: &mut impl FnMut(u64) -> u32,
     header: BitDirHeader,
     min_size: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, ImageChain)> {
     let (ptr, _) = prom_token_in_header(rd32, header, PERF_V2, min_size)?;
-    let (image0_end, delta) = prom_expansion_rom_delta(rd32);
-    Some((ptr, image0_end, delta))
+    Some((ptr, prom_image_chain(rd32)))
 }
 
 /// `Some(None)` preserves the group readers' absent-table result for a valid but short 'P' token.
 fn prom_bit_perf_group(
     rd32: &mut impl FnMut(u64) -> u32,
     min_size: u32,
-) -> Option<Option<(u32, u32, u32)>> {
+) -> Option<Option<(u32, ImageChain)>> {
     let header = prom_bit_scan(rd32, true)?;
     prom_bit_perf_group_in(rd32, header, min_size)
 }
@@ -12195,7 +12138,7 @@ fn prom_bit_perf_group_in(
     rd32: &mut impl FnMut(u64) -> u32,
     header: BitDirHeader,
     min_size: u32,
-) -> Option<Option<(u32, u32, u32)>> {
+) -> Option<Option<(u32, ImageChain)>> {
     if let Some(location) = prom_perf_token_location(rd32, header, min_size) {
         return Some(Some(location));
     }
@@ -12219,8 +12162,7 @@ pub fn read_prom_gv100_nvlink_disable_mask(read: impl FnMut(u64) -> Option<u32>)
         if raw == 0 {
             return Some(0);
         }
-        let (end, delta) = prom_expansion_rom_delta(&mut rd);
-        let table = adjust_prom_ptr(raw, end, delta)?;
+        let table = prom_image_chain(&mut rd).relocate(raw).ok()?;
         if table > PROM_BYTES - 8 || prom_u8(&mut rd, table) != 1 {
             return None;
         }
@@ -12314,14 +12256,14 @@ impl PerfGroupTable {
     /// `0x56`, no table). `None`: the pointer or the header lies outside the PROM window.
     fn at_slot(
         rd32: &mut impl FnMut(u64) -> u32,
-        (dptr, image0_end, expansion_delta): (u32, u32, u32),
+        (dptr, chain): (u32, ImageChain),
         slot: u32,
     ) -> Option<Option<Self>> {
         let raw = prom_u32(rd32, dptr.checked_add(slot)?);
         if raw == 0 {
             return Some(None);
         }
-        let ptr = adjust_prom_ptr(raw, image0_end, expansion_delta)?;
+        let ptr = chain.relocate(raw).ok()?;
         Self::read(rd32, ptr).map(Some)
     }
 
@@ -12724,16 +12666,14 @@ fn prom_pwr_policy_table(
     header: BitDirHeader,
 ) -> Option<Option<u32>> {
     const PWR_POLICY_SLOT: u32 = 0x2c;
-    let Some((dptr, image0_end, expansion_delta)) =
-        prom_bit_perf_group_in(rd32, header, PWR_POLICY_SLOT + 4)?
-    else {
+    let Some((dptr, chain)) = prom_bit_perf_group_in(rd32, header, PWR_POLICY_SLOT + 4)? else {
         return Some(None);
     };
     let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
     if pwr_policy_raw == 0 {
         return Some(None);
     }
-    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    let ptr = chain.relocate(pwr_policy_raw).ok()?;
     (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
 }
 
@@ -12853,12 +12793,12 @@ fn prom_dcb_i2c_devices(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, 
 /// Resolves a `BIT 'P'` table header at `slot_off`, returning `(base, ver, hs, es, ec)`.
 fn prom_pwr_table_hdr(
     rd32: &mut impl FnMut(u64) -> u32,
-    (dptr, img0_end, delta): (u32, u32, u32),
+    (dptr, chain): (u32, ImageChain),
     slot_off: u32,
     min_hs: u32,
     min_es: u32,
 ) -> Option<(u32, u8, u32, u32, u32)> {
-    let base = adjust_prom_ptr(prom_u32(rd32, dptr + slot_off), img0_end, delta)?;
+    let base = chain.relocate(prom_u32(rd32, dptr + slot_off)).ok()?;
     (base.checked_add(min_hs)? <= PROM_BYTES).then_some(())?;
     let [ver, hs, es, ec] = core::array::from_fn(|i| prom_u8(rd32, base + i as u32));
     let [hs, es, ec] = [hs, es, ec].map(u32::from);
@@ -16071,7 +16011,7 @@ pub(crate) mod tests {
                     rom[off + 3..off + 5].copy_from_slice(&dmin.to_le_bytes());
                     rom[off + 5..off + 7].copy_from_slice(&dmax.to_le_bytes());
                 }
-                // Raw pointer 0x2000 (>= image0_end 0x1000) -> actual PROM offset 0x2800.
+                // Raw pointer 0x2000 (>= ImageChain first image end 0x1000) -> actual PROM offset 0x2800.
                 rom[0x220 + 0x98..0x220 + 0x9c].copy_from_slice(&0x2000u32.to_le_bytes());
                 rom[0x2800..0x2800 + oc_bytes.len()].copy_from_slice(oc_bytes);
             };
@@ -20241,7 +20181,7 @@ pub(crate) mod tests {
     #[test]
     fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
         // Construct a synthetic expansion-ROM image resembling Tesla P4:
-        // image 0 = 0x2000, image 1 = 0x1000 (`expansion_delta = 0x1000`), BIT 'P' v2 with
+        // image 0 = 0x2000, image 1 = 0x1000 (`ImageChain` expansion = 0x1000), BIT 'P' v2 with
         // +0x14 pointing into image 1 (`raw = 0x2200 -> adj = 0x3200`).
         let mut prom = [0u8; 0x4000];
         prom[0..2].copy_from_slice(&[0x55, 0xaa]);
@@ -20436,7 +20376,7 @@ pub(crate) mod tests {
         rom[0..2].copy_from_slice(&[0x55, 0xaa]);
         rom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
         rom[0x100..0x104].copy_from_slice(b"PCIR");
-        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // image0_end = 0x1000
+        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // ImageChain first image end = 0x1000
         rom[0x1000..0x1002].copy_from_slice(&[0x55, 0xaa]);
         rom[0x1018..0x101a].copy_from_slice(&0x20u16.to_le_bytes());
         rom[0x1020..0x1024].copy_from_slice(b"PCIR");

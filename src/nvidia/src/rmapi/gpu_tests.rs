@@ -50500,14 +50500,31 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
     let decode = |p: &[u8], t: &mut _| {
         nvml::try_read_prom_vbios_power_topology_into(
             false,
-            |a| Some(crate::le::u32(p, (a - 0x30_0000) as usize)),
+            |a| {
+                let off = (a - 0x30_0000) as usize;
+                p.get(off..off + 4).map(|word| crate::le::u32(word, 0))
+            },
             t,
         )
     };
+    let dispatch = |table: Option<nvml::VbiosPowerTopology>| {
+        let (rc, reply) = subdevice_control_with(
+            0x1400_00a1,
+            0x1db5,
+            |f| {
+                f.vbios_pwr_topology = table.map(|t| {
+                    let table: &'static _ = Box::leak(Box::new(t));
+                    nvml::VbiosTableRef::Static(table)
+                });
+            },
+            CMD_PMGR_PWR_MONITOR_GET_INFO,
+            std::vec![0u8; 11680],
+        );
+        assert_eq!(rc, status::OK.0);
+        reply
+    };
     assert!(decode(&prom, &mut topo));
-    let mut out = std::vec![0u8; 11680];
-    let rc = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
-    assert_eq!(rc, status::OK);
+    let out = dispatch(Some(topo));
     let w = |o: usize| crate::le::u32(&out, o);
     let hdr = [0, 8, 0xc, 0x10, 0x14, 0x18, 0x279c].map(w);
     assert_eq!(hdr, [1, 0x0c9f, 1, 0xffff_ff00, 0xff_ffff, 0x64, 0x73]);
@@ -50528,10 +50545,30 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
         assert_eq!((w(o), w(o + 8)), (u32::from(rels[k * 2 + 1]) << 8, wt));
     }
     assert_eq!((0..11680).step_by(4).filter(|&o| w(o) != 0).count(), 54);
+    let fallback = dispatch(None);
+    assert_eq!(crate::le::u32(&fallback, 8), 0x83);
+    assert!(!decode(&prom[..0x408], &mut topo));
+    assert_eq!(dispatch(Some(topo)), fallback);
+
+    assert!(!nvml::try_read_prom_vbios_power_topology_into(
+        false,
+        |a| {
+            let off = (a - 0x30_0000) as usize;
+            (off != 0x40c).then(|| crate::le::u32(&prom, off))
+        },
+        &mut topo,
+    ));
+    assert_eq!(dispatch(Some(topo)), fallback);
+
+    let target = 0x406 + 20 * 22 + 1;
+    prom[target] = 32;
+    assert!(!decode(&prom, &mut topo));
+    assert_eq!(dispatch(Some(topo)), fallback);
+    prom[target] = 3;
+
     prom[0x406] = 0x09;
     assert!(!decode(&prom, &mut topo));
-    let rc2 = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
-    assert_eq!((rc2, crate::le::u32(&out, 8)), (status::OK, 0x83));
+    assert_eq!(dispatch(Some(topo)), fallback);
     prom[0x406] = 2;
     prom[0x3c..0x40].copy_from_slice(&0x0400u32.to_le_bytes());
     for (idx, val) in [(0x10e, 0x3c), (0x10c, b'X')] {

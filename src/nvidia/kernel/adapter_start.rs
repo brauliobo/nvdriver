@@ -4121,6 +4121,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
+            let defer_gp104_irq_arm = profile.id == ChipId::Gp104
+                && gp104_runtime_fw.as_ref().is_some_and(Result::is_ok);
             let _api = ApiGuard::acquire();
             if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
@@ -4135,6 +4137,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 ),
                 userd_eligible,
                 gp104_fb,
+                defer_gp104_irq_arm,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -4188,6 +4191,39 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
+            // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
+            // `PGRAPH_INTR`. Skip arming if `Session::start` returned an unresolved error, or if
+            // `NV_PMC_ENABLE_PGRAPH` is still clear (e.g. `StartError::Clean` rolled back PGRAPH
+            // or `Session::start` did not run).
+            // Deliberate divergence from stock's activation-time arm order (stock divergence SD-5255).
+            #[cfg(not(nv_rs_edu_guest))]
+            if defer_gp104_irq_arm {
+                if park_err.is_some() {
+                    crate::rmapi_node::arm_legacy_pgraph_irq(pci, false);
+                } else {
+                    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
+                        NV_PMC_ENABLE, NV_PMC_ENABLE_PGRAPH,
+                    };
+                    let pgraph_enabled = lease
+                        .lock_register_io()
+                        .ok()
+                        .and_then(|mut g| g.read(NV_PMC_ENABLE).ok())
+                        .is_some_and(|v| {
+                            nv_rs_core::gpu::legacy_hal::readable_u32(v)
+                                && (v & NV_PMC_ENABLE_PGRAPH) != 0
+                        });
+                    if pgraph_enabled {
+                        crate::rmapi_node::arm_legacy_pgraph_irq(pci, true);
+                    } else {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::rmapi_node::NOTE_PGRAPH_ARM_SKIPPED,
+                            crate::rmapi_node::PGRAPH_ARM_SKIP_PGRAPH_GATED,
+                        );
+                    }
+                }
+            }
             let pascal_ecc_mask = if profile.id.is_pascal() {
                 crate::rmapi_node::gpu_ecc_partition_mask(pci)
             } else {

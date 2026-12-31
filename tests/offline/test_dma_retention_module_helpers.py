@@ -1,5 +1,5 @@
-"""Offline unit tests for the sysfs/policy foundation helpers in tools/dma_retention_module.sh."""
-import os, subprocess, tempfile, unittest
+"""Offline unit tests for DMA-retention sysfs, policy, workspace, and lock helpers."""
+import fcntl, os, subprocess, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -10,12 +10,18 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
-        self.sysfs, self.bin_dir = self.tmp / "sys" / "module", self.tmp / "bin"
-        for d in (self.sysfs, self.bin_dir):
+        self.sysfs, self.proc, self.run_dir, self.bin_dir = (
+            self.tmp / "sys" / "module", self.tmp / "proc", self.tmp / "run", self.tmp / "bin",
+        )
+        for d in (self.sysfs, self.proc, self.run_dir, self.bin_dir):
             d.mkdir(parents=True)
         self.base_env = {
             **os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-            "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs),
+            "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs), "NVDRIVER_PROC_ROOT": str(self.proc),
+            "NVDRIVER_ACTIVATION_PENDING": str(self.run_dir / "activation.pending"),
+            "NVDRIVER_DMA_RETENTION_LOCK": str(self.run_dir / "dma-retention.lock"),
+            "NVDRIVER_DEFAULT_ROLLBACK_WORKSPACE": str(self.run_dir / "core-rollback"),
+            "NVDRIVER_LOCK_ATTEMPTS": "1", "NVDRIVER_LOCK_RETRY_DELAY": "0",
         }
 
     def tearDown(self):
@@ -94,6 +100,90 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         param.write_text("0000:00:00.0\n")
         self.write_stub("tee", "cat >/dev/null")
         self.assertNotEqual(self.run_sh('apply_retention_policy "retained_dma_flr=0000:b3:00.0"').returncode, 0)
+
+    def test_identity_snapshot_root_and_pending_workspace(self):
+        restore = self.tmp / "restore"; restore.mkdir()
+        target = restore / "file"; target.write_text("x")
+        dangling = restore / "dangling"; os.symlink(restore / "missing", dangling)
+        t_st, d_st = target.stat(), os.lstat(dangling)
+        res = self.run_sh(
+            f'a=$(activation_identity "{target}") && b=$(activation_identity "{dangling}") && '
+            f'c=$(activation_identity "{restore}/absent") && s1=$(activation_snapshot_root "{restore}") && '
+            f'mkdir "{restore}/current" && s2=$(activation_snapshot_root "{restore}") && '
+            f'activation_new_identity && printf "%s|%s|%s|%s|%s|%s|%s\\n" "$a" "$b" "$c" "$s1" "$s2" "$activation_id" "$restore_activation_id"'
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        a, b, c, s1, s2, aid, raid = res.stdout.strip().split("|")
+        self.assertEqual((a, b, c, s1, s2), (f"{t_st.st_dev}:{t_st.st_ino}", f"{d_st.st_dev}:{d_st.st_ino}", "-", str(restore), str(restore / "current")))
+        self.assertRegex(aid, r"^[0-9a-f]{32}$"); self.assertEqual(raid, f"restore-{aid}")
+        for cmd in ('activation_identity ""', 'activation_snapshot_root ""', "activation_pending_workspace install"):
+            self.assertNotEqual(self.run_sh(cmd).returncode, 0, cmd)
+
+        pending = self.run_dir / "activation.pending"; pending.write_text("")
+        res = self.run_sh("activation_pending_workspace install")
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, str(self.run_dir / "core-rollback")), res.stderr)
+        for rec, owner, msg in (
+            ("", "dev-reload", "./install.sh"),
+            (f"dev-reload 99999 - {restore}\n", "install", "interrupted development reload"),
+            (f"stage1 99999 - {restore}\n", "install", "interrupted Stage 1 reload"),
+            (f"bogus 99999 - {restore}\n", "install", "unrecognized nvdriver activation owner"),
+        ):
+            pending.write_text(rec)
+            r = self.run_sh(f'activation_pending_workspace "{owner}"')
+            self.assertNotEqual(r.returncode, 0, rec); self.assertIn(msg, r.stderr)
+
+        live_pid = self.proc / "99999"; live_pid.mkdir(); st = live_pid.stat()
+        pending.write_text(f"dev-reload 99999 {st.st_dev}:{st.st_ino} {restore}\n")
+        running = self.run_sh("activation_pending_workspace dev-reload")
+        self.assertNotEqual(running.returncode, 0); self.assertIn("still running", running.stderr)
+        pending.write_text(f"dev-reload 99999 0:0 {restore}\n")
+        self.assertEqual(self.run_sh("activation_pending_workspace dev-reload").stdout.strip(), str(restore))
+        self_ok = self.run_sh(f'printf "dev-reload %s 0:0 %s\\n" "$$" "{restore}" > "{pending}" && activation_pending_workspace dev-reload')
+        self.assertEqual((self_ok.returncode, self_ok.stdout.strip()), (0, str(restore)), self_ok.stderr)
+        for bad in ("dev-reload 1 - rel/ws\n", f"dev-reload 1 - {restore} extra\n", f"dev-reload ../1 - {restore}\n", f"dev-reload 1 bad {restore}\n", f"dev-reload 1 - {restore}\nextra\n"):
+            pending.write_text(bad)
+            r = self.run_sh("activation_pending_workspace dev-reload")
+            self.assertNotEqual(r.returncode, 0, bad); self.assertIn("invalid nvdriver activation workspace", r.stderr)
+        self.write_stub("sudo", "exit 1")
+        for cmd in (f'activation_identity "{target}"', f'activation_snapshot_root "{restore}"', "activation_pending_workspace dev-reload"):
+            self.assertNotEqual(self.run_sh(f"activation_via_sudo=1 {cmd}").returncode, 0, cmd)
+        self.write_stub("od", 'echo "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"')
+        self.assertNotEqual(self.run_sh("activation_new_identity").returncode, 0)
+
+    def test_acquire_and_with_dma_retention_lock(self):
+        lock_path = self.run_dir / "dma-retention.lock"
+        probe = f'sh -c \'! (true <&8) 2>/dev/null && ! flock -x -n "{lock_path}" true && printf "held\\n"\''
+        ok = self.run_sh(f"with_dma_retention_lock {probe}")
+        self.assertEqual((ok.returncode, ok.stdout.strip()), (0, "held"), ok.stderr)
+        exec_ok = self.run_sh(f'cb() {{ exec {probe}; }}; with_dma_retention_lock cb')
+        self.assertEqual((exec_ok.returncode, exec_ok.stdout.strip()), (0, "held"), exec_ok.stderr)
+        self.assertEqual(self.run_sh("cb() { rc=9; return 0; }; with_dma_retention_lock cb").returncode, 0)
+        self.assertEqual(self.run_sh("with_dma_retention_lock sh -c 'exit 7'").returncode, 7)
+        self.assertNotEqual(self.run_sh("with_dma_retention_lock").returncode, 0)
+        with open(lock_path, "r") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                contended = self.run_sh("acquire_dma_retention_lock")
+                self.assertNotEqual(contended.returncode, 0); self.assertIn("could not acquire", contended.stderr)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        sym_lock = self.run_dir / "sym.lock"; os.symlink(lock_path, sym_lock)
+        for cmd, env in (
+            ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "-1"}),
+            ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "08"}),
+            ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_RETRY_DELAY": "abc"}),
+            ("acquire_dma_retention_lock --bogus", None),
+            ("acquire_dma_retention_lock", {"NVDRIVER_DMA_RETENTION_LOCK": str(sym_lock)}),
+        ):
+            self.assertNotEqual(self.run_sh(cmd, env).returncode, 0, (cmd, env))
+        (self.run_dir / "activation.pending").write_text("")
+        blocked = self.run_sh('rc=0; acquire_dma_retention_lock || rc=$?; (true <&8) 2>/dev/null && exit 99; exit "$rc"')
+        self.assertEqual(blocked.returncode, 1); self.assertIn("./install.sh", blocked.stderr)
+        rec = self.run_sh('acquire_dma_retention_lock --recovery && printf "ok\\n"')
+        self.assertEqual((rec.returncode, rec.stdout.strip()), (0, "ok"), rec.stderr)
+        self.write_stub("sudo", "exit 1")
+        sudo_fail = self.run_sh('rc=0; activation_via_sudo=1 acquire_dma_retention_lock || rc=$?; (true <&8) 2>/dev/null && exit 99; exit "$rc"')
+        self.assertEqual(sudo_fail.returncode, 1)
 
 
 if __name__ == "__main__":

@@ -13303,6 +13303,29 @@ impl LiveEngine {
         window: (u64, u64, u64),
         vram_probed: bool,
     ) -> Result<(), i32> {
+        self.activate_legacy_inner(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            window,
+            vram_probed,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn activate_legacy_inner(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        profile: &'static LegacyChipProfile,
+        main_ctx_size: u64,
+        window: (u64, u64, u64),
+        vram_probed: bool,
+        arm_irq: bool,
+    ) -> Result<(), i32> {
         if profile.id.is_kepler() {
             // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
             // Maxwell/Pascal runtime mode with a Kepler chip profile.
@@ -13461,12 +13484,20 @@ impl LiveEngine {
         }
         self.active = true;
         #[cfg(not(nv_rs_edu_guest))]
-        if profile.id.is_pascal() && !pci.is_null() && !lookup_cold_irq_handle(pci).0.is_null() {
+        if arm_irq
+            && profile.id.is_pascal()
+            && !pci.is_null()
+            && !lookup_cold_irq_handle(pci).0.is_null()
+        {
             // Cold PCI registration verified all PMC sources masked (including `PMC_BIT_HUB`).
             // Immediately bind and arm the storm-guarded `PFIFO | PGRAPH` servicer (keeping
             // unserviced `PMC_BIT_HUB` masked until HUB interrupt servicing is implemented).
+            // Callers that boot GP104 PGRAPH/FECS after activation pass `arm_irq = false` and
+            // call `arm_pgraph_irq` once `gp104_pmu_i2c::Session::start` finishes.
             let _ = self.arm_pgraph_irq();
         }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = arm_irq;
         self.start_pex_util_counters();
         Ok(())
     }
@@ -17424,6 +17455,29 @@ impl LiveEnginePool {
         window: (u64, u64, u64),
         vram_probed: bool,
     ) -> Result<(), i32> {
+        self.activate_legacy_with_irq_arm(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            window,
+            vram_probed,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn activate_legacy_with_irq_arm(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        profile: &'static LegacyChipProfile,
+        main_ctx_size: u64,
+        window: (u64, u64, u64),
+        vram_probed: bool,
+        arm_irq: bool,
+    ) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         let blocked =
             self.has_active_deferred_bar1(gpu_id) || self.has_active_retirement_pending(gpu_id);
@@ -17471,7 +17525,15 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| e.available())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, window, vram_probed)
+        engine.activate_legacy_inner(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            window,
+            vram_probed,
+            arm_irq,
+        )
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -44139,6 +44201,128 @@ mod tests {
                 // SAFETY: serialized under `lock_test_engine_pool`.
                 let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
                 assert!(pool.engines[0].disarm_pgraph_irq());
+                pool.clear_test_engine();
+            }
+            clear_gr_reset_deferred(gpu_id);
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp104_activate_legacy_defers_irq_arm_until_explicit_arm() {
+        use crate::irq::ColdRegistration;
+        use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_chip};
+
+        with_pascal_cold_irq_fixture(|_mock, pci, lease| {
+            let cold = {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: fixture cold registration is enabled above.
+                unsafe { ColdRegistration::register(&mut reg) }.expect("cold reg")
+            };
+            let cold_raw = cold.raw_ptr();
+            set_cold_irq_handle(pci, cold_raw);
+
+            let gpu_id = 0x778fu32;
+            let gp104 = profile_for_chip(ChipId::Gp104);
+            let mut effective = 0u32;
+
+            {
+                // SAFETY: `with_pascal_cold_irq_fixture` holds `lock_test_engine_pool`.
+                let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+                pool.clear_test_engine();
+                pool.engines[0].irq_ctx_slot = 0;
+                assert_eq!(
+                    pool.activate_legacy_with_irq_arm(
+                        gpu_id,
+                        pci,
+                        gp104,
+                        0x1000,
+                        nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
+                        false,
+                        false,
+                    ),
+                    Ok(())
+                );
+                let slot = &mut pool.engines[0];
+                assert!(slot.active);
+                assert!(!slot.irq_armed);
+                assert!(slot.irq_handle.is_null());
+                // SAFETY: verify PMC stall bank stayed masked (`0`) while IRQ arming is deferred.
+                unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+                assert_eq!(effective, 0);
+                assert!(slot.arm_pgraph_irq());
+                assert!(slot.irq_armed);
+                assert!(slot.disarm_pgraph_irq());
+                pool.clear_test_engine();
+            }
+            clear_gr_reset_deferred(gpu_id);
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp104_arm_legacy_pgraph_irq_skips_without_arming() {
+        use crate::irq::ColdRegistration;
+        use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_chip};
+
+        with_pascal_cold_irq_fixture(|_mock, pci, lease| {
+            let cold = {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: fixture cold registration is enabled above.
+                unsafe { ColdRegistration::register(&mut reg) }.expect("cold reg")
+            };
+            let cold_raw = cold.raw_ptr();
+            set_cold_irq_handle(pci, cold_raw);
+
+            let gpu_id = 0x778fu32;
+            let gp104 = profile_for_chip(ChipId::Gp104);
+
+            {
+                // SAFETY: `with_pascal_cold_irq_fixture` holds `lock_test_engine_pool`.
+                let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+                pool.clear_test_engine();
+                pool.engines[0].irq_ctx_slot = 0;
+                assert_eq!(
+                    pool.activate_legacy_with_irq_arm(
+                        gpu_id,
+                        pci,
+                        gp104,
+                        0x1000,
+                        nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
+                        false,
+                        false,
+                    ),
+                    Ok(())
+                );
+                assert!(!pool.engines[0].irq_armed);
+            }
+            // SAFETY: a null PCI handle returns before any node, register or IRQ access.
+            unsafe { crate::rmapi_node::arm_legacy_pgraph_irq(core::ptr::null_mut(), true) };
+            let _ = crate::rmapi_engine::take_test_notes();
+            // SAFETY: a failed `Session::start` returns before any node or IRQ access.
+            unsafe { crate::rmapi_node::arm_legacy_pgraph_irq(pci, false) };
+            // The session guard must record its own reason; without it, the NO_NODE branch
+            // would record `PGRAPH_ARM_SKIP_NO_NODE` instead.
+            assert_eq!(
+                crate::rmapi_engine::take_test_notes(),
+                vec![(
+                    crate::rmapi_node::NOTE_PGRAPH_ARM_SKIPPED,
+                    crate::rmapi_node::PGRAPH_ARM_SKIP_SESSION_ERR,
+                )]
+            );
+            {
+                // SAFETY: `with_pascal_cold_irq_fixture` holds `lock_test_engine_pool`.
+                let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+                let slot = &mut pool.engines[0];
+                assert!(slot.active);
+                assert!(!slot.irq_armed);
+                assert!(slot.irq_handle.is_null());
                 pool.clear_test_engine();
             }
             clear_gr_reset_deferred(gpu_id);

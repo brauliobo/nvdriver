@@ -1,9 +1,17 @@
 #!/bin/sh
-# Foundation helpers for DMA-retention module sysfs state, parameters, and policy.
+# Foundation helpers for DMA-retention sysfs state, policy, workspace, and locking.
 
 nvdriver_sysfs_module_root=${NVDRIVER_SYSFS_MODULE_ROOT:-/sys/module}
+nvdriver_proc_root=${NVDRIVER_PROC_ROOT:-/proc}
+nvdriver_activation_pending=${NVDRIVER_ACTIVATION_PENDING:-/run/nvdriver-activation.pending}
+nvdriver_dma_retention_lock=${NVDRIVER_DMA_RETENTION_LOCK:-/run/nvdriver-dma-retention.lock}
+nvdriver_default_rollback_workspace=${NVDRIVER_DEFAULT_ROLLBACK_WORKSPACE:-/run/nvdriver-core-rollback}
+nvdriver_lock_attempts=${NVDRIVER_LOCK_ATTEMPTS:-10}
+nvdriver_lock_retry_delay=${NVDRIVER_LOCK_RETRY_DELAY:-1}
 
 activation_root() { if [ "${activation_via_sudo:-0}" = 1 ]; then sudo "$@"; else "$@"; fi; }
+
+activation_identity() { [ -n "${1:-}" ] && activation_root sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then stat -c "%d:%i" -- "$1"; else printf "%s\n" -; fi' _ "$1"; }
 
 nvdriver_companion_modules() { printf '%s\n' nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm; }
 
@@ -148,4 +156,79 @@ apply_retention_policy() (
     printf '%s\000' "$value" | activation_root tee "$parameter" >/dev/null || return
     read_module_parameter "$parameter" || return
     [ "$parameter_value" = "$value" ]
+)
+
+activation_snapshot_root() { [ -n "${1:-}" ] && activation_root sh -c 'if [ -d "$1/current" ]; then printf "%s\n" "$1/current"; else printf "%s\n" "$1"; fi' _ "$1"; }
+
+# shellcheck disable=SC2034
+activation_new_identity() {
+    _raw_activation_id=$(od -An -N16 -tx1 /dev/urandom) || return
+    _new_activation_id=$(printf '%s' "$_raw_activation_id" | LC_ALL=C tr -d '[:space:]') || return
+    [ "${#_new_activation_id}" -eq 32 ] && printf '%s\n' "$_new_activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$' || return 1
+    activation_id=$_new_activation_id
+    restore_activation_id=restore-$activation_id
+}
+
+activation_pending_workspace() (
+    owner=${1:-}
+    record=$(activation_root cat -- "$nvdriver_activation_pending") || return
+    profile=''; pid=''; instance=''; workspace=''
+    if [ -z "$record" ]; then
+        profile=install; workspace=$nvdriver_default_rollback_workspace
+    else
+        case "$record" in *'
+'*) echo "ABORT: invalid nvdriver activation workspace." >&2; return 1 ;; esac
+        read -r profile pid instance workspace <<RECORD
+$record
+RECORD
+        printf '%s %s\n' "$pid" "$instance" | LC_ALL=C grep -Eq '^[0-9]+ (-|[0-9]+:[0-9]+)$' || {
+            echo "ABORT: invalid nvdriver activation workspace." >&2; return 1
+        }
+        if [ "$pid" != "$$" ]; then
+            current=$(activation_identity "$nvdriver_proc_root/$pid") || return
+            if [ "$current" != - ] && [ "$current" = "$instance" ]; then
+                echo "ABORT: an nvdriver activation is still running." >&2; return 1
+            fi
+        fi
+    fi
+    if [ "$profile" != "$owner" ]; then
+        case "$profile" in
+            install) echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2 ;;
+            dev-reload) echo "ABORT: an interrupted development reload is pending; rerun tools/dev_reload.sh." >&2 ;;
+            stage1) echo "ABORT: an interrupted Stage 1 reload is pending; rerun tools/reload_stage1.sh." >&2 ;;
+            *) echo "ABORT: unrecognized nvdriver activation owner." >&2 ;;
+        esac
+        return 1
+    fi
+    case "$workspace" in
+        /*) case "$workspace" in *[[:space:]]*) echo "ABORT: invalid nvdriver activation workspace." >&2; return 1 ;; esac
+            printf '%s\n' "$workspace" ;;
+        *) echo "ABORT: invalid nvdriver activation workspace." >&2; return 1 ;;
+    esac
+)
+
+acquire_dma_retention_lock() {
+    case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
+    _lock_attempts=$nvdriver_lock_attempts
+    case "$_lock_attempts" in ''|*[!0-9]*|0?*) echo "ABORT: invalid nvdriver lock attempts." >&2; return 1 ;; esac
+    case "$nvdriver_lock_retry_delay" in ''|*[!0-9.]*|*.*.*|.*|*.) echo "ABORT: invalid nvdriver lock retry delay." >&2; return 1 ;; esac
+    _lock_path=$nvdriver_dma_retention_lock
+    [ -n "$_lock_path" ] && [ ! -L "$_lock_path" ] || { echo "ABORT: invalid nvdriver lock path." >&2; return 1; }
+    (umask 077; : >> "$_lock_path") && chmod 0600 -- "$_lock_path" || return 1
+    exec 8< "$_lock_path"
+    until flock -x -n 8; do
+        [ "$_lock_attempts" -ne 0 ] || { echo "ABORT: could not acquire the nvdriver activation lock." >&2; exec 8<&-; return 1; }
+        _lock_attempts=$((_lock_attempts - 1))
+        [ "$nvdriver_lock_retry_delay" = 0 ] || sleep "$nvdriver_lock_retry_delay" || { exec 8<&-; return 1; }
+    done
+    if [ "${1:-}" != --recovery ]; then
+        _pending_id=$(activation_identity "$nvdriver_activation_pending") || { exec 8<&-; return 1; }
+        [ "$_pending_id" = - ] || { activation_pending_workspace loader >/dev/null || :; exec 8<&-; return 1; }
+    fi
+}
+
+with_dma_retention_lock() (
+    [ "$#" -gt 0 ] || return 1
+    acquire_dma_retention_lock "" || return 1
+    if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
