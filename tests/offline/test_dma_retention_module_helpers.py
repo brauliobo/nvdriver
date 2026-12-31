@@ -367,6 +367,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         hc = self.run_sh(f'dma_retention_pair_hashes "{pdir}" nvidia_rs.ko nvidia_rs_dma_retention.ko.zst')
         self.assertEqual(hc.returncode, 0, hc.stderr); self.assertIn("nvidia_rs_dma_retention.ko.zst", hc.stdout)
         self.assertNotEqual(self.run_sh(f'dma_retention_pair_hashes "{self.tmp}/nope"').returncode, 0)
+        for bad_args in (f'"{pdir}" symmod.ko nvidia_rs_dma_retention.ko', f'"{pdir}" nvidia_rs.ko ../ext.ko', f'"{pdir}" nvidia_rs.ko missing.ko'):
+            bh = self.run_sh(f"dma_retention_pair_hashes {bad_args}")
+            self.assertEqual((bh.returncode != 0, bh.stdout), (True, ""), bad_args)
 
         entry = self.tmp / "entry" / "nested"; marker = entry / "dma-retention-install.paired"
         self.write_stub("sudo", 'exec "$@"')

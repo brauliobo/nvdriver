@@ -410,10 +410,14 @@ dma_retention_pair_member() (
 
 dma_retention_pair_hashes() (
     [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
-    dir=$1
+    dir=$1 core=${2:-nvidia_rs.ko} retention=${3:-nvidia_rs_dma_retention.ko}
     case "$dir" in /*) ;; *) dir=./$dir ;; esac
-    CDPATH='' cd -- "$dir" || exit 1
-    sha256sum -- "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
+    CDPATH='' cd -P -- "$dir" || exit 1
+    for f in "$core" "$retention"; do
+        case "$f" in ''|.|..|*/*) exit 1 ;; esac
+        [ ! -L "$f" ] && [ -f "$f" ] || exit 1
+    done
+    sha256sum -- "$core" "$retention"
 )
 
 record_dma_retention_install() (
