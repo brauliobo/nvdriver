@@ -3503,7 +3503,7 @@ impl Ga10xGsp {
         });
         if let Some((f, s)) = ident {
             self.fail_matching_owed(f, s, EIO);
-            self.settle_malformed_watch(f, s, false);
+            self.settle_malformed_watch(f, s, true);
         }
         Ok(MsgRead::Dropped)
     }
@@ -3529,7 +3529,7 @@ impl Ga10xGsp {
 
     fn mark_stale(&mut self, function: u32, seq: u32) {
         self.mark_stale_async(function, seq);
-        self.clear_malformed_settled(function, seq);
+        self.clear_watched_malformed(function, seq);
         self.last_failed = self.failed_record(function, seq);
     }
 
@@ -3560,10 +3560,14 @@ impl Ga10xGsp {
         true
     }
 
-    fn clear_malformed_settled(&mut self, function: u32, seq: u32) {
+    fn clear_watched_malformed(&mut self, function: u32, seq: u32) {
         for w in self.watched_malformed.iter_mut().filter(|w| **w == (function, seq)) {
             *w = (0, 0);
         }
+    }
+
+    fn clear_malformed_settled(&mut self, function: u32, seq: u32) {
+        self.clear_watched_malformed(function, seq);
         if self.last_failed_malformed == (function, seq) {
             self.last_failed_malformed = (0, 0);
         }
@@ -8551,7 +8555,7 @@ impl Ga10xGsp {
                     // Match available (function, sequence) before discarding so a truncated/oversized
                     // owed reply fails promptly with EIO instead of hanging for 10 s.
                     self.fail_matching_owed(function, sequence, EIO);
-                    self.settle_malformed_watch(function, sequence, false);
+                    self.settle_malformed_watch(function, sequence, true);
                     return Ok(());
                 }
             }
@@ -13158,7 +13162,11 @@ mod tests {
             assert_eq!((g.drain_events(), g.drain_events()), (0, 0));
             assert!(g.answered.is_none() && g.awaits_late_reply(m0) && !g.awaits_late_reply(m1));
             assert!(!g.watched_malformed.contains(&(f, 99)));
-            (g.release_late_reply(m1), g.release_late_reply(m0));
+            // Unwatched malformed reply 99 dropped before its request times out: a later watch must not await it.
+            (g.rpc_seq = 100, g.mark_stale(f, 99));
+            let m99 = g.watch_last_request().unwrap();
+            assert!(!g.awaits_late_reply(m99));
+            (g.release_late_reply(m1), g.release_late_reply(m0), g.release_late_reply(m99));
         });
         let (r0, r1, r5) = (test_gmc_rm_ctrl_record(0, 0, 0), test_gmc_rm_ctrl_record(1, 0, 0), test_gmc_rm_ctrl_record(5, 0, 0));
         with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &r0), (NVDM_TYPE_RM_RPC, &r1), (NVDM_TYPE_RM_RPC, &r5)], |g| {
