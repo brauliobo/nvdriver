@@ -2252,6 +2252,15 @@ fn drop_mirror_slot(
     end_mirror_slot(g, release_fw, slot, client, e);
 }
 
+/// Marks VA-space entries retained and retires GSP channel objects from host RC lookups for an
+/// unconfirmed mirror teardown.
+fn retire_mirror_objs(g: &mut Ga10xGpu, client: u32, e: &Mirror) {
+    objs::mark_vas_retained(g, client, e.object);
+    if is_gsp_channel_class(e.class) {
+        objs::retire_channels_host(g, client, Some(e.object));
+    }
+}
+
 /// Clears mirror `slot` of `client`; its kernel-side state goes when GSP-RM freed the object
 /// (`release_fw`), and its VA spaces are kept for recovery otherwise.
 fn end_mirror_slot(
@@ -2281,10 +2290,7 @@ fn end_mirror_slot(
                 g.purge_gsp_posted_events(client, Some(e.object));
                 objs::obj_free(g, client, e.object);
             } else {
-                objs::mark_vas_retained(g, client, e.object);
-                if is_gsp_channel_class(e.class) {
-                    objs::retire_channels_host(g, client, Some(e.object));
-                }
+                retire_mirror_objs(g, client, &e);
             }
         }
     }
@@ -2547,7 +2553,6 @@ fn each_deepest_first(top: Mirror, mut f: impl FnMut(usize, Mirror)) {
 /// Live device `m`'s first FREE reached GSP-RM without a confirmed answer: the device and every
 /// live mirror below it become one new retired tree. Their native objects are gone, so their
 /// host-only state goes now, while their handles still name them alone.
-#[cfg_attr(not(test), allow(dead_code))]
 fn mark_retiring(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
@@ -2562,6 +2567,9 @@ fn mark_retiring(
     let mut g = g;
     each_deepest_first(m, |i, e| {
         forget_host_state(gpu_nice, g.as_deref_mut(), m.client, &e);
+        if let Some(g) = g.as_deref_mut() {
+            retire_mirror_objs(g, m.client, &e);
+        }
         table()[i].retired = tree;
     });
 }
@@ -10459,7 +10467,7 @@ fn rm_free_object(
         return None;
     };
     if m.is_device() {
-        disable_cuda_limit_for_teardown(g, m.gpu, root, Some(object));
+        return Some(free_device(gpu_nice, g, m));
     }
     let r = g.rm_free(root, parent, object);
     trace(
@@ -10470,22 +10478,75 @@ fn rm_free_object(
         err(r),
     );
     if r == Ok(0) {
-        if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
-            disp_instmem_unbind_all(g, root, object);
-        }
-        if modeset_may_have_client(root) {
-            purge_and_unbind_modeset(Some(g), root, object);
-        }
-    }
-    // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
-    // so that stays (a leak, not a reuse)
-    if r == Ok(0) || drop_on_failure {
-        if m.is_device() {
-            stash_pending_cuda_limit_disables(g, m.gpu, root, Some(object));
-        }
-        drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object);
+        release_freed(gpu_nice, g, m);
+    } else if drop_on_failure {
+        // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
+        // so that stays (a leak, not a reuse)
+        drop_subtree(gpu_nice, Some(g), false, m.gpu, root, object);
     }
     Some(r)
+}
+
+/// A first device FREE that reached GSP-RM without a confirmed answer: its device stays, retired.
+fn leaves_retired(r: Result<u32, i32>) -> bool {
+    matches!(r, Err(_) | Ok(ST_TIMEOUT))
+}
+
+/// A FREE answer that leaves the object absent from GSP-RM: freed now, or already gone with its
+/// parent or client.
+fn gone_from_gsp_rm(st: u32) -> bool {
+    matches!(
+        st,
+        0 | ST_INVALID_OBJECT_HANDLE | ST_OBJECT_NOT_FOUND | ST_INVALID_CLIENT
+    )
+}
+
+/// GSP-RM freed `m`: its display/modeset bindings and its subtree (in `m`'s own tree) with its
+/// kernel-side state go.
+fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) {
+    if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+        disp_instmem_unbind_all(g, m.client, m.object);
+    }
+    if modeset_may_have_client(m.client) {
+        purge_and_unbind_modeset(Some(g), m.client, m.object);
+    }
+    drop_tree(gpu_nice, Some(g), true, m);
+}
+
+/// GSP-RM's FREE of device `m`, whose native object is gone. Every definite answer ends the
+/// device's tree: answered gone (freed, or already absent), the tree goes with its kernel-side
+/// state; refused, its mirrors go and the kernel-side state GSP-RM may still use stays until
+/// GSP-RM confirms the client is gone. Only a FREE without a definite answer retires the tree
+/// with its saved identity, for a later retry.
+/// Stock divergence SD-5166: an unconfirmed device FREE retires the device tree instead of keeping it live.
+fn free_device(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: &mut Ga10xGpu,
+    m: Mirror,
+) -> Result<u32, i32> {
+    if m.retired.is_none() {
+        disable_cuda_limit_for_teardown(g, m.gpu, m.client, Some(m.object));
+    }
+    let r = g.rm_free(m.client, m.parent, m.object);
+    trace(
+        b"free device (client, object, retry, status)\0",
+        m.client,
+        m.object,
+        m.retired.is_some() as u32,
+        err(r),
+    );
+    if m.retired.is_none() {
+        stash_pending_cuda_limit_disables(g, m.gpu, m.client, Some(m.object));
+        drop_mem_mapper(m.client, m.object);
+    }
+    if r.is_ok_and(gone_from_gsp_rm) {
+        release_freed(gpu_nice, g, m);
+    } else if leaves_retired(r) {
+        mark_retiring(gpu_nice, Some(g), m);
+    } else {
+        drop_tree(gpu_nice, Some(g), false, m);
+    }
+    r
 }
 
 /// The GPUs that answered an early free ([`free_channel_groups_first`]) with an RPC error: they get no more. Only a
@@ -36155,6 +36216,81 @@ mod tests {
                     assert!(!ensure_client(g, client, owner + 1, 1));
                     assert!(ensure_client(g, client, owner, 1));
                     assert!(find_root(gpu, client).is_some() && find_retired_root(gpu, client).is_none());
+                    drop_client(gpu, client);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn unconfirmed_device_free_retires_subtree_and_allows_handle_reuse() {
+        let (gpu, owner, client) = (1, 0x9105, 0xc1d0_9105);
+        let (dev, sub, ch) = (0x80_9105, 0x2080_9105, 0xc56f_9105);
+        let mut node = Node::new();
+        let mut timeout_reply = [0u8; 20];
+        wr(&mut timeout_reply, 12, ST_TIMEOUT);
+        let mut busy_reply = [0u8; 20];
+        wr(&mut busy_reply, 12, ST_BUSY_RETRY);
+        let mut not_found_reply = [0u8; 20];
+        wr(&mut not_found_reply, 12, ST_OBJECT_NOT_FOUND);
+        crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::FREE, &timeout_reply),
+                (fw::function::FREE, &busy_reply),
+                (fw::function::FREE, &not_found_reply),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (parent, object, class) in [
+                        (0, client, CLASS_ROOT),
+                        (client, dev, 0x80),
+                        (dev, sub, 0x2080),
+                        (dev, ch, 0xc56f),
+                    ] {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            ..EMPTY
+                        }));
+                    }
+                    // Unconfirmed timeout retires the device subtree without blocking handle reuse.
+                    assert_eq!(
+                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        Some(Ok(ST_TIMEOUT))
+                    );
+                    assert!(find(client, dev).is_none() && find(client, sub).is_none());
+                    assert!(find(client, ch).is_none() && subdevice_of(client, gpu).is_none());
+                    assert!(has_retired_trees_of(gpu, client));
+                    let tree = mirrors_of(client, dev).next().unwrap().1.retired.unwrap();
+                    assert_eq!(mirrors()[slot_of(client, sub, Some(tree)).unwrap()].retired, Some(tree));
+                    assert_eq!(mirrors()[slot_of(client, ch, Some(tree)).unwrap()].retired, Some(tree));
+
+                    // Reusing the exact same handles succeeds while the retired tree stays isolated.
+                    for (parent, object, class) in [(client, dev, 0x80), (dev, sub, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                    }
+                    assert_eq!(subdevice_of(client, gpu), Some(sub));
+
+                    // Definite non-gone refusal drops the live device tree instead of retiring it.
+                    assert_eq!(
+                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        Some(Ok(ST_BUSY_RETRY))
+                    );
+                    assert!(find(client, dev).is_none() && find(client, sub).is_none());
+                    assert_eq!(mirrors_of(client, dev).count(), 1);
+
+                    // Confirmed gone answer (OBJECT_NOT_FOUND) releases the retired device tree.
+                    let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
+                    let g = ga10x::get(gpu).unwrap();
+                    assert_eq!(
+                        free_device(&mut node.gpu_nice, g, retired_dev),
+                        Ok(ST_OBJECT_NOT_FOUND)
+                    );
+                    assert!(!has_retired_trees_of(gpu, client));
                     drop_client(gpu, client);
                 });
             },
