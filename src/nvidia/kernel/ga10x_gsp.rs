@@ -5213,10 +5213,10 @@ impl Ga10xGsp {
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
-        let first_seq = self.rpc_seq;
+        let mut first_seq = self.rpc_seq;
         let tx_len = tx_len.min(buf.len());
         let r = if self.gmc {
-            self.rpc_gmc(function, buf, tx_len)
+            self.rpc_gmc(function, buf, tx_len, &mut first_seq)
         } else if tx_len > fw::max_rpc_payload(RPC_ABI) {
             self.rpc_large(function, buf, tx_len)
         } else {
@@ -5432,6 +5432,7 @@ impl Ga10xGsp {
         function: u32,
         buf: &mut [u8],
         tx_len: usize,
+        first_seq: &mut u32,
     ) -> Result<(u32, usize), (i32, bool)> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
@@ -5449,6 +5450,7 @@ impl Ga10xGsp {
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
+        *first_seq = self.rpc_seq;
         if tx_len > max_payload {
             return self.rpc_gmc_large(function, buf, tx_len, max, max_payload);
         }
@@ -12183,83 +12185,94 @@ mod tests {
 
     #[test]
     fn late_reply_watch_lifecycle_wraparound_and_large_rpc_guards() {
-        use super::{alloc_state, fw, StaleMark, ENOMEM, ETIMEDOUT, LATE_REPLY_WATCHES};
+        use super::{
+            alloc_state, fw, with_test_gmc_pci, StaleMark, ENOMEM, ETIMEDOUT,
+            GMC_RX_STALL_RETRIES, LATE_REPLY_WATCHES,
+        };
+        use nv_rs_core::gpu::gsp_rpc as rpc;
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
-        use nv_rs_core::gpu::gsp_rpc::func;
-        let (f, af, cf) = (0x4c, func::ALLOC_MEMORY, func::CONTINUATION_RECORD);
+        let (f, af, cf) = (0x4c, rpc::func::ALLOC_MEMORY, rpc::func::CONTINUATION_RECORD);
 
         assert_eq!(gsp.watch_last_request(), None);
-        gsp.rpc_seq = 1;
-        gsp.mark_stale(0, 0);
+        (gsp.rpc_seq = 1, gsp.mark_stale(0, 0));
         assert_eq!(gsp.watch_last_request(), None);
-        gsp.rpc_seq = 3;
-        gsp.mark_stale(f, 3);
+        (gsp.rpc_seq = 3, gsp.mark_stale(f, 3));
         assert_eq!(gsp.watch_last_request(), None);
-        // In-poll async ACK before timeout preserves synchronous watch; multi-record continuations do not clobber last_failed.
-        gsp.rpc_seq = 5;
-        gsp.mark_stale_async(0x10, 4);
-        gsp.mark_stale(f, 3);
-        assert_eq!(gsp.watch_last_request(), Some(StaleMark { function: f, seq: 3 }));
-        gsp.release_late_reply(StaleMark { function: f, seq: 3 });
+        (gsp.rpc_seq = 5, gsp.mark_stale_async(0x10, 4), gsp.mark_stale(f, 3));
+        let m3 = StaleMark { function: f, seq: 3 };
+        assert_eq!(gsp.watch_last_request(), Some(m3));
+        gsp.release_late_reply(m3);
 
-        gsp.rpc_seq = 8;
-        gsp.mark_stale(af, 6);
+        let m6 = StaleMark { function: af, seq: 6 };
+        (gsp.rpc_seq = 8, gsp.mark_stale(af, 6));
         fw::LargeRpcIo::mark_stale_record(gsp, cf, 7);
         gsp.finish_staged_failed(af, 6, &Err((ETIMEDOUT, true)));
-        assert_eq!(gsp.watch_last_request(), Some(StaleMark { function: af, seq: 6 }));
-        gsp.release_late_reply(StaleMark { function: af, seq: 6 });
+        assert_eq!(gsp.watch_last_request(), Some(m6));
+        gsp.release_late_reply(m6);
         fw::LargeRpcIo::mark_stale_record(gsp, cf, 7);
         gsp.finish_staged_failed(af, 6, &Ok((0, 0)));
         assert_eq!(gsp.watch_last_request(), None);
         gsp.finish_staged_failed(af, 6, &Err((ENOMEM, false)));
         assert_eq!(gsp.watch_last_request(), None);
         gsp.finish_staged_failed(af, 6, &Err((ETIMEDOUT, true)));
-        assert_eq!(gsp.watch_last_request(), Some(StaleMark { function: af, seq: 6 }));
-        gsp.release_late_reply(StaleMark { function: af, seq: 6 });
+        assert_eq!(gsp.watch_last_request(), Some(m6));
+        gsp.release_late_reply(m6);
 
         let mut marks = std::vec::Vec::new();
         for i in 0..LATE_REPLY_WATCHES as u32 {
-            gsp.rpc_seq = 11 + i;
-            gsp.mark_stale(f, 10 + i);
+            (gsp.rpc_seq = 11 + i, gsp.mark_stale(f, 10 + i));
             let m = gsp.watch_last_request().unwrap();
             assert!(gsp.watch_last_request() == Some(m) && gsp.awaits_late_reply(m));
             marks.push(m);
         }
         gsp.release_late_reply(marks[1]);
         assert!(gsp.awaits_late_reply(marks[1]));
-        gsp.rpc_seq = 21;
-        gsp.mark_stale(f, 20);
+        (gsp.rpc_seq = 21, gsp.mark_stale(f, 20));
         let reused = gsp.watch_last_request().unwrap();
         assert_eq!(gsp.watched[1], (f, 20));
-        gsp.rpc_seq = 22;
-        gsp.mark_stale(f, 21);
-        gsp.rpc_seq = 23;
+        (gsp.rpc_seq = 22, gsp.mark_stale(f, 21), gsp.rpc_seq = 23);
         let evicted = gsp.watch_last_request().unwrap();
         assert!(gsp.watched[2] == (f, 21) && !gsp.watched.contains(&(f, 12)));
         gsp.note_answered(12);
-        assert!(!gsp.awaits_late_reply(marks[0]) && !gsp.awaits_late_reply(marks[2]) && gsp.awaits_late_reply(marks[3]));
-        gsp.note_answered(10);
-        assert_eq!(gsp.answered, Some(12));
-        gsp.note_answered(21);
-        assert!(!gsp.awaits_late_reply(reused) && !gsp.awaits_late_reply(evicted));
+        assert!(
+            !gsp.awaits_late_reply(marks[0])
+                && !gsp.awaits_late_reply(marks[2])
+                && gsp.awaits_late_reply(marks[3])
+        );
+        (gsp.note_answered(10), gsp.note_answered(21));
+        assert!(
+            gsp.answered == Some(21)
+                && !gsp.awaits_late_reply(reused)
+                && !gsp.awaits_late_reply(evicted)
+        );
 
-        // u32 wraparound for issued_reply and ordered note_answered.
         let mut s2 = alloc_state().unwrap();
         let g2 = s2.get();
-        g2.rpc_seq = 0;
-        g2.mark_stale(f, u32::MAX);
+        (g2.rpc_seq = 0, g2.mark_stale(f, u32::MAX));
         let max_m = g2.watch_last_request().unwrap();
-        assert!(g2.issued_reply(f, u32::MAX) && !g2.issued_reply(f, 0) && !g2.issued_reply(0, u32::MAX) && !g2.issued_reply(0x1000, u32::MAX));
-        g2.rpc_seq = 2;
-        g2.mark_stale(f, 1);
+        assert!(
+            g2.issued_reply(f, u32::MAX)
+                && !g2.issued_reply(f, 0)
+                && !g2.issued_reply(0, u32::MAX)
+                && !g2.issued_reply(0x1000, u32::MAX)
+        );
+        (g2.rpc_seq = 2, g2.mark_stale(f, 1));
         let wrap_m = g2.watch_last_request().unwrap();
         assert!(g2.issued_reply(f, 0) && g2.issued_reply(f, 1) && !g2.issued_reply(f, 2));
-        g2.note_answered(0);
-        assert!(!g2.awaits_late_reply(max_m) && g2.awaits_late_reply(wrap_m));
-        g2.note_answered(u32::MAX);
-        assert_eq!(g2.answered, Some(0));
+        (g2.note_answered(0), g2.note_answered(u32::MAX));
+        assert!(g2.answered == Some(0) && !g2.awaits_late_reply(max_m) && g2.awaits_late_reply(wrap_m));
         g2.note_answered(1);
         assert!(!g2.awaits_late_reply(wrap_m));
+
+        let mut ev = [0u8; rpc::RPC_HEADER_BYTES];
+        rpc::RpcHeader::request(0x1002, 0, 0, 0).encode(&mut ev).unwrap();
+        with_test_gmc_pci(&[(rpc::NVDM_TYPE_RM_RPC, &ev)], |g| {
+            while g.take_posted_event().is_some() {}
+            (g.gmc_rx_stalls, g.ecc_acks_owed, g.rpc_seq) = (GMC_RX_STALL_RETRIES, 1, 7);
+            let mut buf = [0u8; 16];
+            assert_eq!(g.rpc_inplace_staged(f, &mut buf, 16), Err((ETIMEDOUT, true)));
+            assert_eq!(g.watch_last_request(), Some(StaleMark { function: f, seq: 8 }));
+        });
     }
 }
