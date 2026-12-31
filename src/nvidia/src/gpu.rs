@@ -315,6 +315,7 @@ pub mod vbios_image;
 pub mod vbios_voltage_map;
 pub mod vbios_voltage_map_eval;
 pub mod vf_client_fields;
+pub mod vgpu_bootload;
 pub mod video_context_gp104;
 pub mod video_falcon;
 pub mod vrr_gsync;
