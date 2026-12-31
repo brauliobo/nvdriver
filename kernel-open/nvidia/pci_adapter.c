@@ -250,6 +250,9 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    /* Serializes BAR0 PRAMIN window selector changes and window accesses.
+     * Lock order: p->pramin -> p->access. */
+    struct mutex pramin;
     spinlock_t aer_publish_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -1678,6 +1681,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
+    mutex_init(&p->pramin);
     spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
@@ -2970,6 +2974,59 @@ int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *p, u64 offset, u32 count, bool *a
     mutex_unlock(&p->access);
     return error;
 }
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->pramin);
+}
+
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_unlock(&p->pramin);
+}
+
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+{
+    int error = 0;
+    u32 i;
+
+    if (!p || (selector & 3) || (offset & 3))
+        return -EINVAL;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    lockdep_assert_held(&p->pramin);
+#endif
+    if (!nv_rs_pci_lock_mmio(p))
+        return -ENODEV;
+    if (!p->bar0)
+        error = -ENODEV;
+    else if (p->suspend_dma_revoked)
+        error = -EIO;
+    else if (selector > p->length || p->length - selector < 4 ||
+             offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *base = (char __iomem *)p->bar0;
+        char __iomem *dst = base + offset;
+        if (readl(base + selector) != window) {
+            writel(window, base + selector);
+            if (readl(base + selector) != window)
+                error = -EIO;
+        }
+        for (i = 0; !error && i < count; i++) {
+            writel(0, dst + (u64)i * 4);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+            if ((i & 0xffff) == 0xffff)
+                cond_resched();
+#endif
+        }
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
 {
     u32 i;

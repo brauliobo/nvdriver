@@ -2387,6 +2387,43 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
 }
+/* The PRAMIN window lock (pci_adapter.c): single-threaded host fixture checks lock balance. */
+static unsigned int fixture_pramin_lock_depth;
+void nv_rs_pci_pramin_lock(void *pci)
+{
+    (void)pci;
+    if (fixture_pramin_lock_depth++)
+        abort();
+}
+void nv_rs_pci_pramin_unlock(void *pci)
+{
+    (void)pci;
+    if (!fixture_pramin_lock_depth--)
+        abort();
+}
+int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
+{
+    if (!fixture_pramin_lock_depth)
+        abort();
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_pramin_zero\n", stderr);
+        abort();
+    }
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
+    if ((selector & 3u) || (offset & 3u))
+        return -EINVAL;
+    if (*gsp_reg(selector) != window) {
+        *gsp_reg(selector) = window;
+        log_access('w', selector, window);
+    }
+    u64 end = (u64)offset + (u64)count * 4u;
+    for (unsigned i = 0; i < gsp_reg_count; i++) {
+        if (gsp_reg_offsets[i] >= offset && gsp_reg_offsets[i] < end)
+            gsp_reg_values[i] = 0;
+    }
+    return 0;
+}
 int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
 {
     (void)pci;
