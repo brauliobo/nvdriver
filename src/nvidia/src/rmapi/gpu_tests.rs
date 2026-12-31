@@ -39594,8 +39594,9 @@ mod pr10_tests {
 
     #[test]
     fn semsurf_alias_dup_export_import_and_lifecycle() {
+        use super::super::server::CONTROL_FLAG_SERIALIZED as SER;
         use crate::le::idx::{put_u32 as p32, put_u64 as p64};
-        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_FREE as FR};
+        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_DUP_OBJECT as DP, RM_FREE as FR};
         const SS: u32 = CLASS_SEMAPHORE_SURFACE;
         struct Rig(Box<Node>, TestOs, NoEngine, UserWrites);
         impl Rig {
@@ -39604,6 +39605,7 @@ mod pr10_tests {
                 let (len, st) = match cmd {
                     AL => (48, 40),
                     CT => (32, 28),
+                    DP => (28, 24),
                     _ => (16, 12),
                 };
                 let top = &mut buf[..len];
@@ -39645,7 +39647,7 @@ mod pr10_tests {
             ..Default::default()
         };
         let mut r = Rig(node, os, NoEngine, UserWrites::default());
-        let c1 = caller(10, true, 1);
+        let (c1, c2) = (caller(10, true, 1), caller(20, true, 1));
         let cl1 = root(&mut r.0, &c1);
         let (mut d1, mut d2) = (device_block(cl1), [0u8; 4]);
         r.ok(c1, AL, &[cl1, cl1, 0x101, CLASS_DEVICE], &mut d1);
@@ -39664,36 +39666,121 @@ mod pr10_tests {
         let ins = |n: &mut Node, h| n.classes.insert_sem_surf_copy_for(cl1, h, &alias);
         assert_eq!(ins(&mut r.0, 0x104), status::INSERT_DUPLICATE_NAME);
         assert_eq!(ins(&mut r.0, 0x101), status::OBJECT_NOT_FOUND);
+        for (obj, cmd, fl, len, want) in [
+            (
+                0x104,
+                0x00da_0001,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+            (0x104, 0x00da_0001, 0, 4, status::INVALID_ARGUMENT.0),
+            (0x105, 0x00da_0001, 0, 8, status::OBJECT_NOT_FOUND.0),
+            (0x1ff, 0x00da_0001, SER, 8, status::OBJECT_NOT_FOUND.0),
+            (
+                0x105,
+                0x00da_0001,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+            (
+                0x104,
+                0x00da_0003,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+        ] {
+            assert_eq!(
+                r.call(c1, CT, &[cl1, obj, cmd, fl], &mut [0; 8][..len]),
+                want
+            );
+        }
         let sid = r.0.classes.find(cl1, 0x104).unwrap().instance;
-        r.0.classes
-            .add_semsurf_waiter(SemSurfWaiter {
+        let dup = [cl1, 0x102, 0x106, cl1, 0x104];
+        r.0.classes.fail_sem_surf_copy = true;
+        assert_eq!(
+            r.call(c1, DP, &dup, &mut []),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        assert!(r.0.classes.sem_surf(cl1, 0x106).is_none());
+        r.0.classes.fail_sem_surf_copy = false;
+        r.ok(c1, DP, &dup, &mut []);
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 2);
+        for (h, wait_val) in [(0x104, 10), (0x106, 20)] {
+            let wt = SemSurfWaiter {
                 semsurf_id: sid,
                 gpu: 0x0100,
                 client: cl1,
-                handle: 0x104,
+                handle: h,
                 index: 0,
-                wait_val: 10,
+                wait_val,
                 new_val: 0,
                 notify_handle: 0,
                 callback_fn: 0x1234,
-                callback_arg: 0x104,
+                callback_arg: u64::from(h),
                 os_record: 0,
                 order: 0,
                 threshold_pending: false,
-            })
-            .unwrap();
-        r.ok(c1, FR, &[cl1, 0x102, 0x104], &mut []);
-        assert!(r.0.classes.sem_surf(cl1, 0x104).is_none() && !r.0.classes.has_semsurf_waiters());
+            };
+            r.0.classes.add_semsurf_waiter(wt).unwrap();
+        }
+        r.ok(c1, FR, &[cl1, 0x102, 0x106], &mut []);
+        assert!(r.0.classes.sem_surf(cl1, 0x106).is_none() && r.0.classes.has_semsurf_waiters());
+        assert!(r
+            .0
+            .classes
+            .oldest_semsurf_waiter_order(cl1, sid, 0, 10, 0)
+            .is_some());
+        assert!(r
+            .0
+            .classes
+            .oldest_semsurf_waiter_order(cl1, sid, 0, 20, 0)
+            .is_none());
         assert!(r
             .1
             .canceled_events
             .iter()
+            .any(|&(_, cl, h)| cl == cl1 && h == 0x106));
+        assert!(!r
+            .1
+            .canceled_events
+            .iter()
             .any(|&(_, cl, h)| cl == cl1 && h == 0x104));
+        let mut exp = [0u8; 24];
+        for (o, v) in [(0, 1u32), (4, 0x101), (12, 0x104), (16, 7)] {
+            p32(&mut exp, o, v);
+        }
+        r.ok(c1, CT, &[cl1, cl1, 0x0000_3d05, 0], &mut exp);
         r.ok(c1, FR, &[cl1, cl1, cl1], &mut []);
+        assert!(!r.0.classes.has_semsurf_waiters() && r.1.freed_pages.is_empty());
+        let cl2 = root(&mut r.0, &c2);
+        d1 = device_block(cl2);
+        r.ok(c2, AL, &[cl2, cl2, 0x201, CLASS_DEVICE], &mut d1);
+        r.ok(c2, AL, &[cl2, 0x201, 0x202, CLASS_SUBDEVICE], &mut d2);
+        let mut imp = 0x204u32;
+        r.0.classes.fail_sem_surf_copy = true;
+        assert_eq!(
+            r.0.import_object_from_export_owner(&c2, 0x700, cl2, 0x202, &mut imp),
+            status::INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        assert!(r.0.classes.sem_surf(cl2, imp).is_none());
+        r.0.classes.fail_sem_surf_copy = false;
+        let st =
+            r.0.import_object_from_export_owner(&c2, 0x700, cl2, 0x202, &mut imp);
+        assert_eq!(st, status::OK);
+        assert!(r.0.classes.sem_surf(cl2, imp).is_some());
+        r.ok(c2, CT, &[cl2, imp, 0x00da_0001, 0], &mut [0; 8]);
+        r.0.close_full(&mut r.1, &mut r.2, 0x700);
+        assert!(r.1.freed_pages.is_empty());
+        r.ok(c2, FR, &[cl2, cl2, cl2], &mut []);
         assert_eq!(r.1.freed_pages.len(), 1);
 
-        // Distinct sem/max backings + GPU teardown with export ref cleans up orphaned
-        // alias and non-callback waiter and releases each backing once on final export release.
+        // Distinct sem/max backings + GPU teardown with retained export cleans up orphaned
+        // alias and non-callback waiter and releases each backing once on final export close.
         r.1.freed_pages.clear();
         let cl3 = root(&mut r.0, &c1);
         let mut d3 = device_block(cl3);
@@ -39708,7 +39795,6 @@ mod pr10_tests {
         r.ok(c1, FR, &[cl3, 0x301, 0x303], &mut []);
         r.ok(c1, FR, &[cl3, 0x301, 0x304], &mut []);
         let sid2 = r.0.classes.find(cl3, 0x305).unwrap().instance;
-        r.0.classes.add_semsurf_export_ref(sid2);
         r.0.classes
             .add_semsurf_waiter(SemSurfWaiter {
                 semsurf_id: sid2,
@@ -39726,13 +39812,17 @@ mod pr10_tests {
                 threshold_pending: false,
             })
             .unwrap();
+        let mut exp2 = [0u8; 24];
+        for (o, v) in [(0, 1u32), (4, 0x301), (12, 0x305), (16, 7)] {
+            p32(&mut exp2, o, v);
+        }
+        r.ok(c1, CT, &[cl3, cl3, 0x0000_3d05, 0], &mut exp2);
         r.0.classes.remove_gpu_except(0x0100, |_| false);
         r.0.classes.reap_semsurfs(&mut r.1, &mut r.2);
         assert!(r.0.classes.sem_surf(cl3, 0x305).is_none() && !r.0.classes.has_semsurf_waiters());
         assert_eq!(r.0.classes.find_semsurf(sid2).unwrap().refcount, 1);
         assert!(r.1.freed_pages.is_empty());
-        r.0.classes
-            .release_semsurf_export_ref(sid2, &mut r.1, &mut r.2);
+        r.0.close_full(&mut r.1, &mut r.2, 0x700);
         assert!(r.0.classes.find_semsurf(sid2).is_none());
         assert_eq!(r.1.freed_pages.len(), 2);
     }

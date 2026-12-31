@@ -251,6 +251,7 @@ struct ExportedObject {
     mem: Option<memory::Object>,
     /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
     rusd_ref: Option<(u32, u32)>,
+    sem_surf: Option<crate::rmapi::gpu::SemaphoreSurfaceEntry>,
 }
 
 /// One GPU a `/dev/nvidiactl` file attached (`NV_ESC_ATTACH_GPUS_TO_FD`), by GPU ID (not by instance, which a later
@@ -1878,6 +1879,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback(self);
             return status::INSUFFICIENT_RESOURCES;
         }
+        if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(src_entry.instance);
+        }
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
             mem.handle = obj.handle;
@@ -1926,8 +1930,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
-        if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
-            self.classes.inc_semsurf_ref(src_entry.instance);
+        if src_entry.kind == Kind::SemaphoreSurface {
+            let st = self
+                .classes
+                .dup_sem_surf(src_client, src_handle, obj.client, obj.handle);
+            if st != status::OK {
+                rollback(self);
+                return st;
+            }
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
@@ -6012,6 +6022,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             result
         } else if request.cmd == 0x00da_0001 {
+            match self.server.control_plan(caller, request) {
+                crate::rmapi::server::ControlPlan::Done(st) => return st,
+                crate::rmapi::server::ControlPlan::Copy(expected) => {
+                    if params.len() != expected {
+                        return status::INVALID_ARGUMENT;
+                    }
+                }
+            }
             self.handle_semsurf_ref_memory(caller, request, params)
         } else if matches!(request.cmd, 0x00da_0003..=0x00da_0005) {
             self.handle_semsurf_waiter_control(os, caller, request, params)
@@ -6140,8 +6158,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if entry.kind != Kind::SemaphoreSurface {
             return status::INVALID_OBJECT_HANDLE;
         }
+        if request.flags & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            return status::LIB_RM_VERSION_MISMATCH;
+        }
         let Some(rec) = self.classes.find_semsurf(entry.instance) else {
-            return status::OK;
+            return status::OBJECT_NOT_FOUND;
         };
         let h_device = match self.classes.find(request.client, entry.parent) {
             Some(p) if p.kind == Kind::Subdevice => p.parent,
@@ -6320,6 +6341,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if entry.kind != Kind::SemaphoreSurface {
             return status::INVALID_OBJECT_HANDLE;
+        }
+        if request.flags & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            return status::LIB_RM_VERSION_MISMATCH;
         }
         let Some(rec) = self.classes.find_semsurf(entry.instance) else {
             return status::OBJECT_NOT_FOUND;
@@ -6921,6 +6945,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(ref mem) = exp.mem {
             classes.unpin_and_release_backing(os, engine, mem.gpu, mem.size, mem.backing);
         }
+        if let Some(ref sem) = exp.sem_surf {
+            classes.unpin_and_release_backing(
+                os,
+                engine,
+                sem.sem_gpu,
+                sem.sem_size,
+                sem.sem_backing,
+            );
+            if let Some(max_b) = sem.max_backing {
+                classes.unpin_and_release_backing(os, engine, sem.max_gpu, sem.max_size, max_b);
+            }
+        }
+        if exp.entry.kind == Kind::SemaphoreSurface && exp.entry.instance != 0 {
+            classes.release_semsurf_export_ref(exp.entry.instance, os, engine);
+        }
     }
 
     /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
@@ -6954,6 +6993,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        let sem_surf = if entry.kind == Kind::SemaphoreSurface {
+            self.classes.sem_surf(client, h_object).copied()
+        } else {
+            None
+        };
         let slot_idx = if let Some(existing) = self.exports.find_slot(fd_owner, index) {
             existing
         } else if let Some(free) = self.exports.slots.alloc_slot() {
@@ -6977,11 +7021,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         };
+        if let Some(sem) = sem_surf {
+            if !self.classes.pin_semsurf_backings(
+                sem.sem_gpu,
+                sem.sem_backing,
+                sem.max_gpu,
+                sem.max_backing,
+            ) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
+            self.classes.add_semsurf_export_ref(entry.instance);
+        }
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
-        // `mem` is stored on its own: `entry` and `mem` in one copy are more than 128 bytes, which LLVM
-        // copies with a `memcpy` call. The kernel object must not make one.
+        // `mem` and `sem_surf` are stored on their own: combining them with `entry` in one copy
+        // exceeds 128 bytes, which LLVM lowers to a `memcpy` call. The kernel object must not make one.
         let slot = self.exports.slots[slot_idx].insert(ExportedObject {
             fd_owner,
             index,
@@ -6991,9 +7048,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             entry,
             mem: None,
             rusd_ref,
+            sem_surf: None,
         });
         slot.mem = mem;
+        slot.sem_surf = sem_surf;
         status::OK
+    }
+
+    /// Undoes a failed fd import: frees the imported resource from both tables.
+    fn free_imported(&mut self, caller: &Caller, obj: super::server::ObjectRef) {
+        let mut no_os = NoOs;
+        let mut no_eng = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
+            os: &mut no_os,
+            engine: &mut no_eng,
+            nested: &mut [],
+        };
+        let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
     }
 
     /// Imports export slot 0 of `fd_owner` into `(client, h_parent, h_object)`, the body of
@@ -7070,18 +7144,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.parent = obj.parent;
         dup_entry.resource_locks = [0; 3];
         if self.classes.insert_entry(dup_entry).is_err() {
-            let mut no_os = NoOs;
-            let mut no_eng = NoEngine;
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os: &mut no_os,
-                engine: &mut no_eng,
-                nested: &mut [],
-            };
-            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            self.free_imported(caller, obj);
             return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(dup_entry.instance);
         }
         let mut obj_type = 1u8;
         if let Some(ref mem_ref) = exp.mem {
@@ -7101,17 +7168,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 duped: true,
             };
             if self.classes.memory.insert(mem).is_err() {
-                let mut no_os = NoOs;
-                let mut no_eng = NoEngine;
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    nice: &mut self.gpu_nice,
-                    os: &mut no_os,
-                    engine: &mut no_eng,
-                    nested: &mut [],
-                };
-                let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                self.free_imported(caller, obj);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
@@ -7124,21 +7181,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => status::OK,
         };
         if st != status::OK {
-            let mut no_os = NoOs;
-            let mut no_eng = NoEngine;
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os: &mut no_os,
-                engine: &mut no_eng,
-                nested: &mut [],
-            };
-            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            self.free_imported(caller, obj);
             return Err(st);
         }
-        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
-            self.classes.inc_semsurf_ref(dup_entry.instance);
+        if let Some(ref sem_ref) = exp.sem_surf {
+            let st = self
+                .classes
+                .insert_sem_surf_copy_for(obj.client, obj.handle, sem_ref);
+            if st != status::OK {
+                self.free_imported(caller, obj);
+                return Err(st);
+            }
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         Ok(obj_type)
@@ -7556,6 +7609,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mem) = self.classes.memory.find(client, handle) {
             if mem.gpu != 0 {
                 self.server.record_client_gpu(client, mem.gpu);
+            }
+        }
+        if let Some(sem) = self.classes.sem_surf(client, handle) {
+            if sem.sem_gpu != 0 {
+                self.server.record_client_gpu(client, sem.sem_gpu);
+            }
+            if sem.max_gpu != 0 {
+                self.server.record_client_gpu(client, sem.max_gpu);
             }
         }
         if let Some(ch) = self.classes.channels.channel(client, handle) {
