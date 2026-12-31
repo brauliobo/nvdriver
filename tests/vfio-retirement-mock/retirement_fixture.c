@@ -114,6 +114,7 @@ int main(void)
 	mutex_unlock(&lock);
 	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && settles == 2 && fences == 5);
 	fence_fails = false;
+	owner.work.queued = false;
 	owner.work.fn(&owner.work.work);
 	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 3 && fences == 6);
 
@@ -125,6 +126,7 @@ int main(void)
 	CHECK(owner.work.queued && binding.unbinds == 0 && owner.binding == &binding);
 	fence_fails = false;
 	settle_fails = true;
+	owner.work.queued = false;
 	owner.work.fn(&owner.work.work);
 	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_UNBIND_IOMMUFD && settles == 3);
 #if IS_ENABLED(CONFIG_IOMMUFD)
@@ -133,6 +135,7 @@ int main(void)
 	CHECK(binding.unbinds == 0 && nv_rs_vfio_binding(&owner) == NULL);
 #endif
 	settle_fails = false;
+	owner.work.queued = false;
 	owner.work.fn(&owner.work.work);
 	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && settles == 4);
 #if IS_ENABLED(CONFIG_IOMMUFD)
