@@ -79,14 +79,12 @@ const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_CHANNEL: u32 = nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
-#[cfg_attr(not(test), allow(dead_code))]
 const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NO_FREE_FIFOS: u32 = nv_rs_core::rmapi::status::NO_FREE_FIFOS.0;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
-#[cfg_attr(not(test), allow(dead_code))]
 const ST_TIMEOUT: u32 = nv_rs_core::rmapi::status::TIMEOUT.0;
 
 /// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
@@ -1045,17 +1043,26 @@ pub(crate) fn mark_vas_retained(g: &mut Ga10xGpu, client: u32, handle: u32) {
     }
 }
 
-/// Reconciles a pending channel allocation or retained VA entry under `(client, handle)` before GSP-RM creates a new
-/// firmware object of any class (`rm_alloc`, `rm_alloc_memory_contiguous`, `rm_dup_object`) under
-/// that key, and rejects with `EBUSY` if `handle` is still occupied by any live or retained
-/// entry's logical `handle` or firmware `gsp_handle`.
+/// Reconciles a pending channel allocation, non-`Live` TSG, or retained VA entry under
+/// `(client, handle)` before GSP-RM creates a new firmware object of any class (`rm_alloc`,
+/// `rm_alloc_memory_contiguous`, `rm_dup_object`) under that key, and rejects with `EBUSY` if
+/// `handle` is still occupied by a non-`Live` TSG, pending channel, or any live or retained
+/// VA entry's logical `handle` or firmware `gsp_handle`.
 pub(crate) fn reconcile_retained_handle(
     g: &mut Ga10xGpu,
     client: u32,
     handle: u32,
 ) -> Result<(), i32> {
     reconcile_pending_channel(g, client, handle)?;
+    reconcile_pending_tsg(g, client, handle)?;
     reconcile_retained_vas_inner(g, client, handle, false)
+}
+
+fn reconcile_pending_tsg(g: &mut Ga10xGpu, client: u32, handle: u32) -> Result<(), i32> {
+    match retry_tsg_free(g, client, handle) {
+        None | Some(Ok(0)) => Ok(()),
+        Some(_) => Err(EBUSY),
+    }
 }
 
 /// Staged variant of [`vas_kernel_side`] returning `Err((errno, published, root))`.
@@ -1975,7 +1982,6 @@ pub(crate) fn free_tsg(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Res
 /// `g.rm_free` collapses pre- and post-publication transport errors into `Err(e)`, so any `Err(_)`
 /// or `ST_TIMEOUT` conservatively transitions the slot to `FreeUnconfirmed` until a retry confirms
 /// removal (`Ok(0)` or, on a non-`Live` slot, `ST_OBJECT_NOT_FOUND` / `ST_INVALID_OBJECT_HANDLE`).
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline(never)]
 fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
     let (client, parent, handle) = (g.objs.tsg[i].client, g.objs.tsg[i].parent, g.objs.tsg[i].handle);
@@ -1993,7 +1999,6 @@ fn retire_tsg_slot(g: &mut Ga10xGpu, i: usize) -> Result<u32, i32> {
 
 /// Retries freeing a tracked non-implicit TSG whose prior allocation or free remained unconfirmed.
 /// Returns `None` when `(client, object)` is absent or already `Live`.
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline(never)]
 pub(crate) fn retry_tsg_free(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<Result<u32, i32>> {
     let i = g.objs.tsg(client, object)?;
@@ -2030,8 +2035,14 @@ pub(crate) fn tsg_alloc(
     if object == 0 {
         return Ok(ST_INVALID_ARGUMENT);
     }
-    if g.objs.tsg(client, object).is_some() {
-        return Ok(ST_INSERT_DUPLICATE_NAME);
+    if let Some(i) = g.objs.tsg(client, object) {
+        if g.objs.tsg[i].is_live() || g.objs.tsg[i].parent != parent {
+            return Ok(ST_INSERT_DUPLICATE_NAME);
+        }
+        let st = retire_tsg_slot(g, i)?;
+        if st != 0 {
+            return Ok(st);
+        }
     }
     let Some(slot) = g.objs.free_tsg_slot() else {
         return Ok(ST_NO_FREE_FIFOS);
@@ -2065,17 +2076,18 @@ pub(crate) fn tsg_alloc(
     if let Some(at) = tsg_internal_flags(params.len()) {
         let _ = fw::wr32(params, at, 0);
     }
-    let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
+    let reply = g.rm_alloc_staged(client, parent, object, 0xa06c, params);
+    let result = reply.map_err(|(error, _)| error);
     crate::gsp_route::trace(
         b"tsg: GSP-RM alloc (object, status, params bytes, engineType)\0",
         object,
-        st,
+        result.unwrap_or(0),
         params.len() as u32,
         fw::rd32(params, 12).unwrap_or(0),
     );
-    if st != 0 {
-        return Ok(st);
-    }
+    let Some(lifetime) = TsgLifetime::after_alloc(reply) else {
+        return result;
+    };
     let vas = if params.len() >= 12 {
         fw::rd32(params, 8).unwrap_or(0)
     } else {
@@ -2093,7 +2105,7 @@ pub(crate) fn tsg_alloc(
         t.client = client;
         t.handle = object;
         t.parent = parent;
-        t.lifetime = TsgLifetime::Live;
+        t.lifetime = TsgLifetime::AllocUnconfirmed;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
@@ -2107,6 +2119,9 @@ pub(crate) fn tsg_alloc(
         t.h_error = h_error;
     }
     g.objs.note_tsg_used(slot);
+    if lifetime != TsgLifetime::Live {
+        return result;
+    }
     let mut p = [0u8; 0x58];
     let mut r = Ok(0u32);
     for i in 0..2 {
@@ -2138,19 +2153,24 @@ pub(crate) fn tsg_alloc(
     );
     match r {
         Ok(0) => {
+            g.objs.tsg[slot].lifetime = TsgLifetime::Live;
             g.objs.tsg[slot].mthd_promoted = true;
             Ok(0)
         }
         other => {
-            // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
-            let freed = g.rm_free(client, parent, object);
-            if freed == Ok(0) {
-                tsg_release(g, slot);
+            // Undo: release host state only once GSP-RM confirms removal; otherwise retain the slot
+            // in a non-`Live` lifetime so a later `retry_tsg_free` or same-parent `tsg_alloc` can finish it.
+            let rollback = retire_tsg_slot(g, slot);
+            if rollback != Ok(0) {
+                crate::gsp_route::trace(
+                    b"tsg: rollback free pending (object, status, errno)\0",
+                    object,
+                    rollback.unwrap_or(0),
+                    rollback.err().unwrap_or(0) as u32,
+                    0,
+                );
             }
-            match other {
-                Ok(st) => Ok(st),
-                Err(e) => Err(e),
-            }
+            other
         }
     }
 }
@@ -8892,10 +8912,10 @@ pub(crate) mod tests {
             crate::ga10x::with_test_control_gpu(0x0007_0141, gsp, || {
                 let g = crate::ga10x::get(0x0007_0141).unwrap();
                 // Populate slot 0 via `tsg_alloc` (rollback FREE fails, keeping the slot) to verify
-                // `parent` and `Live` lifetime initialization on allocation.
+                // `parent` initialization and non-`Live` retention on failed rollback.
                 assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_NO_MEMORY));
                 assert_eq!(g.objs.tsg[0].parent, 2);
-                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::Live);
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::AllocUnconfirmed);
                 g.objs.tsg[0].h_error = 0x77;
 
                 // Seed a channel attached to TSG 3 so `gr_object_alloc` resolves the explicit TSG.
@@ -8983,6 +9003,97 @@ pub(crate) mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn tsg_alloc_tracks_ambiguous_alloc_and_reconciles_pending_slot_for_same_parent() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        let mut size_ok = [0u8; CH + 4];
+        fw::wr32(&mut size_ok, CH, 0x1000).unwrap();
+        let mut alloc_to = [0u8; AH + 16];
+        fw::wr32(&mut alloc_to, 16, ST_TIMEOUT).unwrap();
+        let mut alloc_ns = [0u8; AH + 16];
+        fw::wr32(&mut alloc_ns, 16, ST_NOT_SUPPORTED).unwrap();
+        let alloc_ok = [0u8; AH + 16];
+        let free_to = make_free_reply(ST_TIMEOUT);
+        let free_inv = make_free_reply(ST_INVALID_OBJECT_HANDLE);
+        let free_nf = make_free_reply(ST_OBJECT_NOT_FOUND);
+
+        let (ctl, alloc, free) = (fw::function::GSP_RM_CONTROL, fw::function::GSP_RM_ALLOC, fw::function::FREE);
+        let replies = [
+            (ctl, &size_ok[..]), (alloc, &alloc_to[..]), (free, &free_to[..]),
+            (free, &free_inv[..]), (alloc, &alloc_ns[..]),
+            // Re-seed via published short reply (`Err(EIO)`), then reconcile via `rm_alloc` (new Device).
+            (alloc, &[][..]), (free, &free_to[..]), (free, &free_nf[..]), (alloc, &alloc_ok[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0145, gsp, || {
+                let g = crate::ga10x::get(0x0007_0145).unwrap();
+                // Ambiguous GSP_RM_ALLOC retains the slot as AllocUnconfirmed.
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_TIMEOUT));
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::AllocUnconfirmed);
+                assert!(g.objs.vf_tsg_free_pending(1, 3) && g.objs.vf_tsg(1, 3).is_none());
+
+                // Different parent cannot reconcile or reuse the pending handle.
+                assert_eq!(tsg_alloc(g, 1, 99, 3, &mut [0; 16]), Ok(ST_INSERT_DUPLICATE_NAME));
+                assert!(g.objs.vf_tsg_free_pending(1, 3));
+
+                // Same-parent retry sees FREE timeout -> FreeUnconfirmed; next retry sees absence -> proceeds.
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_TIMEOUT));
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::FreeUnconfirmed);
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_NOT_SUPPORTED));
+                assert_eq!(g.objs.tsg(1, 3), None);
+
+                // Published transport failure retains AllocUnconfirmed; reusing handle 3 for a new Device
+                // reconciles via `reconcile_retained_handle` (EBUSY while unconfirmed, retired once absent).
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Err(crate::ga10x_gsp::EIO));
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::AllocUnconfirmed);
+                assert_eq!(g.rm_alloc(1, 1, 3, 0x0080, &mut [0; 16]), Err(EBUSY));
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::FreeUnconfirmed);
+                assert_eq!(g.rm_alloc(1, 1, 3, 0x0080, &mut [0; 16]), Ok(0));
+                assert_eq!(g.objs.tsg(1, 3), None);
+
+                // Standalone channel on new Device handle 3 no longer hits stale TSG `EBUSY`
+                // (reaches standalone `g.sys.alloc`, which returns `EINVAL` while `SysPool` is closed).
+                let mut ch = [0u8; 0x170];
+                fw::wr32(&mut ch, 0x1c, 1).unwrap();
+                assert_eq!(
+                    channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut ch, 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0),
+                    Err(EINVAL)
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn tsg_alloc_method_buffer_oom_retains_slot_until_rollback_free_is_confirmed() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        let mut size_ok = [0u8; CH + 4];
+        fw::wr32(&mut size_ok, CH, 0x1000).unwrap();
+        let alloc_ok = [0u8; AH + 16];
+        let free_to = make_free_reply(ST_TIMEOUT);
+        let free_ok = make_free_reply(0);
+
+        for (rollback, expect_pending, expect_life) in [
+            (&[][..], true, Some(TsgLifetime::FreeUnconfirmed)),
+            (&free_to[..], true, Some(TsgLifetime::FreeUnconfirmed)),
+            (&free_ok[..], false, None),
+        ] {
+            let replies = [
+                (fw::function::GSP_RM_CONTROL, &size_ok[..]),
+                (fw::function::GSP_RM_ALLOC, &alloc_ok[..]),
+                (fw::function::FREE, rollback),
+            ];
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                crate::ga10x::with_test_control_gpu(0x0007_0143, gsp, || {
+                    let g = crate::ga10x::get(0x0007_0143).unwrap();
+                    assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_NO_MEMORY));
+                    assert_eq!(g.objs.vf_tsg_free_pending(1, 3), expect_pending);
+                    assert!(!g.objs.vf_tsg_has_promoted_method_buffers(1, 3));
+                    assert_eq!(g.objs.tsg(1, 3).map(|i| g.objs.tsg[i].lifetime), expect_life);
+                });
+            });
+        }
     }
 
     #[test]
