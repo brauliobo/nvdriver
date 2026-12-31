@@ -15,6 +15,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         )
         for d in (self.sysfs, self.proc, self.run_dir, self.bin_dir):
             d.mkdir(parents=True)
+        self.run_dir.chmod(0o700)
         self.base_env = {
             **os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs), "NVDRIVER_PROC_ROOT": str(self.proc),
@@ -140,7 +141,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual(self.run_sh("activation_pending_workspace dev-reload").stdout.strip(), str(restore))
         self_ok = self.run_sh(f'printf "dev-reload %s 0:0 %s\\n" "$$" "{restore}" > "{pending}" && activation_pending_workspace dev-reload')
         self.assertEqual((self_ok.returncode, self_ok.stdout.strip()), (0, str(restore)), self_ok.stderr)
-        for bad in ("dev-reload 1 - rel/ws\n", f"dev-reload 1 - {restore} extra\n", f"dev-reload ../1 - {restore}\n", f"dev-reload 1 bad {restore}\n", f"dev-reload 1 - {restore}\nextra\n"):
+        for bad in ("\n", "\n\n", "dev-reload 1 - rel/ws\n", f"dev-reload 1 - {restore} extra\n", f"dev-reload ../1 - {restore}\n", f"dev-reload 1 bad {restore}\n", f"dev-reload 1 - {restore}\nextra\n", f"dev-reload 1 - {restore}\n\n"):
             pending.write_text(bad)
             r = self.run_sh("activation_pending_workspace dev-reload")
             self.assertNotEqual(r.returncode, 0, bad); self.assertIn("invalid nvdriver activation workspace", r.stderr)
@@ -168,12 +169,16 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         sym_lock = self.run_dir / "sym.lock"; os.symlink(lock_path, sym_lock)
+        fifo_lock = self.run_dir / "fifo.lock"; os.mkfifo(fifo_lock)
+        open_dir = self.tmp / "open_run"; open_dir.mkdir(); open_dir.chmod(0o777)
         for cmd, env in (
             ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "-1"}),
             ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_ATTEMPTS": "08"}),
             ("acquire_dma_retention_lock", {"NVDRIVER_LOCK_RETRY_DELAY": "abc"}),
             ("acquire_dma_retention_lock --bogus", None),
             ("acquire_dma_retention_lock", {"NVDRIVER_DMA_RETENTION_LOCK": str(sym_lock)}),
+            ("acquire_dma_retention_lock", {"NVDRIVER_DMA_RETENTION_LOCK": str(fifo_lock)}),
+            ("acquire_dma_retention_lock", {"NVDRIVER_DMA_RETENTION_LOCK": str(open_dir / "dma.lock")}),
         ):
             self.assertNotEqual(self.run_sh(cmd, env).returncode, 0, (cmd, env))
         (self.run_dir / "activation.pending").write_text("")
@@ -181,6 +186,18 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual(blocked.returncode, 1); self.assertIn("./install.sh", blocked.stderr)
         rec = self.run_sh('acquire_dma_retention_lock --recovery && printf "ok\\n"')
         self.assertEqual((rec.returncode, rec.stdout.strip()), (0, "ok"), rec.stderr)
+        (self.run_dir / "activation.pending").unlink()
+        ro_dir = self.tmp / "ro_run"; ro_dir.mkdir(); ro_dir.chmod(0o500); ro_lock = ro_dir / "dma.lock"
+        try:
+            self.assertNotEqual(self.run_sh("acquire_dma_retention_lock --recovery", {"NVDRIVER_DMA_RETENTION_LOCK": str(ro_lock)}).returncode, 0)
+            sudo_log = self.tmp / "lock-sudo.log"
+            self.write_stub("sudo", f'printf "%s\\n" "$*" >> "{sudo_log}"; chmod 0700 "{ro_dir}"; "$@"')
+            ro_probe = f'sh -c \'! (true <&8) 2>/dev/null && ! flock -x -n "{ro_lock}" true && printf "sudo_held\\n"\''
+            sudo_ok = self.run_sh(f"activation_via_sudo=1 with_dma_retention_lock {ro_probe}", {"NVDRIVER_DMA_RETENTION_LOCK": str(ro_lock)})
+            self.assertEqual((sudo_ok.returncode, sudo_ok.stdout.strip(), ro_lock.stat().st_mode & 0o777), (0, "sudo_held", 0o600), sudo_ok.stderr)
+            self.assertIn(str(ro_lock), sudo_log.read_text())
+        finally:
+            ro_dir.chmod(0o700)
         self.write_stub("sudo", "exit 1")
         sudo_fail = self.run_sh('rc=0; activation_via_sudo=1 acquire_dma_retention_lock || rc=$?; (true <&8) 2>/dev/null && exit 99; exit "$rc"')
         self.assertEqual(sudo_fail.returncode, 1)
