@@ -10867,22 +10867,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         true
     }
 
-    /// Unpins and releases a semaphore surface's semaphore and optional max-submitted backings.
-    pub fn release_semsurf_backings(
-        &mut self,
-        os: &mut dyn OsMemory,
-        engine: &mut dyn Engine,
-        surface: &SemaphoreSurfaceEntry,
-    ) {
-        self.unpin_and_release_backing(
-            os,
-            engine,
-            surface.sem_gpu,
-            surface.sem_size,
-            surface.sem_backing,
-        );
-        if let Some(max_b) = surface.max_backing {
-            self.unpin_and_release_backing(os, engine, surface.max_gpu, surface.max_size, max_b);
+    /// Clears `sem_surfs[idx]` in place and unpins/releases its semaphore and optional max backings.
+    #[inline(never)]
+    fn release_semsurf_slot(&mut self, idx: usize, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let Some(surface) = self.sem_surfs[idx].as_ref() else {
+            return;
+        };
+        let (sem_gpu, sem_size, sem_backing) =
+            (surface.sem_gpu, surface.sem_size, surface.sem_backing);
+        let (max_gpu, max_size, max_backing) =
+            (surface.max_gpu, surface.max_size, surface.max_backing);
+        self.sem_surfs[idx] = None;
+        self.unpin_and_release_backing(os, engine, sem_gpu, sem_size, sem_backing);
+        if let Some(max_b) = max_backing {
+            self.unpin_and_release_backing(os, engine, max_gpu, max_size, max_b);
         }
     }
 
@@ -10895,15 +10893,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         // Release orphaned `sem_surfs` aliases whose class entries GPU teardown already removed
         // (including when the same handle was later reused for another object or surface instance).
         for idx in 0..self.sem_surfs.len() {
-            let Some(alias) = self.sem_surfs[idx] else {
+            let Some(alias) = self.sem_surfs[idx].as_ref() else {
                 continue;
             };
+            let (client, handle, semsurf_id) = (alias.client, alias.handle, alias.semsurf_id);
             if self
-                .find(alias.client, alias.handle)
-                .is_none_or(|e| e.kind != Kind::SemaphoreSurface || e.instance != alias.semsurf_id)
+                .find(client, handle)
+                .is_none_or(|e| e.kind != Kind::SemaphoreSurface || e.instance != semsurf_id)
             {
-                self.sem_surfs[idx] = None;
-                self.release_semsurf_backings(os, engine, &alias);
+                self.release_semsurf_slot(idx, os, engine);
             }
         }
         // Remove non-callback waiters whose owning SemaphoreSurface handle was dropped by GPU
@@ -14230,10 +14228,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn sem_surf(&self, client: u32, handle: u32) -> Option<&SemaphoreSurfaceEntry> {
-        self.sem_surfs
-            .iter()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
+        let sid = self
+            .find(client, handle)
+            .filter(|e| e.kind == Kind::SemaphoreSurface)?
+            .instance;
+        self.sem_surfs.iter().flatten().find(|entry| {
+            entry.client == client && entry.handle == handle && entry.semsurf_id == sid
+        })
     }
 
     #[inline(never)]
@@ -14295,28 +14296,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         &mut self,
         client: u32,
         handle: u32,
+        semsurf_id: Option<u32>,
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
     ) {
-        let Some(idx) = self
-            .sem_surfs
-            .iter()
-            .position(|slot| slot.is_some_and(|e| e.client == client && e.handle == handle))
-        else {
+        let Some(idx) = self.sem_surfs.iter().position(|slot| {
+            slot.as_ref().is_some_and(|e| {
+                e.client == client
+                    && e.handle == handle
+                    && semsurf_id.is_none_or(|sid| e.semsurf_id == sid)
+            })
+        }) else {
             return;
         };
-        let Some(surface) = self.sem_surfs[idx].as_ref() else {
-            return;
-        };
-        let (sem_gpu, sem_size, sem_backing) =
-            (surface.sem_gpu, surface.sem_size, surface.sem_backing);
-        let (max_gpu, max_size, max_backing) =
-            (surface.max_gpu, surface.max_size, surface.max_backing);
-        self.sem_surfs[idx] = None;
-        self.unpin_and_release_backing(os, engine, sem_gpu, sem_size, sem_backing);
-        if let Some(max_b) = max_backing {
-            self.unpin_and_release_backing(os, engine, max_gpu, max_size, max_b);
-        }
+        self.release_semsurf_slot(idx, os, engine);
     }
 
     /// Releases a removed semaphore surface handle: drops its alias and export pins, removes
@@ -14329,7 +14322,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
     ) {
-        self.release_semsurf_alias(entry.client, entry.handle, os, engine);
+        self.release_semsurf_alias(entry.client, entry.handle, Some(entry.instance), os, engine);
         if entry.instance != 0 {
             self.remove_semsurf_handle_waiters(entry.client, entry.handle, os);
             os.cancel_kernel_event(owner, entry.client, entry.handle);
@@ -19214,8 +19207,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .remove_with_engine(object.client, object.handle, &mut *self.engine)
         else {
             // GPU teardown can drop the class entry while its semaphore-surface alias remains.
-            self.classes
-                .release_semsurf_alias(object.client, object.handle, self.os, self.engine);
+            self.classes.release_semsurf_alias(
+                object.client,
+                object.handle,
+                None,
+                self.os,
+                self.engine,
+            );
             self.classes
                 .retry_pending_native_root_releases(&mut *self.engine);
             return;
