@@ -1346,7 +1346,7 @@ fn pre_admit_payload_error(function: u32, payload: &[u8]) -> Option<u32> {
 }
 
 #[derive(Clone, Copy)]
-struct PendingSetup(u64, u64, VgpuGspCtrlBuf);
+struct PendingSetup(u64, u64, VgpuGspCtrlBuf, u64);
 
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
 pub struct VgpuSession {
@@ -2090,6 +2090,7 @@ impl VgpuSession {
         let ctrl = VgpuGspCtrlBuf::decode(&ctrl_hdr).map_err(|_| -22)?;
         if self.pending_setup.is_some_and(|p| {
             p.0 == ctrl_gpa
+                && p.3 == ctrl_info.raw_addr
                 && p.2.request_id == ctrl.request_id
                 && p.2.response_buf == ctrl.response_buf
                 && p.2.msg_buf == ctrl.msg_buf
@@ -2186,13 +2187,13 @@ impl VgpuSession {
             }
         }
 
-        self.pending_setup = Some(PendingSetup(ctrl_gpa, resp_gpa, ctrl));
+        self.pending_setup = Some(PendingSetup(ctrl_gpa, resp_gpa, ctrl, ctrl_info.raw_addr));
         self.publish_setup_ack(backend)
     }
 
     #[inline(never)]
     fn publish_setup_ack<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
-        let PendingSetup(ctrl_gpa, resp_gpa, ctrl) = self.pending_setup.ok_or(-22)?;
+        let PendingSetup(ctrl_gpa, resp_gpa, ctrl, _) = self.pending_setup.ok_or(-22)?;
         // Publish `VGPU_GSP_RESPONSE_BUF_V1` with `enabledGspCaps = 0` so guest RM keeps raw
         // 32-byte `"VRPC"` framing at `msgBuf + 0` (no MCTP wrapping).
         let resp = VgpuGspResponseBuf {
@@ -5837,6 +5838,25 @@ mod tests {
                 && s.response_buf_gpa == Some(resp_c_gpa)
                 && fb.retire == (false, 2, (1, false))
         );
+        // A retry whose control size changed must re-run the overlap check, not replay the staged ack.
+        fb.fail_write_gpa = Some(stale);
+        ctrl_c.response_buf.raw_addr = VgpuGspBufAddr::encode_sysmem(stale, VgpuBufSize::Size4K);
+        ctrl_c.encode(&mut ctrl_b).unwrap();
+        fb.write_guest_mem(CTRL_GPA, &ctrl_b).unwrap();
+        assert_eq!(s.handle_doorbell(db, &mut fb), Err(-5));
+        assert!(s.pending_setup.is_some());
+        let big = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size128K);
+        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, big as u32, &mut fb)
+            .unwrap();
+        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, (big >> 32) as u32, &mut fb)
+            .unwrap();
+        assert_eq!(s.handle_doorbell(db, &mut fb), Err(-22));
+        assert!(s.pending_setup.is_none() && s.response_buf_gpa == Some(resp_c_gpa));
+        let small = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
+        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, small as u32, &mut fb)
+            .unwrap();
+        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, (small >> 32) as u32, &mut fb)
+            .unwrap();
         fb.fail_write_gpa = None;
         fb.write_guest_mem(CTRL_GPA, &ctrl_a).unwrap();
         s.handle_doorbell(db, &mut fb).unwrap();
