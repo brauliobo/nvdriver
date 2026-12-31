@@ -28,6 +28,9 @@ MODESET_FUNCS = (
     "static int kms_export_dmabuf_sgt_fd(",
 )
 DRM_FUNCS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static void nv_rs_drm_nvkms_sgt_release(",
     "static int nv_rs_export_nvkms_sysmem_pages(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
@@ -275,6 +278,7 @@ static bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *p, const struct sg_table 
 static bool try_module_get(struct module *m) { m->refs++; return true; }
 static void module_put(struct module *m) { m->refs--; }
 
+static bool modeset = true;
 static struct nv_rs_gem_object gem;
 static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) { return d->nv; }
 static struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *o) { return (void *)o; }

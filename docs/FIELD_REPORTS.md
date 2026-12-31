@@ -241,6 +241,13 @@ corruption during several days of serving with that card at its 555 MHz
 boot floor. This was an observation on the tested board and setup, not a
 qualification of boosted clocks or a result for other V100 boards.
 
+## Tesla V100-PCIE-16GB, VFIO guest, kernel 6.12.121 — [full report](FIELD-REPORT-v100-pcie.md)
+
+PCIe form factor, not SXM2, on bare `master` `665d159fc`, single session. Seven SIGKILL stress runs of managed and device
+memory give 0 faults (no Xid, 0 wrong words). Two-card BAR assignment fails at a 39-bit guest physical width and passes at
+40 bits with exact peer-to-peer copies, one run each. On plain `master` without the fault-handling change, the
+`uvm_replayable_fault_test` suite fails with Xid 31 `mapped=0`.
+
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with

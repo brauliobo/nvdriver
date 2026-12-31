@@ -11780,15 +11780,15 @@ mod tests {
                 );
                 assert_eq!(last_tail, (prefix > 0).then_some(prefix as u32));
                 // Stopping at Batch 1 (prefix=64) would leave later==1 and only 1 head read after
-                // tail=64 (from finish_drain_for_owed); Batch 2 peeking at index 64 adds 2 head
-                // reads (has_pending_msgq + peek_status->rx_available) and a 2nd deferred wake.
+                // tail=64 (from finish_drain_for_owed); Batch 2 peeking at index 64 adds 1 head
+                // read (has_pending_msgq; peek_status reuses that count) and a 2nd deferred wake.
                 assert_eq!(
                     later,
                     if prefix == 0 { 1 } else { 2 },
                     "Batch 2 hit BehindPost (prefix={prefix})"
                 );
                 assert_eq!(
-                    head_reads_after_tail, 3,
+                    head_reads_after_tail, 2,
                     "peeked at blocked post at index {prefix}"
                 );
                 assert!(gsp.has_pending_msgq(), "post left queued behind OOM");

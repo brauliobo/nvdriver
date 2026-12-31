@@ -66,6 +66,8 @@ static unsigned int revoke_lost_calls, dmabuf_invalidates;
 #define DECLARE_WAIT_QUEUE_HEAD(name) wait_queue_head_t name = BOOT_WAIT
 #define wake_up_all(queue) ((void)(queue))
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define NV_RS_AER_OFFLINE_TIMEOUT_MS 10000u
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies_to_msecs(j) ((unsigned int)(j))
 #define pci_get_drvdata(pdev) (&(pdev)->owner)
@@ -91,7 +93,12 @@ static bool lease_available = true;
 #define nv_rs_gpu_pm_verify_alive(gpu) (assert(gpu), 0)
 #define nv_rs_pci_is_suspend_dma_revoked(lease) false
 #define nv_rs_gpu_owner_runtime_stop_bounded(owner, timeout) ((void)(owner), (void)(timeout), true)
-#define nv_rs_rmapi_runtime_retirement_pending(gpu_id) ((void)(gpu_id), false)
+#define nv_rs_rmapi_runtime_retirement_pending(gpu_id, check) ((void)(gpu_id), (void)(check), false)
+#define nv_rs_pci_is_aer_mmio_blocked(lease) ((void)(lease), false)
+#define nv_rs_pci_set_aer_mmio_blocked(lease, blocked) ((void)(lease), (void)(blocked))
+#define nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout) ((void)(lease), (void)(gpu_id), (void)(timeout), true)
+#define nv_rs_pci_close_access(lease) ((void)(lease))
+#define nv_rs_pci_aer_quiesce_until(lease, hard, deadline) ((void)(lease), (void)(hard), (void)(deadline), true)
 #define nv_rs_pci_clear_suspend_dma_revoked(lease) ((void)(lease), false)
 #define nv_rs_pci_aer_restore_bus_master(lease) (++master_restores, recovery_device.owner.bus_master = true, 0)
 #define nv_rs_rmapi_engine_events_later() ((void)0)
@@ -99,6 +106,13 @@ static bool lease_available = true;
     (assert((gpu_id) == recovery_lease.gpu_id && (verified)), ++userd_ready_calls)
 #define nv_rs_rmapi_schedule_revoke_lost(gpu_id) (assert((gpu_id) == recovery_lease.gpu_id), ++revoke_lost_calls)
 #define nv_rs_dmabuf_invalidate_pdev_nowait(pdev) (assert((pdev) == &recovery_device), ++dmabuf_invalidates)
+static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    (void)owner;
+    nv_rs_rmapi_schedule_revoke_lost(gpu_id);
+    nv_rs_dmabuf_invalidate_pdev_nowait(pdev);
+    return PCI_ERS_RESULT_DISCONNECT;
+}
 
 #include "aer_callbacks.inc"
 

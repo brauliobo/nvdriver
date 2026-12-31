@@ -5680,3 +5680,205 @@ fn uvm_pmm_pool_reallocation_gets_the_same_chunks_back() {
         (0..VRAM_POOL_HIGH_WATER).map(chunk).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn uvm_pmm_pool_preserves_clean_zero_bit_across_min_heap_ops() {
+    let mut pool = UvmPmmPool::new(64);
+    let entries = [
+        (5u32, true),
+        (2, false),
+        (9, true),
+        (1, true),
+        (4, false),
+        (3, true),
+        (8, false),
+        (0, false),
+        (7, true),
+        (6, false),
+    ];
+    for &(id, clean) in &entries {
+        let c = VramChunk::new(0, id + 1, (u64::from(id) + 1) * VA_BLOCK_SIZE);
+        if clean {
+            assert_eq!(pool.push_refilled_clean(c, true), Ok(()));
+        } else {
+            assert_eq!(pool.push_refilled(c), Ok(()));
+        }
+    }
+    for expected_id in 0..entries.len() as u32 {
+        let expected_clean = entries.iter().find(|(id, _)| *id == expected_id).unwrap().1;
+        let (chunk, is_zero) = pool.pop_chunk_with_zero().expect("chunk present");
+        assert_eq!(chunk.slab_id, expected_id + 1);
+        assert_eq!(
+            is_zero, expected_clean,
+            "slab {} clean bit mismatch",
+            chunk.slab_id
+        );
+    }
+    assert_eq!(pool.pop_chunk_with_zero(), None);
+}
+
+#[test]
+fn clean_vram_chunk_skips_zeroing_and_clears_used_pages() {
+    let block = Block {
+        start: 0x2000_0000,
+        end: 0x201f_ffff,
+    };
+    let live = PageMask::of_region(BlockRegion {
+        first: 0,
+        outer: 512,
+    });
+    let chunk = VramChunk::new(0, 42, 0x4000_0000);
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Empty,
+        target_mapped: false,
+        is_fault_service: true,
+        can_sys_2m: false,
+    };
+    let mut masks = PlanMasks::empty();
+    let mut state = BlockResidency::empty();
+    state.apply_vram_chunk_clean(chunk, true);
+    assert_eq!(state.check_invariants(), Ok(()));
+    assert!(state.vram_zero_pages.is_full());
+
+    // 1. All-nowhere pages 0..16 on clean chunk skip CePopulateAndWait but still emit UpdateResidencyGpu.
+    let first_16 = PageMask::of_region(BlockRegion {
+        first: 0,
+        outer: 16,
+    });
+    let plan = plan_make_resident_gpu(&block, &live, &first_16, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(
+        !plan
+            .steps()
+            .iter()
+            .any(|s| matches!(s, PlanStep::CePopulateAndWait { .. })),
+        "clean chunk must skip CE zeroing: {:?}",
+        plan.steps()
+    );
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::UpdateResidencyGpu)));
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::MapGpuVid { .. })));
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::InvalidateAndReplay { .. })));
+
+    state.apply_residency_gpu(&first_16, 0, 0);
+    assert!(!state.vram_zero_pages.intersects(&first_16));
+    state.apply_map_gpu_vid(&first_16);
+    assert_eq!(state.check_invariants(), Ok(()));
+    assert!(!state.vram_zero_pages.intersects(&first_16));
+    let rest = PageMask::of_region(BlockRegion {
+        first: 16,
+        outer: 512,
+    });
+    assert!(rest.is_subset_of(&state.vram_zero_pages));
+
+    // 2. Pages 16..32 CPU-resident and 32..512 nowhere on remaining clean chunk: copy 16, zero 0.
+    let cpu_16 = PageMask::of_region(BlockRegion {
+        first: 16,
+        outer: 32,
+    });
+    state.apply_cpu_chunk(false);
+    state.apply_residency_cpu(&cpu_16, None, 0);
+    let plan2 = plan_make_resident_gpu(&block, &live, &rest, &state, &ctx, &mut masks);
+    assert_eq!(plan2.outcome(), PlanOutcome::Planned);
+    assert!(plan2.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::CePopulateAndWait {
+            zero_count: 0,
+            copy_count: 16,
+            ..
+        }
+    )));
+    assert!(plan2
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::UpdateResidencyGpu)));
+    assert!(plan2.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::MapGpuVid {
+            pte_size: PteSize::Pte2M,
+            ..
+        }
+    )));
+
+    // 3. Dirty chunk zeroes all 512 pages.
+    let mut dirty = BlockResidency::empty();
+    dirty.apply_vram_chunk_clean(chunk, false);
+    assert!(dirty.vram_zero_pages.is_empty());
+    let plan3 = plan_make_resident_gpu(&block, &live, &live, &dirty, &ctx, &mut masks);
+    assert!(plan3.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::CePopulateAndWait {
+            zero_count: 512,
+            copy_count: 0,
+            ..
+        }
+    )));
+
+    // 4. All teardown/detach paths and direct clear/map helpers clear vram_zero_pages.
+    let mut mapped_only = BlockResidency::empty();
+    mapped_only.apply_vram_chunk_clean(chunk, true);
+    mapped_only.apply_map_gpu_vid(&first_16);
+    assert!(!mapped_only.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&mapped_only.vram_zero_pages));
+
+    let mut direct_clear = BlockResidency::empty();
+    direct_clear.apply_vram_chunk_clean(chunk, true);
+    direct_clear.clear_vram_zero(&first_16);
+    assert!(!direct_clear.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&direct_clear.vram_zero_pages));
+
+    let mut taken = BlockResidency::empty();
+    taken.apply_vram_chunk_clean(chunk, true);
+    assert_eq!(taken.take_vram_chunk(), Some(chunk));
+    assert!(taken.vram_zero_pages.is_empty());
+
+    let mut detached = BlockResidency::empty();
+    detached.apply_vram_chunk_clean(chunk, true);
+    detached.apply_detach_vram_chunk();
+    assert!(detached.vram_zero_pages.is_empty());
+
+    let mut stopped = BlockResidency::empty();
+    stopped.apply_vram_chunk_clean(chunk, true);
+    stopped.mark_lost_on_session_stop(true);
+    assert!(stopped.vram_zero_pages.is_empty());
+
+    let mut torn = BlockResidency::empty();
+    torn.apply_vram_chunk_clean(chunk, true);
+    torn.apply_teardown_complete(false, true);
+    assert!(torn.vram_zero_pages.is_empty());
+
+    // 5. check_invariants catches invalid vram_zero_pages states.
+    let mut no_chunk = BlockResidency::empty();
+    no_chunk.vram_zero_pages.set(0);
+    assert_eq!(
+        no_chunk.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
+    );
+
+    let mut res_overlap = BlockResidency::empty();
+    res_overlap.apply_vram_chunk_clean(chunk, true);
+    res_overlap.gpu_resident.set(3);
+    assert_eq!(
+        res_overlap.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
+    );
+
+    let mut map_overlap = BlockResidency::empty();
+    map_overlap.apply_vram_chunk_clean(chunk, true);
+    map_overlap.gpu_resident.set(7);
+    map_overlap.gpu_mapped_vid.set(7);
+    assert_eq!(
+        map_overlap.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
+    );
+}

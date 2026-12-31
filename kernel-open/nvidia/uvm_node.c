@@ -114,7 +114,8 @@ extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_ou
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
-                                               u64 *cancelled_va_out);
+                                               u64 *cancelled_va_out,
+                                               bool *keep_legacy_polling_out);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *stale_out, bool *retry_out);
@@ -301,21 +302,22 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
 }
-/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x R620
+/* Why the fault poll worker runs: notifications or retries from legacy rings (GV100), and the GA10x R620
  * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
  * runs while any reason is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled or
  * taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
  * writes. The third reason: a cancelled fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko
  * may own every ring (`keep_fault_worker` in rmapi_engine.rs). The fourth: a take by stock left managed pages out,
- * which a pass still has to map (`owe_take_backfill` there). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf lock
- * the worker never takes, except that the worker clears the third and the fourth reason itself, under the RM API node
- * lock, which their setters hold too. */
+ * which a pass still has to map (`owe_take_backfill` there). The worker consumes the legacy reason before a
+ * pass so a concurrent IRQ can publish a new wake. It clears cancel/backfill under the RM API node lock. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
 #define NV_RS_UVM_FAULT_POLL_CANCEL 4
 #define NV_RS_UVM_FAULT_POLL_BACKFILL 8
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
+/* Serializes IRQ wake publication with closing the worker. */
+static DEFINE_SPINLOCK(nv_rs_uvm_fault_poll_irq_lock);
 /* Held by the worker across one pass and its fault recovery, under the RM API node lock, with the legacy reason read
  * inside it: a legacy stop that leaves the worker running for another reason takes it once after clearing the legacy
  * one, so no pass that saw it set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring
@@ -437,16 +439,22 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             bool stale = false, retry = false;
 
             mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
-            /* a pass for the cancels or the pages of a take alone serves only them: every ring left is stock's, which
-             * it leaves alone */
+            /* Cancellation delivery and take backfill use the legacy service entry even when polling is idle. */
             legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) &
                       (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_CANCEL |
                        NV_RS_UVM_FAULT_POLL_BACKFILL)) != 0;
             if (mutex_trylock(&nv_rs_uvm_lock)) {
+                bool keep_legacy_polling = false;
+
+                if (legacy)
+                    atomic_andnot(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
                 raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
                                                           &cancelled_gpu_id,
                                                           &cancelled_inst_ptr,
-                                                          &cancelled_va);
+                                                          &cancelled_va,
+                                                          &keep_legacy_polling);
+                if (keep_legacy_polling)
+                    atomic_or(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
                 mutex_unlock(&nv_rs_uvm_lock);
             }
             has_cancelled = (cancelled_inst_ptr != 0 || cancelled_gpu_id != 0);
@@ -457,14 +465,16 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                 notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
                                                         31, true, &chid, &tsg_id, diag,
                                                         &stale, &retry);
-                if (retry) {
+                if (retry)
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,
                                                              cancelled_va);
-                }
             }
-            if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL) &&
-                !nv_rs_rmapi_has_ready_cancelled())
+            /* The RM API node lock serializes the queue and cancellation wakeups. A drained hardware
+             * ring can already have dropped LEGACY while software cancellations still await delivery. */
+            if (nv_rs_rmapi_has_ready_cancelled())
+                atomic_or(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
+            else if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL)
                 atomic_andnot(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
             if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_BACKFILL) &&
                 !nv_rs_rmapi_owes_take_backfill())
@@ -525,12 +535,14 @@ static void nv_rs_uvm_fault_poll_set_locked(void)
     if (nv_rs_uvm_fault_poll_closed) {
         atomic_set(&nv_rs_uvm_fault_poll_active, 0);
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+        atomic_set(&nv_rs_uvm_fault_poll_active, 0);
         return;
     }
+    if (!atomic_read(&nv_rs_uvm_fault_poll_active))
+        cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+    /* An IRQ can publish work while cancel_delayed_work_sync waits. */
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
-    else
-        cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
 }
 
 static void nv_rs_uvm_fault_poll_want(int reason)
@@ -542,10 +554,15 @@ static void nv_rs_uvm_fault_poll_want(int reason)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* The legacy fault rings want the worker. */
+/* Called from the IRQ thread and RM. Cannot wait for a worker that may be quiescing the IRQ. */
 void nv_rs_uvm_fault_poll_start(void)
 {
-    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_LEGACY);
+    spin_lock(&nv_rs_uvm_fault_poll_irq_lock);
+    if (!nv_rs_uvm_fault_poll_closed) {
+        atomic_or(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 0);
+    }
+    spin_unlock(&nv_rs_uvm_fault_poll_irq_lock);
 }
 
 /* A cancelled fault waits for its delivery. Caller holds the RM API node lock. */
@@ -613,7 +630,9 @@ void nv_rs_uvm_fault_poll_r620_abandon(void)
 static void nv_rs_uvm_fault_poll_shutdown(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
+    spin_lock(&nv_rs_uvm_fault_poll_irq_lock);
     nv_rs_uvm_fault_poll_closed = true;
+    spin_unlock(&nv_rs_uvm_fault_poll_irq_lock);
     nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }

@@ -2612,13 +2612,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     );
     let _ = RegisterIo::write32(io.registers, base + 0x114, 0);
     let _ = RegisterIo::write32(io.registers, base + 0x11c, 0);
-    let cpuctl = RegisterIo::read32(io.registers, base + flcn::CPUCTL).unwrap_or(0);
-    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    let _ = RegisterIo::write32(io.registers, base + start_reg, flcn::CPUCTL_STARTCPU);
+    let _ = nv_rs_core::gpu::falcon_cpu::start(io.registers, base);
     if let Ok(itfen) = RegisterIo::read32(io.registers, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(io.registers, base + flcn::ITFEN, itfen | 3);
     }
@@ -2711,13 +2705,7 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xfff2);
     let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
     let _ = RegisterIo::write32(regs, base + 0x104, 0); // BOOTVEC = 0
-    let cpuctl = RegisterIo::read32(regs, base + flcn::CPUCTL).unwrap_or(0);
-    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    let _ = RegisterIo::write32(regs, base + start_reg, flcn::CPUCTL_STARTCPU);
+    let _ = nv_rs_core::gpu::falcon_cpu::start(regs, base);
     if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen | 3);
     }
@@ -5258,9 +5246,9 @@ fn run_runtime_engines(
                                                            c0: u32,
                                                            c1: u32,
                                                            c2: u32,
-                                                           c6: u32|
+                                                           _c6: u32|
                                  -> bool {
-                                    runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
+                                    runtime_hshub_update(regs, parts_ptr, c0, c1, c2)
                                 };
                                 let fan_alive = pmu_fan_startup_pmu_alive(io);
                                 let ce_ready = runtime_prepare_ce_and_video(
@@ -5917,8 +5905,9 @@ fn runtime_hshub_update(
     c0: u32,
     c1: u32,
     c2: u32,
-    c6: u32,
 ) -> bool {
+    use nv_rs_core::gpu::{legacy_hal::readable_u32, nvlink_gv100 as nvl};
+
     // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
     // (`_nv041625rm`), HSHUB/FBHUB CG prod (`0x1facb0`, `0x100c98`),
     // and sync HSHUB MMU from FBHUB MMU (`_nv045984rm`).
@@ -5937,13 +5926,20 @@ fn runtime_hshub_update(
     let _ = regs.write32(0x0010_0c98, 0x0000_4242);
     let _ = regs.write32(0x0010_0c9c, 0x0000_0000);
 
-    let cur_ltcs = regs.read32(0x0010_0800).unwrap_or(0x10);
-    let cur_ltcs2 = regs.read32(0x0010_0804).unwrap_or(0);
-    let nvlink_peer_mask = (!c0 >> 16) & 0xff;
-    let new_ltcs = (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
+    let Ok(cur_ltcs) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS) else {
+        return false;
+    };
+    let Ok(cur_ltcs2) = regs.read32(nvl::FBHUB_NUM_ACTIVE_LTCS2) else {
+        return false;
+    };
+    if !readable_u32(cur_ltcs) || !readable_u32(cur_ltcs2) {
+        return false;
+    }
+    let new_ltcs = (cur_ltcs & !nvl::USE_NVLINK_PEER_MASK) | nvl::use_nvlink_peer_bits(c0);
 
     let mut tmp_io = PmuIo {
         registers: regs,
+        // SAFETY: This worker exclusively owns the live Parts for the duration of the RPCs.
         parts: unsafe { &mut *parts_ptr },
     };
     if let Some((_, mapping)) = *field!(tmp_io, buffer) {
@@ -5956,35 +5952,12 @@ fn runtime_hshub_update(
     let saved_budget = *field!(tmp_io, budget);
     *field!(tmp_io, budget) = None;
 
-    // 1) `_nv058089rm` step 1 (`_nv035877rm` -> `_nv047574rm`):
-    // Update `HSHUB_CONFIG6/1/2/0` (`0x1fbc18`, `0x1fbc04..0x1fbc08`,
-    // `0x1fbc00`) via PMU `unit=0x0f, func=9` (`va 0x2bb2d`).
-    let mut rpc = [0u8; 0x20];
-    rpc[0] = 0x00;
-    rpc[1] = 0x0f; // RM_PMU_UNIT_CMDMGMT
-    rpc[2] = 0x09; // HSHUB_UPDATE
-    let vals = [c0, c1, c2, c6];
-    for (i, &v) in vals.iter().enumerate() {
-        let base = 0x10 + i * 4;
-        for j in 0..4 {
-            let byte = ((v >> (j * 8)) & 0xff) as u8;
-            unsafe {
-                core::ptr::write_volatile(&mut rpc[base + j], byte);
-            }
-        }
-    }
+    // `_nv035876rm` -> `_nv047574rm`: program the three GV100 HSHUB routing words.
+    let mut rpc = nvl::hshub_update_rpc(c0, c1, c2);
     let transport = field!(tmp_io, transport);
     let hshub_ok = matches!(transport.execute(&mut tmp_io, &mut rpc), Ok(NvStatus::OK));
 
-    // 2) `_nv058089rm` step 5 (`_nv045546rm` + `_nv045547rm` + `_nv045423rm`):
-    // Update `0x100ec0` bits `23:16` and Level-2 `FBHUB/HSHUB_NUM_ACTIVE_LTCS`
-    // (`0x100800`/`0x1fbc20`) via PMU Sequencer RPC (`RM_PMU_UNIT_SEQ`,
-    // opcodes `0x41`/`0x42`/`0x16`, super-surface `0x206f60`).
-    if let Ok(ec0) = tmp_io.registers.read32(0x0010_0ec0) {
-        let _ = tmp_io
-            .registers
-            .write32(0x0010_0ec0, (ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16));
-    }
+    // `_nv044684rm` -> `_nv047531rm`: update FBHUB/HSHUB via the PMU sequencer.
     let words: [u32; 6] = [
         0x0002_0041, // LTCS (opcode 0x41, size=2 dwords)
         new_ltcs,
@@ -5994,9 +5967,12 @@ fn runtime_hshub_update(
         0,
     ];
     let seq_ok = hshub_ok && run_pmu_sequence(&mut tmp_io, &words, 0);
+    if seq_ok {
+        nvl::sync_gpc_mmu_num_active_ltcs(tmp_io.registers);
+    }
 
     *field!(tmp_io, budget) = saved_budget;
-    hshub_ok && seq_ok
+    seq_ok
 }
 
 #[cfg(not(nv_rs_edu_guest))]

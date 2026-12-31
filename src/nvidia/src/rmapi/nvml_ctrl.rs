@@ -51,6 +51,19 @@ where
     )
 }
 
+fn open_prom_vbios_identity_image<R>(
+    mut rd: R,
+    pri_filter: bool,
+) -> Result<VbiosImage<impl FnMut(u32) -> Option<u32>>, VbiosError>
+where
+    R: FnMut(u64) -> Option<u32>,
+{
+    VbiosImage::open_identity(
+        move |at| rd(PROM_BASE.checked_add(u64::from(at))?),
+        pri_filter,
+    )
+}
+
 /// For the clock readers: also a failed read before the BIT header is a failure.
 fn open_clock_image(
     rd: impl FnMut(u64) -> Option<u32>,
@@ -215,78 +228,61 @@ fn prom_bit_offsets(header: BitDirHeader) -> (u32, u32, u32, u32) {
     )
 }
 
-/// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
-    read_bit_token_pointer_with(
-        &mut |at| prom_byte_opt(rd32, at),
-        p as usize,
-        tok_sz as usize,
-    )
-    .unwrap_or(0)
-}
-
 /// The flags dword of the PROM's BIT `'B'` version 2 token (data offset 12) as stock takes NVENC
 /// capability bits 1, 3 and 14 from it (`_nv037435rm`): 0 unless bits 8..10 and bits 4..7 are both
 /// non-zero. `None`: a read failed or gave the word of a failed read, so a later call can give more.
 /// `Some(None)`: the PROM has no such token.
 #[inline(never)]
 pub fn read_prom_nvenc_flags(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<Option<u32>> {
-    let mut status = PromReadStatus::default();
-    // Each word is tested before its bytes are joined with those of another one.
     let failed = crate::gpu::bar0_poll::is_pri_fault_word;
-    let mut rd32 = status.reader(|addr| rd32(addr).filter(|&word| !failed(word)));
+    let image =
+        match open_prom_vbios_identity_image(|addr| rd32(addr).filter(|&word| !failed(word)), true)
+        {
+            Ok(image) => image,
+            Err(VbiosError::Absent) => return Some(None),
+            Err(_) => return None,
+        };
+    let mut image = image.complete().ok()?;
     let mut flags = None;
-    if let Some((bit_off, hdr_sz, tok_sz, tok_cnt)) = prom_bit_header(&mut rd32) {
-        for i in 0..tok_cnt {
-            let p = bit_off + hdr_sz + i * tok_sz;
-            if prom_u8(&mut rd32, p) != b'B'
-                || prom_u8(&mut rd32, p + 1) != 2
-                || prom_u16(&mut rd32, p + 2) < 16
-            {
-                continue;
+    image
+        .each_token(b'B', 2..=2, 16, |image, token| {
+            if token.at == 0 || token.at > PROM_BYTES - 16 {
+                return Ok(true);
             }
-            let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-            if dptr == 0 || dptr > PROM_BYTES - 16 {
-                continue;
-            }
-            let word = prom_u32(&mut rd32, dptr + 12);
+            let word = image.u32(token.at + 12)?;
+            // The dword can lie across two words that both look good.
             if failed(word) {
-                return None;
+                return Err(VbiosError::Unread);
             }
             let used = word & 0x700 != 0 && word & 0xf0 != 0;
             flags = Some(if used { word } else { flags.unwrap_or(0) });
-        }
-    }
-    drop(rd32);
-    status.finish(Some(flags))
+            Ok(true)
+        })
+        .ok()?;
+    Some(flags)
 }
 
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
 /// at BAR0 `0x30_0000` without allocating a ROM buffer on the stack.
 #[inline(never)]
 pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, u8)> {
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        if prom_u8(&mut rd32, p) == 0x42 {
-            let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-            if dptr < 0x10000 {
-                let bver = u32::from_le_bytes([
-                    prom_u8(&mut rd32, dptr),
-                    prom_u8(&mut rd32, dptr + 1),
-                    prom_u8(&mut rd32, dptr + 2),
-                    prom_u8(&mut rd32, dptr + 3),
-                ]);
-                let oem = prom_u8(&mut rd32, dptr + 4);
-                if bver != 0 && bver != 0xffff_ffff {
-                    return Some((bver, oem));
-                }
+    let mut image = open_prom_vbios_identity_image(|at| Some(rd32(at)), false).ok()?;
+    let mut found = None;
+    image
+        .each_token(b'B', 0..=u8::MAX, 0, |image, token| {
+            if token.at >= 0x10000 {
+                return Ok(true);
             }
-        }
-        i += 1;
-    }
-    None
+            let bver = image.u32(token.at)?;
+            let oem = image.u8(token.at + 4)?;
+            if bver != 0 && bver != u32::MAX {
+                found = Some((bver, oem));
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .ok()?;
+    found
 }
 
 /// The VBIOS ECC gate of 580.178.04, read from the PROM BIT `'i'` (`0x69`) tokens: bit 0 of
@@ -583,7 +579,8 @@ pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
 pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     const MIN_INFO_BYTES: u32 = 0x41;
     const SKU_END: u32 = 0x33;
-    let (size, dptr) = prom_last_bit_info(&mut rd32)?;
+    let mut image = open_prom_vbios_identity_image(|at| Some(rd32(at)), false).ok()?;
+    let (size, dptr) = prom_last_bit_info_image(&mut image).ok()??;
     // All of the data that the token declares must be inside the PROM.
     if size < MIN_INFO_BYTES || dptr == 0 || dptr > PROM_BYTES - size {
         return None;
@@ -591,7 +588,7 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     let mut info = [0u8; SKU_END as usize];
     let mut j = 0x30u32;
     while j < SKU_END {
-        info[j as usize] = prom_u8(&mut rd32, dptr + j);
+        info[j as usize] = image.u8(dptr + j).ok()?;
         j += 1;
     }
     chip_sku_from_bit_i(&info)
@@ -600,26 +597,20 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 /// Size and data of the BIT `'i'` token that stock 580.178.04 uses. `_nv037435rm` goes over all tokens
 /// and stores the fields of each `'i'` token of version 0 to 2, so the last one counts, not the first.
 /// The size is 0 below version 2, where stock clears the fields that only version 2 has.
-fn prom_last_bit_info(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32)> {
-    let h = prom_bit_scan(rd32, false)?;
-    prom_last_bit_info_in(rd32, h)
-}
-fn prom_last_bit_info_in(rd32: &mut impl FnMut(u64) -> u32, h: BitDirHeader) -> Option<(u32, u32)> {
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_offsets(h);
+fn prom_last_bit_info_image<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+) -> Result<Option<(u32, u32)>, VbiosError> {
     let mut last = None;
-    for i in 0..tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        if prom_u8(rd32, p) != b'i' {
-            continue;
-        }
-        let size = match prom_u8(rd32, p + 1) {
-            0 | 1 => 0,
-            2 => u32::from(prom_u16(rd32, p + 2)),
-            _ => continue,
+    image.each_token(b'i', 0..=2, 0, |_, token| {
+        let size = if token.version == 2 {
+            u32::from(token.size)
+        } else {
+            0
         };
-        last = Some((size, prom_bit_token_pointer(rd32, p, tok_sz)));
-    }
-    last
+        last = Some((size, token.at));
+        Ok(true)
+    })?;
+    Ok(last)
 }
 
 /// The answer of `0x2080a084` (`_nv058403rm`) for the board with this VBIOS: BIT `'i'` version 2
@@ -641,26 +632,32 @@ pub fn read_prom_boost_caps(arch: [u32; 2], prom: impl FnMut(u64) -> Option<u32>
     ];
     let mut status = PromReadStatus::default();
     let mut rd32 = status.reader(prom);
-    let caps = prom_last_bit_info(&mut rd32).and_then(|(size, info)| {
-        if size < DATA_BYTES {
-            return Some(0);
-        }
-        if info == 0 || info > PROM_BYTES - DATA_BYTES {
-            return None;
-        }
-        let flags = prom_u8(&mut rd32, info + 0x45);
-        let build = prom_u32(&mut rd32, info + 7);
-        let project = prom_u32(&mut rd32, info + 0x34);
-        let sku = prom_u32(&mut rd32, info + 0x38);
-        let listed = BOARDS.iter().any(|&(chip, name, too_new)| {
-            (chip[0], chip[1]) == (arch[0], arch[1])
-                && project == crate::le::idx::u32(name, 0)
-                && sku == crate::le::idx::u32(name, 4)
-                && build < too_new
+    let mut image = open_prom_vbios_identity_image(|addr| Some(rd32(addr)), false).ok()?;
+    let caps = prom_last_bit_info_image(&mut image)
+        .ok()?
+        .and_then(|(size, info)| {
+            if size < DATA_BYTES {
+                return Some(0);
+            }
+            if info == 0 || info > PROM_BYTES - DATA_BYTES {
+                return None;
+            }
+            let flags = image.u8(info + 0x45).ok()?;
+            let build = image.u32(info + 7).ok()?;
+            let project = image.u32(info + 0x34).ok()?;
+            let sku = image.u32(info + 0x38).ok()?;
+            let listed = BOARDS.iter().any(|&(chip, name, too_new)| {
+                (chip[0], chip[1]) == (arch[0], arch[1])
+                    && project == crate::le::idx::u32(name, 0)
+                    && sku == crate::le::idx::u32(name, 4)
+                    && build < too_new
+            });
+            let auto_boost = listed || flags & 0x10 != 0;
+            Some(
+                (u32::from(auto_boost) * 0x0100_0001) | (u32::from((flags >> 5) & 1) * 0x0001_0100),
+            )
         });
-        let auto_boost = listed || flags & 0x10 != 0;
-        Some((u32::from(auto_boost) * 0x0100_0001) | (u32::from((flags >> 5) & 1) * 0x0001_0100))
-    });
+    drop(image);
     drop(rd32);
     status.finish(caps)
 }
@@ -9549,12 +9546,7 @@ fn gp102_low_sys_board(
         (b"G6110031450", 0x015d_adb3),
         (b"G6110032450", 0x015d_adb3),
     ];
-    let header = image.bit_header();
-    let mut status = PromReadStatus::default();
-    let mut rd32 = status.reader(|addr| image.u32((addr - PROM_BASE) as u32).ok());
-    let listed = prom_board_listed(&mut rd32, header, &BOARDS);
-    drop(rd32);
-    status.finish(listed).ok_or(VbiosError::Unread)
+    prom_board_listed_image(image, &BOARDS)?.ok_or(VbiosError::Unread)
 }
 
 /// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
@@ -9564,22 +9556,58 @@ fn prom_board_listed(
     header: BitDirHeader,
     boards: &[(&[u8], u32)],
 ) -> Option<bool> {
-    let (size, info) = prom_last_bit_info_in(rd32, header)?;
+    let mut image =
+        VbiosImage::from_bit_header(|at| Some(rd32(PROM_BASE + u64::from(at))), header, false);
+    prom_board_listed_image(&mut image, boards).ok().flatten()
+}
+
+fn prom_board_listed_image<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    boards: &[(&[u8], u32)],
+) -> Result<Option<bool>, VbiosError> {
+    let Some((size, info)) = prom_last_bit_info_image(image)? else {
+        return Ok(None);
+    };
     if info == 0 || info > PROM_BYTES - size.max(0xb) {
-        return None;
+        return Ok(None);
     }
     if size <= 0x40 {
-        return Some(false); // stock clears names for size <= 0x40 (`_nv037435rm`, `0x263489`)
+        return Ok(Some(false));
     }
-    let build = prom_u32(rd32, info + 7);
-    let mut same = |name: &[u8], at: u32| {
-        name.iter()
-            .zip(at..)
-            .all(|(&byte, at)| prom_u8(rd32, info + at) == byte)
-    };
-    Some(boards.iter().any(|&(name, too_new)| {
-        build < too_new && same(&name[..8], 0x34) && same(&name[8..], 0x30)
+    let build = image.u32(info + 7)?;
+    Ok(board_listed_fields(info, build, boards, |at| {
+        image.u8(at).ok()
     }))
+}
+
+fn board_listed_fields(
+    info: u32,
+    build: u32,
+    boards: &[(&[u8], u32)],
+    mut read: impl FnMut(u32) -> Option<u8>,
+) -> Option<bool> {
+    for &(name, too_new) in boards {
+        if build >= too_new {
+            continue;
+        }
+        let mut same = true;
+        for (index, expected) in name.iter().enumerate() {
+            let at = info
+                + if index < 8 {
+                    0x34 + index as u32
+                } else {
+                    0x30 + (index - 8) as u32
+                };
+            if read(at)? != *expected {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Puts the maximum clocks into the P0 block at `gpc_base` of an answered `0x2080a0a7` or
@@ -13449,6 +13477,111 @@ pub(crate) mod tests {
         let p = prom_with_token(b'B', 2, 0x8b, 0x00);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
         assert_eq!(read_prom_vbios_ecc_capable(|_| 0), None);
+    }
+
+    /// The identity readers read a BIT directory with these entries and this first header.
+    fn identity_rom(first: [u8; 3], entries: &[[u8; 6]]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x800];
+        for (at, [header, entry, count]) in [(0, first), (0x40, [12, 6, entries.len() as u8])] {
+            rom[at..at + 6].copy_from_slice(b"\xff\xb8BIT\0");
+            rom[at + 8..at + 11].copy_from_slice(&[header, entry, count]);
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            rom[0x4c + 6 * i..][..6].copy_from_slice(entry);
+        }
+        rom[0x100..0x105].copy_from_slice(&[1, 2, 3, 4, 5]);
+        rom[0x10c..0x110].copy_from_slice(&0x110u32.to_le_bytes());
+        rom[0x230..0x233].copy_from_slice(b"890");
+        rom[0x243] = 1;
+        rom
+    }
+
+    /// The first signature counts for the identity readers, also when its sizes are not usable.
+    #[test]
+    fn identity_readers_stop_at_the_first_bit_signature() {
+        let entries = [[b'B', 2, 16, 0, 0, 1], [b'i', 2, 0x60, 0, 0, 2]];
+        for first in [[12, 6, 0], [12, 6, 65], [11, 6, 1], [12, 5, 1]] {
+            let rom = identity_rom(first, &entries);
+            assert_eq!(read_prom_bios_version(prom_reader(&rom)), None);
+            let flags = read_prom_nvenc_flags(|at| Some(prom_reader(&rom)(at)));
+            assert_eq!(flags, Some(None));
+            assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&rom)), None);
+            assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        }
+        let rom = &identity_rom([12, 6, 1], &entries)[0x40..];
+        let mut moved = std::vec![0u8; 0x800];
+        moved[..rom.len()].copy_from_slice(rom);
+        moved[0x100..0x233].copy_from_slice(&identity_rom([0; 3], &[])[0x100..0x233]);
+        let version = read_prom_bios_version(prom_reader(&moved));
+        assert_eq!(version, Some((0x0403_0201, 5)));
+    }
+
+    /// The flags dword can lie across two words that both look good.
+    #[test]
+    fn nvenc_flags_are_unknown_when_the_joined_dword_is_a_failed_read() {
+        for word in [u32::MAX, 0xbadf_5040] {
+            let mut rom = identity_rom([12, 6, 1], &[]);
+            rom[12..18].copy_from_slice(&[b'B', 2, 16, 0, 1, 1]);
+            rom[0x10d..0x111].copy_from_slice(&word.to_le_bytes());
+            let flags = read_prom_nvenc_flags(|at| Some(prom_reader(&rom)(at)));
+            assert_eq!(flags, None, "{word:#x}");
+        }
+    }
+
+    /// The pointer of a `B` token that is too short is not used, so its failed read changes nothing.
+    #[test]
+    fn nvenc_flags_do_not_need_the_pointer_of_a_short_token() {
+        let mut rom = identity_rom([12, 8, 2], &[]);
+        rom[12..20].copy_from_slice(&[b'B', 2, 16, 0, 0, 1, 0, 0]);
+        rom[20..28].copy_from_slice(&[b'B', 2, 0, 0, 0, 1, 0, 0]);
+        let flags =
+            read_prom_nvenc_flags(|at| (at != PROM_BASE + 24).then(|| prom_reader(&rom)(at)));
+        assert_eq!(flags, Some(Some(0x110)));
+    }
+
+    /// A failed read for a later board does not change a match.
+    #[test]
+    fn a_listed_board_stays_listed_when_a_later_read_fails() {
+        let mut rom = identity_rom([12, 6, 1], &[]);
+        rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 2]);
+        rom[0x234..0x23c].copy_from_slice(b"G5000200");
+        let listed = |boards: &[(&[u8], u32)]| {
+            let read = |at| (at != PROM_BASE + 0x230).then(|| prom_reader(&rom)(at));
+            let mut image = open_prom_vbios_identity_image(read, false).unwrap();
+            prom_board_listed_image(&mut image, boards)
+        };
+        let [short, long]: [(&[u8], u32); 2] = [(b"G5000200", 1), (b"G5000200890", 1)];
+        assert_eq!(listed(&[short, long]), Ok(Some(true)));
+        assert_eq!(listed(&[long, short]), Ok(None));
+    }
+
+    /// One read gives the ECC gate and the word that its caller checks, so a read that fails once
+    /// can't give a gate from a word that looks good.
+    #[test]
+    fn the_ecc_gate_word_is_read_once() {
+        let mut rom = identity_rom([12, 6, 1], &[]);
+        rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 2]);
+        let mut reads = 0;
+        let gate = read_prom_vbios_ecc_capable(|at| {
+            reads += u32::from(at == PROM_BASE + 0x240);
+            prom_reader(&rom)(at)
+        });
+        assert_eq!((gate, reads), (Some(true), 1));
+    }
+
+    /// A failed read in an entry that a reader does not use does not change its answer.
+    #[test]
+    fn identity_readers_do_not_read_the_pointer_of_other_tokens() {
+        let mut rom = identity_rom([12, 6, 3], &[]);
+        rom[12..18].copy_from_slice(&[b'2', 0, 0, 0, 0, 0]);
+        rom[18..24].copy_from_slice(&[b'B', 2, 16, 0, 0, 1]);
+        rom[24..30].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 2]);
+        // The word at 0x14 holds only the size and the pointer of `B`.
+        let sku = read_prom_chip_sku(|at| match at {
+            _ if at == PROM_BASE + 0x14 => u32::MAX,
+            _ => prom_reader(&rom)(at),
+        });
+        assert_eq!(sku, Some(*b"890\0"));
     }
 
     /// ECC is on with all six unit bits, bit 4 of `0x9a050c` and a VBIOS gate that is not closed (`0x3f100` and `0x111`

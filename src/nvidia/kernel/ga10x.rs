@@ -72,7 +72,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
@@ -8232,9 +8231,10 @@ fn boot(
         Ok((mut h, rm)) => {
             if !slot.boot_publishable()
                 || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
-                || unsafe {
-                    nv_rs_pci_is_removed(pci) || boot_dma_invalidated_for(pci, suspend_gen)
-                }
+                || crate::rmapi_engine::pci_is_removed(pci)
+                || crate::rmapi_engine::pci_aer_mmio_blocked(pci)
+                // SAFETY: the boot slot still owns this PCI lease.
+                || unsafe { boot_dma_invalidated_for(pci, suspend_gen) }
             {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);

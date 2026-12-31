@@ -45,6 +45,7 @@ static inline int nv_rs_gpu_pm_verify_alive(void *storage)
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 #endif
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
+extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 
 enum nv_rs_worker_state {
     NV_RS_WORKER_STOPPED = 0,
@@ -56,6 +57,7 @@ enum nv_rs_worker_state {
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
+    u64 session_id;
     struct delayed_work retry;
     struct mutex operation;
     struct mutex diagnostic_open;
@@ -88,6 +90,9 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_drain_ok;
+    bool aer_quarantine_queued;
+    struct work_struct aer_quarantine_work;
+    struct completion aer_quarantine_done;
     struct mutex runtime_gr_reset_lock;
     struct mutex runtime_hshub_lock;
     spinlock_t runtime_gr_reset_spin; /* also guards runtime_hshub_* state and args */
@@ -2667,11 +2672,26 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     return retired;
 }
 
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped)
+{
+    bool retired = true, had_runtime;
+    int stop_err;
+
+    if (out_stopped) *out_stopped = false;
+    if (!owner) return 0;
+    mutex_lock(&owner->runtime_lock);
+    had_runtime = READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task);
+    stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired);
+    if (had_runtime && !retired && stop_err == 0)
+        stop_err = -EBUSY;
+    if (had_runtime && retired && out_stopped) *out_stopped = true;
+    mutex_unlock(&owner->runtime_lock);
+    return stop_err;
+}
+
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
-    int stop_err = 0;
-    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err);
-    return stop_err;
+    return nv_rs_gpu_owner_runtime_stop_detail(owner, NULL);
 }
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
@@ -2686,6 +2706,35 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     nv_rs_pci_set_aer_recovering(owner->pci, recovering);
     if (recovering)
         nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
+    else
+        owner->aer_quarantine_queued = false;
+}
+
+static void nv_rs_gpu_owner_aer_quarantine_work(struct work_struct *work)
+{
+    struct nv_rs_gpu_owner *owner = container_of(work, struct nv_rs_gpu_owner,
+                                                 aer_quarantine_work);
+
+    nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pci_gpu_id(owner->pci));
+    complete_all(&owner->aer_quarantine_done);
+}
+
+/* PCI callbacks serialize queueing and removal. Quarantine can wait on RM
+ * locks and readers that were already in MMIO, so only the worker calls it. */
+bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *owner,
+                                                unsigned long deadline)
+{
+    unsigned long now;
+
+    if (!owner->aer_quarantine_queued) {
+        owner->aer_quarantine_queued = true;
+        reinit_completion(&owner->aer_quarantine_done);
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &owner->aer_quarantine_work);
+    }
+    now = jiffies;
+    if (!time_before(now, deadline))
+        return try_wait_for_completion(&owner->aer_quarantine_done);
+    return wait_for_completion_timeout(&owner->aer_quarantine_done, deadline - now) != 0;
 }
 
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner)
@@ -2885,6 +2934,8 @@ void nv_rs_gpu_owner_queue_destroy(void)
         cleanup_queue = NULL;
     }
 }
+static atomic64_t next_owner_session_id = ATOMIC64_INIT(0);
+
 int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info *info,
         struct nv_rs_gpu_owner **result)
 {
@@ -2898,6 +2949,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->session_id = (u64)atomic64_inc_return(&next_owner_session_id);
     WRITE_ONCE(owner->rm_minor, -1);
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
@@ -2909,6 +2961,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_hshub_done);
     init_completion(&owner->runtime_stopped);
+    init_completion(&owner->aer_quarantine_done);
+    INIT_WORK(&owner->aer_quarantine_work, nv_rs_gpu_owner_aer_quarantine_work);
     init_waitqueue_head(&owner->runtime_bar1_restore_wq);
     atomic_set(&owner->runtime_bar1_restoring, 0);
     atomic_set(&owner->pm_modeset_resume_pending, 0);
@@ -2938,6 +2992,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *owner) { return owner ? owner->session_id : 0; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !owner->pci)
@@ -3129,6 +3184,7 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
+    flush_work(&owner->aer_quarantine_work);
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)

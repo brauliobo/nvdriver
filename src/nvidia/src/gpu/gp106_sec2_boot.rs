@@ -68,14 +68,6 @@ impl<'a> Loader<'a> {
     }
 }
 
-/// GP106 _nv028764rm, mode outside 2/3 and +1d0 _nv028761rm = true.
-/// Caller invokes this only after reset, instance binding and a successful load.
-pub fn start<R: RegisterIo>(io: &mut R) -> Result<(), Error> {
-    let cpuctl = io.read32(BASE + 0x100)?;
-    io.write32(BASE + if cpuctl & 0x40 != 0 { 0x130 } else { 0x100 }, 2)?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "gp106_sec2_boot_tests.rs"]
 mod tests;

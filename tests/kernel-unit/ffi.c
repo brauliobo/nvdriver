@@ -728,7 +728,18 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
 void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
-void nv_rs_rmapi_revoke_native_dmabufs(u32, bool) {}
+static _Thread_local u32 fixture_static_revoke_gpu = UINT32_MAX;
+void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static)
+{
+    if (revoke_static)
+        fixture_static_revoke_gpu = gpu_id;
+}
+u32 fixture_take_static_revoke_gpu(void)
+{
+    u32 gpu_id = fixture_static_revoke_gpu;
+    fixture_static_revoke_gpu = UINT32_MAX;
+    return gpu_id;
+}
 u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
 void nv_rs_rmapi_schedule_revoke_lost(u32) {}
@@ -1647,7 +1658,9 @@ struct nv_rs_test_irq_slot {
     bool closing;
     struct nv_rs_irq_ops ops;
     void *context;
+    void *pci;
 };
+bool nv_rs_pci_is_aer_mmio_blocked(void *pci);
 #define NV_RS_TEST_IRQ_SLOTS 40u
 static struct nv_rs_test_irq_slot test_irq_slots[NV_RS_TEST_IRQ_SLOTS];
 
@@ -1875,6 +1888,11 @@ int nv_rs_irq_quiesce(void *ptr)
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     if (s->closing)
         return -ENODEV;
+    if (s->pci && nv_rs_pci_is_aer_mmio_blocked(s->pci)) {
+        s->armed = false;
+        s->mask_required = true;
+        return -EAGAIN;
+    }
     bool was_armed = s->armed;
     bool need_mask = was_armed || s->mask_required;
     if (need_mask) {
@@ -2399,7 +2417,17 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
+static _Thread_local u64 fixture_gtt_page;
+void fixture_set_gtt_page(u64 page) { fixture_gtt_page = page; }
+u32 nv_rs_rmapi_os_alloc_gtt(u32, u64 count, u64 *token)
+{
+    if (!fixture_gtt_page || !count) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_alloc_gtt\n", stderr);
+        abort();
+    }
+    *token = fixture_gtt_page;
+    return 0;
+}
 static _Thread_local bool gtt_evict;
 void fixture_gtt_evict(bool on);
 void fixture_gtt_evict(bool on) { gtt_evict = on; }
@@ -2416,7 +2444,10 @@ bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
 void nv_rs_uvm_lock_both(void) {}
 void nv_rs_uvm_unlock_both(void) {}
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
+bool nv_rs_rmapi_gtt_coherent(u32, u64 token)
+{
+    return fixture_gtt_page && token == fixture_gtt_page;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
 static unsigned long freed_page_calls;
@@ -2812,7 +2843,6 @@ int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
 int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
     bool msi_capable, bool legacy_irq_present, void **out)
 {
-    (void)pci;
     (void)msi_config;
     (void)admitted_msix_vectors;
     (void)msi_capable;
@@ -2826,6 +2856,8 @@ int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vec
         return fixture_cold_irq_error;
     }
     *out = nv_rs_test_irq_alloc();
+    if (*out)
+        as_test_irq(*out)->pci = pci;
     return 0;
 }
 void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)

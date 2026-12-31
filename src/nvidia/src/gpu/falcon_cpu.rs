@@ -7,7 +7,8 @@ const CPUCTL_ALIAS: u32 = 0x130;
 const STARTCPU: u32 = 1 << 1;
 const ALIAS_EN: u32 = 1 << 6;
 
-/// `_nv028764rm`: a secure image can close CPUCTL to the driver. The alias register then takes the start.
+/// `_nv028764rm`, `kflcnStartCpu_TU102`: a secure image can close CPUCTL to the driver. The alias
+/// register then takes the start.
 pub fn start(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
     let alias = io.read32(base.wrapping_add(CPUCTL))? & ALIAS_EN != 0;
     let register = if alias { CPUCTL_ALIAS } else { CPUCTL };

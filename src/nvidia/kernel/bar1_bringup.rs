@@ -819,7 +819,8 @@ impl DeferredRuntimeHold {
     pub(crate) fn finish_deferred_runtime_hold(
         &mut self,
         pci: *mut c_void,
-        retire_engine: impl FnOnce() -> bool,
+        after_aer_reset: bool,
+        retire_engine: impl FnOnce(Option<&mut dyn FnMut() -> Result<(), i32>>) -> bool,
     ) -> Result<(), i32> {
         let state = self.state();
         if let Some(flush) = state.flush.as_mut() {
@@ -827,14 +828,17 @@ impl DeferredRuntimeHold {
             if command == u32::MAX {
                 return Err(-5);
             }
-            if command & PCI_BUS_MASTER != 0 {
+            if after_aer_reset {
+                // A failed earlier window must restore its flush address and keep DMA off.
+                flush.master_was_on = false;
+            } else if command & PCI_BUS_MASTER != 0 {
                 flush.master_was_on = true;
                 flush.retire_disabled_master = false;
             } else if !flush.retire_disabled_master {
                 flush.master_was_on = false;
             }
         }
-        state.retire_flush(pci)?;
+        RuntimeFlush::retire_pending(&mut state.flush, pci)?;
         let mut io = PraminBar1Io {
             pci,
             pages: &state.pages,
@@ -843,32 +847,36 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
-        if !state.space.is_bound() && !state.space.needs_destroy() {
+        if !after_aer_reset && !state.space.is_bound() && !state.space.needs_destroy() {
             return retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(None),
             );
         }
-        let flush = state.flush.insert(RuntimeFlush::new(pci)?);
-        let result = flush.program(pci).and_then(|()| {
+        let flush = state.flush.insert(RuntimeFlush::new(pci, after_aer_reset)?);
+        let result = (|| {
+            if !after_aer_reset {
+                flush.program(pci, false)?;
+            }
             io.restore_window().map_err(|_| -5)?;
+            let mut enable_aer_flush = || flush.program(pci, true);
             retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(after_aer_reset.then_some(&mut enable_aer_flush)),
             )?;
             state.space_torndown = true;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
-        });
-        state.retire_flush(pci)?;
+        })();
+        RuntimeFlush::retire_pending(&mut state.flush, pci)?;
         result
     }
 
@@ -911,7 +919,7 @@ impl DeferredRuntimeHold {
         previous: u32,
         master_was_on: bool,
     ) {
-        let mut flush = RuntimeFlush::new(pci).unwrap();
+        let mut flush = RuntimeFlush::new(pci, false).unwrap();
         flush.previous = previous;
         flush.master_was_on = master_was_on;
         flush.programmed = true;
@@ -921,20 +929,9 @@ impl DeferredRuntimeHold {
     pub(crate) fn retire_removed(&mut self) {
         if let Some(flush) = self.state().flush.as_mut() {
             // SAFETY: The PCI owner has drained DMA and retains the device until this context
-            // closes, and `&mut self` grants exclusive access to `flush.dma`.
-            let _ = unsafe { flush.dma.force_close() };
+            // closes.
+            unsafe { flush.retire_removed() };
         }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl RuntimeHoldState {
-    fn retire_flush(&mut self, pci: *mut c_void) -> Result<(), i32> {
-        if let Some(flush) = self.flush.as_mut() {
-            flush.retire(pci)?;
-            self.flush = None;
-        }
-        Ok(())
     }
 }
 
@@ -948,7 +945,7 @@ impl Drop for DeferredRuntimeHold {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct RuntimeFlush {
+pub(crate) struct RuntimeFlush {
     dma: LinuxDma,
     backing: Option<Backing>,
     mapping: Option<DeviceMapping>,
@@ -961,14 +958,15 @@ struct RuntimeFlush {
 #[cfg(not(nv_rs_edu_guest))]
 impl RuntimeFlush {
     #[inline(never)]
-    fn new(pci: *mut c_void) -> Result<Self, i32> {
+    pub(crate) fn new(pci: *mut c_void, after_aer_reset: bool) -> Result<Self, i32> {
         let previous = read_pri32(pci, FLUSH_ADDRESS_REGISTER).map_err(|_| -5)?;
         let command = pci_read32_checked(pci, u64::from(PCI_COMMAND)).map_err(|_| -5)?;
-        if command == u32::MAX {
+        let master_was_on = command & PCI_BUS_MASTER != 0;
+        if command == u32::MAX || (after_aer_reset && master_was_on) {
             return Err(-5);
         }
-        // SAFETY: `pci` is a live `nv_rs_pci` adapter token owned by the deferred runtime hold,
-        // and `dma` is closed in `retire` or `retire_removed` before the device is torn down.
+        // SAFETY: The caller pins the live `nv_rs_pci` token for retirement. The owner retains
+        // this context until `retire` or `retire_removed` closes it.
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
             Ok(backing) => backing,
@@ -990,13 +988,13 @@ impl RuntimeFlush {
             backing: Some(backing),
             mapping: Some(mapping),
             previous,
-            master_was_on: command & PCI_BUS_MASTER != 0,
+            master_was_on,
             retire_disabled_master: false,
             programmed: false,
         })
     }
 
-    fn program(&mut self, pci: *mut c_void) -> Result<(), i32> {
+    pub(crate) fn program(&mut self, pci: *mut c_void, after_aer_reset: bool) -> Result<(), i32> {
         let address = self.mapping.ok_or(-5)?.address;
         let reg = u64::from(FLUSH_ADDRESS_REGISTER);
         let value = (address >> FLUSH_ADDRESS_SHIFT) as u32;
@@ -1006,13 +1004,35 @@ impl RuntimeFlush {
             return Err(-5);
         }
         if !self.master_was_on {
-            // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
-            let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+            // SAFETY: The live PCI token is pinned. The AER callback reaches this only after
+            // verifying that the engine cannot submit DMA and the flush target is pinned.
+            let error = unsafe {
+                if after_aer_reset {
+                    crate::pci::nv_rs_pci_aer_enable_mmu_flush(pci)
+                } else {
+                    nv_rs_pci_bus_master(pci, true)
+                }
+            };
             if error != 0 {
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn retire_pending(slot: &mut Option<Self>, pci: *mut c_void) -> Result<(), i32> {
+        if let Some(flush) = slot.as_mut() {
+            flush.retire(pci)?;
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The PCI owner has drained DMA and retains the device until this context closes.
+    pub(crate) unsafe fn retire_removed(&mut self) {
+        // SAFETY: The caller has confirmed that the removed device cannot reach the flush page.
+        let _ = unsafe { self.dma.force_close() };
     }
 
     fn disable_bus_master(pci: *mut c_void) -> i32 {

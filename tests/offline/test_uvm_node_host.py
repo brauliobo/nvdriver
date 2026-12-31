@@ -274,6 +274,7 @@ MOCK_HEADERS: dict[str, str] = {
         }
         struct spinlock { int locked; };
         typedef struct spinlock spinlock_t;
+        #define DEFINE_SPINLOCK(n) spinlock_t n = { 0 }
         struct rw_semaphore { int readers; int writers; };
         struct wait_queue_head { int wake_calls; };
         typedef struct wait_queue_head wait_queue_head_t;
@@ -1901,9 +1902,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                             u32 *replays_out, u32 *cancelled_gpu_id_out,
-                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out)
+                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out,
+                                            bool *keep_legacy_polling_out)
     {
-        (void)legacy;
+        *keep_legacy_polling_out = legacy;
         M.replayable_calls++;
         *pages_mapped_out = 1;
         *replays_out = 1;
@@ -2557,7 +2559,7 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_fault_poll_start();
         nv_rs_uvm_fault_poll_r620(true);
         assert(M.queue_delayed_calls == q_before);
-        assert(M.cancel_delayed_calls == c_before + 2);
+        assert(M.cancel_delayed_calls == c_before + 1);
 
         mock_assert_clean_locks();
         mock_assert_clean_refs();

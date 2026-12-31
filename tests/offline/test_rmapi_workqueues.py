@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def function(file, name):
     source = (ROOT / "kernel-open/nvidia" / file).read_text()
-    return re.search(rf"(?m)^(?:static )?void {name}\([^;\n]*\)\n\{{[\s\S]*?\n\}}", source).group()
+    return re.search(rf"(?m)^(?:static )?(?:void|int) {name}\([^;]*?\)\n\{{[\s\S]*?\n\}}", source).group()
 
 
 FIXTURE = r"""

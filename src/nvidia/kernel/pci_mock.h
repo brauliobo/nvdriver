@@ -65,6 +65,10 @@ struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
+#define jiffies 0UL
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static inline void usleep_range(unsigned long lo, unsigned long hi) {(void)lo;(void)hi;}
+static inline bool mutex_trylock(struct mutex*m){(void)m;return true;}
 static void mutex_unlock(struct mutex*m){(void)m;}
 #define mutex_destroy(m) ((void)(m))
 static u64 mock_now_ns;

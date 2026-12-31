@@ -25,6 +25,7 @@ HARNESS = """#include <assert.h>
 typedef uint32_t u32; typedef uint64_t u64; typedef struct { int v; } atomic_t;
 typedef struct { bool held; } spinlock_t; typedef struct { int d; } wait_queue_head_t;
 struct mutex { bool held; int w; }; struct completion { unsigned done; int w; };
+struct work_struct { int unused; };
 struct delayed_work { int d; }; struct miscdevice { int d; }; struct nv_rs_gpu_key { int d; };
 struct nv_rs_pci { int id; }; struct task_struct { int id; };
 /*STRUCT*/

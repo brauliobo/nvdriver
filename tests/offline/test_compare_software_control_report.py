@@ -27,8 +27,8 @@ class ReportDigestTests(unittest.TestCase):
             original.write_bytes(capture)
             rust.write_bytes(capture)
 
-            def replace_after_comparison(old, new):
-                cases = compare(old, new)
+            def replace_after_comparison(old, new, **kwargs):
+                cases = compare(old, new, **kwargs)
                 rust.write_bytes(b'{"records":[]}')
                 return cases
 

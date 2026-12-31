@@ -343,6 +343,9 @@ static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
 }
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
+static inline void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; }
+bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
+bool flush_work(struct work_struct *work);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool cancel_delayed_work_sync(struct delayed_work *dw);
@@ -1078,6 +1081,22 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
     return &g_cleanup_wq;
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
+static struct work_struct *mock_pending_work;
+static int mock_quarantine_calls;
+bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+    assert(wq == system_unbound_wq && !mock_pending_work);
+    mock_pending_work = work;
+    return true;
+}
+bool flush_work(struct work_struct *work)
+{
+    if (mock_pending_work != work)
+        return false;
+    mock_pending_work = NULL;
+    work->func(work);
+    return true;
+}
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
     (void)wq;
     if (dw->pending)
@@ -1353,6 +1372,11 @@ int nv_rs_rmapi_read_client_vram(u32 minor, u64 generation, struct nv_rs_client_
 }
 int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id)
+{
+    assert(gpu_id != U32_MAX);
+    mock_quarantine_calls++;
+}
 bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
 u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
 bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
@@ -1837,6 +1861,18 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.registered_misc->mode == 0600);
     assert(M.registered_misc->fops->llseek == NULL);
 
+    /* An expired AER deadline leaves quarantine queued. Repeated callbacks
+     * for that recovery observe its completion, and a new recovery can queue it again. */
+    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    mock_quarantine_calls = 0;
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(mock_pending_work && mock_quarantine_calls == 0);
+    assert(flush_work(mock_pending_work));
+    assert(nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(mock_quarantine_calls == 1);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
+
     /* Diagnostic open/release gating */
     struct inode inode = {0};
     struct file filp = { .private_data = M.registered_misc };
@@ -1869,7 +1905,9 @@ static void test_owner_lifecycle_and_diag_open(void)
     M.saved_unlock(M.saved_owner_ctx);
 
     /* Remove retires GSP DMA, finishes PCI removal, and releases the driver immediately. */
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
     nv_rs_gpu_owner_remove(owner);
+    assert(mock_quarantine_calls == 2 && !mock_pending_work);
     assert(M.hbm_restore_calls == 1 && M.p0_restore_calls == 1);
     assert(pci.removed == true);
     assert(pci.retire_gsp_dma_calls == 1 && pci.finish_remove_calls == 1);

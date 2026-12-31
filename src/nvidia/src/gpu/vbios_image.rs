@@ -44,6 +44,14 @@ pub struct Token {
     pub size: u16,
 }
 
+/// An identity token from the BIT directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityToken {
+    pub version: u8,
+    pub at: u32,
+    pub size: u16,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TableRule {
     pub sizes: fn(u8) -> Option<(u8, u8)>,
@@ -141,7 +149,33 @@ pub struct VbiosImage<R> {
 }
 
 impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
-    pub fn open(mut read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+    pub(crate) fn from_bit_header(read: R, bit: BitDirHeader, filter_pri_faults: bool) -> Self {
+        Self {
+            read,
+            bit,
+            image0_end: 0,
+            expansion_delta: 0,
+            filter_pri_faults,
+            scan_unread: false,
+        }
+    }
+
+    pub fn open(read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+        Self::open_with_checksum(read, filter_pri_faults, true, true)
+    }
+
+    /// Opens an identity-only view without checksum or expansion-ROM discovery reads. The first
+    /// BIT signature counts: when its sizes are not usable, there is no BIT header.
+    pub fn open_identity(read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+        Self::open_with_checksum(read, filter_pri_faults, false, false)
+    }
+
+    fn open_with_checksum(
+        mut read: R,
+        filter_pri_faults: bool,
+        verify_checksum: bool,
+        scan_chain: bool,
+    ) -> Result<Self, VbiosError> {
         let unread = core::cell::Cell::new(false);
         let strict = core::cell::Cell::new(false);
         let cached_at = core::cell::Cell::new(u32::MAX);
@@ -171,11 +205,16 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         };
         let mut bit = None;
         for at in 0..=0x1000 - 12 {
-            if let Some(header) = BitDirHeader::read_with(&mut byte, at, IMAGE_BYTES as usize)
-                .filter(|h| BIT_TOKENS.contains(&h.token_count))
-                .and_then(|h| h.validate(&mut byte, IMAGE_BYTES as usize))
-            {
-                bit = Some(header);
+            let Some(header) = BitDirHeader::read_with(&mut byte, at, IMAGE_BYTES as usize) else {
+                continue;
+            };
+            let header = Some(header).filter(|h| BIT_TOKENS.contains(&h.token_count));
+            if verify_checksum {
+                bit = header.and_then(|h| h.validate(&mut byte, IMAGE_BYTES as usize));
+            } else {
+                bit = header.filter(|h| h.has_valid_sizes());
+            }
+            if bit.is_some() || !verify_checksum {
                 break;
             }
         }
@@ -190,7 +229,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         cached_at.set(u32::MAX);
         cached_word.set(None);
         strict.set(true);
-        if bit.validate(&mut byte, IMAGE_BYTES as usize).is_none() {
+        if verify_checksum && bit.validate(&mut byte, IMAGE_BYTES as usize).is_none() {
             drop(byte);
             return Err(if unread.get() {
                 VbiosError::Unread
@@ -199,7 +238,11 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             });
         }
         let scan_unread = unread.replace(false);
-        let (image0_end, expansion_delta) = image_chain(&mut byte);
+        let (image0_end, expansion_delta) = if scan_chain {
+            image_chain(&mut byte)
+        } else {
+            (0, 0)
+        };
         drop(byte);
         if unread.get() {
             return Err(VbiosError::Unread);
@@ -222,6 +265,11 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
     }
 
     fn byte(&mut self, at: u32) -> Result<u8, VbiosError> {
+        Ok((self.word(at)? >> ((at & 3) * 8)) as u8)
+    }
+
+    /// The aligned word that holds byte `at`, with one read.
+    pub fn word(&mut self, at: u32) -> Result<u32, VbiosError> {
         if at >= IMAGE_BYTES {
             return Err(VbiosError::Bounds);
         }
@@ -229,7 +277,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         if self.filter_pri_faults && is_fault_word(word) {
             return Err(VbiosError::Unread);
         }
-        Ok((word >> ((at & 3) * 8)) as u8)
+        Ok(word)
     }
 
     pub fn u8(&mut self, at: u32) -> Result<u8, VbiosError> {
@@ -285,6 +333,43 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             at: at as u32,
             size: size as u16,
         })
+    }
+
+    /// Visits the tokens with this ID, one of these versions and at least `min_size` bytes in
+    /// directory order, until `visit` gives false. The pointer of other tokens is not read.
+    pub fn each_token(
+        &mut self,
+        id: u8,
+        versions: RangeInclusive<u8>,
+        min_size: u16,
+        mut visit: impl FnMut(&mut Self, IdentityToken) -> Result<bool, VbiosError>,
+    ) -> Result<(), VbiosError> {
+        let bit = self.bit;
+        let dir = bit.offset as u32 + bit.header_size as u32;
+        for index in 0..bit.token_count as u32 {
+            let entry = dir + index * bit.token_size as u32;
+            if self.u8(entry)? != id {
+                continue;
+            }
+            let version = self.u8(entry + 1)?;
+            if !versions.contains(&version) {
+                continue;
+            }
+            let size = self.u16(entry + 2)?;
+            if size < min_size {
+                continue;
+            }
+            let low = u32::from(self.u16(entry + 4)?);
+            let at = if bit.token_size >= 8 {
+                low | (u32::from(self.u16(entry + 6)?) << 16)
+            } else {
+                low
+            };
+            if !visit(self, IdentityToken { version, at, size })? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn bit_header(&self) -> BitDirHeader {

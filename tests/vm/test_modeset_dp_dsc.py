@@ -1922,10 +1922,49 @@ struct nv_rs_kms_gpu_caps {
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
 };
+struct nv_rs_conn_eld_state {
+    bool valid;
+    u32 dpy_id;
+};
+struct nv_rs_drm_crtc_state {
+    struct drm_crtc_state base;
+    bool has_route_snapshot;
+    bool promote_pending_route;
+    u32 route_conn_idx;
+    struct nv_rs_kms_connector_info route_info;
+    struct nv_rs_conn_eld_state route_eld;
+};
+static inline struct nv_rs_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *s) {
+    return (struct nv_rs_drm_crtc_state *)((char *)s - offsetof(struct nv_rs_drm_crtc_state, base));
+}
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
 };
+static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out,
+                                      struct nv_rs_conn_eld_state *out_eld,
+                                      bool *used_pending) {
+    (void)prefer_pending;
+    *out = nv_conn->info;
+    if (out_eld)
+        memset(out_eld, 0, sizeof(*out_eld));
+    if (used_pending)
+        *used_pending = false;
+}
+static void nv_rs_conn_refresh_eld(struct nv_rs_drm_connector *nv_conn,
+                                   u32 dpy_id,
+                                   struct nv_rs_conn_eld_state *out_eld) {
+    (void)nv_conn;
+    (void)dpy_id;
+    (void)out_eld;
+}
+static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out) {
+    nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL, NULL);
+}
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
@@ -2007,11 +2046,14 @@ DRM_CLOCK_TEST_MAIN = r"""
 int main(void) {
     struct drm_device ddev = {0};
     struct drm_crtc crtc = { .dev = &ddev };
-    struct drm_crtc_state st = {
-        .enable = true,
-        .active = true,
-        .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+    struct nv_rs_drm_crtc_state nv_st = {
+        .base = {
+            .enable = true,
+            .active = true,
+            .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+        },
     };
+    #define st nv_st.base
 
     /* Ada (C77D < C97D): 2,331,750 kHz exceeds 31-bit single-head limit -> -EINVAL. */
     mock_nv_dev.caps.display_present = 1;
@@ -2381,7 +2423,8 @@ static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struc
     abort();
 }
 static u32 released_client;
-static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
+static void nv_rs_modeset_dma_release_client(u32 gpu, u64 session_id, u32 client) {
+    (void)session_id;
     assert(gpu == 0x10U);
     released_client = client;
 }
@@ -2984,6 +3027,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3016,6 +3060,7 @@ struct nv_rs_kms_device {{
     struct list_head closing_link;
     u32 refcount;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready, dp_manual_enabled;
@@ -3748,6 +3793,7 @@ struct nv_rs_kms_retained_session {{
     bool retiring;
     u64 seq;
     u32 gpu_id;
+    u64 dma_session_id;
     u32 h_client;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
@@ -3782,6 +3828,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
+    u64 dma_session_id;
     bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
@@ -4019,7 +4066,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {adopt_fn}
 {has_closing_fn}
 #define nv_rs_modeset_dma_gpu_stop_confirmed(gpu) false
+#define nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu, sid) false
+#define nv_rs_modeset_dma_gpu_current_session(gpu) 0ULL
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
+{extract_function(source, "static bool kms_retained_session_stop_confirmed(")}
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
 {extract_function(source, "static void kms_unmap_disp_bar0(")}

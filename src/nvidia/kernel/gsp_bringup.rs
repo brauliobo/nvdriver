@@ -3086,6 +3086,13 @@ pub fn has_live_session(gpu_id: u32) -> bool {
 pub fn teardown_gsp_rm(gpu_id: u32) -> bool {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::rmapi_engine::pci_is_removed(session.pci)
+            || crate::rmapi_engine::pci_aer_mmio_blocked(session.pci)
+        {
+            session.quarantine_skipped();
+            return false;
+        }
         if !session.teardown() {
             record_native_dma_quarantine(gpu_id);
             return false;

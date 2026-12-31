@@ -69,7 +69,6 @@ unsafe extern "C" {
         first_dma: u64,
         count: u32,
     ) -> i32;
-    fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_fault_poll_r620_abandon();
     fn nv_rs_uvm_schedule_deferred_drain();
@@ -5209,8 +5208,17 @@ fn map_peer_bar1(
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers_with_flags(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    privileged: bool,
+) -> bool {
     let v1 = tree.v1;
+    let priv_flag = if v1 {
+        0
+    } else {
+        mmu_v2::pte_privilege_flag(privileged)
+    };
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -5225,6 +5233,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                     true,
                     mmu_v2::PTE_KIND_PITCH,
                 )
+                .map(|raw| raw | priv_flag)
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -5237,6 +5246,11 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
         }
     }
     true
+}
+
+#[cfg(test)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    map_global_ctx_buffers_with_flags(tree, globals, false)
 }
 
 fn alloc_tree(
@@ -6971,8 +6985,14 @@ impl Backend for KernelUvmBackend {
             // promoting the channel context so OOM leaves channel state untouched and
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                // SAFETY: UVM channel bind holds `nv_rs_rmapi_node_lock`.
+                let (globals, privileged) = unsafe {
+                    (
+                        rmapi_node::global_ctx_buffers_phys(gpu_id),
+                        rmapi_node::gpu_global_ctx_privileged(gpu_id),
+                    )
+                };
+                if !map_global_ctx_buffers_with_flags(tree, &globals, privileged) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
@@ -7203,10 +7223,6 @@ impl Backend for KernelUvmBackend {
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
         }
-        // SAFETY: reads two flags of each slot of a static array and follows no pointer. `.mmap` does not hold the RM
-        // API node lock, so a flag can change right after: it only decides whether the fault poll is started below, and
-        // that worker looks again under both locks.
-        let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         let eager = {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -7325,10 +7341,6 @@ impl Backend for KernelUvmBackend {
             pages: pages as u32,
             cpu_pages: ptr_array,
         };
-        if any_on_demand {
-            // SAFETY: only queues the fault worker.
-            unsafe { nv_rs_uvm_fault_poll_start() };
-        }
         Ok(status::OK)
     }
 
@@ -8618,7 +8630,7 @@ pub(crate) fn fault_poll_r620_abandon() {
 /// Returns the raw fault packet count serviced in this pass.
 ///
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
+/// Caller holds `nv_rs_uvm_lock`; all non-null output pointers are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     legacy: bool,
@@ -8627,7 +8639,9 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     cancelled_gpu_id_out: *mut u32,
     cancelled_inst_ptr_out: *mut u64,
     cancelled_va_out: *mut u64,
+    keep_legacy_polling_out: *mut bool,
 ) -> u32 {
+    // SAFETY: caller holds the RM node and UVM locks and provides writable non-null outputs.
     unsafe {
         if !cancelled_gpu_id_out.is_null() {
             ptr::write(cancelled_gpu_id_out, 0);
@@ -8641,7 +8655,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
         // the legacy rings are skipped once none wants the worker (the last ring nvidia_rs services disabled or taken
         // by stock nvidia-uvm.ko) while an R620 buffer keeps it running; a ring stock owns is skipped in the pass
-        let serviced = if legacy {
+        let (serviced, keep_legacy_polling) = if legacy {
             with_rmapi_lock(|| {
                 rmapi_node::retry_take_backfills(|gpu| {
                     map_managed_for_take(gpu, true) == TakeBackfill::Complete
@@ -8649,8 +8663,11 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
                 rmapi_node::service_replayable_faults(&mut mapper)
             })
         } else {
-            None
+            (None, false)
         };
+        if !keep_legacy_polling_out.is_null() {
+            ptr::write(keep_legacy_polling_out, keep_legacy_polling);
+        }
         // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2) whose
         // pushes need the BAR0 window; the others are passed after the RM API node lock ([`nv_rs_uvm_service_r620`])
         let r620 = with_rmapi_lock(r620_poll);
@@ -23342,28 +23359,36 @@ mod tests {
         });
         {
             let t = find_tree_mut(TOKEN).unwrap();
-            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
-            let (p0, i0) = t.pde0_of(chan_va).unwrap();
-            let sp = t.find_child(p0, i0).unwrap();
-            for &(gva, gphys, gsize) in &globals {
-                let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
-                for i in 0..(gsize / PAGE_4K) {
-                    assert_eq!(
-                        t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
-                        mmu_v2::make_pte_4k_kind(
-                            gphys + i * PAGE_4K,
-                            true,
-                            Protection::ReadWriteAtomic,
-                            true,
-                            mmu_v2::PTE_KIND_PITCH,
-                        )
-                    );
+            let assert_global_ptes = |t: &SysmemPageTree, priv_flag: u64| {
+                let (p0, i0) = t.pde0_of(chan_va).unwrap();
+                let sp = t.find_child(p0, i0).unwrap();
+                for &(gva, gphys, gsize) in &globals {
+                    let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
+                    for i in 0..(gsize / PAGE_4K) {
+                        assert_eq!(
+                            t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
+                            mmu_v2::make_pte_4k_kind(
+                                gphys + i * PAGE_4K,
+                                true,
+                                Protection::ReadWriteAtomic,
+                                true,
+                                mmu_v2::PTE_KIND_PITCH,
+                            ) | priv_flag
+                        );
+                    }
                 }
-            }
+            };
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
+            assert_global_ptes(t, 0);
+            // Privileged mode sets `PTE_PRIVILEGE_TRUE` on every mapped global-buffer PTE.
+            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true)));
+            assert_global_ptes(t, mmu_v2::PTE_PRIVILEGE_TRUE);
+            // Restore unprivileged control mappings for subsequent assertions.
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
         }
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_writes, 3);
+            assert_eq!(f.batch_writes, 9);
         });
 
         // 3. semaphore_pool_map_user (32 pages) -> 1 write64_batch; unmap -> 1 zero64_batch.

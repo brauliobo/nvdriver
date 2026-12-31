@@ -156,7 +156,7 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
-struct ApiGuard;
+pub(crate) struct ApiGuard;
 
 impl ApiGuard {
     unsafe fn acquire() -> Self {
@@ -168,7 +168,7 @@ impl ApiGuard {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe fn try_acquire() -> Option<Self> {
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
         // SAFETY: Caller ensures `rm_api` is not already held on this thread; `Drop` releases it.
         if unsafe { nv_rs_rm_api_trylock() } {
             Some(Self)

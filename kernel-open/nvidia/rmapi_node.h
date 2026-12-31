@@ -10,11 +10,27 @@ struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 
-/* A PCIe port above a GPU, all zero when there is none. `id` has the format of a GPU id.
+/* A PCIe port above a GPU, all zero when there is none. `bdf` is domain << 16 | bus << 8 | devfn.
  * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
 struct nv_rs_pcie_port {
     u16 vendor, device;
-    u32 id;
+    u32 bdf; /* PCI segment and requester ID */
+};
+
+/* Probe facts passed to the Rust RMAPI node. Mirrors `RmapiGpu` in src/nvidia/kernel/rmapi_node.rs. */
+struct nv_rs_rmapi_gpu {
+    u32 domain;
+    u8 bus, slot, function, reserved;
+    u16 vendor, device;
+    u32 irq;
+    u64 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size;
+    u16 subsystem_vendor, subsystem;
+    u8 revision;
+    u32 boot0;
+    u32 pci_class;
+    u32 reserved_minors;
+    struct nv_rs_pcie_port ports[2];
+    struct nv_rs_pcie_port root_port;
 };
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
@@ -44,6 +60,7 @@ struct nv_rs_rmapi_gpu_desc {
     u8 primary;
     /* The port above the GPU and the port above that one. */
     struct nv_rs_pcie_port ports[2];
+    struct nv_rs_pcie_port root_port;
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
@@ -95,7 +112,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        void (*release)(void *cookie), void *cookie);
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_runtime_stopped);
 struct nv_rs_client_vram_snapshot {
     u64 revision;
     u64 effective_total;
@@ -162,6 +179,10 @@ bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
+u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner);
+void nv_rs_rmapi_semsurf_event_release(u64 reservation);
+void nv_rs_rmapi_semsurf_event_post(u64 reservation, u32 handle, u64 serial, u32 status);
+void nv_rs_rmapi_semsurf_event_purge(u64 owner, u64 serial);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);

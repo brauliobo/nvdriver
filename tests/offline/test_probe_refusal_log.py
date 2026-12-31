@@ -87,6 +87,7 @@ static int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static unsigned int nv_rs_pdev_gpu_id(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_rmapi_hwmon_registered(unsigned int gpu_id) { (void)gpu_id; }
 static bool nv_rs_runtime_engines(void) { return true; }
+static uint64_t nv_rs_gpu_owner_session_id(const struct nv_rs_gpu_owner *o) { (void)o; return 1; } static void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *p, u32 g, uint64_t s) { (void)p; (void)g; (void)s; }
 """
 
 MAIN = r"""

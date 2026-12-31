@@ -1,26 +1,35 @@
-//! Foundation types, VMMU/region/channel-memory layout helpers, and session-state
-//! primitives for per-VF GA10x GSP-RM sessions (`1280-C1`).
+//! Foundation types, VMMU/region/channel-memory layout helpers, and VF client/channel/runlist
+//! state-machine primitives for per-VF GA10x GSP-RM sessions (`1280-C1`, `1280-C2`).
 //!
 //! Nothing calls this module in production at this layer; follow-up `1280-C*` slices
-//! wire the session container, runlists, VMMU provisioning/retirement, guest RM escapes,
+//! wire the session container, VMMU provisioning/retirement, guest RM escapes,
 //! and VFIO-PCI mediator entry points on top of these primitives.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::ga10x::is_ga10x_ambiguous_staged;
 use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
-    gpu::sriov_vgpu::{Gfid, VmmuGeometry},
+    gpu::{
+        registers::RegisterIo,
+        sriov_vgpu::{Gfid, VmmuGeometry, MAX_VF_VMMU_GFIDS},
+    },
     le::idx::{put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64},
     rmapi::status,
 };
 
 pub(crate) const PF_CHIDS: u32 = 128;
+pub(crate) const VF_CLIENTS_PER_GFID: usize = 16;
+pub(crate) const VF_CHANNELS_PER_GFID: usize = 64;
 pub(crate) const VF_CHIDS: u32 = 256;
 pub(crate) const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 pub(crate) const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+pub(crate) const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 pub(crate) const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
+pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
+pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
 pub(crate) const VF_RESERVATION_NEW: u32 = 0;
 pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
 pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
@@ -108,6 +117,61 @@ impl VfChannelBacking {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleMark {
+    pub(crate) function: u32,
+    pub(crate) seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RmObjectLifetime { Live, AllocUnconfirmed, FreeUnconfirmed }
+
+impl RmObjectLifetime {
+    pub(crate) fn after_alloc(reply: Result<u32, (i32, bool)>) -> Option<Self> {
+        match reply {
+            Ok(0) => Some(Self::Live),
+            reply if is_ga10x_ambiguous_staged(reply) => Some(Self::AllocUnconfirmed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe_free(&mut self, ambiguous: bool) -> bool {
+        let may_be_absent = *self != Self::Live;
+        if ambiguous { *self = Self::FreeUnconfirmed; }
+        may_be_absent
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfPageDirectoryHold {
+    pub(crate) client: u32,
+    pub(crate) device: u32,
+    pub(crate) vaspace: u32,
+    pub(crate) all_channels: bool,
+    pub(crate) ch_id: u32,
+    pub(crate) late_reply: Option<StaleMark>,
+    pub(crate) free_pending: bool,
+}
+
+impl VfPageDirectoryHold {
+    pub(crate) const fn covered_by(
+        &self, client: u32, device: u32, vaspace: u32, all_channels: bool, ch_id: u32,
+    ) -> bool {
+        client != 0 && device != 0 && vaspace != 0
+            && self.client == client && self.device == device && self.vaspace == vaspace
+            && (all_channels || (!self.all_channels && self.ch_id == ch_id))
+    }
+}
+
+fn complete_pending(pending: &mut bool, run: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+    if *pending {
+        run()?;
+        *pending = false;
+    }
+    Ok(())
+}
+
 pub(crate) struct VfVmmuSlot {
     pub(crate) geometry: VmmuGeometry,
     pub(crate) base: u64,
@@ -120,6 +184,7 @@ pub(crate) struct VfVmmuSlot {
     pub(crate) pdb_flush_pending: bool,
     pub(crate) control_publication: Option<(u32, u32)>,
     pub(crate) control_publication_invalid_address: bool,
+    pub(crate) page_directory_hold: Option<VfPageDirectoryHold>,
 }
 
 impl VfVmmuSlot {
@@ -136,6 +201,7 @@ impl VfVmmuSlot {
             pdb_flush_pending: false,
             control_publication: None,
             control_publication_invalid_address: false,
+            page_directory_hold: None,
         }
     }
 
@@ -195,29 +261,289 @@ impl VfVmmuSlot {
         }
     }
 
-    fn complete_pending(
-        pending: &mut bool,
-        run: impl FnOnce() -> Result<(), i32>,
-    ) -> Result<(), i32> {
-        if *pending {
-            run()?;
-            *pending = false;
-        }
-        Ok(())
-    }
-
     pub(crate) fn complete_scrub_flush(
         &mut self,
         flush: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        Self::complete_pending(&mut self.scrub_flush_pending, flush)
+        complete_pending(&mut self.scrub_flush_pending, flush)
     }
 
     pub(crate) fn complete_pdb_flush(
         &mut self,
         publish: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        Self::complete_pending(&mut self.pdb_flush_pending, publish)
+        complete_pending(&mut self.pdb_flush_pending, publish)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfChildObject {
+    pub(crate) parent: u32,
+    pub(crate) handle: u32,
+    pub(crate) lifetime: RmObjectLifetime,
+}
+
+impl VfChildObject {
+    pub(crate) const EMPTY: Self = Self { parent: 0, handle: 0, lifetime: RmObjectLifetime::Live };
+
+    pub(crate) fn after_alloc(parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> Self {
+        if parent == 0 || handle == 0 { return Self::EMPTY; }
+        match RmObjectLifetime::after_alloc(reply) {
+            Some(lifetime) => Self { parent, handle, lifetime },
+            None => Self::EMPTY,
+        }
+    }
+
+    pub(crate) fn tracked(&self) -> bool { self.handle != 0 }
+
+    pub(crate) fn matches(&self, object: u32) -> bool { self.tracked() && self.handle == object }
+
+    pub(crate) fn clear_if_covered(&mut self, root: bool, object: u32) {
+        if root || (object != 0 && (self.handle == object || self.parent == object)) {
+            *self = Self::EMPTY;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfClient {
+    pub(crate) handle: u32,
+    pub(crate) guest: u32,
+    pub(crate) device: u32,
+    pub(crate) gfid: Gfid,
+    pub(crate) root_lifetime: RmObjectLifetime,
+    pub(crate) device_lifetime: RmObjectLifetime,
+    pub(crate) pending_device: VfChildObject,
+    pub(crate) temporary_vas: VfChildObject,
+}
+
+impl VfClient {
+    pub(crate) const EMPTY: Self = Self {
+        handle: 0, guest: 0, device: 0, gfid: Gfid::new(1).unwrap(),
+        root_lifetime: RmObjectLifetime::Live, device_lifetime: RmObjectLifetime::Live,
+        pending_device: VfChildObject::EMPTY, temporary_vas: VfChildObject::EMPTY,
+    };
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.handle != 0 && self.root_lifetime == RmObjectLifetime::Live
+            && self.device_lifetime == RmObjectLifetime::Live && !self.pending_device.tracked()
+    }
+
+    pub(crate) fn check_device_alloc(&self, handle: u32) -> Result<(), NvStatus> {
+        if self.handle == 0 { return Err(status::INVALID_CLIENT); }
+        if handle == 0 { return Err(status::INVALID_OBJECT_HANDLE); }
+        if handle == self.device { return Err(status::INSERT_DUPLICATE_NAME); }
+        if self.device != 0 || self.pending_device.tracked() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_device_alloc(
+        &mut self, parent: u32, handle: u32, reply: Result<u32, (i32, bool)>,
+    ) -> NvStatus {
+        if self.handle == 0 { return status::INVALID_CLIENT; }
+        if handle == 0 { return status::INVALID_OBJECT_HANDLE; }
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK {
+            self.device = handle;
+            self.device_lifetime = RmObjectLifetime::Live;
+            self.pending_device = VfChildObject::EMPTY;
+        } else {
+            self.pending_device = VfChildObject::after_alloc(parent, handle, reply);
+        }
+        st
+    }
+
+    pub(crate) fn record_temporary_vas_alloc(
+        &mut self, parent: u32, reply: Result<u32, (i32, bool)>,
+    ) -> Result<u32, NvStatus> {
+        if self.handle == 0 { return Err(status::INVALID_CLIENT); }
+        if parent == 0 { return Err(status::INVALID_OBJECT_PARENT); }
+        if self.temporary_vas.tracked() { return Err(status::INSUFFICIENT_RESOURCES); }
+        let handle = VF_TEMPORARY_VAS_HANDLE;
+        self.temporary_vas = VfChildObject::after_alloc(parent, handle, reply);
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK { Ok(handle) } else { Err(st) }
+    }
+
+    pub(crate) fn owns_channel(&self, object: u32, ch: &VfChannel) -> bool {
+        self.handle != 0 && object != 0 && ch.client == self.handle
+            && (object == self.handle || (self.device != 0 && object == self.device)
+                || ch.handle == object || ch.parent == object)
+    }
+
+    pub(crate) fn free_status(
+        &mut self, object: u32, reply: Result<u32, (i32, bool)>, channel_retry: bool,
+    ) -> NvStatus {
+        if self.handle == 0 { return status::INVALID_CLIENT; }
+        if object == 0 { return status::INVALID_OBJECT_HANDLE; }
+        let (root, device) = (object == self.handle, self.device != 0 && object == self.device);
+        let ambiguous = is_ga10x_ambiguous_staged(reply);
+        let retry = if root {
+            self.root_lifetime.observe_free(ambiguous)
+        } else if device {
+            self.device_lifetime.observe_free(ambiguous)
+        } else if self.pending_device.matches(object) {
+            self.pending_device.lifetime.observe_free(ambiguous)
+        } else if self.temporary_vas.matches(object) {
+            self.temporary_vas.lifetime.observe_free(ambiguous)
+        } else {
+            channel_retry
+        };
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK
+            || (retry && (st == status::INVALID_OBJECT_HANDLE || (root && st == status::INVALID_CLIENT)))
+        {
+            if root {
+                *self = Self::EMPTY;
+            } else {
+                if device {
+                    self.device = 0;
+                    self.device_lifetime = RmObjectLifetime::Live;
+                }
+                self.pending_device.clear_if_covered(false, object);
+                self.temporary_vas.clear_if_covered(false, object);
+            }
+            return NvStatus::OK;
+        }
+        st
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VfChannelPhase { Allocated, Retiring }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserdUpdate { Followed, Unconfirmed, AwaitingReply(StaleMark) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UserdHold { Open, Unconfirmed { written: bool }, Disabled }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingPdbWrite { pub(crate) addr: u64, pub(crate) value: u64, pub(crate) active: bool }
+
+impl PendingPdbWrite {
+    pub(crate) const NONE: Self = Self { addr: 0, value: 0, active: false };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfChannel {
+    pub(crate) client: u32,
+    pub(crate) handle: u32,
+    pub(crate) parent: u32,
+    pub(crate) gfid: Gfid,
+    pub(crate) chid: u32,
+    pub(crate) guest_chid: u32,
+    pub(crate) runlist: u32,
+    pub(crate) instance: VfChannelBacking,
+    pub(crate) userd: VfChannelBacking,
+    pub(crate) userd_lost: bool,
+    pub(crate) userd_update: UserdUpdate,
+    pub(crate) userd_hold: UserdHold,
+    pub(crate) owned_method: u64,
+    pub(crate) owned_method_bytes: u64,
+    pub(crate) phase: VfChannelPhase,
+    pub(crate) lifetime: RmObjectLifetime,
+}
+
+impl VfChannel {
+    pub(crate) const EMPTY: Self = Self {
+        client: 0, handle: 0, parent: 0, gfid: Gfid::new(1).unwrap(), chid: 0, guest_chid: 0,
+        runlist: 0, instance: VfChannelBacking::EMPTY, userd: VfChannelBacking::EMPTY,
+        userd_lost: false, userd_update: UserdUpdate::Followed, userd_hold: UserdHold::Open,
+        owned_method: 0, owned_method_bytes: 0, phase: VfChannelPhase::Allocated,
+        lifetime: RmObjectLifetime::Live,
+    };
+
+    pub(crate) fn work_submit_token(&self) -> u32 {
+        ((self.runlist & 0x7f) << 16) | (self.guest_chid & VF_DOORBELL_CHID_MASK)
+    }
+
+    pub(crate) fn check_live(&self, tsg_free_pending: bool) -> Result<(), NvStatus> {
+        if self.client == 0 || self.handle == 0
+            || self.lifetime != RmObjectLifetime::Live || tsg_free_pending
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+}
+
+#[repr(transparent)]
+pub(crate) struct VfChannels([VfChannel; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)]);
+
+impl VfChannels {
+    pub(crate) const EMPTY: Self =
+        Self([VfChannel::EMPTY; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)]);
+
+    pub(crate) fn partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize).saturating_sub(1).saturating_mul(VF_CHANNELS_PER_GFID);
+        first..first.saturating_add(VF_CHANNELS_PER_GFID)
+    }
+
+    pub(crate) fn of(&self, gfid: Gfid) -> &[VfChannel] { &self.0[Self::partition(gfid)] }
+    pub(crate) fn of_mut(&mut self, gfid: Gfid) -> &mut [VfChannel] { &mut self.0[Self::partition(gfid)] }
+    pub(crate) fn get(&self, index: usize) -> Option<&VfChannel> { self.0.get(index) }
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut VfChannel> { self.0.get_mut(index) }
+
+    pub(crate) fn free_slot(&self, gfid: Gfid) -> Option<usize> {
+        let range = Self::partition(gfid);
+        let rel = self.0[range.clone()].iter().position(|ch| ch.client == 0 && ch.handle == 0)?;
+        range.start.checked_add(rel)
+    }
+}
+
+impl core::ops::Index<usize> for VfChannels {
+    type Output = VfChannel;
+    fn index(&self, index: usize) -> &VfChannel { &self.0[index] }
+}
+
+impl core::ops::IndexMut<usize> for VfChannels {
+    fn index_mut(&mut self, index: usize) -> &mut VfChannel { &mut self.0[index] }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfRunlist {
+    pub(crate) pri: u32,
+    pub(crate) chram: u32,
+    pub(crate) config: u32,
+    pub(crate) config_reg: u32,
+    pub(crate) configured_gfids: u32,
+    pub(crate) pending: bool,
+}
+
+impl VfRunlist {
+    pub(crate) const EMPTY: Self = Self {
+        pri: 0, chram: 0, config: 0, config_reg: 0, configured_gfids: 0, pending: false,
+    };
+
+    pub(crate) fn restore_gfid(
+        &mut self, io: &mut impl RegisterIo, gfid: Gfid, restore_pf: bool,
+    ) -> Result<(), NvStatus> {
+        let bit = 1u32.checked_shl(gfid.get()).ok_or(status::INVALID_ARGUMENT)?;
+        if restore_pf && self.configured_gfids & !bit != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        if self.configured_gfids & bit != 0 {
+            if self.config_reg == 0 { return Err(status::INVALID_STATE); }
+            let reg = gfid.get().checked_mul(4)
+                .and_then(|off| self.config_reg.checked_add(off))
+                .ok_or(status::INVALID_ADDRESS)?;
+            io.write32(reg, 0)?;
+            self.configured_gfids &= !bit;
+        }
+        if restore_pf && self.config_reg != 0 {
+            io.write32(self.config_reg, self.config)?;
+            self.config_reg = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_patch(&mut self, submit: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        complete_pending(&mut self.pending, submit)
     }
 }
 
@@ -502,5 +828,160 @@ mod tests {
         assert!(record_vas(&mut spaces, 1, 2, 0xabcd) && record_vas(&mut spaces, 1, 2, 0xef01));
         assert!(record_vas(&mut spaces, 2, 3, 0x1111) && !record_vas(&mut spaces, 3, 4, 0x2222));
         assert_eq!((spaces[0].pde3, spaces[1].client), (0xef01, 2));
+    }
+
+    #[test]
+    fn page_directory_hold_coverage_and_sentinels() {
+        let mark = StaleMark { function: 0x12, seq: 7 };
+        let per_ch = VfPageDirectoryHold {
+            client: 10, device: 20, vaspace: 30, all_channels: false, ch_id: 5,
+            late_reply: Some(mark), free_pending: false,
+        };
+        assert_eq!(SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS, 1 << 3);
+        assert!(per_ch.covered_by(10, 20, 30, false, 5) && !per_ch.covered_by(10, 20, 30, false, 6));
+        assert!(per_ch.covered_by(10, 20, 30, true, 99));
+        assert!(!per_ch.covered_by(0, 20, 30, true, 5) && !per_ch.covered_by(10, 0, 30, true, 5));
+        assert!(!per_ch.covered_by(10, 20, 0, true, 5));
+        let mut slot = VfVmmuSlot { page_directory_hold: Some(VfPageDirectoryHold { all_channels: true, ..per_ch }), ..ready_slot() };
+        let all_ch = slot.page_directory_hold.as_ref().unwrap();
+        assert!(!all_ch.covered_by(10, 20, 30, false, 5) && all_ch.covered_by(10, 20, 30, true, 0));
+        slot.finish_retirement();
+        assert!(slot.page_directory_hold.is_none());
+    }
+
+    #[test]
+    fn vf_client_and_child_object_lifecycle_and_sentinels() {
+        assert_eq!(VF_CLIENTS_PER_GFID, 16);
+        assert!(!VfChildObject::after_alloc(0, 1, Ok(0)).tracked());
+        assert!(!VfChildObject::after_alloc(1, 0, Ok(0)).tracked());
+        let mut child = VfChildObject::after_alloc(10, 20, Err((ETIMEDOUT, true)));
+        assert_eq!(child.lifetime, RmObjectLifetime::AllocUnconfirmed);
+        assert!(child.matches(20) && !child.matches(0));
+        child.clear_if_covered(false, 0);
+        assert!(child.tracked());
+        child.clear_if_covered(false, 10);
+        assert!(!child.tracked());
+
+        let mut c = VfClient::EMPTY;
+        assert!(!c.is_active() && c.check_device_alloc(0x80) == Err(status::INVALID_CLIENT));
+        assert_eq!(c.record_device_alloc(1, 0x80, Ok(0)), status::INVALID_CLIENT);
+        assert_eq!(c.record_temporary_vas_alloc(1, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(c.free_status(1, Ok(0), false), status::INVALID_CLIENT);
+
+        c.handle = 0x100;
+        assert!(c.is_active() && c.check_device_alloc(0) == Err(status::INVALID_OBJECT_HANDLE));
+        assert_eq!(c.record_device_alloc(0x100, 0, Ok(0)), status::INVALID_OBJECT_HANDLE);
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert!(!c.is_active() && c.pending_device.matches(0x80));
+        assert_eq!(c.check_device_alloc(0x81), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!(c.free_status(0x80, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert!(c.is_active() && !c.pending_device.tracked());
+
+        assert_eq!(c.check_device_alloc(0x80), Ok(()));
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Ok(0)), NvStatus::OK);
+        assert_eq!(c.check_device_alloc(0x80), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(c.record_temporary_vas_alloc(0, Ok(0)), Err(status::INVALID_OBJECT_PARENT));
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Ok(VF_TEMPORARY_VAS_HANDLE));
+
+        let ch = VfChannel { client: 0x100, handle: 0x300, parent: 0x200, ..VfChannel::EMPTY };
+        assert!(c.owns_channel(0x100, &ch) && c.owns_channel(0x80, &ch));
+        assert!(c.owns_channel(0x200, &ch) && c.owns_channel(0x300, &ch));
+        assert!(!c.owns_channel(0, &ch) && !c.owns_channel(0x999, &ch));
+
+        assert_eq!(c.free_status(0, Ok(0), false), status::INVALID_OBJECT_HANDLE);
+        assert_eq!(c.free_status(0x100, Err((ETIMEDOUT, true)), false), status::TIMEOUT);
+        assert_eq!(c.root_lifetime, RmObjectLifetime::FreeUnconfirmed);
+        assert_eq!(c.free_status(0x100, Ok(status::INVALID_CLIENT.0), false), NvStatus::OK);
+        assert!(!c.temporary_vas.tracked());
+    }
+
+    #[test]
+    fn vf_client_successful_frees_reset_state_and_temporary_vas_guard() {
+        let mut c = VfClient::EMPTY;
+        c.handle = 0x100;
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Ok(0)), NvStatus::OK);
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Ok(VF_TEMPORARY_VAS_HANDLE));
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Err(status::INSUFFICIENT_RESOURCES));
+        assert!(c.temporary_vas.matches(VF_TEMPORARY_VAS_HANDLE));
+
+        assert_eq!(c.free_status(0x80, Ok(0), false), NvStatus::OK);
+        assert_eq!((c.device, c.device_lifetime), (0, RmObjectLifetime::Live));
+        assert!(!c.temporary_vas.tracked() && c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Ok(()));
+
+        assert_eq!(c.record_device_alloc(0x100, 0x81, Ok(0)), NvStatus::OK);
+        assert_eq!(c.free_status(0x100, Ok(0), false), NvStatus::OK);
+        assert_eq!(c, VfClient::EMPTY);
+        assert!(!c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Err(status::INVALID_CLIENT));
+    }
+
+    #[test]
+    fn vf_channels_partitions_tokens_live_and_capacity() {
+        let mut chs = VfChannels::EMPTY;
+        assert_eq!(VfChannels::partition(G1), 0..VF_CHANNELS_PER_GFID);
+        assert_eq!(VfChannels::partition(G2), VF_CHANNELS_PER_GFID..2 * VF_CHANNELS_PER_GFID);
+        assert_eq!((chs.free_slot(G1), chs.free_slot(G2)), (Some(0), Some(VF_CHANNELS_PER_GFID)));
+        assert!(chs.get(VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)).is_none());
+
+        for (i, ch) in chs.of_mut(G1).iter_mut().enumerate() {
+            (ch.client, ch.handle) = (0x100, 0x200 + i as u32);
+        }
+        assert_eq!((chs.free_slot(G1), chs.of(G1).len()), (None, VF_CHANNELS_PER_GFID));
+        assert_eq!(chs.free_slot(G2), Some(VF_CHANNELS_PER_GFID));
+
+        let ch = chs.get_mut(0).unwrap();
+        (ch.runlist, ch.guest_chid) = (0x85, 0x1abc);
+        ch.phase = VfChannelPhase::Retiring;
+        ch.userd_update = UserdUpdate::Unconfirmed;
+        ch.userd_update = UserdUpdate::AwaitingReply(StaleMark { function: 1, seq: 2 });
+        ch.userd_hold = UserdHold::Unconfirmed { written: true };
+        ch.userd_hold = UserdHold::Disabled;
+        assert_eq!(chs[0].work_submit_token(), (0x05 << 16) | 0x0abc);
+        assert_eq!((chs[0].check_live(false), chs[0].check_live(true)), (Ok(()), Err(status::INVALID_STATE)));
+        chs[0].lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert_eq!(chs[0].check_live(false), Err(status::INVALID_STATE));
+        assert_eq!(VfChannel::EMPTY.check_live(false), Err(status::INVALID_STATE));
+        assert!(!PendingPdbWrite::NONE.active);
+    }
+
+    #[test]
+    fn vf_runlist_restore_gfid_and_complete_patch() {
+        struct LogIo { writes: [(u32, u32); 4], len: usize, fail_on: Option<usize> }
+        impl RegisterIo for LogIo {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> { unreachable!() }
+            fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+                if self.fail_on == Some(self.len) { return Err(status::INVALID_STATE); }
+                self.writes[self.len] = (reg, val);
+                self.len += 1;
+                Ok(())
+            }
+        }
+        let mut io = LogIo { writes: [(0, 0); 4], len: 0, fail_on: Some(0) };
+        let mut rl = VfRunlist {
+            config: 0xdead_beef, config_reg: 0x3000,
+            configured_gfids: (1 << G1.get()) | (1 << G2.get()), pending: true, ..VfRunlist::EMPTY
+        };
+        assert_eq!(rl.restore_gfid(&mut io, G1, false), Err(status::INVALID_STATE));
+        assert_eq!(rl.configured_gfids, (1 << G1.get()) | (1 << G2.get()));
+        io.fail_on = None;
+        assert_eq!(rl.restore_gfid(&mut io, G1, false), Ok(()));
+        assert_eq!((rl.configured_gfids, rl.config_reg), (1 << G2.get(), 0x3000));
+        assert_eq!(rl.restore_gfid(&mut io, G2, true), Ok(()));
+        assert_eq!((rl.configured_gfids, rl.config_reg), (0, 0));
+        assert_eq!(&io.writes[..io.len], &[(0x3004, 0), (0x3008, 0), (0x3000, 0xdead_beef)]);
+
+        let mut pf = VfRunlist {
+            config: 0xbeef, config_reg: 0x3000,
+            configured_gfids: (1 << G1.get()) | (1 << G2.get()), ..VfRunlist::EMPTY
+        };
+        assert_eq!(pf.restore_gfid(&mut io, G1, true), Err(status::INVALID_STATE));
+        assert_eq!((pf.configured_gfids, pf.config_reg, io.len), ((1 << G1.get()) | (1 << G2.get()), 0x3000, 3));
+        let mut bad = VfRunlist { config_reg: 0, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
+        assert_eq!(bad.restore_gfid(&mut io, G1, false), Err(status::INVALID_STATE));
+        let mut ovf = VfRunlist { config_reg: u32::MAX, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
+        assert_eq!(ovf.restore_gfid(&mut io, G1, false), Err(status::INVALID_ADDRESS));
+        assert_eq!(rl.complete_patch(|| Err(ETIMEDOUT)), Err(ETIMEDOUT));
+        assert!(rl.pending && rl.complete_patch(|| Ok(())).is_ok() && !rl.pending);
     }
 }
