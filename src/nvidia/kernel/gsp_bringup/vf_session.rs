@@ -1261,11 +1261,13 @@ pub(crate) fn query_static_layout(
 ) -> NvStatus {
     let Some(size) = firmware else { return NvStatus::NOT_SUPPORTED; };
     if size == 0 || out.is_empty() { return NvStatus::NOT_SUPPORTED; }
+    if layout == StaticLayout::PerEngine && (size % GR_ENGINES != 0 || out.len() % GR_ENGINES != 0) {
+        return NvStatus::NOT_SUPPORTED;
+    }
     if size == out.len() { return query(out); }
     let converts = match layout {
         StaticLayout::Same => false,
-        StaticLayout::Prefix => size < out.len(),
-        StaticLayout::PerEngine => size < out.len() && size % GR_ENGINES == 0 && out.len() % GR_ENGINES == 0,
+        StaticLayout::Prefix | StaticLayout::PerEngine => size < out.len(),
     };
     if !converts { return NvStatus::NOT_SUPPORTED; }
     let (from, to) = match layout {
@@ -2067,7 +2069,8 @@ mod tests {
         for (fw, layout, len) in [
             (None, StaticLayout::Same, 0x60), (Some(0x40), StaticLayout::Same, 0x60),
             (Some(0x80), StaticLayout::Prefix, 0x60), (Some(0x14), StaticLayout::PerEngine, 0x40),
-            (Some(0x10), StaticLayout::PerEngine, 0x44), (Some(0), StaticLayout::Prefix, 0x60),
+            (Some(0x10), StaticLayout::PerEngine, 0x44), (Some(20), StaticLayout::PerEngine, 20),
+            (Some(0), StaticLayout::Prefix, 0x60),
             (Some(0), StaticLayout::PerEngine, 0x60), (Some(0), StaticLayout::Same, 0),
         ] {
             assert_eq!(query_static_layout(fw, layout, &mut same[..len], |_| panic!("called")), NvStatus::NOT_SUPPORTED);
