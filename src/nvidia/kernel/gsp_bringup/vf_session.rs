@@ -574,12 +574,8 @@ impl VfSession {
 
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
         if pri != 0 && let Some(r) = self.runlists.get_mut(runlist as usize) {
-            if r.pri != pri {
-                if r.configured_gfids != 0 {
-                    return;
-                }
-                r.config_reg = 0;
-                r.config = 0;
+            if r.pri != pri && (r.configured_gfids != 0 || r.config_reg != 0) {
+                return;
             }
             (r.pri, r.chram) = (pri, chram);
         }
@@ -1417,9 +1413,12 @@ mod tests {
                 scrub_flush_pending: true, ready: false, ..ready_slot()
             };
             vf.record_runlist(0, 0x1000, 0);
-            vf.runlists[0].config_reg = 0x9300;
+            vf.runlists[0].config_reg = 0x1300;
             vf.record_runlist(0, 0x1800, 0);
-            assert_eq!((vf.runlists[0].pri, vf.runlists[0].config_reg), (0x1800, 0));
+            assert_eq!((vf.runlists[0].pri, vf.runlists[0].config_reg), (0x1000, 0x1300));
+            vf.runlists[0].config_reg = 0;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!(vf.runlists[0].pri, 0x1800);
             vf.record_runlist(0, 0x1000, 0);
             let mut vio = MockIo { cfg100: 0, cfg10x: 0, fail_write: None, writes: Vec::new() };
             assert_eq!(vf.publish_vmmu(&mut vio, G1, || Err(ETIMEDOUT), || Ok(())), false);
