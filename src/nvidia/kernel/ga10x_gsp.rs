@@ -1520,8 +1520,8 @@ pub(crate) struct Ga10xGsp {
     watched: [(u32, u32); LATE_REPLY_WATCHES],
     watched_len: usize,
     /// Watched requests retired on a malformed reply without advancing `answered`: `(function, sequence)`.
-    watched_malformed: [(u32, u32); LATE_REPLY_WATCHES],
-    watched_malformed_next: usize,
+    /// Unreleased entries are never evicted until released or superseded by `answered`.
+    watched_malformed: [(u32, u32); MALFORMED_SETTLED_SLOTS],
     /// Unwatched malformed synchronous reply awaiting an optional `watch_last_request()` promotion.
     last_failed_malformed: (u32, u32),
     /// `(function, seq)` currently awaited by a synchronous wait read (`0` = none).
@@ -3579,18 +3579,16 @@ impl Ga10xGsp {
         if self.watched_malformed.contains(&(function, seq)) {
             return;
         }
-        let slot = self.watched_malformed
+        if let Some(slot) = self
+            .watched_malformed
             .iter()
             .position(|w| w.0 == 0 || self.answered_since(w.1))
-            .unwrap_or_else(|| {
-                let s = self.watched_malformed_next % LATE_REPLY_WATCHES;
-                self.watched_malformed_next = self.watched_malformed_next.wrapping_add(1);
-                s
-            });
-        self.watched_malformed[slot] = (function, seq);
+        {
+            self.watched_malformed[slot] = (function, seq);
+        }
     }
 
-    /// Retires a watched (or awaited) request on a malformed reply without advancing `answered`.
+    /// Retires a watched (or awaited / latest-failed) request on a malformed reply without advancing `answered`.
     fn settle_malformed_watch(&mut self, function: u32, seq: u32, record_unwatched: bool) {
         if function == 0 {
             return;
@@ -3598,7 +3596,7 @@ impl Ga10xGsp {
         self.take_stale_slot(function, seq);
         if self.remove_watched(function, seq) {
             self.record_malformed_watch(function, seq);
-        } else if record_unwatched {
+        } else if record_unwatched || self.last_failed == (function, seq) {
             self.last_failed_malformed = (function, seq);
         }
     }
@@ -3803,6 +3801,8 @@ impl Ga10xGsp {
 
 /// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
 const LATE_REPLY_WATCHES: usize = 4;
+/// Unreleased malformed-reply settlements retained until released or superseded by `answered` (one per VF slot).
+const MALFORMED_SETTLED_SLOTS: usize = nv_rs_core::gpu::sriov_vgpu::MAX_VF_VMMU_GFIDS;
 
 /// A request whose reply the transport gave up on.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -13130,6 +13130,11 @@ mod tests {
         });
     }
 
+    fn test_watch(g: &mut super::Ga10xGsp, f: u32, seq: u32) -> super::StaleMark {
+        (g.rpc_seq = seq.wrapping_add(1), g.mark_stale(f, seq));
+        g.watch_last_request().unwrap()
+    }
+
     #[test]
     fn late_reply_wired_into_580_gmc_and_malformed_paths() {
         use super::{
@@ -13139,10 +13144,7 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC;
         let (f, ok_buf) = (function::GSP_RM_CONTROL, test_rm_ctrl_reply_hdr(0));
         let ok = ok_buf.as_slice();
-        let watch = |g: &mut super::Ga10xGsp, seq: u32| {
-            (g.rpc_seq = seq.wrapping_add(1), g.mark_stale(f, seq));
-            g.watch_last_request().unwrap()
-        };
+        let watch = |g: &mut super::Ga10xGsp, seq: u32| test_watch(g, f, seq);
         with_test_rm_replies(&[(f, ok); 3], |g| {
             let (m0, mut rx) = (watch(g, 0), [0u8; 32]);
             g.rpc_seq = 2;
@@ -13175,6 +13177,21 @@ mod tests {
             assert!(g.answered.is_none() && g.awaits_late_reply(m0) && !g.awaits_late_reply(m1));
             assert!(!g.watched_malformed.contains(&(f, 99)));
             (g.release_late_reply(m1), g.release_late_reply(m0));
+        });
+        // 580 drain-before-watch: timed-out `last_failed` settled by malformed drain (followed by unrelated malformed)
+        // must promote as already settled when `watch_last_request()` is called later.
+        with_test_rm_replies(&[(f, ok); 2], |g| {
+            let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+            let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
+            for (pg, seq) in [(0, 4), (1, 99)] {
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 24, seq).unwrap();
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 8, bad).unwrap();
+            }
+            (g.rpc_seq = 5, g.mark_stale(f, 4));
+            assert_eq!((g.drain_events(), g.drain_events()), (0, 0));
+            let m4 = g.watch_last_request().unwrap();
+            assert!(g.answered.is_none() && !g.awaits_late_reply(m4));
+            g.release_late_reply(m4);
         });
         // Malformed awaited 580 reply followed by an unrelated malformed record stays staged across timeout,
         // and a subsequent request reusing `(f, 2)` invalidates the staged settlement.
@@ -13230,16 +13247,23 @@ mod tests {
             assert!(g.drain_events() == 0 && g.answered.is_none() && g.awaits_late_reply(m0) && !g.awaits_late_reply(m1b));
             (g.release_late_reply(m0), g.release_late_reply(m1b));
         });
+        // GMC drain-before-watch: timed-out `last_failed` settled by malformed drain (followed by unrelated malformed).
+        let (mut bad4, mut bad99) = (test_gmc_rm_ctrl_record(4, 0, 0), test_gmc_rm_ctrl_record(99, 0, 0));
+        (fw::wr32(&mut bad4, 8, 0xffff).unwrap(), fw::wr32(&mut bad99, 8, 0xffff).unwrap());
+        with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &bad4), (NVDM_TYPE_RM_RPC, &bad99)], |g| {
+            while g.take_posted_event().is_some() {}
+            (g.rpc_seq = 5, g.mark_stale(f, 4));
+            assert_eq!(g.drain_events(), 0);
+            let m4 = g.watch_last_request().unwrap();
+            assert!(g.answered.is_none() && !g.awaits_late_reply(m4));
+            g.release_late_reply(m4);
+        });
     }
 
     #[test]
     fn unwatched_malformed_keeps_unreleased_settlements() {
-        use super::{function, with_test_rm_replies};
+        use super::{function, with_test_rm_replies, LATE_REPLY_WATCHES, MALFORMED_SETTLED_SLOTS};
         let f = function::GSP_RM_CONTROL;
-        let watch = |g: &mut super::Ga10xGsp, seq: u32| {
-            (g.rpc_seq = seq.wrapping_add(1), g.mark_stale(f, seq));
-            g.watch_last_request().unwrap()
-        };
         with_test_rm_replies(&[], |g| {
             // Five unwatched malformed replies never fill `watched_malformed`, yet the latest still promotes on watch.
             for s in 10..15 {
@@ -13249,13 +13273,24 @@ mod tests {
             let m14 = g.watch_last_request().unwrap();
             assert!(!g.awaits_late_reply(m14) && g.answered.is_none());
             g.release_late_reply(m14);
-            let ms = [0, 1, 2, 3].map(|s| watch(g, s));
-            (0..4).for_each(|s| g.settle_malformed_watch(f, s, false));
-            assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)));
-            g.settle_malformed_watch(f, 99, true);
-            assert!(!g.watched_malformed.contains(&(f, 99)));
-            assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)));
-            ms.into_iter().for_each(|m| g.release_late_reply(m));
+            // > LATE_REPLY_WATCHES (all MALFORMED_SETTLED_SLOTS) unreleased malformed settlements stay settled
+            // without evicting any earlier unreleased mark; releasing one frees a slot for a new settlement.
+            let mut ms = std::vec::Vec::new();
+            for s in 0..MALFORMED_SETTLED_SLOTS as u32 {
+                let m = test_watch(g, f, s);
+                g.settle_malformed_watch(f, s, false);
+                ms.push(m);
+            }
+            assert!(ms.len() > LATE_REPLY_WATCHES && ms.iter().all(|&m| !g.awaits_late_reply(m)));
+            let overflow = test_watch(g, f, 200);
+            g.settle_malformed_watch(f, 200, false);
+            assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)) && g.answered.is_none());
+            g.release_late_reply(ms[0]);
+            g.settle_malformed_watch(f, 200, false);
+            g.record_malformed_watch(f, 200);
+            assert!(!g.awaits_late_reply(overflow) && ms[1..].iter().all(|&m| !g.awaits_late_reply(m)));
+            g.release_late_reply(overflow);
+            ms.into_iter().skip(1).for_each(|m| g.release_late_reply(m));
         });
     }
 }
