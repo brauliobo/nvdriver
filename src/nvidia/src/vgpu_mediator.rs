@@ -2539,6 +2539,7 @@ impl VgpuSession {
     #[allow(clippy::too_many_arguments)]
     fn stage_beside_owed_replies<B: VgpuHostBackend>(
         &mut self,
+        request_id: u32,
         decoded_hdr: Option<RpcHeader>,
         continuing: bool,
         msg_ap: VgpuBufAperture,
@@ -2559,6 +2560,7 @@ impl VgpuSession {
         }
         if self.replies.saved().is_some() && backend.control_publication_pending() {
             match self.header_may_settle_publication(
+                request_id,
                 decoded_hdr,
                 msg_ap,
                 msg_gpa,
@@ -2574,14 +2576,65 @@ impl VgpuSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn header_is_fragmented_primary<B: VgpuHostBackend>(
+        h: RpcHeader,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
+    ) -> Result<bool, i32> {
+        let frame_len = h.length as usize;
+        let (off, base, needs_full_reply) =
+            if h.function == vgpu_func::ALLOC_MEMORY && frame_len >= RPC_HEADER_BYTES + 0x3c {
+                (0x38usize, RPC_HEADER_BYTES + 0x40, false)
+            } else if h.function == vgpu_func::GSP_RM_CONTROL
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x28
+            {
+                (0x10usize, RPC_HEADER_BYTES + 0x28, true)
+            } else if h.function == vgpu_func::ALLOC_OBJECT
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x18
+            {
+                (0x10usize, RPC_HEADER_BYTES + 0x18, true)
+            } else {
+                return Ok(false);
+            };
+        let mut word = [0u8; 4];
+        Self::read_buf_at(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+            (RPC_HEADER_BYTES + off) as u64,
+            &mut word,
+        )?;
+        let raw = rd_u32(&word, 0);
+        let total = if h.function == vgpu_func::ALLOC_MEMORY {
+            base + ((raw >> 16) as usize).saturating_mul(8)
+        } else {
+            base.saturating_add(raw as usize)
+        };
+        let max_allowed = if needs_full_reply {
+            msg_buf_bytes.min(VGPU_MAX_RPC_FRAME_BYTES)
+        } else {
+            VGPU_MAX_RPC_FRAME_BYTES
+        };
+        Ok(total > frame_len && total <= max_allowed)
+    }
+
     /// Classifies an incoming header while a saved reply is fenced behind a pending PF control
     /// publication: `Some(true)` may settle/bypass the publication, `Some(false)` is a valid
     /// non-settling request that must wait for publication completion, and `None` is a malformed,
-    /// unknown, or mismatched-continuation doorbell that must be rejected without touching the
-    /// pending publication.
+    /// unknown, competing-primary, or mismatched-continuation doorbell that must be rejected
+    /// without touching the pending publication.
     #[allow(clippy::too_many_arguments)]
     fn header_may_settle_publication<B: VgpuHostBackend>(
         &self,
+        request_id: u32,
         hdr: Option<RpcHeader>,
         msg_ap: VgpuBufAperture,
         msg_gpa: Option<u64>,
@@ -2604,6 +2657,19 @@ impl VgpuSession {
             ));
         }
         if !is_known_rpc_function(h.function) {
+            return Ok(None);
+        }
+        if self.large_rpc_active
+            && self.large_rpc_request_id != request_id
+            && Self::header_is_fragmented_primary(
+                h,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                backend,
+            )?
+        {
             return Ok(None);
         }
         if h.function == vgpu_func::FREE {
@@ -2781,6 +2847,7 @@ impl VgpuSession {
         let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         let continuing = decoded_hdr.is_some_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
         self.stage_beside_owed_replies(
+            request_id,
             decoded_hdr,
             continuing,
             msg_ap,
@@ -6643,6 +6710,22 @@ mod tests {
         );
         wr_u32(&mut frag_pd, RPC_HEADER_BYTES + 0x10, 4200);
         assert_eq!(send(&mut session, &mut b, 99, &frag_pd), Ok(()));
+        // A competing fragmented non-recovery primary must return -16 before attempting
+        // try_complete_control_publication(), leaving both the continuation and pub_pending intact.
+        let mut comp_frag = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (VGPU_MAX_SINGLE_RPC_BYTES - RPC_HEADER_BYTES) as u32,
+            22,
+            1,
+        )
+        .encode(&mut comp_frag[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(&mut comp_frag, RPC_HEADER_BYTES + 0x10, 4200);
+        b.clear_on_err = true;
+        assert_eq!(send(&mut session, &mut b, 101, &comp_frag), Err(-16));
+        assert!(session.large_rpc_active && b.pub_pending && session.replies.find(91).is_some());
+        b.clear_on_err = false;
         let mut cont = [0u8; RPC_HEADER_BYTES + 176];
         RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 176, 21, 1)
             .encode(&mut cont[..RPC_HEADER_BYTES])
