@@ -584,6 +584,7 @@ impl Regs {
         v
     }
 
+    /// Checked read, named to pair with `wr_checked`. It delegates to `try_rd`, which existing callers keep using.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
         self.try_rd(a)
@@ -599,6 +600,7 @@ impl Regs {
         let _ = self.wr_checked(a, v);
     }
 
+    /// Checked write, named to pair with `rd_checked`. It delegates to `try_wr`, which existing callers keep using.
     pub fn wr_checked(&self, a: u32, v: u32) -> Result<(), i32> {
         self.try_wr(a, v)
     }
@@ -3032,12 +3034,11 @@ impl Ga10xGsp {
         first_seq: u32,
         r: &Result<(u32, usize), (i32, bool)>,
     ) {
-        self.last_failed =
-            if matches!(r, Err((_, true))) && self.issued_reply(function, first_seq) {
-                (function, first_seq)
-            } else {
-                (0, 0)
-            };
+        self.last_failed = if matches!(r, Err((_, true))) {
+            self.failed_record(function, first_seq)
+        } else {
+            (0, 0)
+        };
     }
 
     fn mark_stale_async(&mut self, function: u32, seq: u32) {
@@ -3047,11 +3048,16 @@ impl Ga10xGsp {
 
     fn mark_stale(&mut self, function: u32, seq: u32) {
         self.mark_stale_async(function, seq);
-        self.last_failed = if self.issued_reply(function, seq) {
+        self.last_failed = self.failed_record(function, seq);
+    }
+
+    /// `(function, seq)` when it is a reply to a request this transport sent, else `(0, 0)` for no record.
+    fn failed_record(&self, function: u32, seq: u32) -> (u32, u32) {
+        if self.issued_reply(function, seq) {
             (function, seq)
         } else {
             (0, 0)
-        };
+        }
     }
 
     /// The record of the latest failed RPC, preserved across deferred `flush_async` sends.
@@ -12165,12 +12171,19 @@ mod tests {
 
     #[test]
     fn regs_rd_checked_and_wr_checked_propagate_values_and_errors() {
-        use super::{fixture_gsp_read_fails_once, fixture_gsp_regs, fixture_gsp_regs_of, test_pci_remove, with_test_pci, Regs, EIO, ENODEV};
+        use super::{
+            fixture_gsp_read_fails_once, fixture_gsp_regs, fixture_gsp_regs_of, test_pci_remove,
+            with_test_pci, Regs, EIO, ENODEV,
+        };
         struct RegsReset;
         impl Drop for RegsReset {
             fn drop(&mut self) {
                 // SAFETY: resets single-threaded kernel-unit register fixture state on exit/unwind.
-                unsafe { fixture_gsp_read_fails_once(0, 0); fixture_gsp_regs_of(core::ptr::null_mut()); fixture_gsp_regs(false); }
+                unsafe {
+                    fixture_gsp_read_fails_once(0, 0);
+                    fixture_gsp_regs_of(core::ptr::null_mut());
+                    fixture_gsp_regs(false);
+                }
             }
         }
         // SAFETY: enables the single-threaded kernel-unit register fixture; reset by `_guard`.
@@ -12183,14 +12196,23 @@ mod tests {
         assert_eq!(regs.rd_checked(0x0010_0404), Ok(0xcafe_babe));
         // SAFETY: arms a one-shot EIO injection in the single-threaded register fixture.
         unsafe { fixture_gsp_read_fails_once(0x0010_0400, EIO) };
-        assert_eq!((regs.rd_checked(0x0010_0400), regs.rd_checked(0x0010_0400)), (Err(EIO), Ok(0xdead_beef)));
+        assert_eq!(
+            (regs.rd_checked(0x0010_0400), regs.rd_checked(0x0010_0400)),
+            (Err(EIO), Ok(0xdead_beef))
+        );
         with_test_pci(|pci| {
             // SAFETY: binds the register fixture to `pci` for the lifetime of this closure.
             unsafe { fixture_gsp_regs_of(pci) };
             let pci_regs = Regs(pci);
-            assert_eq!((pci_regs.wr_checked(0x0010_0408, 0x1234_5678), pci_regs.rd_checked(0x0010_0408)), (Ok(()), Ok(0x1234_5678)));
+            assert_eq!(
+                (pci_regs.wr_checked(0x0010_0408, 0x1234_5678), pci_regs.rd_checked(0x0010_0408)),
+                (Ok(()), Ok(0x1234_5678))
+            );
             test_pci_remove(pci);
-            assert_eq!((pci_regs.rd_checked(0x0010_0408), pci_regs.wr_checked(0x0010_0408, 1)), (Err(ENODEV), Err(ENODEV)));
+            assert_eq!(
+                (pci_regs.rd_checked(0x0010_0408), pci_regs.wr_checked(0x0010_0408, 1)),
+                (Err(ENODEV), Err(ENODEV))
+            );
             // SAFETY: detaches `pci` from the register fixture before `with_test_pci` closes it.
             unsafe { fixture_gsp_regs_of(core::ptr::null_mut()) };
         });
@@ -12278,7 +12300,9 @@ mod tests {
         let wrap_m = g2.watch_last_request().unwrap();
         assert!(g2.issued_reply(f, 0) && g2.issued_reply(f, 1) && !g2.issued_reply(f, 2));
         (g2.note_answered(0), g2.note_answered(u32::MAX));
-        assert!(g2.answered == Some(0) && !g2.awaits_late_reply(max_m) && g2.awaits_late_reply(wrap_m));
+        assert!(
+            g2.answered == Some(0) && !g2.awaits_late_reply(max_m) && g2.awaits_late_reply(wrap_m)
+        );
         g2.note_answered(1);
         assert!(!g2.awaits_late_reply(wrap_m));
 
