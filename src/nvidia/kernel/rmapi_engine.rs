@@ -20666,30 +20666,32 @@ mod tests {
         -19
     }
 
+    /// Whether BAR2 of `pci` answers: that of the PRAMIN mock, or one mapped by `nv_rs_pci_bar2_map`.
+    fn mock_bar2_answers(pci: *mut c_void) -> bool {
+        ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
+            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
+            // SAFETY: compares the pointer with the one last mapped.
+            || unsafe { fixture_pci_bar2_mapped(pci) }
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, _offset: u64, value: *mut u32) -> i32 {
-        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
-            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
-        {
-            if !value.is_null() {
-                unsafe { *value = 0 };
-            }
-            return 0;
+        if !mock_bar2_answers(pci) {
+            return -19;
         }
-        -19
+        if !value.is_null() {
+            unsafe { *value = 0 };
+        }
+        0
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pci_bar2_write32(pci: *mut c_void, _offset: u64, _value: u32) -> i32 {
-        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
-            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
-        {
-            return 0;
-        }
-        -19
+        if mock_bar2_answers(pci) { 0 } else { -19 }
     }
 
     unsafe extern "C" {
+        fn fixture_pci_bar2_mapped(pci: *mut c_void) -> bool;
         fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
         fn nv_rs_test_gr_reset_calls() -> u32;
         fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);

@@ -1451,7 +1451,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
 /// page-table read. Every root comes from `vas_server_pdes`, which returns none without its list.
 ///
 /// [`Ga10xMem`]: crate::ga10x_mem::Ga10xMem
-fn free_space(g: &mut Ga10xGpu, root: u64) {
+pub(crate) fn free_space(g: &mut Ga10xGpu, root: u64) {
     if !g.mem.free_tracked_vas_pages(root) {
         ga10x_gsp::error(
             g.mem.regs.0,

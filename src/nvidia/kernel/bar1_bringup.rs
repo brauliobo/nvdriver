@@ -1122,7 +1122,7 @@ impl PraminBar1Io<'_> {
 }
 
 fn validate_pri_read(value: u32) -> Result<u32, NvStatus> {
-    if value == u32::MAX || value >> 20 == 0xbad {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
         return Err(nv_rs_core::rmapi::status::INVALID_STATE);
     }
     Ok(value)
