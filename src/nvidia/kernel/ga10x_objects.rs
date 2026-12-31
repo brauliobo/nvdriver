@@ -2483,7 +2483,7 @@ const GR_SCRUBBER: GrHandles = GrHandles {
 /// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
-    held: bool,
+    pub(crate) held: bool,
     chid: u32,
     pages: [(u64, u64); 4],
     mthd: u64,
