@@ -632,6 +632,9 @@ impl VfSession {
         let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
         let st = rm_status(reply.map_err(|(err, _)| err));
         if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
+            if slot.handle != 0 && slot.handle != handle {
+                return Err(status::INVALID_STATE);
+            }
             *slot = VfClient { handle, guest, gfid, root_lifetime, ..VfClient::EMPTY };
         }
         if st == NvStatus::OK { Ok(index) } else { Err(st) }
@@ -670,27 +673,28 @@ impl VfSession {
         self.channels.free_slot(gfid).ok_or(status::NO_FREE_FIFOS)
     }
 
+    /// Records a channel allocation outcome. Frees `ch.owned_method` only when `reply`
+    /// guarantees GSP-RM did not create the channel (`RmObjectLifetime::after_alloc(reply)` is
+    /// `None`); otherwise any rejection leaves buffer ownership with the caller until the RM
+    /// channel is freed.
     pub(crate) fn record_channel_alloc(
         &mut self, slot: usize, mut ch: VfChannel, reply: Result<u32, (i32, bool)>,
         free_method: impl FnOnce(u64, u64),
     ) -> Result<(), NvStatus> {
         let st = rm_status(reply.map_err(|(e, _)| e));
-        if ch.client == 0 || ch.handle == 0 || !VfChannels::partition(ch.gfid).contains(&slot) {
-            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
-            return Err(status::INVALID_ARGUMENT);
-        }
-        let Some(dst) = self.channels.get_mut(slot) else {
-            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
-            return Err(status::INVALID_ARGUMENT);
-        };
-        if dst.client != 0 {
-            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
-            return Err(status::INVALID_STATE);
-        }
         let Some(lifetime) = RmObjectLifetime::after_alloc(reply) else {
             if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
             return Err(st);
         };
+        if ch.client == 0 || ch.handle == 0 || !VfChannels::partition(ch.gfid).contains(&slot) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let Some(dst) = self.channels.get_mut(slot) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if dst.client != 0 {
+            return Err(status::INVALID_STATE);
+        }
         ch.lifetime = lifetime;
         ch.phase = if lifetime == RmObjectLifetime::Live {
             VfChannelPhase::Allocated
@@ -1290,7 +1294,8 @@ mod tests {
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
         assert_eq!(vf.active_client(G1, 0x100), Err(status::INVALID_STATE));
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Ok(0));
-        assert!(vf.owns_client_handle(0x100) && vf.active_client(G1, 0x100) == Ok(0));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert!(vf.owns_client_handle(0x100) && !vf.owns_client_handle(0x101) && vf.active_client(G1, 0x100) == Ok(0));
         assert_eq!((vf.firmware_client(G1, 7), vf.firmware_client(G1, 0)), (Ok(0x100), Err(status::INVALID_CLIENT)));
         assert_eq!((vf.guest_client(G1, 0x100), vf.guest_client(G2, 0x100)), (7, 0));
 
@@ -1304,14 +1309,12 @@ mod tests {
             vf.record_channel_alloc(VF_CHANNELS_PER_GFID, mk_ch(1, 1, 2, 0x5000), Ok(0), |a, n| freed = Some((a, n))),
             Err(status::INVALID_ARGUMENT)
         );
-        assert_eq!(freed, Some((0x5000, 0x1000)));
-        freed = None;
+        assert_eq!(freed, None);
         assert_eq!(
             vf.record_channel_alloc(slot, mk_ch(0, 1, 2, 0x5500), Ok(0), |a, n| freed = Some((a, n))),
             Err(status::INVALID_ARGUMENT)
         );
-        assert_eq!(freed, Some((0x5500, 0x1000)));
-        freed = None;
+        assert_eq!(freed, None);
         assert_eq!(
             vf.record_channel_alloc(slot, mk_ch(1, 1, 2, 0x6000), Err((ETIMEDOUT, false)), |a, n| freed = Some((a, n))),
             Err(status::TIMEOUT)
@@ -1327,7 +1330,7 @@ mod tests {
             vf.record_channel_alloc(slot, mk_ch(3, 1, 4, 0x8000), Ok(0), |a, n| freed = Some((a, n))),
             Err(status::INVALID_STATE)
         );
-        assert_eq!((freed, vf.channels[slot].handle), (Some((0x8000, 0x1000)), 2));
+        assert_eq!((freed, vf.channels[slot].handle), (None, 2));
         let slot2 = vf.free_channel_slot(G1).unwrap();
         assert_ne!(slot2, slot);
         assert_eq!(vf.record_channel_alloc(slot2, mk_ch(3, 1, 4, 0x8000), Ok(0), |_, _| panic!("must retain")), Ok(()));
