@@ -3680,6 +3680,9 @@ impl Ga10xGsp {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
         self.remove_watched(mark.function, mark.seq);
+        if self.last_failed == (mark.function, mark.seq) {
+            self.last_failed = (0, 0);
+        }
         self.clear_malformed_settled(mark.function, mark.seq);
     }
 
@@ -13201,7 +13204,7 @@ mod tests {
             let (m0, mut rx) = (watch(g, 0), [0u8; 32]);
             g.rpc_seq = 2;
             assert_eq!(g.wait(f, 1, &mut rx, 1000), Ok((0, ok.len())));
-            assert!(!g.awaits_late_reply(m0) && g.watched_len == 0);
+            assert!(!g.awaits_late_reply(m0) && g.watched_len == 0 && g.answered == Some(1));
             let m2 = watch(g, 2);
             (10..10 + fw::RPC_STALE_SLOTS as u32).for_each(|s| g.mark_stale_async(f, s));
             assert!(!g.stale.contains(&(f, 2)) && g.drain_events() == 0);
@@ -13254,6 +13257,7 @@ mod tests {
             let m4 = g.watch_last_request().unwrap();
             assert!(g.answered.is_none() && !g.awaits_late_reply(m4));
             g.release_late_reply(m4);
+            assert_eq!(g.watch_last_request(), None);
         });
         // Malformed awaited 580 reply followed by an unrelated malformed record stays staged across timeout,
         // and a subsequent request reusing `(f, 2)` invalidates the staged settlement.
@@ -13319,6 +13323,7 @@ mod tests {
             let m4 = g.watch_last_request().unwrap();
             assert!(g.answered.is_none() && !g.awaits_late_reply(m4));
             g.release_late_reply(m4);
+            assert_eq!(g.watch_last_request(), None);
         });
     }
 
@@ -13335,6 +13340,7 @@ mod tests {
             let m14 = g.watch_last_request().unwrap();
             assert!(!g.awaits_late_reply(m14) && g.answered.is_none());
             g.release_late_reply(m14);
+            assert_eq!(g.watch_last_request(), None);
             // > LATE_REPLY_WATCHES (all MALFORMED_SETTLED_SLOTS) unreleased malformed settlements stay settled
             // without evicting any earlier unreleased mark; releasing one frees a slot for a new settlement.
             let mut ms = std::vec::Vec::new();
