@@ -1075,6 +1075,59 @@ pub(crate) unsafe fn ga10x_nvpcf_event() {
     }
 }
 
+/// Owner of the PF RM clients that stand for VF guest clients. No file has this owner.
+#[cfg(not(nv_rs_edu_guest))]
+const VF_FIRMWARE_CLIENT_OWNER: u64 = 0x5646_434c_4945_4e54;
+
+/// Generates a client handle in the PF RM namespace for a VF guest client, the way
+/// `serverAllocClient` generates one for `hRoot == 0`. Caller holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn reserve_vf_firmware_client() -> Result<u32, NvStatus> {
+    use nv_rs_core::rmapi::server::{Alloc, NoObjects};
+    // SAFETY: Caller holds the RM API node lock, serializing exclusive access to `RMAPI_NODE_PTR`.
+    let node = unsafe { RMAPI_NODE_PTR.as_mut() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    let caller = Caller { owner: VF_FIRMWARE_CLIENT_OWNER, pid: 0, admin: false, gpu_access: 0, pinned: false };
+    let mut alloc = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+    match node.server.alloc(&caller, &mut alloc, false, &mut [], &mut NoObjects) {
+        NvStatus::OK => Ok(alloc.new),
+        st => Err(st),
+    }
+}
+
+/// Returns a handle from [`reserve_vf_firmware_client`]. Caller holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn release_vf_firmware_client(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller holds the RM API node lock, serializing exclusive access to `RMAPI_NODE_PTR`.
+    if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() }
+        && node.server.client_owner(handle) == Some(VF_FIRMWARE_CLIENT_OWNER)
+    {
+        node.server.free_client_by_handle(handle, &mut nv_rs_core::rmapi::server::NoObjects);
+    }
+}
+
+/// True when the `[base, last]` VRAM region on `gpu_id` is free for VF admission.
+/// Caller holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn vf_video_region_free(gpu_id: u32, base: u64, last: u64) -> bool {
+    if base > last {
+        return false;
+    }
+    // SAFETY: Caller holds the RM API node lock, serializing exclusive access to `RMAPI_NODE_PTR`.
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    // SAFETY: Caller holds the RM API node lock, serializing exclusive access to `LIVE_ENGINES`.
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let region = nv_rs_core::rmapi::memory::Extent { base, last };
+    node.classes.memory.video_region_free_for_vf(engines, gpu_id, region)
+}
+
 /// True when the RM API node exists. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_memory_ready() -> bool {
@@ -13857,6 +13910,26 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     _hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
+}
+
+/// Runs `f` under `nv_rs_rmapi_lock` with the live node when initialized.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_locked_node<R>(f: impl FnOnce(Option<&mut Node>) -> R) -> R {
+    // SAFETY: Caller is in sleepable context in RM lock order; `RmapiNodeLockGuard` unlocks on drop/unwind.
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: `_guard` holds `nv_rs_rmapi_lock` for the duration of `f`, serializing `RMAPI_NODE_PTR`.
+    let node = unsafe { RMAPI_NODE_PTR.as_mut() };
+    f(node)
+}
+
+/// Runs `f` under `nv_rs_rmapi_lock` with the live node's `GpuNiceTable` when initialized.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_locked_gpu_nice<R>(
+    f: impl FnOnce(Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) -> R,
+) -> R {
+    with_locked_node(|node| f(node.map(|n| &mut n.gpu_nice)))
 }
 
 /// The RM API lock precedes the node lock when both are needed.
@@ -28395,5 +28468,104 @@ mod live_ecc_tests {
         );
         // SAFETY: serialized under `_pool` in host unit test.
         unsafe { release_live_ecc_slot(reprobe_gpu) };
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+mod vf_client_and_region_tests {
+    use super::{
+        lock_test_engine_pool, release_vf_firmware_client, reserve_vf_firmware_client, test_locks,
+        test_rmapi_node, vf_video_region_free, with_locked_gpu_nice, with_locked_node, Caller,
+        Node, NvStatus, VF_FIRMWARE_CLIENT_OWNER,
+    };
+    use nv_rs_core::rmapi::{
+        memory::{Backing, Object},
+        server::{Alloc, NoObjects},
+        status,
+    };
+
+    #[test]
+    fn vf_firmware_client_reserve_and_release_respects_null_and_owner() {
+        let _pool = lock_test_engine_pool();
+        // SAFETY: Serialized under `_pool` with no live node installed yet.
+        assert_eq!(unsafe { reserve_vf_firmware_client() }, Err(status::INVALID_STATE));
+        // SAFETY: Serialized under `_pool`; null node and zero handle are no-ops.
+        unsafe {
+            release_vf_firmware_client(0);
+            release_vf_firmware_client(0xc1d0_0001);
+        }
+
+        let fixture = test_rmapi_node();
+        // SAFETY: Serialized under `_pool`; `fixture` owns the live node.
+        let vf_handle = unsafe { reserve_vf_firmware_client() }.expect("reserve VF client");
+        assert_ne!(vf_handle, 0);
+        // SAFETY: `fixture.node` is valid and exclusively owned under `_pool`.
+        let node = unsafe { &mut *fixture.node };
+        assert_eq!(node.server.client_owner(vf_handle), Some(VF_FIRMWARE_CLIENT_OWNER));
+        let user_owner = 0x1234_5678u64;
+        let user_caller = Caller { owner: user_owner, pid: 42, admin: false, gpu_access: 0, pinned: false };
+        let mut alloc = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+        assert_eq!(node.server.alloc(&user_caller, &mut alloc, false, &mut [], &mut NoObjects), NvStatus::OK);
+        let user_handle = alloc.new;
+
+        // SAFETY: Serialized under `_pool`; `node` borrow is no longer live.
+        unsafe {
+            release_vf_firmware_client(0);
+            release_vf_firmware_client(user_handle);
+            assert_eq!((*fixture.node).server.client_owner(user_handle), Some(user_owner));
+            assert_eq!((*fixture.node).server.client_owner(vf_handle), Some(VF_FIRMWARE_CLIENT_OWNER));
+            release_vf_firmware_client(vf_handle);
+            release_vf_firmware_client(vf_handle);
+            assert_eq!((*fixture.node).server.client_owner(vf_handle), None);
+            assert_eq!((*fixture.node).server.client_owner(user_handle), Some(user_owner));
+        }
+    }
+
+    #[test]
+    fn vf_video_region_free_checks_null_range_and_occupancy() {
+        let _pool = lock_test_engine_pool();
+        // SAFETY: Serialized under `_pool` with no live node installed yet.
+        assert!(!unsafe { vf_video_region_free(7, 0, 0x3fff) });
+
+        let fixture = test_rmapi_node();
+        let obj = Object {
+            gpu: 7, client: 1, handle: 1, size: 0x1000,
+            backing: Backing::Video { offset: 0x1000, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 },
+            p2p: 0, device_read_only: false, duped: false,
+        };
+        // SAFETY: Serialized under `_pool`; `fixture.node` is valid and exclusively owned.
+        unsafe {
+            assert!(!vf_video_region_free(7, 0x2000, 0x1fff));
+            assert!(vf_video_region_free(7, 0, 0x3fff));
+            (*fixture.node).classes.memory.insert(obj).unwrap();
+            assert!(!vf_video_region_free(7, 0, 0x3fff));
+            assert!(vf_video_region_free(7, 0x2000, 0x3fff));
+            assert!(vf_video_region_free(8, 0, 0x3fff));
+            (*fixture.node).classes.memory.remove(1, 1).unwrap();
+            assert!(vf_video_region_free(7, 0, 0x3fff));
+        }
+    }
+
+    #[test]
+    fn with_locked_node_and_gpu_nice_pair_locks_and_unwind_cleanly() {
+        let _pool = lock_test_engine_pool();
+        let (locks0, unlocks0) = (test_locks::LOCKS.get(), test_locks::UNLOCKS.get());
+        assert!(!with_locked_node(|n| { assert_eq!(test_locks::DEPTH.get(), 1); n.is_some() }));
+        assert_eq!(test_locks::DEPTH.get(), 0);
+        assert_eq!((test_locks::LOCKS.get(), test_locks::UNLOCKS.get()), (locks0 + 1, unlocks0 + 1));
+        assert!(!with_locked_gpu_nice(|g| g.is_some()));
+
+        let fixture = test_rmapi_node();
+        assert_eq!(
+            with_locked_node(|n| { assert_eq!(test_locks::DEPTH.get(), 1); n.map(|p| p as *mut Node) }),
+            Some(fixture.node),
+        );
+        assert!(with_locked_gpu_nice(|g| { assert_eq!(test_locks::DEPTH.get(), 1); g.is_some() }));
+        assert_eq!(test_locks::DEPTH.get(), 0);
+
+        let unlocks_before = test_locks::UNLOCKS.get();
+        assert!(std::panic::catch_unwind(|| with_locked_node(|_| panic!("unwind test"))).is_err());
+        assert_eq!(test_locks::DEPTH.get(), 0);
+        assert_eq!(test_locks::UNLOCKS.get(), unlocks_before + 1);
     }
 }
