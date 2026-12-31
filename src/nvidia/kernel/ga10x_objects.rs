@@ -2808,9 +2808,10 @@ fn internal_gr_channel_run(
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
+    let include_fecs = g.golden_promotes_fecs_event();
     let zero_fb = g.is_zero_fb();
     for i in 0..9 {
-        if gva[i] == 0 {
+        if gva[i] == 0 || (GID[i] == 9 && !include_fecs) {
             continue;
         }
         let id = GID[i];
@@ -2872,9 +2873,10 @@ fn internal_gr_channel_run(
         fw::wr32(p, 0x00, 1).map_err(e)?;
         fw::wr32(p, 0x0c, h.client).map_err(e)?;
         fw::wr32(p, 0x10, h.chan).map_err(e)?;
-        let mut n = 0usize;
+        let (mut n, mut promoted_fecs) = (0usize, false);
         for i in 0..9 {
             let id = GID[i];
+            if id == 9 && !include_fecs { continue; }
             let (pa, sz) = match id {
                 0 => (main, ctx[0]),
                 2 => (patch, ctx[2]),
@@ -2896,10 +2898,22 @@ fn internal_gr_channel_run(
             fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
             fw::wr16(p, o + 0x1c, id).map_err(e)?;
             fw::wr8(p, o + 0x1f, u8::from(gva[i] == 0)).map_err(e)?;
+            promoted_fecs |= id == 9;
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        let st = g.rm_control(h.client, GOLD_SUBDEV, 0x2080_012b, p)?;
+        let st = match g.rm_control_staged(h.client, GOLD_SUBDEV, 0x2080_012b, p) {
+            Ok(st) => {
+                if promoted_fecs && (st == 0 || st == nv_rs_core::rmapi::status::TIMEOUT.0) {
+                    g.golden_fecs_promoted = true;
+                }
+                st
+            }
+            Err((err, published)) => {
+                if promoted_fecs && published { g.golden_fecs_promoted = true; }
+                return Err(err);
+            }
+        };
         ga10x_gsp::note(
             g.pci,
             b"golden: promote (buffers, status)\0",
@@ -6648,6 +6662,41 @@ pub(crate) mod tests {
         assert_eq!(res, Ok(()));
         assert!(!held_after);
         assert!(!chid_used_after);
+    }
+
+    #[test]
+    fn golden_capture_records_fecs_event_promotion_and_blocks_vgpu_host() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        unsafe extern "C" { fn fixture_gsp_regs(on: bool); }
+        struct RegsOff;
+        impl Drop for RegsOff {
+            fn drop(&mut self) {
+                // SAFETY: resets single-threaded kernel-unit register fixture on exit/unwind.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: enables single-threaded register fixture for PRAMIN/TLB writes; reset by `_guard`.
+        unsafe { fixture_gsp_regs(true) };
+        let _guard = RegsOff;
+        let (alloc, ctrl) = ([0u8; AH + 0x180], [0u8; CH + 0x230]);
+        let replies = [
+            (fw::function::GSP_RM_ALLOC, &alloc[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+            (fw::function::GSP_RM_ALLOC, &alloc[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+            (fw::function::GSP_RM_CONTROL, &ctrl[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+            (fw::function::GSP_RM_CONTROL, &ctrl[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7065, gsp, || {
+                let g = crate::ga10x::get(0x7065).unwrap();
+                let mut bm = [0u64; 4];
+                g.mem.test_set_pool(0x100_0000, 256, bm.as_mut_ptr());
+                (g.gr_global_pa[9], g.gr_global_size[9]) = (0x4000_0000, 0x1000);
+                let mut client = false;
+                let r = internal_gr_channel_run(g, GOLD, 0, 0, [0; 3], 0x3000, 0x4000, 1, 0x5000, 0x1000, &mut client);
+                assert_eq!(r, Ok(()));
+                assert!(g.golden_fecs_promoted && !g.fecs_event_allows_vgpu_host() && !g.prepare_fecs_event_for_vgpu_host());
+            });
+        });
     }
 
     /// Verifies Vulkan `SIGKILL` (`vk_trace.err`): `fd=3` holds `C1` (creator of kernel-managed

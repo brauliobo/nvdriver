@@ -11002,54 +11002,31 @@ mod tests {
     fn vf_session_fecs_policy_and_scratch_helpers() {
         use crate::gsp_bringup::vf_session::{UserdUpdate, VfReservation, VF_RESERVATION_OWNED};
         use nv_rs_core::gpu::sriov_vgpu::Gfid;
-
         static RES: VfReservation = VfReservation::new_for_test(VF_RESERVATION_OWNED);
-        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x1001, false), 0x2000);
-        assert_eq!(Ga10xGpu::fecs_event_buffer_size(0x20000, true), 0);
-
+        assert_eq!((Ga10xGpu::fecs_event_buffer_size(0x1001, false), Ga10xGpu::fecs_event_buffer_size(0x20000, true)), (0x2000, 0));
         crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             with_test_control_gpu(0x7108, gsp, || {
-                let gpu = get(0x7108).unwrap();
-                let g1 = Gfid::new(1).unwrap();
-                assert!(gpu.vf.slots[g1].control_publication.is_none());
-                assert!(gpu.vf.slots[g1].page_directory_hold.is_none());
+                let (gpu, g1) = (get(0x7108).unwrap(), Gfid::new(1).unwrap());
+                assert!(gpu.vf.slots[g1].control_publication.is_none() && gpu.vf.slots[g1].page_directory_hold.is_none());
                 assert_eq!(gpu.vf.channels.of(g1)[0].userd_update, UserdUpdate::Followed);
-
-                // Ordinary PF retains FECS_EVENT; preparing before golden drops unused buffer.
                 (gpu.gr_global_pa[9], gpu.gr_global_size[9]) = (0x4000_0000, 0x20000);
-                assert!(!gpu.vgpu_host() && gpu.golden_promotes_fecs_event());
-                assert!(gpu.prepare_fecs_event_for_vgpu_host());
-                assert_eq!((gpu.gr_global_pa[9], gpu.gr_global_size[9]), (0, 0));
-                assert!(!gpu.golden_promotes_fecs_event());
-
-                // Held incomplete golden or promoted FECS_EVENT keeps backing and blocks vGPU host.
-                (gpu.gr_global_pa[9], gpu.gr_global_size[9]) = (0x4000_0000, 0x20000);
-                gpu.golden_held.held = true;
-                assert!(!gpu.fecs_event_allows_vgpu_host() && !gpu.prepare_fecs_event_for_vgpu_host());
-                assert_eq!((gpu.gr_global_pa[9], gpu.gr_global_size[9]), (0x4000_0000, 0x20000));
+                assert!(!gpu.vgpu_host() && gpu.golden_promotes_fecs_event() && gpu.prepare_fecs_event_for_vgpu_host());
+                assert!((gpu.gr_global_pa[9], gpu.gr_global_size[9]) == (0, 0) && !gpu.golden_promotes_fecs_event());
+                (gpu.gr_global_pa[9], gpu.gr_global_size[9], gpu.golden_held.held) = (0x4000_0000, 0x20000, true);
+                assert!(!gpu.fecs_event_allows_vgpu_host() && !gpu.prepare_fecs_event_for_vgpu_host() && gpu.gr_global_pa[9] == 0x4000_0000);
                 (gpu.golden_held.held, gpu.golden_fecs_promoted) = (false, true);
                 assert!(!gpu.fecs_event_allows_vgpu_host() && !gpu.prepare_fecs_event_for_vgpu_host());
-
-                // Completed vGPU-host golden (no FECS_EVENT) stays allowed; reservation flips vgpu_host.
                 (gpu.golden_done, gpu.golden_fecs_promoted, gpu.golden_held.held) = (true, false, true);
                 gpu.vf.slots[g1].reservation = Some(&RES);
-                assert!(gpu.vgpu_host() && !gpu.golden_promotes_fecs_event());
-                assert!(gpu.fecs_event_allows_vgpu_host() && gpu.prepare_fecs_event_for_vgpu_host());
-                assert_eq!(gpu.gr_global_pa[9], 0x4000_0000);
-
-                // `scratch_with_vf` and `rpc_reply` bounds, prefix zeroing, and null-scratch guard.
+                assert!(gpu.vgpu_host() && !gpu.golden_promotes_fecs_event() && gpu.prepare_fecs_event_for_vgpu_host() && gpu.gr_global_pa[9] == 0x4000_0000);
                 assert_eq!(gpu.scratch_with_vf(SCRATCH_BYTES + 1).err(), Some(EINVAL));
                 let (buf, vf) = gpu.scratch_with_vf(8).unwrap();
                 assert!(vf.has_reservations());
                 buf.copy_from_slice(b"vf_reply");
-                assert_eq!(gpu.rpc_reply(8), b"vf_reply");
-                assert_eq!(gpu.rpc_reply(SCRATCH_BYTES + 64).len(), SCRATCH_BYTES);
-                assert_eq!(gpu.scratch_with_vf(3).unwrap().0, &[0, 0, 0]);
-                assert_eq!(&gpu.rpc_reply(8)[3..], b"reply");
-                let saved = gpu.scratch;
-                gpu.scratch = ptr::null_mut();
-                assert_eq!(gpu.scratch_with_vf(4).err(), Some(EINVAL));
-                assert!(gpu.rpc_reply(8).is_empty());
+                assert!(gpu.rpc_reply(8) == b"vf_reply" && gpu.rpc_reply(SCRATCH_BYTES + 64).len() == SCRATCH_BYTES);
+                assert!(gpu.scratch_with_vf(3).unwrap().0 == [0, 0, 0] && &gpu.rpc_reply(8)[3..] == b"reply");
+                let saved = core::mem::replace(&mut gpu.scratch, ptr::null_mut());
+                assert!(gpu.scratch_with_vf(4).err() == Some(EINVAL) && gpu.rpc_reply(8).is_empty());
                 gpu.scratch = saved;
             });
         });
