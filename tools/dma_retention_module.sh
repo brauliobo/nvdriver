@@ -456,19 +456,25 @@ stage_dma_retention_pair() (
     [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
     source=$1 dest=$2; shift 2
     [ "$(stat -L -c '%d:%i' -- "$source")" != "$(stat -L -c '%d:%i' -- "$dest")" ] || return 1
+    tmp=''
+    trap '[ -z "$tmp" ] || "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     hashes=$(dma_retention_pair_hashes "$source") || return 1
     record_dma_retention_install "$dest" "$@" || return 1
-    "$@" install -m 0644 -T -- "$source/nvidia_rs.ko" "$dest/nvidia_rs.ko" || return 1
-    "$@" install -m 0644 -T -- "$source/nvidia_rs_dma_retention.ko" "$dest/nvidia_rs_dma_retention.ko" || return 1
+    for f in nvidia_rs.ko nvidia_rs_dma_retention.ko; do
+        tmp=$dest/.$f.$$
+        "$@" rm -f -- "$tmp" && "$@" install -m 0644 -T -- "$source/$f" "$tmp" &&
+            "$@" mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
+    done
     installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
     if [ "$hashes" != "$installed_hashes" ]; then
         echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2; return 1
     fi
     tmp=$dest/.dma-retention-pair.sha256.$$
-    if ! "$@" rm -f -- "$tmp" || ! printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null ||
-        ! "$@" chmod 0644 -- "$tmp" || ! "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256"; then
-        "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :; return 1
-    fi
+    "$@" rm -f -- "$tmp" && printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null &&
+        "$@" chmod 0644 -- "$tmp" && "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256" || return 1
+    tmp=''
 )
 
 stage_nvdriver_companions() (
@@ -484,9 +490,14 @@ stage_nvdriver_companions() (
         seen="$seen$base$nl"
         [ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$dest/$base" ] || return 1
     done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     for file do
         base=${file##*/}
-        install -m 0644 -T -- "$file" "$dest/$base" && cmp -s -- "$file" "$dest/$base" || return 1
+        tmp=$(mktemp -- "$dest/.stage_companion.XXXXXX") || return 1
+        install -m 0644 -T -- "$file" "$tmp" && cmp -s -- "$file" "$tmp" && mv -fT -- "$tmp" "$dest/$base" || return 1
+        tmp=''
     done
 )
 
@@ -511,11 +522,13 @@ copy_verified_dma_retention_pair() (
         [ ! -d "$dest/$f" ] || return 1
         [ ! -e "$dest/$f" ] || [ "$(stat -L -c '%d:%i' -- "$source/$f")" != "$(stat -L -c '%d:%i' -- "$dest/$f")" ] || return 1
     done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     for f in "$module" "$retention" dma-retention-pair.sha256; do
         tmp=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
-        if ! cp -f -- "$source/$f" "$tmp" || ! chmod 0644 -- "$tmp" || ! mv -fT -- "$tmp" "$dest/$f"; then
-            rm -f -- "$tmp" >/dev/null 2>&1 || :; return 1
-        fi
+        cp -f -- "$source/$f" "$tmp" && chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
     done
     verify_dma_retention_pair "$dest" "$module" "$retention"
 )

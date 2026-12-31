@@ -432,6 +432,12 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         a.write_bytes(b"DRM"); b.write_bytes(b"MODESET"); dup.write_bytes(b"DUP")
         ok = self.run_sh(f'stage_nvdriver_companions "{dst}" "{a}" "{b}"')
         self.assertEqual((ok.returncode, (dst / "nvidia_rs_drm.ko").read_bytes(), (dst / "nvidia_rs_modeset.ko").read_bytes()), (0, b"DRM", b"MODESET"), ok.stderr)
+        inst_stub = self.write_stub("install", 'while [ "$#" -gt 1 ]; do shift; done; printf PARTIAL > "$1"; exit 1')
+        try:
+            self.assertNotEqual(self.run_sh(f'stage_nvdriver_companions "{dst}" "{dup}"').returncode, 0)
+            self.assertEqual(((dst / "nvidia_rs_drm.ko").read_bytes(), list(dst.glob(".stage_companion.*"))), (b"DRM", []))
+        finally:
+            inst_stub.unlink()
         sym = src2 / "sym.ko"; os.symlink(a, sym); (dst / "isdir.ko").mkdir(); isdir_src = src2 / "isdir.ko"; isdir_src.write_bytes(b"X")
         for bad in (f'stage_nvdriver_companions "{dst}"', f'stage_nvdriver_companions "{dst}" "{sym}"', f'stage_nvdriver_companions "{dst}" "{a}" "{dup}"', f'stage_nvdriver_companions "{dst}" "{isdir_src}"', f'stage_nvdriver_companions "{dst}" "{src1}/"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
