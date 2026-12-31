@@ -3616,6 +3616,21 @@ impl Ga10xGsp {
         }
     }
 
+    fn prune_answered_watches(&mut self) {
+        let mut len = self.watched_len.min(self.watched.len());
+        let mut i = 0;
+        while i < len {
+            if self.watched[i].0 == 0 || self.answered_since(self.watched[i].1) {
+                self.shift_watched_left(i, len);
+                len -= 1;
+                self.watched[len] = (0, 0);
+            } else {
+                i += 1;
+            }
+        }
+        self.watched_len = len;
+    }
+
     /// The record of the latest failed RPC, preserved across deferred `flush_async` sends.
     /// Reserves capacity in `watched_malformed` so any accepted watch can be settled on a malformed reply
     /// without evicting unreleased settlements (`watched_len <= free_malformed_slots()`).
@@ -3624,6 +3639,10 @@ impl Ga10xGsp {
         let (function, seq) = self.last_failed;
         if function == 0 {
             return None;
+        }
+        self.prune_answered_watches();
+        if self.answered_since(seq) {
+            return Some(StaleMark { function, seq });
         }
         let len = self.watched_len.min(self.watched.len());
         if self.watched[..len].iter().any(|&w| w == (function, seq))
@@ -3673,6 +3692,7 @@ impl Ga10xGsp {
     fn note_answered(&mut self, seq: u32) {
         if !self.answered_since(seq) {
             self.answered = Some(seq);
+            self.prune_answered_watches();
         }
     }
 
@@ -13119,7 +13139,17 @@ mod tests {
             gsp.answered == Some(21)
                 && !gsp.awaits_late_reply(reused)
                 && !gsp.awaits_late_reply(fifth)
+                && gsp.watched_len == 0
         );
+        // Answering a later sequence reclaims all four active watches so a new watch succeeds without release.
+        let four = [30u32, 31, 32, 33].map(|s| test_watch(gsp, f, s));
+        (gsp.rpc_seq = 35, gsp.mark_stale(f, 34));
+        assert_eq!(gsp.watch_last_request(), None);
+        gsp.note_answered(33);
+        assert!(gsp.watched_len == 0 && four.iter().all(|&m| !gsp.awaits_late_reply(m)));
+        let after_answer = gsp.watch_last_request().unwrap();
+        assert!(gsp.awaits_late_reply(after_answer));
+        gsp.release_late_reply(after_answer);
 
         let mut s2 = alloc_state().unwrap();
         let g2 = s2.get();
