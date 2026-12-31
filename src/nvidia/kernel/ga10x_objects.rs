@@ -147,6 +147,7 @@ struct Tsg {
     vas: u32,
     mthd_size: u32,
     mthd: [u64; 2],
+    mthd_promoted: bool,
     ctx_promoted: bool,
     ctx: [u64; 3],
     ctx_size: [u64; 3],
@@ -697,7 +698,7 @@ impl Objects {
     pub(crate) fn vf_tsg_has_promoted_method_buffers(&self, client: u32, handle: u32) -> bool {
         self.live_tsg(client, handle).is_some_and(|i| {
             let t = &self.tsg[i];
-            t.mthd_size != 0 && t.mthd[0] != 0 && t.mthd[1] != 0
+            t.mthd_promoted && t.mthd_size != 0 && t.mthd[0] != 0 && t.mthd[1] != 0
         })
     }
 
@@ -1936,6 +1937,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
         t.lifetime = TsgLifetime::Live;
         t.implicit = false;
         t.privileged = false;
+        t.mthd_promoted = false;
         t.ctx_promoted = false;
         t.subctx = 0;
         t.h_error = 0;
@@ -2067,6 +2069,7 @@ pub(crate) fn tsg_alloc(
         t.vas = vas;
         t.mthd_size = size;
         t.mthd = [0; 2];
+        t.mthd_promoted = false;
         t.ctx_promoted = false;
         t.ctx = [0; 3];
         t.subctx = 0;
@@ -2103,7 +2106,10 @@ pub(crate) fn tsg_alloc(
         size,
     );
     match r {
-        Ok(0) => Ok(0),
+        Ok(0) => {
+            g.objs.tsg[slot].mthd_promoted = true;
+            Ok(0)
+        }
         other => {
             // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
             let freed = g.rm_free(client, parent, object);
@@ -2999,6 +3005,7 @@ pub(crate) fn gr_object_alloc(
         lt.vas = ch_vas;
         lt.mthd = [0, 0];
         lt.mthd_size = 0;
+        lt.mthd_promoted = false;
         lt.ctx_promoted = false;
         lt.ctx = [0; 3];
         lt.ctx_size = [0; 3];
@@ -8698,6 +8705,8 @@ pub(crate) mod tests {
         assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
 
         o.tsg[1].mthd[1] = 0x1_0000_1000;
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+        o.tsg[1].mthd_promoted = true;
         assert!(o.vf_tsg_has_promoted_method_buffers(1, 3));
         o.tsg[1].mthd_size = 0;
         assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
