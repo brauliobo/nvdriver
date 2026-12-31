@@ -10504,11 +10504,13 @@ fn gone_from_gsp_rm(st: u32) -> bool {
 /// GSP-RM freed `m`: its display/modeset bindings and its subtree (in `m`'s own tree) with its
 /// kernel-side state go.
 fn release_freed(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, g: &mut Ga10xGpu, m: Mirror) {
-    if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
-        disp_instmem_unbind_all(g, m.client, m.object);
-    }
-    if modeset_may_have_client(m.client) {
-        purge_and_unbind_modeset(Some(g), m.client, m.object);
+    if m.retired.is_none() {
+        if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+            disp_instmem_unbind_all(g, m.client, m.object);
+        }
+        if modeset_may_have_client(m.client) {
+            purge_and_unbind_modeset(Some(g), m.client, m.object);
+        }
     }
     drop_tree(gpu_nice, Some(g), true, m);
 }
@@ -10544,13 +10546,15 @@ fn free_device(
         m.retired.is_some() as u32,
         err(r),
     );
-    if m.retired.is_none() {
+    let gone = r.is_ok_and(gone_from_gsp_rm);
+    let retiring = !gone && leaves_retired(r);
+    if m.retired.is_none() && (gone || retiring || drop_on_failure) {
         stash_pending_cuda_limit_disables(g, m.gpu, m.client, Some(m.object));
         drop_mem_mapper(m.client, m.object);
     }
-    if r.is_ok_and(gone_from_gsp_rm) {
+    if gone {
         release_freed(gpu_nice, g, m);
-    } else if leaves_retired(r) {
+    } else if retiring {
         mark_retiring(gpu_nice, Some(g), m);
     } else if drop_on_failure {
         drop_tree(gpu_nice, Some(g), false, m);
@@ -36246,6 +36250,7 @@ mod tests {
             &[
                 (fw::function::FREE, &timeout_reply),
                 (fw::function::FREE, &busy_reply),
+                (fw::function::FREE, &busy_reply),
                 (fw::function::FREE, &not_found_reply),
             ],
             |gsp| {
@@ -36291,6 +36296,13 @@ mod tests {
                     assert_eq!(
                         free_device(&mut node.gpu_nice, g, retired_dev, true),
                         Ok(ST_BUSY_RETRY)
+                    );
+                    assert!(find(client, dev).is_some() && subdevice_of(client, gpu) == Some(sub));
+
+                    // Definite non-gone refusal preserves the live device tree when drop_on_failure=false.
+                    assert_eq!(
+                        rm_free_object(&mut node.gpu_nice, client, client, dev, false),
+                        Some(Ok(ST_BUSY_RETRY))
                     );
                     assert!(find(client, dev).is_some() && subdevice_of(client, gpu) == Some(sub));
 
