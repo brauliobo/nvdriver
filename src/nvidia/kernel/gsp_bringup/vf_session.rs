@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
+        bar0_poll::is_pri_fault_word,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
     },
@@ -682,6 +683,10 @@ impl VfSession {
             if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
             return Err(status::INVALID_ARGUMENT);
         };
+        if dst.client != 0 {
+            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
+            return Err(status::INVALID_STATE);
+        }
         let Some(lifetime) = RmObjectLifetime::after_alloc(reply) else {
             if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
             return Err(st);
@@ -715,6 +720,7 @@ impl VfSession {
         &mut self, io: &mut impl RegisterIo, gfid: Gfid,
         flush: impl FnOnce() -> Result<(), i32>, invalidate: impl FnOnce() -> Result<(), i32>,
     ) -> bool {
+        self.slots[gfid].ready = false;
         let (geometry, base, bytes) = (self.slots[gfid].geometry, self.slots[gfid].base, self.slots[gfid].bytes);
         if self.slots[gfid].complete_scrub_flush(flush).is_err() { return false; }
         self.slots[gfid].vmmu_started = true;
@@ -755,7 +761,14 @@ pub(crate) fn runlist_config(io: &mut impl RegisterIo, runlist: &VfRunlist) -> R
     let ga100 = runlist.pri.checked_add(GA100_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
     let ga10x = runlist.pri.checked_add(GA10X_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
     let (cfg100, cfg10x) = (io.read32(ga100)?, io.read32(ga10x)?);
-    if cfg100 & (1 << 31) != 0 && cfg10x & (1 << 31) == 0 { Ok((ga100, cfg100)) } else { Ok((ga10x, cfg10x)) }
+    let (fault100, fault10x) = (is_pri_fault_word(cfg100), is_pri_fault_word(cfg10x));
+    if !fault100 && cfg100 & (1 << 31) != 0 && (fault10x || cfg10x & (1 << 31) == 0) {
+        Ok((ga100, cfg100))
+    } else if !fault10x {
+        Ok((ga10x, cfg10x))
+    } else {
+        Err(status::INVALID_STATE)
+    }
 }
 
 pub(crate) fn program_runlist_gfid(io: &mut impl RegisterIo, runlist: &mut VfRunlist, gfid: Gfid) -> Result<(), NvStatus> {
@@ -1309,9 +1322,17 @@ mod tests {
             Err(status::TIMEOUT)
         );
         assert_eq!((vf.channels[slot].phase, vf.channels[slot].lifetime), (VfChannelPhase::Retiring, RmObjectLifetime::AllocUnconfirmed));
-        assert_eq!(vf.record_channel_alloc(slot, mk_ch(3, 1, 4, 0x8000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        freed = None;
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(3, 1, 4, 0x8000), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!((freed, vf.channels[slot].handle), (Some((0x8000, 0x1000)), 2));
+        let slot2 = vf.free_channel_slot(G1).unwrap();
+        assert_ne!(slot2, slot);
+        assert_eq!(vf.record_channel_alloc(slot2, mk_ch(3, 1, 4, 0x8000), Ok(0), |_, _| panic!("must retain")), Ok(()));
 
-        let tok = vf.channels[slot].work_submit_token();
+        let tok = vf.channels[slot2].work_submit_token();
         assert!(vf.channel_for_token(G1, tok).is_none());
         vf.slots[G1] = ready_slot();
         assert_eq!(vf.channel_for_token(G1, tok).unwrap().handle, 3);
@@ -1352,6 +1373,13 @@ mod tests {
         assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
         rl.pri = 0x1000;
         assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        for fault in [u32::MAX, 0xbad0_0000] {
+            io.cfg10x = fault;
+            assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        }
+        io.cfg100 = 0;
+        assert_eq!(runlist_config(&mut io, &rl), Err(status::INVALID_STATE));
+        io.cfg10x = 0;
         io.cfg100 = 0x8000_007f;
         assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INSUFFICIENT_RESOURCES));
         assert_eq!((rl.config_reg, io.writes), (0, 0));
@@ -1377,6 +1405,12 @@ mod tests {
             assert!(!vf.slots[G1].vmmu_started && vf.slots[G1].scrub_flush_pending);
             assert_eq!(vf.publish_vmmu(&mut vio, G1, || Ok(()), || inv), inv.is_ok());
             assert_eq!((vf.slots[G1].ready, vf.runlists[0].configured_gfids != 0), (inv.is_ok(), inv.is_ok()));
+            if inv.is_ok() {
+                vf.record_runlist(1, 0x2000, 0);
+                vio.fail_write = Some(0x2304);
+                assert!(!vf.publish_vmmu(&mut vio, G1, || Ok(()), || Ok(())));
+                assert!(vf.slot(G1).is_none());
+            }
         }
     }
 }
