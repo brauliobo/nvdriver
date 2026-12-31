@@ -2557,22 +2557,28 @@ impl VgpuSession {
                 .find(|&f| Some(f) != continuation)
                 .ok_or(-16)?;
         }
-        if self.replies.saved().is_some()
-            && backend.control_publication_pending()
-            && !self.header_may_settle_publication(
+        if self.replies.saved().is_some() && backend.control_publication_pending() {
+            match self.header_may_settle_publication(
                 decoded_hdr,
                 msg_ap,
                 msg_gpa,
                 msg_bar2_off,
                 msg_buf_bytes,
                 backend,
-            )?
-        {
-            self.try_complete_control_publication(backend)?;
+            )? {
+                Some(true) => {}
+                Some(false) => self.try_complete_control_publication(backend)?,
+                None => return Err(-16),
+            }
         }
         Ok(())
     }
 
+    /// Classifies an incoming header while a saved reply is fenced behind a pending PF control
+    /// publication: `Some(true)` may settle/bypass the publication, `Some(false)` is a valid
+    /// non-settling request that must wait for publication completion, and `None` is a malformed,
+    /// unknown, or mismatched-continuation doorbell that must be rejected without touching the
+    /// pending publication.
     #[allow(clippy::too_many_arguments)]
     fn header_may_settle_publication<B: VgpuHostBackend>(
         &self,
@@ -2582,29 +2588,32 @@ impl VgpuSession {
         msg_bar2_off: u64,
         msg_buf_bytes: usize,
         backend: &mut B,
-    ) -> Result<bool, i32> {
-        if self.replies.saved().is_none() || !backend.control_publication_pending() {
-            return Ok(false);
-        }
+    ) -> Result<Option<bool>, i32> {
         let Some(h) = hdr else {
-            return Ok(false);
+            return Ok(None);
         };
         if !request_frame_valid(h.function, h.length as usize, msg_buf_bytes) {
-            return Ok(false);
+            return Ok(None);
         }
         if h.function == vgpu_func::CONTINUATION_RECORD {
-            return Ok(self.large_rpc_active
-                && h.sequence == self.large_rpc_next_seq
-                && self.request_may_settle_publication(self.large_rpc_hdr.function));
+            if !self.large_rpc_active || h.sequence != self.large_rpc_next_seq {
+                return Ok(None);
+            }
+            return Ok(Some(
+                self.request_may_settle_publication(self.large_rpc_hdr.function),
+            ));
+        }
+        if !is_known_rpc_function(h.function) {
+            return Ok(None);
         }
         if h.function == vgpu_func::FREE {
-            return Ok(free_frame_valid(h.length as usize, msg_buf_bytes));
+            return Ok(free_frame_valid(h.length as usize, msg_buf_bytes).then_some(true));
         }
         if matches!(
             h.function,
             vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
         ) {
-            return Ok(true);
+            return Ok(Some(true));
         }
         if matches!(
             h.function,
@@ -2621,12 +2630,12 @@ impl VgpuSession {
                 &mut cmd_bytes,
             )?;
             let cmd = rd_u32(&cmd_bytes, 0);
-            return Ok(matches!(
+            return Ok(Some(matches!(
                 cmd,
                 CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
-            ));
+            )));
         }
-        Ok(false)
+        Ok(Some(false))
     }
 
     fn short_page_directory_control_reply_len(
@@ -3138,7 +3147,6 @@ impl VgpuSession {
                 } else {
                     self.replies.record(reply, ReplyBody::FrameError(staging))?
                 };
-                self.large_rpc_active = false;
                 return self.publish_owed_reply(
                     slot,
                     backend,
@@ -6567,6 +6575,16 @@ mod tests {
             .unwrap();
         assert_eq!(send(&mut session, &mut b, 90, &bad_f), Err(-16));
         assert!(b.ctrl_calls == 1 && b.pub_pending && session.has_pending_rpc_reply());
+        // A spurious/mismatched CONTINUATION_RECORD must also be rejected without calling
+        // complete_control_publication(), leaving the pending publication and saved reply intact.
+        let mut bad_cont = [0u8; RPC_HEADER_BYTES + 16];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 16, 99, 1)
+            .encode(&mut bad_cont[..RPC_HEADER_BYTES])
+            .unwrap();
+        b.clear_on_err = true;
+        assert_eq!(send(&mut session, &mut b, 86, &bad_cont), Err(-16));
+        assert!(b.pub_pending && session.replies.find(91).is_some());
+        b.clear_on_err = false;
         // Short SET_PAGE_DIRECTORY control and RM_API_CONTROL UNSET_PAGE_DIRECTORY bypass the
         // pending publication gate and leave `91` saved.
         let mut short_pd = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
