@@ -11652,8 +11652,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     #[inline(never)]
-    fn remove_semsurf_handle_waiters(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
-        let of_handle = |w: &SemSurfWaiter| w.client == client && w.handle == handle;
+    fn remove_semsurf_handle_waiters(
+        &mut self,
+        client: u32,
+        handle: u32,
+        semsurf_id: u32,
+        os: &mut dyn OsMemory,
+    ) {
+        let of_handle = |w: &SemSurfWaiter| {
+            w.client == client && w.handle == handle && w.semsurf_id == semsurf_id
+        };
         self.remove_semsurf_waiters(&of_handle, os);
     }
 
@@ -14324,7 +14332,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) {
         self.release_semsurf_alias(entry.client, entry.handle, Some(entry.instance), os, engine);
         if entry.instance != 0 {
-            self.remove_semsurf_handle_waiters(entry.client, entry.handle, os);
+            self.remove_semsurf_handle_waiters(entry.client, entry.handle, entry.instance, os);
             os.cancel_kernel_event(owner, entry.client, entry.handle);
             self.release_semsurf_ref(entry.instance, os, engine);
         }
