@@ -67,6 +67,7 @@ static unsigned int revoke_lost_calls, dmabuf_invalidates;
 #define wake_up_all(queue) ((void)(queue))
 #define dev_err(...) ((void)0)
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 #define pci_get_drvdata(pdev) (&(pdev)->owner)
 #define pci_clear_master(pdev) ((pdev)->owner.bus_master = false)
 #define pci_read_config_word(pdev, where, val) \
@@ -77,7 +78,9 @@ static unsigned int revoke_lost_calls, dmabuf_invalidates;
 #define nv_rs_pdev_gpu_id(pdev) (recovery_lease.gpu_id)
 #define nv_rs_gpu_owner_aer_drain_ok(owner) (assert(owner), true)
 #define nv_rs_aer_access_closed(owner) (assert(owner), false)
-#define nv_rs_gpu_owner_wait_diagnostic_open(owner, timeout) (assert(owner), (void)(timeout), true)
+static unsigned int diagnostic_timeout;
+#define nv_rs_gpu_owner_wait_diagnostic_open(owner, timeout) \
+    (assert(owner), diagnostic_timeout = (timeout), true)
 static bool lease_available = true;
 #define nv_rs_gpu_owner_pci_get(owner) (assert(owner), lease_available ? &recovery_lease : NULL)
 #define nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) (assert((gpu_id) == recovery_lease.gpu_id), ++retained_retries)
@@ -106,6 +109,7 @@ static void test_aer_callbacks(void)
     recovery_device.owner.bus_master = true;
     lease_puts = master_restores = retained_retries = revoke_lost_calls = dmabuf_invalidates = 0;
     assert(nv_rs_aer_slot_reset(&recovery_device) == PCI_ERS_RESULT_DISCONNECT);
+    assert(diagnostic_timeout == 10000);
     assert(jiffies == 100 && !recovery_device.owner.bus_master && master_restores == 0 &&
            lease_puts == 1 && retained_retries == 1 && revoke_lost_calls == 1 && dmabuf_invalidates == 1);
     puts("PCI AER slot reset: permanent quarantine disconnects without waiting or restoring Bus Master");
@@ -132,13 +136,13 @@ static void test_aer_callbacks(void)
            lease_puts == 1 && userd_ready_calls == 1);
     puts("PCI AER slot reset: boot-in-progress wait enforces deadline and recovers on wakeup");
 
-    /* Pre-enable !lease path clears Bus Master without dropping probe's pci_enable_device_mem ref. */
+    /* Lease-unavailable path clears Bus Master and disables the enabled device, like the other disconnects. */
     lease_available = false;
     recovery_device.enabled = true;
     recovery_device.owner.bus_master = true;
     lease_puts = master_restores = 0;
     assert(nv_rs_aer_slot_reset(&recovery_device) == PCI_ERS_RESULT_DISCONNECT);
-    assert(recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
+    assert(!recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
     lease_available = true;
 }
 

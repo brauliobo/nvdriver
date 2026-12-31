@@ -1487,6 +1487,7 @@ def _write_mock_headers(inc_dir: Path) -> None:
             "#define _MOCK_LINUX_JIFFIES_H\n"
             "#define HZ 250UL\n"
             "#define time_before(a, b) ((long)((a) - (b)) < 0)\n"
+            "#define jiffies_to_msecs(j) ((unsigned int)(j))\n"
             "static const unsigned long jiffies = 100UL;\n"
             "#endif\n"
         ),

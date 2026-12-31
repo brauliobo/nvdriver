@@ -1973,14 +1973,18 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 "nvidia_rs: AER error_detected did not complete BAR1 drain, or the access is closed, before slot_reset; disconnecting device\n");
         goto err_disconnect;
     }
-    /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
+    /* An admitted diagnostic open can still be on its way to reserving a boot slot. It waits only for the
+     * time left in the shared recovery deadline. */
+    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, time_before(jiffies, deadline) ?
+                                                     jiffies_to_msecs(deadline - jiffies) : 0)) {
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         goto err_disconnect;
     }
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease) {
         pci_clear_master(pdev);
+        if (pci_is_enabled(pdev))
+            pci_disable_device(pdev);
         dev_err(&pdev->dev,
                 "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                 gpu_id);

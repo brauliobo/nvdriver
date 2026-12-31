@@ -178,6 +178,7 @@ MOCK_JIFFIES_H = """\
 #define HZ 250UL
 #define jiffies 100UL
 #define time_before(a, b) ((long)((a) - (b)) < 0)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
 #endif
 """
