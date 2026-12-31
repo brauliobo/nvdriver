@@ -3128,6 +3128,18 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
+/// Quarantine-state entry point for the AER wait helpers (`pci_aer.h`). It does not use the PCI lease or
+/// the nonblocking flag yet and returns `nv_rs_gpu_pm_quarantine_state(gpu_id)`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(
+    gpu_id: u32,
+    _pci: *mut c_void,
+    _nonblocking: bool,
+) -> u32 {
+    nv_rs_gpu_pm_quarantine_state(gpu_id)
+}
+
 /// Whether the GSP-RM of `gpu_id` ended without a confirmed stop: the GPU may still reach memory it was given.
 pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
     nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE
