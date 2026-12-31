@@ -574,6 +574,13 @@ impl VfSession {
 
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
         if pri != 0 && let Some(r) = self.runlists.get_mut(runlist as usize) {
+            if r.pri != pri {
+                if r.configured_gfids != 0 {
+                    return;
+                }
+                r.config_reg = 0;
+                r.config = 0;
+            }
             (r.pri, r.chram) = (pri, chram);
         }
     }
@@ -614,8 +621,7 @@ impl VfSession {
     }
 
     pub(crate) fn guest_client(&self, gfid: Gfid, handle: u32) -> u32 {
-        self.clients.iter().find(|c| c.handle != 0 && c.gfid == gfid && c.handle == handle)
-            .map_or(0, |c| c.guest)
+        self.client(gfid, handle).map_or(0, |i| self.clients[i].guest)
     }
 
     pub(crate) fn active_client(&self, gfid: Gfid, client: u32) -> Result<usize, NvStatus> {
@@ -632,7 +638,10 @@ impl VfSession {
         let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
         let st = rm_status(reply.map_err(|(err, _)| err));
         if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
-            if slot.handle != 0 && slot.handle != handle {
+            let retry_same = slot.handle == handle
+                && slot.guest == guest
+                && slot.root_lifetime == RmObjectLifetime::AllocUnconfirmed;
+            if slot.handle != 0 && !retry_same {
                 return Err(status::INVALID_STATE);
             }
             *slot = VfClient { handle, guest, gfid, root_lifetime, ..VfClient::EMPTY };
@@ -1293,7 +1302,9 @@ mod tests {
 
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
         assert_eq!(vf.active_client(G1, 0x100), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
         assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Ok(0));
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Err(status::INVALID_STATE));
         assert_eq!(vf.record_client_alloc(0, G1, 8, 0x101, Ok(0)), Err(status::INVALID_STATE));
         assert!(vf.owns_client_handle(0x100) && !vf.owns_client_handle(0x101) && vf.active_client(G1, 0x100) == Ok(0));
         assert_eq!((vf.firmware_client(G1, 7), vf.firmware_client(G1, 0)), (Ok(0x100), Err(status::INVALID_CLIENT)));
@@ -1354,7 +1365,7 @@ mod tests {
 
     #[test]
     fn runlist_programming_and_publish_vmmu() {
-        struct MockIo { cfg100: u32, cfg10x: u32, fail_write: Option<u32>, writes: usize }
+        struct MockIo { cfg100: u32, cfg10x: u32, fail_write: Option<u32>, writes: Vec<(u32, u32)> }
         impl RegisterIo for MockIo {
             fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
                 match off {
@@ -1363,15 +1374,15 @@ mod tests {
                     _ => Ok((512 << 22) | 1),
                 }
             }
-            fn write32(&mut self, off: u32, _: u32) -> Result<(), NvStatus> {
+            fn write32(&mut self, off: u32, val: u32) -> Result<(), NvStatus> {
                 if self.fail_write == Some(off) { return Err(status::INVALID_STATE); }
-                self.writes += 1;
+                self.writes.push((off, val));
                 Ok(())
             }
         }
         assert_eq!((runlist_capacity(0), runlist_capacity(0x8000_007f), runlist_capacity(0x1fff)), (2048, 128, 8192));
 
-        let mut io = MockIo { cfg100: 0x8000_01ff, cfg10x: 0, fail_write: None, writes: 0 };
+        let mut io = MockIo { cfg100: 0x8000_01ff, cfg10x: 0, fail_write: None, writes: Vec::new() };
         let mut rl = VfRunlist::EMPTY;
         assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
         rl.pri = 0x1000;
@@ -1385,13 +1396,16 @@ mod tests {
         io.cfg10x = 0;
         io.cfg100 = 0x8000_007f;
         assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INSUFFICIENT_RESOURCES));
-        assert_eq!((rl.config_reg, io.writes), (0, 0));
+        assert_eq!((rl.config_reg, io.writes.len()), (0, 0));
 
         io.cfg100 = 0;
         io.fail_write = Some(0x1304);
         assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
         assert_eq!((rl.config_reg, rl.configured_gfids), (0x1300, 0));
+        assert_eq!(io.writes, vec![(0x1300, 0x8000_0000 | (PF_CHIDS - 1))]);
         io.fail_write = None;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Ok(()));
+        assert_eq!(io.writes[1], (0x1304, 0x8000_0000 | (PF_CHIDS << 16) | (VF_CHIDS - 1)));
         assert_eq!(rl.restore_gfid(&mut io, G1, true), Ok(()));
         assert_eq!(rl.config_reg, 0);
 
@@ -1403,12 +1417,18 @@ mod tests {
                 scrub_flush_pending: true, ready: false, ..ready_slot()
             };
             vf.record_runlist(0, 0x1000, 0);
-            let mut vio = MockIo { cfg100: 0, cfg10x: 0, fail_write: None, writes: 0 };
+            vf.runlists[0].config_reg = 0x9300;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!((vf.runlists[0].pri, vf.runlists[0].config_reg), (0x1800, 0));
+            vf.record_runlist(0, 0x1000, 0);
+            let mut vio = MockIo { cfg100: 0, cfg10x: 0, fail_write: None, writes: Vec::new() };
             assert_eq!(vf.publish_vmmu(&mut vio, G1, || Err(ETIMEDOUT), || Ok(())), false);
             assert!(!vf.slots[G1].vmmu_started && vf.slots[G1].scrub_flush_pending);
             assert_eq!(vf.publish_vmmu(&mut vio, G1, || Ok(()), || inv), inv.is_ok());
             assert_eq!((vf.slots[G1].ready, vf.runlists[0].configured_gfids != 0), (inv.is_ok(), inv.is_ok()));
             if inv.is_ok() {
+                vf.record_runlist(0, 0x3000, 0);
+                assert_eq!(vf.runlists[0].pri, 0x1000);
                 vf.record_runlist(1, 0x2000, 0);
                 vio.fail_write = Some(0x2304);
                 assert!(!vf.publish_vmmu(&mut vio, G1, || Ok(()), || Ok(())));
