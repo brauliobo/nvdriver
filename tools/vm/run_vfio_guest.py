@@ -506,7 +506,7 @@ def guest_vmlinuz(kver: str, root: Path = Path("/"), exists=privileged_exists) -
                 sh(f"cat {shlex.quote(str(image))} > {shlex.quote(str(partial))}")
             except HostStepStuck:
                 raise
-            except (subprocess.CalledProcessError, RuntimeError) as exc:
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as exc:
                 return exc
             if partial.is_file() and partial.stat().st_size > 0:
                 partial.replace(staged)

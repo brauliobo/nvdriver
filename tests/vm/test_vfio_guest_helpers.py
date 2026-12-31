@@ -5891,33 +5891,37 @@ class GuestVmlinuzTests(unittest.TestCase):
             self.assertEqual(staged.read_bytes(), b"kernel")
 
     def test_falls_back_to_boot_when_module_tree_copy_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
-            boot_img = root / "boot/vmlinuz-6.0-fallback"
-            mod_img.parent.mkdir(parents=True)
-            boot_img.parent.mkdir(parents=True)
-            mod_img.write_bytes(b"unreadable")
-            boot_img.write_bytes(b"boot-kernel")
-            calls = []
+        for err in (
+            subprocess.CalledProcessError(1, "cat", stderr="permission denied"),
+            subprocess.TimeoutExpired("cat", 30),
+        ):
+            with self.subTest(err=type(err).__name__), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
+                boot_img = root / "boot/vmlinuz-6.0-fallback"
+                mod_img.parent.mkdir(parents=True)
+                boot_img.parent.mkdir(parents=True)
+                mod_img.write_bytes(b"unreadable")
+                boot_img.write_bytes(b"boot-kernel")
+                calls = []
 
-            def fake_sh(cmd: str):
-                calls.append(cmd)
-                if str(mod_img) in cmd:
-                    raise subprocess.CalledProcessError(1, cmd, stderr="permission denied")
-                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
+                def fake_sh(cmd: str, _err=err):
+                    calls.append(cmd)
+                    if str(mod_img) in cmd:
+                        raise _err
+                    Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
 
-            with mock.patch.object(vfio, "ROOT", root), \
-                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
-                staged = vfio.guest_vmlinuz(
-                    "6.0-fallback",
-                    root=root,
-                    exists=lambda p: p.is_file() and p.stat().st_size > 0,
-                )
-            self.assertEqual(len(calls), 2)
-            self.assertIn(str(mod_img), calls[0])
-            self.assertIn(str(boot_img), calls[1])
-            self.assertEqual(staged.read_bytes(), b"boot-kernel")
+                with mock.patch.object(vfio, "ROOT", root), \
+                        mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                    staged = vfio.guest_vmlinuz(
+                        "6.0-fallback",
+                        root=root,
+                        exists=lambda p: p.is_file() and p.stat().st_size > 0,
+                    )
+                self.assertEqual(len(calls), 2)
+                self.assertIn(str(mod_img), calls[0])
+                self.assertIn(str(boot_img), calls[1])
+                self.assertEqual(staged.read_bytes(), b"boot-kernel")
 
     def test_same_release_host_kernel_update_refreshes_cached_image(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6045,17 +6049,21 @@ class VgpuDriverAndMachineUuidTests(unittest.TestCase):
             self.assertEqual(cmds, [])
 
     def test_cli_rejects_invalid_vfio_driver_and_machine_uuid(self) -> None:
-        for argv in (
-            ["run_vfio_guest.py", "--vfio-driver", "../bad"],
-            ["run_vfio_guest.py", "--vfio-driver", ""],
-            ["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"],
-            ["run_vfio_guest.py", "--machine-uuid", ""],
+        for argv, expected in (
+            (["run_vfio_guest.py", "--vfio-driver", "../bad"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", ""], "--vfio-driver must not be empty"),
+            (["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"], "invalid machine UUID"),
+            (["run_vfio_guest.py", "--machine-uuid", ""], "--machine-uuid must not be empty"),
         ):
             with mock.patch.object(vfio.sys, "argv", argv), \
-                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                    mock.patch.object(
+                        vfio, "root_refusal", side_effect=AssertionError("must not reach root_refusal")
+                    ), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                 with self.assertRaises(SystemExit) as cm:
                     vfio._main(vfio.SignalFlag())
                 self.assertEqual(cm.exception.code, 2)
+                self.assertIn(expected, err.getvalue())
 
 
 if __name__ == "__main__":
