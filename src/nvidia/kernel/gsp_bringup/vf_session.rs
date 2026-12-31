@@ -726,13 +726,18 @@ impl VfSession {
         self.slot(gfid)?;
         let ch = self.channel_for_doorbell(gfid, (token >> 16) & 0x7f, token & VF_DOORBELL_CHID_MASK)?;
         self.active_client(gfid, ch.client).ok()?;
-        (ch.phase == VfChannelPhase::Allocated && ch.lifetime == RmObjectLifetime::Live).then_some(ch)
+        Some(ch)
     }
 
-    /// A VF's channels live only in its own partition, so a doorbell looks at those 64 records alone.
+    /// A VF's channels live only in its own partition, so a doorbell looks at live records there alone.
     pub(crate) fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
-        self.channels.of(gfid).iter()
-            .find(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == chid)
+        self.channels.of(gfid).iter().find(|ch| {
+            ch.client != 0
+                && ch.phase == VfChannelPhase::Allocated
+                && ch.lifetime == RmObjectLifetime::Live
+                && ch.runlist == runlist
+                && ch.guest_chid == chid
+        })
     }
 
     /// A VF is ready once its VMMU segments, the PF TLB and every runlist's ChID range for it are in hardware.
@@ -1370,6 +1375,9 @@ mod tests {
         assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 4);
         assert_eq!(vf.confirm_free(0, 0x40, Ok(0)), NvStatus::OK);
         assert!(vf.channel_for_token(G1, tok3).is_none());
+        let slot4 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot4, mk_ch(5, 1, 5, 0xa000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 5);
         assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(vf.channel_for_token(G1, tok).is_none());
 
