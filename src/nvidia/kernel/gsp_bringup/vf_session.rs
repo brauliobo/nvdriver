@@ -1184,11 +1184,11 @@ pub(crate) fn translate_reserved_pdes(
     )
 }
 
+/// `NV2080_ENGINE_TYPE_COPY(ce_idx)` for `ce_idx < 20`; every caller stays in that range.
 pub(crate) fn ce_engine_type(ce_idx: usize) -> usize {
-    u32::try_from(ce_idx)
-        .ok()
-        .and_then(copy_engine_nv2080_type)
-        .map_or_else(|| 0x34 + (ce_idx - 10), |t| t as usize)
+    let engine = u32::try_from(ce_idx).ok().and_then(copy_engine_nv2080_type);
+    debug_assert!(engine.is_some(), "copy engine index {ce_idx} out of range");
+    engine.map_or(0, |t| t as usize)
 }
 
 /// Clears copy engines stubbed out by GSP-RM (`NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`, no PCE assigned)
