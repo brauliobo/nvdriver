@@ -136,13 +136,13 @@ static void test_aer_callbacks(void)
            lease_puts == 1 && userd_ready_calls == 1);
     puts("PCI AER slot reset: boot-in-progress wait enforces deadline and recovers on wakeup");
 
-    /* Pre-enable !lease path clears Bus Master without dropping probe's pci_enable_device_mem ref. */
+    /* Lease-unavailable path clears Bus Master and disables the device, as the other failure paths do. */
     lease_available = false;
     recovery_device.enabled = true;
     recovery_device.owner.bus_master = true;
     lease_puts = master_restores = 0;
     assert(nv_rs_aer_slot_reset(&recovery_device) == PCI_ERS_RESULT_DISCONNECT);
-    assert(recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
+    assert(!recovery_device.enabled && !recovery_device.owner.bus_master && lease_puts == 0 && master_restores == 0);
     lease_available = true;
 }
 
@@ -164,10 +164,16 @@ int main(void)
         release.tick += 2;
     }
 
-    /* Expired deadline on entry still samples live state: NONE and PERMANENT are preserved,
-     * while pending states fail closed to UNCONFIRMED without sleeping. */
+    /* Normal timeout: a pending state waits up to the deadline, then fails closed to UNCONFIRMED. */
     release.tick = deadline;
     release.state = NV_RS_PM_QUARANTINE_UNCONFIRMED;
+    assert(nv_rs_aer_wait_quarantine(lease.gpu_id, &lease, deadline, &boot, &rmapi) ==
+           NV_RS_PM_QUARANTINE_UNCONFIRMED);
+    assert(jiffies == deadline && waits == 4);
+
+    /* Expired deadline on entry (jiffies already at the deadline) still samples live state without sleeping:
+     * NONE and PERMANENT are preserved, while pending states fail closed to UNCONFIRMED. */
+    quarantine = NV_RS_PM_QUARANTINE_UNCONFIRMED;
     assert(nv_rs_aer_wait_quarantine(lease.gpu_id, &lease, deadline, &boot, &rmapi) ==
            NV_RS_PM_QUARANTINE_UNCONFIRMED);
     assert(jiffies == deadline && waits == 4);
