@@ -298,6 +298,16 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         dash_dir = img_dir / "-dir"; dash_dir.mkdir()
         r_dash = self.run_sh(f'cd "{img_dir}" && copy_module_image m.ko.gz -dir/out.ko')
         self.assertEqual((r_dash.returncode, (dash_dir / "out.ko").read_bytes()), (0, b"GZ-KO-DATA"), r_dash.stderr)
+        other = img_dir / "other.ko"; other.write_bytes(b"OTHER-TARGET")
+        dst_sym = img_dir / "dst_sym.ko"; os.symlink(other, dst_sym)
+        r_sym = self.run_sh(f'copy_module_image "{raw}" "{dst_sym}"')
+        self.assertEqual((r_sym.returncode, dst_sym.is_symlink(), dst_sym.read_bytes(), other.read_bytes()), (0, False, b"ELF-KO-DATA", b"OTHER-TARGET"), r_sym.stderr)
+        unreadable = img_dir / "no_read.ko"; unreadable.write_bytes(b"X"); unreadable.chmod(0o000)
+        try:
+            self.assertNotEqual(self.run_sh(f'copy_module_image "{unreadable}" "{keep_out}"').returncode, 0)
+            self.assertEqual((keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (b"KEEP-EXISTING", []))
+        finally:
+            unreadable.chmod(0o644)
         gz_orig = gz.read_bytes(); gz_link = img_dir / "link.ko.gz"; os.symlink(gz, gz_link)
         for alias in (gz, gz_link):
             self.assertNotEqual(self.run_sh(f'copy_module_image "{gz}" "{alias}"').returncode, 0, alias)
