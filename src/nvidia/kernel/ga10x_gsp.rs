@@ -3575,6 +3575,13 @@ impl Ga10xGsp {
         }
     }
 
+    fn free_malformed_slots(&self) -> usize {
+        self.watched_malformed
+            .iter()
+            .filter(|w| w.0 == 0 || self.answered_since(w.1))
+            .count()
+    }
+
     fn record_malformed_watch(&mut self, function: u32, seq: u32) {
         if self.watched_malformed.contains(&(function, seq)) {
             return;
@@ -3602,22 +3609,32 @@ impl Ga10xGsp {
     }
 
     /// The record of the latest failed RPC, preserved across deferred `flush_async` sends.
+    /// Reserves capacity in `watched_malformed` so any accepted watch can be settled on a malformed reply
+    /// without evicting unreleased settlements (`watched_len <= free_malformed_slots()`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn watch_last_request(&mut self) -> Option<StaleMark> {
         let (function, seq) = self.last_failed;
         if function == 0 {
             return None;
         }
-        if self.last_failed_malformed == (function, seq) {
-            self.last_failed_malformed = (0, 0);
-            self.record_malformed_watch(function, seq);
-            return Some(StaleMark { function, seq });
-        }
         let len = self.watched_len.min(self.watched.len());
         if self.watched[..len].iter().any(|&w| w == (function, seq))
             || self.watched_malformed.contains(&(function, seq))
         {
             return Some(StaleMark { function, seq });
+        }
+        let free = self.free_malformed_slots();
+        if self.last_failed_malformed == (function, seq) {
+            if len >= free {
+                return None;
+            }
+            self.last_failed_malformed = (0, 0);
+            self.record_malformed_watch(function, seq);
+            return Some(StaleMark { function, seq });
+        }
+        let needed = (len + 1).min(self.watched.len());
+        if needed > free {
+            return None;
         }
         let slot = if len < self.watched.len() {
             self.watched_len = len + 1;
@@ -13282,14 +13299,17 @@ mod tests {
                 ms.push(m);
             }
             assert!(ms.len() > LATE_REPLY_WATCHES && ms.iter().all(|&m| !g.awaits_late_reply(m)));
-            let overflow = test_watch(g, f, 200);
-            g.settle_malformed_watch(f, 200, false);
+            // With all settlement slots held by unreleased marks, `watch_last_request` refuses new marks
+            // rather than accepting one whose settlement cannot be retained; releasing one restores capacity.
+            (g.rpc_seq = 201, g.mark_stale(f, 200));
+            assert_eq!(g.watch_last_request(), None);
             assert!(ms.iter().all(|&m| !g.awaits_late_reply(m)) && g.answered.is_none());
             g.release_late_reply(ms[0]);
+            let recovered = g.watch_last_request().unwrap();
+            assert!(g.awaits_late_reply(recovered));
             g.settle_malformed_watch(f, 200, false);
-            g.record_malformed_watch(f, 200);
-            assert!(!g.awaits_late_reply(overflow) && ms[1..].iter().all(|&m| !g.awaits_late_reply(m)));
-            g.release_late_reply(overflow);
+            assert!(!g.awaits_late_reply(recovered) && ms[1..].iter().all(|&m| !g.awaits_late_reply(m)));
+            g.release_late_reply(recovered);
             ms.into_iter().skip(1).for_each(|m| g.release_late_reply(m));
         });
     }
