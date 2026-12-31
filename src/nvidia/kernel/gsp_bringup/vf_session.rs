@@ -1089,6 +1089,8 @@ pub(crate) fn vf_answer_license_control(cmd: u32, st: NvStatus, params: &mut [u8
     }
     if cmd == CMD_BINAPI_LICENSE_STATE && params.len() >= 176 {
         if st == NvStatus::OK && rd32(params, 0) == VF_LICENSE_STATE_LICENSED { return NvStatus::OK; }
+        // stock divergence SD-5295: stock reports NOT_SUPPORTED/unlicensed here; we force the state to
+        // LICENSED and return OK so mediated VF clients on consumer GPUs proceed.
         if st == NvStatus::OK || st == NvStatus::NOT_SUPPORTED {
             if st == NvStatus::NOT_SUPPORTED { zero(params); }
             wr32(params, 0, VF_LICENSE_STATE_LICENSED);
@@ -1118,6 +1120,23 @@ pub(crate) fn translate_fbmem(
     Ok(())
 }
 
+/// Two passes over `offs`: validate every entry (`entry` reads `(bytes, framebuffer)`), then write
+/// back the translated SPAs, so a failing later entry leaves earlier entries unmodified.
+fn translate_fbmem_entries(
+    slot: &VfVmmuSlot, p: &mut VfParams,
+    offs: impl Iterator<Item = usize> + Clone,
+    entry: impl Fn(&VfParams, usize) -> Result<(u64, bool), NvStatus>,
+) -> Result<(), NvStatus> {
+    for write in [false, true] {
+        for off in offs.clone() {
+            let (bytes, framebuffer) = entry(&*p, off)?;
+            if write { translate_fbmem(slot, p, off, bytes, framebuffer)?; }
+            else { fbmem_spa(slot, p, off, bytes, framebuffer)?; }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn translate_context_control(
     slot: &VfVmmuSlot, cmd: u32, p: &mut VfParams,
 ) -> Result<(), NvStatus> {
@@ -1129,14 +1148,10 @@ pub(crate) fn translate_context_control(
         CTRL_CMD_GPU_PROMOTE_CTX => {
             let count = p.u32(0x28)? as usize;
             if count > 16 { return Err(status::INVALID_PARAM_STRUCT); }
-            for write in [false, true] {
-                for off in (0..count).map(|i| 0x30 + i * 32) {
-                    let (bytes, attr) = (p.u64(off + 16)?, p.u32(off + 24)?);
-                    if write { translate_fbmem(slot, p, off, bytes, attr & 3 == 0)?; }
-                    else { fbmem_spa(slot, p, off, bytes, attr & 3 == 0)?; }
-                }
-            }
-            Ok(())
+            translate_fbmem_entries(
+                slot, p, (0..count).map(|i| 0x30 + i * 32),
+                |q, off| Ok((q.u64(off + 16)?, q.u32(off + 24)? & 3 == 0)),
+            )
         }
         _ => Err(status::INVALID_PARAM_STRUCT),
     }
@@ -1156,14 +1171,10 @@ pub(crate) fn translate_reserved_pdes(
     let levels = rd32(block, 0x20) as usize;
     if levels > 6 { return Err(status::INVALID_PARAM_STRUCT); }
     let mut p = VfParams(block);
-    for write in [false, true] {
-        for off in (0..levels).map(|i| 0x28 + i * 24) {
-            let (bytes, aperture) = (p.u64(off + 8)?, p.u32(off + 16)?);
-            if write { translate_fbmem(slot, &mut p, off, bytes, aperture == 1)?; }
-            else { fbmem_spa(slot, &p, off, bytes, aperture == 1)?; }
-        }
-    }
-    Ok(())
+    translate_fbmem_entries(
+        slot, &mut p, (0..levels).map(|i| 0x28 + i * 24),
+        |q, off| Ok((q.u64(off + 8)?, q.u32(off + 16)? == 1)),
+    )
 }
 
 #[cfg(test)]
