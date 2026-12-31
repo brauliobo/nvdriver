@@ -230,6 +230,16 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             fail = self.run_sh(f'activation_via_sudo=1; activation_configure_journal "{restore}" dev-reload && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"')
             self.assertNotEqual(fail.returncode, 0, glob_pat)
             self.assertEqual(list(restore.glob(glob_pat)) + list(self.run_dir.glob(glob_pat)), [], glob_pat)
+        for dir_dest, check_cmd in (
+            (restore / "module-installation", f'activation_configure_journal "{restore}" && activation_read_journal'),
+            (self.run_dir / "activation.pending", "activation_pending_workspace dev-reload"),
+        ):
+            if dir_dest.exists(): dir_dest.unlink()
+            dir_dest.mkdir()
+            w = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"')
+            self.assertNotEqual(w.returncode, 0, dir_dest); self.assertEqual(list(dir_dest.iterdir()), [], dir_dest)
+            self.assertNotEqual(self.run_sh(check_cmd).returncode, 0, check_cmd)
+            dir_dest.rmdir()
 
     def test_activation_read_journal(self):
         restore, aid = self.tmp / "restore", "b" * 32

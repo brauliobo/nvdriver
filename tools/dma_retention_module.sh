@@ -262,7 +262,7 @@ RECORD
     [ "$journal_kind" = disk ] || journal_line="$journal_line $previous_core_instance $activation_id $restore_activation_id"
     journal_file=$installation_snapshot.$$
     if ! printf '%s\n' "$journal_line" | activation_root tee -- "$journal_file" >/dev/null ||
-        ! activation_root mv -f -- "$journal_file" "$installation_snapshot"; then
+        ! activation_root mv -fT -- "$journal_file" "$installation_snapshot"; then
         activation_root rm -f -- "$journal_file" >/dev/null 2>&1 || :; return 1
     fi
     activation_root rm -f -- "$dependency_restore_pending" "$disk_rollback_done" \
@@ -275,7 +275,7 @@ RECORD
         activation_root tee -- "$pending_file" >/dev/null; then
         pending_ok=1
     fi
-    if [ "$pending_ok" -ne 1 ] || ! activation_root mv -f -- "$pending_file" "$activation_pending"; then
+    if [ "$pending_ok" -ne 1 ] || ! activation_root mv -fT -- "$pending_file" "$activation_pending"; then
         activation_root rm -f -- "$pending_file" >/dev/null 2>&1 || :; return 1
     fi
 )
