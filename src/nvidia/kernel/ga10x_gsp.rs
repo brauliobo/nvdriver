@@ -1204,6 +1204,8 @@ pub(crate) struct Ga10xGsp {
     /// Unlike the stale ring, an entry stays recognized when its reply arrives even if later stale records wrap.
     watched: [(u32, u32); LATE_REPLY_WATCHES],
     watched_next: usize,
+    /// `(function, seq)` of the most recent failed synchronous RPC (`0` = none), preserved across `flush_async`.
+    last_failed: (u32, u32),
     /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
     /// has been processed.
     answered: Option<u32>,
@@ -3010,14 +3012,18 @@ impl Ga10xGsp {
     fn mark_stale(&mut self, function: u32, seq: u32) {
         self.stale[self.stale_next % self.stale.len()] = (function, seq);
         self.stale_next = self.stale_next.wrapping_add(1);
+        self.last_failed = if function != 0 && seq == self.rpc_seq.wrapping_sub(1) {
+            (function, seq)
+        } else {
+            (0, 0)
+        };
     }
 
-    /// The record of the latest request, when the transport gave up on its reply; the caller now waits on it.
+    /// The record of the latest failed RPC, preserved across deferred `flush_async` sends.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn watch_last_request(&mut self) -> Option<StaleMark> {
-        let index = self.stale_next.checked_sub(1)?;
-        let (function, seq) = self.stale[index % self.stale.len()];
-        if function == 0 || seq != self.rpc_seq.wrapping_sub(1) {
+        let (function, seq) = self.last_failed;
+        if function == 0 {
             return None;
         }
         if self.watched.iter().any(|&w| w == (function, seq)) {
@@ -3786,14 +3792,17 @@ impl Ga10xGsp {
             self.ecc_acks_owed = 0;
             return;
         };
+        let saved_last_failed = self.last_failed;
         while self.ecc_ack_owed() {
             let Err((e, published)) = self.send_async(f, &[], no_wait) else {
+                self.last_failed = saved_last_failed;
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
                 self.deferred_ack_logged = false;
                 self.ecc_ack_failed = false;
                 continue;
             };
+            self.last_failed = saved_last_failed;
             self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(u8::from(counted));
             // one line for a run of passes that do not count: they come every 1 ms while the RPC is parked
             if counted || !self.deferred_ack_logged {
@@ -5059,6 +5068,7 @@ impl Ga10xGsp {
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
     #[inline(never)]
     pub fn rpc(&mut self, function: u32, tx: &[u8], rx: &mut [u8]) -> Result<(u32, usize), i32> {
+        self.last_failed = (0, 0);
         if self.rpc_refused() {
             return Err(ENODEV);
         }
@@ -5097,6 +5107,7 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        self.last_failed = (0, 0);
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
@@ -11972,6 +11983,7 @@ mod tests {
         // Next watch on a full table evicts watched_next % len (slot 2).
         gsp.rpc_seq = 22;
         gsp.mark_stale(function, 21);
+        gsp.rpc_seq = 23; // e.g. deferred flush_async ACK advanced rpc_seq without touching last_failed
         let evicted_in = gsp.watch_last_request().unwrap();
         assert_eq!(gsp.watched[2], (function, 21));
         assert!(!gsp.watched.contains(&(function, 12)));
