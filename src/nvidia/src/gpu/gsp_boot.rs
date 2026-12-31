@@ -2009,19 +2009,11 @@ pub mod riscv_reg {
     pub const RISCV_CPUCTL_HALTED: u32 = 1 << 4;
     /// `NV_PRISCV_RISCV_CPUCTL_ACTIVE_STAT` (7:7), GA102 and later.
     pub const RISCV_CPUCTL_ACTIVE_STAT: u32 = 1 << 7;
-    /// The RISC-V core registers `kflcnDumpCoreRegs_GA102` (`_nv040454rm` `[A]`) reads on a GSP RPC timeout, in its
-    /// order, as offsets from the RISC-V base: CPUCTL, IRQMASK, IRQDEST, RPC (the PC), IRQDELEG, PRIV_ERR_STAT,
-    /// PRIV_ERR_INFO, PRIV_ERR_ADDR_HI, PRIV_ERR_ADDR, HUB_ERR_STAT.
-    pub const CORE_DUMP_GA102: [u32; 10] = [
-        0x388, 0x528, 0x52c, 0x3ec, 0x534, 0x500, 0x504, 0x50c, 0x508, 0x510,
-    ];
-
     /// A GA102+ RISC-V core that stopped executing: `CPUCTL` read back as a register value (not a PRI error
     /// `0xbadxxxxx` or an all-ones bus error) with `HALTED` set and `ACTIVE_STAT` clear. GSP-RM halts its core when it
     /// takes a fatal trap or enters ICD; it then answers nothing until the GPU is reset.
     pub const fn riscv_core_halted(cpuctl: u32) -> bool {
-        cpuctl != u32::MAX
-            && cpuctl >> 20 != 0xbad
+        !super::super::bar0_poll::is_pri_fault_word(cpuctl)
             && cpuctl & RISCV_CPUCTL_HALTED != 0
             && cpuctl & RISCV_CPUCTL_ACTIVE_STAT == 0
     }
