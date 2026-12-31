@@ -2206,9 +2206,7 @@ impl VgpuSession {
         };
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
-        if self.setup_complete
-            || self.retirement_pending.is_some()
-            || self.has_unpublished_reply()
+        if self.setup_complete || self.retirement_pending.is_some() || self.has_unpublished_reply()
         {
             let prepared = backend.prepare_setup_response(resp_gpa, resp_bytes.len())?;
             let retired = self.retire_session(backend);
@@ -5865,15 +5863,23 @@ mod tests {
         let big = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size128K);
         s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, big as u32, &mut fb)
             .unwrap();
-        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, (big >> 32) as u32, &mut fb)
-            .unwrap();
+        s.bar0_write32(
+            bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+            (big >> 32) as u32,
+            &mut fb,
+        )
+        .unwrap();
         assert_eq!(s.handle_doorbell(db, &mut fb), Err(-22));
         assert!(s.pending_setup.is_none() && s.response_buf_gpa == Some(resp_c_gpa));
         let small = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
         s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, small as u32, &mut fb)
             .unwrap();
-        s.bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, (small >> 32) as u32, &mut fb)
-            .unwrap();
+        s.bar0_write32(
+            bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+            (small >> 32) as u32,
+            &mut fb,
+        )
+        .unwrap();
         fb.fail_write_gpa = None;
         fb.write_guest_mem(CTRL_GPA, &ctrl_a).unwrap();
         s.handle_doorbell(db, &mut fb).unwrap();
