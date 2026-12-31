@@ -4,6 +4,7 @@ use nv_rs_core::dma::BackendError as Errno;
 use nv_rs_core::gpu::{ga10x_gsp as fw, gsp_gmc};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
 
@@ -88,7 +89,15 @@ struct Ga10xGsp {
     gmc: bool,
     strict: bool,
     turing: bool,
+    pci: *mut c_void,
+    log_mirror: [*mut u8; 8],
+    log_seen: [u64; 8],
 }
+// libos_init's retained-capture and mirror calls. No capture is retained here, and no host mirror is allocated, so
+// each ring is served live, as when a mirror cannot be had.
+unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 0 }
+fn drop_retained_logs_for_new_boot(_: u32) {}
+fn alloc_zeroed(_: usize) -> *mut u8 { ptr::null_mut() }
 impl Ga10xGsp {
     fn tu_falcons(&self) -> bool { self.turing }
     fn queues_init_gmc(&mut self) -> Result<(), i32> { self.dma.step() }
@@ -117,6 +126,7 @@ fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize, strict:
         #[cfg(zero_fb_heap)]
         zero_fb_heap: DmaBuf::default(),
         gmc: profile.is_some(), strict, turing,
+        pci: ptr::null_mut(), log_mirror: [ptr::null_mut(); 8], log_seen: [0; 8],
     };
     assert!(!zero_fb || cfg!(zero_fb_heap));
     let result = g.libos_init();

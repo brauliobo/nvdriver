@@ -28032,7 +28032,9 @@ mod tests {
             let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
             wr(&mut info, 4, mask);
             if let Some(idx) = logic {
-                info[0x3f + idx * 0x44] = ht::VOLT_RAIL_DOMAIN_LOGIC;
+                info[ht::VOLT_RAIL_INFO_BASE
+                    + idx * ht::VOLT_RAIL_INFO_STRIDE
+                    + ht::VOLT_RAIL_INFO_DOMAIN_OFF] = ht::VOLT_RAIL_DOMAIN_LOGIC;
             }
             control_reply(cmd, 0, &info)
         });

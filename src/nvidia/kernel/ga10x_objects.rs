@@ -116,10 +116,27 @@ const fn tsg_ctx_va(slot: usize, id: u16) -> u64 {
     base + id as u64 * (TSG_CTX_VA_STRIDE / 3)
 }
 
+/// Firmware lifetime of a tracked non-implicit TSG slot.
+/// Mirrors `gsp_bringup::vf_session::RmObjectLifetime` locally while `vf_session` remains private
+/// to `gsp_bringup` in this split PR (avoids cross-module edits outside `ga10x_objects.rs`).
+/// Variant 0 is `Live` so zero-initialized `Objects` / `Ga10xGpu` slots start in a valid state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TsgLifetime {
+    Live = 0,
+    #[cfg_attr(not(test), allow(dead_code))]
+    AllocUnconfirmed = 1,
+    #[cfg_attr(not(test), allow(dead_code))]
+    FreeUnconfirmed = 2,
+}
+
 #[derive(Clone, Copy)]
 struct Tsg {
     client: u32,
     handle: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    parent: u32,
+    lifetime: TsgLifetime,
     /// True for kernel-synthesized implicit TSGs created for standalone channels;
     /// excluded from explicit handle lookups so client TSG handles can never collide.
     implicit: bool,
@@ -130,6 +147,7 @@ struct Tsg {
     vas: u32,
     mthd_size: u32,
     mthd: [u64; 2],
+    mthd_promoted: bool,
     ctx_promoted: bool,
     ctx: [u64; 3],
     ctx_size: [u64; 3],
@@ -150,6 +168,10 @@ fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
 }
 
 impl Tsg {
+    fn is_live(&self) -> bool {
+        self.lifetime == TsgLifetime::Live
+    }
+
     fn is_empty(&self) -> bool {
         self.handle == 0 && self.ctx_map_root == 0
     }
@@ -520,12 +542,24 @@ impl Objects {
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
     }
 
+    fn live_tsg(&self, client: u32, handle: u32) -> Option<usize> {
+        self.tsg(client, handle).filter(|&i| self.tsg[i].is_live())
+    }
+
+    fn require_live_tsg(&self, client: u32, handle: u32) -> Result<usize, i32> {
+        let i = self.tsg(client, handle).ok_or(EINVAL)?;
+        if !self.tsg[i].is_live() {
+            return Err(EBUSY);
+        }
+        Ok(i)
+    }
+
     /// The error context a channel allocated under `client`'s `parent` inherits when it names none: the TSG's
     /// `hObjectError` when `parent` is one of the client's TSGs, else 0. Stock `kchannelConstruct_IMPL`
     /// (kernel_channel.c:511-517 of 580.178.04) takes `pKernelChannelGroupApi->hErrorContext` for a NULL
     /// `hObjectError`.
     pub(crate) fn tsg_error_context(&mut self, client: u32, parent: u32) -> u32 {
-        self.tsg(client, parent).map_or(0, |t| self.tsg[t].h_error)
+        self.live_tsg(client, parent).map_or(0, |t| self.tsg[t].h_error)
     }
 
     fn chan_tsg(&self, c: usize) -> Option<usize> {
@@ -635,6 +669,37 @@ impl Objects {
 
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    /// True when no channel ID at or above `pf_chids` is currently allocated to PF channels,
+    /// so `[pf_chids, CHIDS)` can be partitioned for VF runlist channels.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn vf_can_partition_chids(&self, pf_chids: usize) -> bool {
+        (pf_chids..CHIDS).all(|chid| !self.chid_used(chid))
+    }
+
+    /// Returns `(engine, mthd, mthd_size)` for a live non-implicit TSG tracked under `(client, handle)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn vf_tsg(&self, client: u32, handle: u32) -> Option<(u32, [u64; 2], u32)> {
+        let t = &self.tsg[self.live_tsg(client, handle)?];
+        Some((t.engine, t.mthd, t.mthd_size))
+    }
+
+    /// True when `(client, handle)` names a non-implicit TSG whose allocation or free is still
+    /// unconfirmed in GSP-RM and must be reconciled before reuse.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn vf_tsg_free_pending(&self, client: u32, handle: u32) -> bool {
+        self.tsg(client, handle).is_some_and(|i| !self.tsg[i].is_live())
+    }
+
+    /// True when `(client, handle)` names a live non-implicit TSG whose host-owned fault method
+    /// buffers were already allocated and promoted to GSP-RM by `tsg_alloc`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn vf_tsg_has_promoted_method_buffers(&self, client: u32, handle: u32) -> bool {
+        self.live_tsg(client, handle).is_some_and(|i| {
+            let t = &self.tsg[i];
+            t.mthd_promoted && t.mthd_size != 0 && t.mthd[0] != 0 && t.mthd[1] != 0
+        })
     }
 
     pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
@@ -1868,8 +1933,11 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
         let t = &mut g.objs.tsg[i];
         t.handle = 0;
         t.client = 0;
+        t.parent = 0;
+        t.lifetime = TsgLifetime::Live;
         t.implicit = false;
         t.privileged = false;
+        t.mthd_promoted = false;
         t.ctx_promoted = false;
         t.subctx = 0;
         t.h_error = 0;
@@ -1993,12 +2061,15 @@ pub(crate) fn tsg_alloc(
         let t = &mut g.objs.tsg[slot];
         t.client = client;
         t.handle = object;
+        t.parent = parent;
+        t.lifetime = TsgLifetime::Live;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
         t.vas = vas;
         t.mthd_size = size;
         t.mthd = [0; 2];
+        t.mthd_promoted = false;
         t.ctx_promoted = false;
         t.ctx = [0; 3];
         t.subctx = 0;
@@ -2035,7 +2106,10 @@ pub(crate) fn tsg_alloc(
         size,
     );
     match r {
-        Ok(0) => Ok(0),
+        Ok(0) => {
+            g.objs.tsg[slot].mthd_promoted = true;
+            Ok(0)
+        }
         other => {
             // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
             let freed = g.rm_free(client, parent, object);
@@ -2070,7 +2144,7 @@ pub(crate) fn ctxshare_alloc(
     {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
-    let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
+    let t = g.objs.require_live_tsg(client, parent)?;
     let slot = g
         .objs
         .share
@@ -2154,6 +2228,9 @@ pub(crate) fn channel_alloc(
     // SAFETY: `nv_rs_os_capable_admin` queries current task capability with no pointer args.
     let admin = unsafe { nv_rs_os_capable_admin() };
     if let Some(t) = tsg_idx {
+        if !g.objs.tsg[t].is_live() {
+            return Err(EBUSY);
+        }
         if g.objs.tsg[t].privileged != admin {
             return Ok(ST_INSUFFICIENT_PERMISSIONS);
         }
@@ -2920,12 +2997,15 @@ pub(crate) fn gr_object_alloc(
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
+        lt.parent = 0;
+        lt.lifetime = TsgLifetime::Live;
         lt.implicit = true;
         lt.privileged = g.objs.chan[c].privileged;
         lt.engine = g.objs.chan[c].engine;
         lt.vas = ch_vas;
         lt.mthd = [0, 0];
         lt.mthd_size = 0;
+        lt.mthd_promoted = false;
         lt.ctx_promoted = false;
         lt.ctx = [0; 3];
         lt.ctx_size = [0; 3];
@@ -2946,7 +3026,7 @@ pub(crate) fn gr_object_alloc(
             return Err(EINVAL);
         }
     } else {
-        g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?
+        g.objs.require_live_tsg(client, tsg_handle)?
     };
     // Ok also when the golden context is in place and only the cleanup of its attempt is pending
     if !g.golden_done || g.golden_held.held {
@@ -8567,5 +8647,128 @@ pub(crate) mod tests {
                 assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
+    }
+
+    #[test]
+    fn vf_can_partition_chids_checks_pf_boundary_and_tail_occupancy() {
+        let mut o = zeroed_objects();
+        assert!(o.vf_can_partition_chids(0));
+        assert!(o.vf_can_partition_chids(128));
+        assert!(o.vf_can_partition_chids(CHIDS));
+        assert!(o.vf_can_partition_chids(CHIDS + 1));
+
+        for chid in [0, CHID_MIN, 127] {
+            o.chid_set(chid, true);
+        }
+        assert!(o.vf_can_partition_chids(128));
+        assert!(!o.vf_can_partition_chids(127));
+        assert!(!o.vf_can_partition_chids(0));
+
+        o.chid_set(128, true);
+        assert!(!o.vf_can_partition_chids(128));
+        assert!(o.vf_can_partition_chids(129));
+        o.chid_set(128, false);
+        assert!(o.vf_can_partition_chids(128));
+
+        o.chid_set(CHIDS - 1, true);
+        assert!(!o.vf_can_partition_chids(128));
+        assert!(!o.vf_can_partition_chids(CHIDS - 1));
+        assert!(o.vf_can_partition_chids(CHIDS));
+        o.chid_set(CHIDS - 1, false);
+        assert!(o.vf_can_partition_chids(128));
+    }
+
+    #[test]
+    fn vf_tsg_queries_respect_implicit_lifetime_and_method_buffers() {
+        let mut o = zeroed_objects();
+        assert_eq!(o.tsg[0].lifetime, TsgLifetime::Live);
+        assert_eq!(o.vf_tsg(1, 3), None);
+        assert!(!o.vf_tsg_free_pending(1, 3));
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+
+        let t0 = &mut o.tsg[0];
+        (t0.client, t0.parent, t0.handle, t0.implicit) = (1, 2, 0x5a00_0008, true);
+        (t0.engine, t0.mthd_size, t0.mthd, t0.h_error) = (1, 0x1000, [0x1000, 0x2000], 0x77);
+        o.note_tsg_used(0);
+        assert_eq!(o.vf_tsg(1, 0x5a00_0008), None);
+        assert!(!o.vf_tsg_free_pending(1, 0x5a00_0008));
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 0x5a00_0008));
+        assert_eq!(o.tsg_error_context(1, 0x5a00_0008), 0);
+
+        let t1 = &mut o.tsg[1];
+        (t1.client, t1.parent, t1.handle, t1.engine, t1.h_error) = (1, 2, 3, 0x0b, 0x88);
+        (t1.mthd_size, t1.mthd) = (0x1000, [0x1_0000_0000, 0]);
+        o.note_tsg_used(1);
+        assert_eq!(o.vf_tsg(1, 3), Some((0x0b, [0x1_0000_0000, 0], 0x1000)));
+        assert_eq!(o.tsg_error_context(1, 3), 0x88);
+        assert!(!o.vf_tsg_free_pending(1, 3));
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+
+        o.tsg[1].mthd[1] = 0x1_0000_1000;
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+        o.tsg[1].mthd_promoted = true;
+        assert!(o.vf_tsg_has_promoted_method_buffers(1, 3));
+        o.tsg[1].mthd_size = 0;
+        assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+        o.tsg[1].mthd_size = 0x1000;
+
+        for lifetime in [TsgLifetime::AllocUnconfirmed, TsgLifetime::FreeUnconfirmed] {
+            o.tsg[1].lifetime = lifetime;
+            assert_eq!(o.vf_tsg(1, 3), None);
+            assert_eq!(o.tsg_error_context(1, 3), 0);
+            assert!(o.vf_tsg_free_pending(1, 3));
+            assert!(!o.vf_tsg_has_promoted_method_buffers(1, 3));
+        }
+    }
+
+    #[test]
+    fn non_live_tsg_guards_reject_consumers_and_tsg_release_resets_parent_and_lifetime() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        let mut size_ok = [0u8; CH + 4];
+        fw::wr32(&mut size_ok, CH, 0x1000).unwrap();
+        let alloc_ok = [0u8; AH + 16];
+        let mut free_err = [0u8; 16];
+        fw::wr32(&mut free_err, 12, ST_NOT_SUPPORTED).unwrap();
+        let replies = [
+            (fw::function::GSP_RM_CONTROL, &size_ok[..]),
+            (fw::function::GSP_RM_ALLOC, &alloc_ok[..]),
+            (fw::function::FREE, &free_err[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0141, gsp, || {
+                let g = crate::ga10x::get(0x0007_0141).unwrap();
+                // Populate slot 0 via `tsg_alloc` (rollback FREE fails, keeping the slot) to verify
+                // `parent` and `Live` lifetime initialization on allocation.
+                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(ST_NO_MEMORY));
+                assert_eq!(g.objs.tsg[0].parent, 2);
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::Live);
+                g.objs.tsg[0].h_error = 0x77;
+
+                // Seed a channel attached to TSG 3 so `gr_object_alloc` resolves the explicit TSG.
+                (g.objs.chan[0].client, g.objs.chan[0].handle, g.objs.chan[0].tsg) = (1, 0x10, 3);
+                g.objs.note_chan_used(0);
+
+                for lifetime in [TsgLifetime::AllocUnconfirmed, TsgLifetime::FreeUnconfirmed] {
+                    g.objs.tsg[0].lifetime = lifetime;
+                    assert_eq!(g.objs.tsg_error_context(1, 3), 0);
+                    assert_eq!(ctxshare_alloc(g, 1, 3, 0x20, &mut [0; 12]), Err(EBUSY));
+                    assert_eq!(
+                        channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut [0; 0x170], 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0),
+                        Err(EBUSY)
+                    );
+                    assert_eq!(gr_object_alloc(g, 1, 0, 0x10, 0x40, 0xc797, &mut [0; 16]), Err(EBUSY));
+                }
+
+                // Absent TSGs still return `EINVAL` rather than `EBUSY`.
+                assert_eq!(ctxshare_alloc(g, 1, 0x999, 0x20, &mut [0; 12]), Err(EINVAL));
+                g.objs.chan[0].tsg = 0x999;
+                assert_eq!(gr_object_alloc(g, 1, 0, 0x10, 0x40, 0xc797, &mut [0; 16]), Err(EINVAL));
+
+                tsg_release(g, 0);
+                assert_eq!(g.objs.tsg[0].handle, 0);
+                assert_eq!(g.objs.tsg[0].parent, 0);
+                assert_eq!(g.objs.tsg[0].lifetime, TsgLifetime::Live);
+            });
+        });
     }
 }

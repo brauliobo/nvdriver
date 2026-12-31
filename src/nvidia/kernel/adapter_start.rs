@@ -4127,6 +4127,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
+                nv_rs_core::mmu::vram::legacy_board_vram_window(
+                    profile.id,
+                    pci_device,
+                    probed_vram_bytes,
+                    vram_bytes,
+                ),
                 userd_eligible,
                 gp104_fb,
             ) {

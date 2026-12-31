@@ -61,9 +61,23 @@ pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
 pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
 
-/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B).
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B = `0x0c + 32 * 0x44`).
 pub const CMD_VOLT_RAILS_GET_INFO: u32 = 0x2080_b201;
 pub const LEN_VOLT_RAILS_GET_INFO: usize = 2188;
+/// Header size (`params[0..4]` super, `[4..8]` objMask, `[8]` voltageDomainHAL, `[9..12]` pad).
+pub const VOLT_RAIL_INFO_BASE: usize = 0x0c;
+/// `NV2080_CTRL_VOLT_VOLT_RAIL_INFO` stride (`0x0c + 32 * 0x44 = 0x88c = 2188`).
+pub const VOLT_RAIL_INFO_STRIDE: usize = 0x44;
+/// `voltDomain` offset inside one `NV2080_CTRL_VOLT_VOLT_RAIL_INFO` entry (`0x0c + 0x3d = 0x49`).
+///
+/// Verified against stock `580.178.04` `nv-kernel.o_binary`: `_nv000915rm` (`0x2a55ab`) stores
+/// `_nv060958rm()`'s `voltDomain` at `[rbp+0x101]` (`obj+0x89` relative to struct base `rbp+0x78`),
+/// `_nv060735rm` (`0x9ccb38..0x9ccb47`) copies `obj+0x89`, and `_nv060754rm` (`0x9ceaf0`,
+/// `VOLT_RAIL::getInfo`, stride `0x44` via `_nv060786rm` `0x9cf08b` `rdi + idx * 0x44 + 0x0c`)
+/// writes `obj+0x88 -> +0x3c` (`0x9ceba6`), `obj+0x89 -> +0x3d` (`0x9cebb2..0x9cebbb`), and
+/// `obj+0x8a -> +0x3e` (`0x9cebbe`). The prior `0x3f` (`0x0c + 0x33`) confused `GET_INFO` with the
+/// PMU `BOARDOBJ_SET` serializer `_nv060766rm` (`0x9cf1d1..0x9cf1d9`: `obj+0x89 -> +0x33`).
+pub const VOLT_RAIL_INFO_DOMAIN_OFF: usize = 0x3d;
 
 /// `NV2080_CTRL_CMD_VOLT_RAILS_GET_STATUS` (3232 B).
 pub const CMD_VOLT_RAILS_GET_STATUS: u32 = 0x2080_b202;
@@ -985,7 +999,10 @@ impl VoltRailMap {
         }
         let logic = (0..32u8).find(|&idx| {
             super::gv100_pmu_tables::e32_contains(mask, idx)
-                && buf[0x3f + usize::from(idx) * 0x44] == VOLT_RAIL_DOMAIN_LOGIC
+                && buf[VOLT_RAIL_INFO_BASE
+                    + usize::from(idx) * VOLT_RAIL_INFO_STRIDE
+                    + VOLT_RAIL_INFO_DOMAIN_OFF]
+                    == VOLT_RAIL_DOMAIN_LOGIC
         });
         Some(Self {
             mask,
@@ -1898,7 +1915,7 @@ mod tests {
 
         // GET_INFO prefers the logic rail, falling back to its lowest rail if unlabelled.
         for (domain, expected_idx, mv) in [(VOLT_RAIL_DOMAIN_LOGIC, 1, 670), (0, 0, 700)] {
-            info[0x3f + 0x44] = domain;
+            info[VOLT_RAIL_INFO_BASE + VOLT_RAIL_INFO_STRIDE + VOLT_RAIL_INFO_DOMAIN_OFF] = domain;
             let (mask, primary) = parse_volt_rails_info(&info).unwrap();
             assert_eq!((mask, primary), (0b11, expected_idx));
             assert_eq!(decode_volt_rails_status_mv(&st, Some(primary)), Some(mv));
