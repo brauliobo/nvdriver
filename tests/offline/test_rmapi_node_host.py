@@ -514,6 +514,7 @@ MOCK_HEADERS: dict[str, str] = {
         })
         #define cmpxchg64(ptr, old, new_val) cmpxchg(ptr, old, new_val)
         static inline void refcount_set(refcount_t *r, int n) { atomic_set(&r->refs, n); }
+        static inline unsigned int refcount_read(const refcount_t *r) { return (unsigned int)atomic_read(&r->refs); }
         static inline void refcount_inc(refcount_t *r) { assert(atomic_read(&r->refs) > 0); r->refs.counter++; }
         static inline bool refcount_inc_not_zero(refcount_t *r) {
             if (atomic_read(&r->refs) == 0) return false;
@@ -1435,6 +1436,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/proc_fs.h": '#include "mock_rmapi_state.h"\n',
     "linux/ratelimit.h": '#include "mock_rmapi_state.h"\n',
     "linux/rcupdate.h": '#include "mock_rmapi_state.h"\n',
+    "linux/refcount.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/signal.h": '#include "mock_rmapi_state.h"\n',

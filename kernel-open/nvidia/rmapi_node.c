@@ -41,6 +41,7 @@
 #include <linux/proc_fs.h>
 #include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
+#include <linux/refcount.h>
 #include <linux/scatterlist.h>
 /* the firmware's console as stock nv_get_screen_info reads it (screen_info), where this kernel exports it */
 #if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY)
@@ -936,6 +937,21 @@ struct nv_rs_unix_event {
     u16 reserved;
 };
 
+#define NV_RS_SEMSURF_EVENTS_MAX 512
+#define NV_RS_SEMSURF_EVENTS_PER_FILE 128
+#define NV_RS_SEMSURF_EVENTS_PER_UID 128
+static LIST_HEAD(nv_rs_semsurf_event_credits);
+static unsigned int nv_rs_semsurf_events_outstanding;
+
+struct nv_rs_semsurf_event {
+    struct nv_rs_unix_event data;
+    u64 serial;
+    struct list_head link;
+    struct list_head credit;
+    kuid_t uid;
+    struct nv_rs_rmapi_file *context;
+};
+
 struct nv_rs_rmapi_file {
     u64 owner;
     int gpu;
@@ -962,6 +978,8 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
+    struct list_head semsurf_events;
+    refcount_t semsurf_event_refs;
     /* FIFO of data-bearing OS events (`NV_ESC_RM_GET_EVENT_DATA` -> `NvUnixEvent`). */
     spinlock_t event_lock;
     struct list_head event_queue;
@@ -1095,11 +1113,28 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
     context->file = file;
     INIT_LIST_HEAD(&context->userd_link);
     INIT_LIST_HEAD(&context->io_link);
+    INIT_LIST_HEAD(&context->semsurf_events);
+    refcount_set(&context->semsurf_event_refs, 1);
     init_waitqueue_head(&context->wait);
     spin_lock_init(&context->event_lock);
     INIT_LIST_HEAD(&context->event_queue);
     WRITE_ONCE(context->event_queue_len, 0);
     return context;
+}
+
+static void nv_rs_rmapi_context_put(struct nv_rs_rmapi_file *context)
+{
+    if (refcount_dec_and_test(&context->semsurf_event_refs))
+        kfree_rcu(context, rcu);
+}
+
+static void nv_rs_semsurf_event_free(struct nv_rs_semsurf_event *event)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    list_del(&event->credit);
+    nv_rs_semsurf_events_outstanding--;
+    nv_rs_rmapi_context_put(event->context);
+    kfree(event);
 }
 
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
@@ -12371,7 +12406,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     return nonseekable_open(inode, file);
 fail:
     nv_rs_pci_pm_hold_release(&context->pm_hold);
-    kfree(context);
+    nv_rs_rmapi_context_put(context);
     return result;
 }
 
@@ -12475,6 +12510,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     struct nv_rs_kcb_join_batch kcb_joins;
+    struct nv_rs_semsurf_event *event, *next;
     bool had_map;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
@@ -12494,6 +12530,10 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
+        list_del(&event->link);
+        nv_rs_semsurf_event_free(event);
+    }
     nv_rs_rmapi_take_kcb_joins_locked(&kcb_joins);
     nv_rs_rmapi_node_unlock();
     nv_rs_rmapi_finish_kcb_joins_unlocked(&kcb_joins);
@@ -12520,13 +12560,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             kfree(ev_node);
         }
     }
-    /* Before kfree_rcu(context): the hold is on the PCI lease's list until it is released. */
+    /* Before nv_rs_rmapi_context_put(context): the hold is on the PCI lease's list until it is released. */
     nv_rs_pci_pm_hold_release(&context->pm_hold);
     if (context->control)
         fput(context->control);
     if (context->userd_control)
         fput(context->userd_control);
-    kfree_rcu(context, rcu);
+    nv_rs_rmapi_context_put(context);
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
     nv_rs_rmapi_trim_page_pools_on_client_close();
@@ -13374,6 +13414,66 @@ static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *
     return false;
 }
 
+static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top, u32 size)
+{
+    struct nv_rs_rmapi_event_node *ev_node = NULL;
+    struct nv_rs_semsurf_event *event = NULL;
+    struct nv_rs_unix_event data = { 0 };
+    unsigned long flags;
+    u32 more = 0, status;
+    bool queued = false;
+    bool more_ev = false;
+
+    BUILD_BUG_ON(sizeof(data) != 16);
+    if (size != 16)
+        return -EINVAL;
+    if (nv_rs_rmapi_lock_acquire_interruptible())
+        return -ERESTARTSYS;
+    spin_lock_irqsave(&context->event_lock, flags);
+    if (!list_empty(&context->event_queue)) {
+        ev_node = list_first_entry(&context->event_queue,
+                                   struct nv_rs_rmapi_event_node, list);
+        list_del(&ev_node->list);
+        if (context->event_queue_len > 0)
+            smp_store_release(&context->event_queue_len, context->event_queue_len - 1);
+        more_ev = !list_empty(&context->event_queue);
+    }
+    spin_unlock_irqrestore(&context->event_lock, flags);
+    if (ev_node) {
+        data.h_object = ev_node->h_object;
+        data.notify_index = ev_node->notify_index;
+        data.info32 = ev_node->info32;
+        data.info16 = ev_node->info16;
+        kfree(ev_node);
+        queued = true;
+        more = (more_ev || !list_empty(&context->semsurf_events)) ? 1u : 0u;
+        status = 0u;
+    } else {
+        event = list_first_entry_or_null(&context->semsurf_events, struct nv_rs_semsurf_event, link);
+        if (event) {
+            data = event->data;
+            list_del(&event->link);
+            nv_rs_semsurf_event_free(event);
+            queued = true;
+            more = !list_empty(&context->semsurf_events) ? 1u : 0u;
+            status = 0u;
+        } else {
+            status = test_and_clear_bit(0, &context->events) ? 0u : NV_RS_STATUS_OBJECT_NOT_FOUND;
+        }
+    }
+    nv_rs_rmapi_node_unlock();
+    if (queued) {
+        u64 address = 0;
+
+        memcpy(&address, top, sizeof(address));
+        if (!address || copy_to_user(u64_to_user_ptr(address), &data, sizeof(data)))
+            status = NV_RS_STATUS_INVALID_ADDRESS;
+    }
+    memcpy(top + 8, &more, sizeof(more));
+    memcpy(top + 12, &status, sizeof(status));
+    return 0;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -13446,45 +13546,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
-        struct nv_rs_rmapi_event_node *ev_node = NULL;
-        unsigned long flags;
-        u32 more = 0;
-        u32 st;
-        if (request.size != 16) {
-            result = -EINVAL;
+        result = nv_rs_rmapi_get_event_data(context, top, request.size);
+        if (result)
             goto out;
-        }
-        spin_lock_irqsave(&context->event_lock, flags);
-        if (!list_empty(&context->event_queue)) {
-            ev_node = list_first_entry(&context->event_queue,
-                                       struct nv_rs_rmapi_event_node, list);
-            list_del(&ev_node->list);
-            if (context->event_queue_len > 0)
-                smp_store_release(&context->event_queue_len, context->event_queue_len - 1);
-            more = !list_empty(&context->event_queue) ? 1u : 0u;
-        }
-        spin_unlock_irqrestore(&context->event_lock, flags);
-        if (ev_node) {
-            struct nv_rs_unix_event ev = { 0 };
-            u64 ev_ptr = 0;
-
-            BUILD_BUG_ON(sizeof(ev) != 16);
-            ev.h_object = ev_node->h_object;
-            ev.notify_index = ev_node->notify_index;
-            ev.info32 = ev_node->info32;
-            ev.info16 = ev_node->info16;
-            kfree(ev_node);
-            memcpy(&ev_ptr, top, sizeof(ev_ptr));
-            if (!ev_ptr || copy_to_user(u64_to_user_ptr(ev_ptr), &ev, sizeof(ev)))
-                st = NV_RS_STATUS_INVALID_ADDRESS;
-            else
-                st = 0u;
-        } else {
-            st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
-        }
-        memcpy(top + 8, &more, sizeof(more));
-        memcpy(top + 12, &st, sizeof(st));
-        result = 0;
         goto copy_top;
     }
     /* Only NV_ESC_RM_ALLOC (0x2b) for class 0x80 (NV01_DEVICE_0) consults gpu_access
@@ -16336,6 +16400,79 @@ void nv_rs_rmapi_file_post(u64 owner)
     }
 }
 
+u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    struct nv_rs_semsurf_event *event;
+    unsigned int uid_credits = 0;
+    kuid_t uid = current_uid();
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (!context)
+        return 0;
+    if (nv_rs_semsurf_events_outstanding >= NV_RS_SEMSURF_EVENTS_MAX ||
+        refcount_read(&context->semsurf_event_refs) > NV_RS_SEMSURF_EVENTS_PER_FILE)
+        return 0;
+
+    list_for_each_entry(event, &nv_rs_semsurf_event_credits, credit) {
+        if (uid_eq(event->uid, uid) && ++uid_credits == NV_RS_SEMSURF_EVENTS_PER_UID)
+            return 0;
+    }
+
+    event = kmalloc(sizeof(*event), GFP_KERNEL);
+    if (!event)
+        return 0;
+
+    event->context = context;
+    event->uid     = uid;
+    event->serial  = 0;
+    INIT_LIST_HEAD(&event->link);
+    list_add(&event->credit, &nv_rs_semsurf_event_credits);
+    refcount_inc(&context->semsurf_event_refs);
+    nv_rs_semsurf_events_outstanding++;
+    return (u64)(unsigned long)event;
+}
+
+void nv_rs_rmapi_semsurf_event_release(u64 reservation)
+{
+    struct nv_rs_semsurf_event *event = (struct nv_rs_semsurf_event *)(unsigned long)reservation;
+
+    if (!event)
+        return;
+    nv_rs_semsurf_event_free(event);
+}
+
+void nv_rs_rmapi_semsurf_event_post(u64 reservation, u32 handle, u64 serial, u32 status)
+{
+    struct nv_rs_semsurf_event *event = (struct nv_rs_semsurf_event *)(unsigned long)reservation;
+    struct nv_rs_rmapi_file *context;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (!event)
+        return;
+    context = event->context;
+    event->data = (struct nv_rs_unix_event){ .h_object = handle, .info32 = status };
+    event->serial = serial;
+    list_add_tail(&event->link, &context->semsurf_events);
+    wake_up_interruptible(&context->wait);
+}
+
+void nv_rs_rmapi_semsurf_event_purge(u64 owner, u64 serial)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    struct nv_rs_semsurf_event *event, *next;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (!context || !serial)
+        return;
+    list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
+        if (event->serial != serial)
+            continue;
+        list_del(&event->link);
+        nv_rs_semsurf_event_free(event);
+    }
+}
+
 /* Post a data-bearing OS event to `owner` (matching stock `nv_post_event(..., data_valid=TRUE)`).
  * Caller must hold `nv_rs_rmapi_lock` so `context` remains live until `nv_rs_rmapi_close`.
  * Returns `true` when queued, `false` on allocation or queue-capacity failure. */
@@ -16703,11 +16840,13 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
         clear_bit(0, &context->events);
         return EPOLLPRI | EPOLLIN;
     }
+    if (!list_empty(&context->semsurf_events))
+        return EPOLLPRI | EPOLLIN;
     /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
     if (!test_bit(0, &context->events))
         return 0;
     /* Report a posted dataless event once, matching stock `nvidia_poll`. */
-    if (test_and_clear_bit(0, &context->events))
+    if (test_and_clear_bit(0, &context->events) || !list_empty(&context->semsurf_events))
         return EPOLLPRI | EPOLLIN;
     return 0;
 }
