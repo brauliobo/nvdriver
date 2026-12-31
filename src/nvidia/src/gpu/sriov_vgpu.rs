@@ -91,7 +91,8 @@ pub const fn encode_tsg_gfid(header: u32, gfid: u8) -> u32 {
 
 /// Rewrites a reserved-VRAM PDE/PTE `entry` whose masked SPA (`(entry & address_mask) << 4`) falls in
 /// `[vf_base, vf_base + vf_bytes)` to the VF-relative GPA while preserving all non-address bits.
-/// Returns `None` when the entry lies outside that VF window (including `vf_bytes == 0`).
+/// Returns `None` when the entry lies outside that VF window (including `vf_bytes == 0`) or the
+/// resulting GPA is not losslessly representable under `address_mask`.
 pub fn reserved_pde_to_gpa(
     entry: u64,
     address_mask: u64,
@@ -103,7 +104,11 @@ pub fn reserved_pde_to_gpa(
     if gpa >= vf_bytes {
         return None;
     }
-    Some((entry & !address_mask) | ((gpa >> 4) & address_mask))
+    let encoded = (gpa >> 4) & address_mask;
+    if (encoded << 4) != gpa {
+        return None;
+    }
+    Some((entry & !address_mask) | encoded)
 }
 
 fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
@@ -553,6 +558,10 @@ mod tests {
             let next_vf = ((base + bytes) >> 4) | flags;
             assert_eq!(reserved_pde_to_gpa(next_vf, mask, base, bytes), None);
         }
+        // Misaligned / unrepresentable GPAs must fail closed instead of silently truncating.
+        let mask_4k = 0x0fff_ffff << 8;
+        assert_eq!(reserved_pde_to_gpa(0x200, mask_4k, 0x1800, 0x2000), None);
+        assert_eq!(reserved_pde_to_gpa(0x200, mask_4k, 0x1ff8, 0x2000), None);
     }
 
     #[test]
