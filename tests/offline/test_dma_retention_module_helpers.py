@@ -277,8 +277,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("wrapcmd", f'printf "%s\\n" "$1" > "{wrap_log}"; exec "$@"')
         ex = self.run_sh(f'exchange_module_directories "{src}" "{dst}" wrapcmd')
         self.assertEqual((ex.returncode, (src / "tag").read_text(), (dst / "tag").read_text(), wrap_log.read_text().strip()), (0, "from-src\n", "new-src\n", "python3"), ex.stderr)
-        for bad in ("exchange_module_directories", f'exchange_module_directories "{src}"', f'exchange_module_directories "" "{dst}"', f'exchange_module_directories "{src}" ""', f'exchange_module_directories "{self.tmp}/absent" "{dst}"'):
+        reg = self.tmp / "reg_file"; reg.write_text("x")
+        for bad in ("exchange_module_directories", f'exchange_module_directories "{src}"', f'exchange_module_directories "" "{dst}"', f'exchange_module_directories "{src}" ""', f'exchange_module_directories "{self.tmp}/absent" "{dst}"', f'exchange_module_directories "{reg}" "{dst}"', f'exchange_module_directories "{src}" "{reg}"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertTrue(reg.is_file() and dst.is_dir())
 
         img_dir = self.tmp / "imgs"; img_dir.mkdir()
         raw, gz, xz, zst, out = img_dir / "m.ko", img_dir / "m.ko.gz", img_dir / "m.ko.xz", img_dir / "m.ko.zst", img_dir / "out.ko"
@@ -290,6 +292,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         corrupt = img_dir / "bad.ko.gz"; corrupt.write_bytes(b"not-gzip"); bad_out = img_dir / "bad_out.ko"
         self.assertNotEqual(self.run_sh(f'copy_module_image "{corrupt}" "{bad_out}"').returncode, 0)
         self.assertFalse(bad_out.exists())
+        gz_orig = gz.read_bytes(); gz_link = img_dir / "link.ko.gz"; os.symlink(gz, gz_link)
+        for alias in (gz, gz_link):
+            self.assertNotEqual(self.run_sh(f'copy_module_image "{gz}" "{alias}"').returncode, 0, alias)
+            self.assertEqual(gz.read_bytes(), gz_orig, alias)
         for bad in (f'copy_module_image "{raw}"', f'copy_module_image "{raw}" "{img_dir}"', f'copy_module_image "{img_dir}/missing.ko" "{bad_out}"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 
@@ -337,6 +343,8 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("sudo", 'exec "$@"')
         r_inst = self.run_sh(f'record_dma_retention_install "{entry}" sudo')
         self.assertEqual((r_inst.returncode, marker.exists(), marker.stat().st_mode & 0o777, marker.read_bytes()), (0, True, 0o644, b""), r_inst.stderr)
+        dir_entry = self.tmp / "dir_entry"; (dir_entry / "dma-retention-install.paired").mkdir(parents=True)
+        self.assertNotEqual(self.run_sh(f'record_dma_retention_install "{dir_entry}"').returncode, 0)
         self.assertNotEqual(self.run_sh('record_dma_retention_install ""').returncode, 0)
 
     def test_insmod_with_supported_nvdriver_args(self):

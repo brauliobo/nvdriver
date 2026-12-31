@@ -343,9 +343,13 @@ exchange_module_directories() (
     [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
     source=$1 destination=$2; shift 2
     "$@" python3 - "$source" "$destination" <<'PYTHON'
-import ctypes, os, sys
+import ctypes, os, stat, sys
 source, destination = map(os.fsencode, sys.argv[1:])
+if not stat.S_ISDIR(os.lstat(source).st_mode):
+    raise NotADirectoryError(source)
 if os.path.lexists(destination):
+    if not stat.S_ISDIR(os.lstat(destination).st_mode):
+        raise NotADirectoryError(destination)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     libc.renameat2.restype = ctypes.c_int
@@ -359,6 +363,7 @@ PYTHON
 
 copy_module_image() {
     [ "$#" -eq 2 ] && [ -f "$1" ] && [ -n "$2" ] && [ ! -d "$2" ] || return 1
+    [ ! -e "$2" ] || [ "$(stat -L -c '%d:%i' -- "$1")" != "$(stat -L -c '%d:%i' -- "$2")" ] || return 1
     case "$1" in
         *.ko.gz)  gzip -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
         *.ko.xz)  xz -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
@@ -408,7 +413,7 @@ dma_retention_pair_hashes() (
 record_dma_retention_install() (
     [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
     entry_dir=$1; shift
-    "$@" install -D -m 0644 -- /dev/null "$entry_dir/dma-retention-install.paired"
+    "$@" install -D -T -m 0644 -- /dev/null "$entry_dir/dma-retention-install.paired"
 )
 
 insmod_with_supported_nvdriver_args() (
