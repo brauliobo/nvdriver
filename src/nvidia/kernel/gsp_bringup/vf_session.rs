@@ -360,6 +360,7 @@ impl VfClient {
     ) -> Result<u32, NvStatus> {
         if self.handle == 0 { return Err(status::INVALID_CLIENT); }
         if parent == 0 { return Err(status::INVALID_OBJECT_PARENT); }
+        if self.temporary_vas.tracked() { return Err(status::INSUFFICIENT_RESOURCES); }
         let handle = VF_TEMPORARY_VAS_HANDLE;
         self.temporary_vas = VfChildObject::after_alloc(parent, handle, reply);
         let st = rm_status(reply.map_err(|(err, _)| err));
@@ -394,8 +395,16 @@ impl VfClient {
         if st == NvStatus::OK
             || (retry && (st == status::INVALID_OBJECT_HANDLE || (root && st == status::INVALID_CLIENT)))
         {
-            self.pending_device.clear_if_covered(root, object);
-            self.temporary_vas.clear_if_covered(root, object);
+            if root {
+                *self = Self::EMPTY;
+            } else {
+                if device {
+                    self.device = 0;
+                    self.device_lifetime = RmObjectLifetime::Live;
+                }
+                self.pending_device.clear_if_covered(false, object);
+                self.temporary_vas.clear_if_covered(false, object);
+            }
             return NvStatus::OK;
         }
         st
@@ -515,6 +524,9 @@ impl VfRunlist {
         &mut self, io: &mut impl RegisterIo, gfid: Gfid, restore_pf: bool,
     ) -> Result<(), NvStatus> {
         let bit = 1u32.checked_shl(gfid.get()).ok_or(status::INVALID_ARGUMENT)?;
+        if restore_pf && self.configured_gfids & !bit != 0 {
+            return Err(status::INVALID_STATE);
+        }
         if self.configured_gfids & bit != 0 {
             if self.config_reg == 0 { return Err(status::INVALID_STATE); }
             let reg = gfid.get().checked_mul(4)
@@ -884,6 +896,27 @@ mod tests {
     }
 
     #[test]
+    fn vf_client_successful_frees_reset_state_and_temporary_vas_guard() {
+        let mut c = VfClient::EMPTY;
+        c.handle = 0x100;
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Ok(0)), NvStatus::OK);
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Ok(VF_TEMPORARY_VAS_HANDLE));
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Err(status::INSUFFICIENT_RESOURCES));
+        assert!(c.temporary_vas.matches(VF_TEMPORARY_VAS_HANDLE));
+
+        assert_eq!(c.free_status(0x80, Ok(0), false), NvStatus::OK);
+        assert_eq!((c.device, c.device_lifetime), (0, RmObjectLifetime::Live));
+        assert!(!c.temporary_vas.tracked() && c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Ok(()));
+
+        assert_eq!(c.record_device_alloc(0x100, 0x81, Ok(0)), NvStatus::OK);
+        assert_eq!(c.free_status(0x100, Ok(0), false), NvStatus::OK);
+        assert_eq!(c, VfClient::EMPTY);
+        assert!(!c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Err(status::INVALID_CLIENT));
+    }
+
+    #[test]
     fn vf_channels_partitions_tokens_live_and_capacity() {
         let mut chs = VfChannels::EMPTY;
         assert_eq!(VfChannels::partition(G1), 0..VF_CHANNELS_PER_GFID);
@@ -938,6 +971,12 @@ mod tests {
         assert_eq!((rl.configured_gfids, rl.config_reg), (0, 0));
         assert_eq!(&io.writes[..io.len], &[(0x3004, 0), (0x3008, 0), (0x3000, 0xdead_beef)]);
 
+        let mut pf = VfRunlist {
+            config: 0xbeef, config_reg: 0x3000,
+            configured_gfids: (1 << G1.get()) | (1 << G2.get()), ..VfRunlist::EMPTY
+        };
+        assert_eq!(pf.restore_gfid(&mut io, G1, true), Err(status::INVALID_STATE));
+        assert_eq!((pf.configured_gfids, pf.config_reg, io.len), ((1 << G1.get()) | (1 << G2.get()), 0x3000, 3));
         let mut bad = VfRunlist { config_reg: 0, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
         assert_eq!(bad.restore_gfid(&mut io, G1, false), Err(status::INVALID_STATE));
         let mut ovf = VfRunlist { config_reg: u32::MAX, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
