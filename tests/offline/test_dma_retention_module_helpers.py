@@ -1,5 +1,5 @@
 """Offline unit tests for DMA-retention sysfs, policy, workspace, journal, and lock helpers."""
-import fcntl, gzip, hashlib, lzma, os, subprocess, tempfile, unittest
+import fcntl, gzip, hashlib, lzma, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -421,7 +421,14 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
 
         dir_dst = self.tmp / "pair_dir_sha"; (dir_dst / "dma-retention-pair.sha256").mkdir(parents=True)
         self.assertNotEqual(self.run_sh(f'stage_dma_retention_pair "{src}" "{dir_dst}"').returncode, 0)
-        self.assertEqual(list(dir_dst.glob(".dma-retention-pair.sha256.*")), [])
+        self.assertEqual(list(dir_dst.glob(".stage_*")) + list(dir_dst.glob(".pair_bak.*")), [])
+        # Mid-publish failure during replacement rolls back already-published pair files and leaves no temp files.
+        src2 = self.tmp / "pair_src2"; src2.mkdir()
+        (src2 / "nvidia_rs.ko").write_bytes(b"CORE-V2"); (src2 / "nvidia_rs_dma_retention.ko").write_bytes(b"RET-V2")
+        (dst / "nvidia_rs.ko").write_bytes(b"CORE-PAIR")
+        self.write_stub("sudo", 'if [ "$1" = mv ] && case "$*" in *dma-retention-pair.sha256) true;; *) false;; esac; then exit 1; fi; exec "$@"')
+        self.assertNotEqual(self.run_sh(f'stage_dma_retention_pair "{src2}" "{dst}" sudo').returncode, 0)
+        self.assertEqual((self.run_sh(f'verify_dma_retention_pair "{dst}"').returncode, (dst / "nvidia_rs.ko").read_bytes(), (dst / "nvidia_rs_dma_retention.ko").read_bytes(), list(dst.glob(".stage_*")) + list(dst.glob(".pair_bak.*"))), (0, b"CORE-PAIR", b"RET-PAIR", []))
         for bad in (f'stage_dma_retention_pair "{src}" "{src}"', "verify_dma_retention_pair"):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 
@@ -454,6 +461,16 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         (zsrc / "dma-retention-pair.sha256").write_text(self.run_sh(f'dma_retention_pair_hashes "{zsrc}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst').stdout)
         z_ok = self.run_sh(f'copy_verified_dma_retention_pair "{zsrc}" "{zdst}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst')
         self.assertEqual((z_ok.returncode, (zdst / "nvidia_rs.ko.zst").read_bytes()), (0, b"ZST-CORE"), z_ok.stderr)
+        real_mv = shutil.which("mv")
+        mv_stub = self.write_stub("mv", f'case "$*" in *dma-retention-pair.sha256) exit 1;; esac; exec "{real_mv}" "$@"')
+        try:
+            psrc2 = self.tmp / "cp_src2"; psrc2.mkdir()
+            (psrc2 / "nvidia_rs.ko").write_bytes(b"CORE2"); (psrc2 / "nvidia_rs_dma_retention.ko").write_bytes(b"RET2")
+            (psrc2 / "dma-retention-pair.sha256").write_text(self.run_sh(f'dma_retention_pair_hashes "{psrc2}"').stdout)
+            self.assertNotEqual(self.run_sh(f'copy_verified_dma_retention_pair "{psrc2}" "{pout}"').returncode, 0)
+            self.assertEqual((self.run_sh(f'verify_dma_retention_pair "{pout}"').returncode, (pout / "nvidia_rs.ko").read_bytes(), (pout / "nvidia_rs_dma_retention.ko").read_bytes(), list(pout.glob(".copy_pair.*")) + list(pout.glob(".pair_bak.*"))), (0, b"CORE1", b"RET1", []))
+        finally:
+            mv_stub.unlink()
         (pdst / "nvidia_rs.ko").write_bytes(b"CORRUPT"); os.symlink(psrc / "nvidia_rs.ko", zsrc / "sym.ko")
         for bad in (
             f'copy_verified_dma_retention_pair "{zsrc}" "{zsrc}" nvidia_rs.ko.zst nvidia_rs_dma_retention.ko.zst',
@@ -488,7 +505,8 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertNotEqual(m_fail.returncode, 0); self.assertIn("does not match the replacement image", m_fail.stderr); self.assertFalse(rm_log.exists())
         r_fail = self.run_sh(f'remove_introduced_retention "{good_img}"')
         self.assertNotEqual(r_fail.returncode, 0); self.assertIn("zero reference count", r_fail.stderr); self.assertFalse(rm_log.exists())
-        self.assertNotEqual(self.run_sh("remove_introduced_retention").returncode, 0)
+        miss = self.run_sh("remove_introduced_retention")
+        self.assertNotEqual(miss.returncode, 0); self.assertIn("requires a replacement module path", miss.stderr)
         (ret_dir / "refcnt").write_text("0\n")
         rm_ok = self.run_sh(f'remove_introduced_retention "{good_img}"')
         self.assertEqual((rm_ok.returncode, rm_log.read_text().strip()), (0, "nvidia_rs_dma_retention"), rm_ok.stderr)

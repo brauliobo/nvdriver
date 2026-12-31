@@ -452,29 +452,73 @@ restore_saved_module() {
     with_saved_module_parameters "$1" "$3" "${4:-}" insmod_with_supported_nvdriver_args "$1/$2.ko"
 }
 
+_publish_staged_files() (
+    dest=$1 count=$2; shift 2
+    t1=$1 n1=$2 t2=$3 n2=$4 t3=$5 n3=$6; shift 6
+    t4='' n4=''
+    if [ "$count" -eq 4 ]; then t4=$1 n4=$2; shift 2; fi
+    [ "$#" -le 3 ] || return 1
+    w1=${1:-} w2=${2:-} w3=${3:-}
+    bak_dir=$("$@" mktemp -d -- "$dest/.pair_bak.XXXXXX") || return 1
+    trap '${w1:+"$w1"} ${w2:+"$w2"} ${w3:+"$w3"} rm -rf -- "$bak_dir" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    pub=0 failed=0 idx=0
+    while [ "$idx" -lt "$count" ]; do
+        idx=$((idx + 1))
+        case "$idx" in
+            1) _t=$t1 _n=$n1 ;; 2) _t=$t2 _n=$n2 ;; 3) _t=$t3 _n=$n3 ;; 4) _t=$t4 _n=$n4 ;;
+        esac
+        _dst=$dest/$_n
+        if "$@" test -e "$_dst" || "$@" test -L "$_dst"; then
+            "$@" cp -P -p -- "$_dst" "$bak_dir/$idx" || { failed=1; break; }
+        fi
+        if "$@" mv -fT -- "$_t" "$_dst"; then pub=$idx; else failed=1; break; fi
+    done
+    if [ "$failed" -eq 0 ]; then return 0; fi
+    while [ "$pub" -gt 0 ]; do
+        case "$pub" in
+            1) _n=$n1 ;; 2) _n=$n2 ;; 3) _n=$n3 ;; 4) _n=$n4 ;;
+        esac
+        _dst=$dest/$_n
+        if "$@" test -e "$bak_dir/$pub" || "$@" test -L "$bak_dir/$pub"; then
+            "$@" mv -fT -- "$bak_dir/$pub" "$_dst" >/dev/null 2>&1 || :
+        else
+            "$@" rm -f -- "$_dst" >/dev/null 2>&1 || :
+        fi
+        pub=$((pub - 1))
+    done
+    return 1
+)
+
 stage_dma_retention_pair() (
-    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] || return 1
     source=$1 dest=$2; shift 2
+    [ "$#" -le 3 ] || return 1
+    w1=${1:-} w2=${2:-} w3=${3:-}
+    "$@" test -d "$dest" || return 1
     [ "$(stat -L -c '%d:%i' -- "$source")" != "$(stat -L -c '%d:%i' -- "$dest")" ] || return 1
-    tmp=''
-    trap '[ -z "$tmp" ] || "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    for f in nvidia_rs.ko nvidia_rs_dma_retention.ko dma-retention-pair.sha256 dma-retention-install.paired; do
+        ! "$@" test -d "$dest/$f" || return 1
+    done
+    tmp_mod=''; tmp_ret=''; tmp_sha=''; tmp_mark=''
+    trap 'for _t in "$tmp_mod" "$tmp_ret" "$tmp_sha" "$tmp_mark"; do [ -z "$_t" ] || ${w1:+"$w1"} ${w2:+"$w2"} ${w3:+"$w3"} rm -f -- "$_t" >/dev/null 2>&1 || :; done' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     hashes=$(dma_retention_pair_hashes "$source") || return 1
-    record_dma_retention_install "$dest" "$@" || return 1
-    for f in nvidia_rs.ko nvidia_rs_dma_retention.ko; do
-        tmp=$dest/.$f.$$
-        "$@" rm -f -- "$tmp" && "$@" install -m 0644 -T -- "$source/$f" "$tmp" &&
-            "$@" mv -fT -- "$tmp" "$dest/$f" || return 1
-        tmp=''
-    done
-    installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
-    if [ "$hashes" != "$installed_hashes" ]; then
+    tmp_mod=$("$@" mktemp -- "$dest/.stage_mod.XXXXXX") || return 1
+    tmp_ret=$("$@" mktemp -- "$dest/.stage_ret.XXXXXX") || return 1
+    tmp_sha=$("$@" mktemp -- "$dest/.stage_sha.XXXXXX") || return 1
+    tmp_mark=$("$@" mktemp -- "$dest/.stage_mark.XXXXXX") || return 1
+    "$@" install -m 0644 -T -- "$source/nvidia_rs.ko" "$tmp_mod" || return 1
+    "$@" install -m 0644 -T -- "$source/nvidia_rs_dma_retention.ko" "$tmp_ret" || return 1
+    "$@" install -m 0644 -T -- /dev/null "$tmp_mark" || return 1
+    staged_hashes=$(dma_retention_pair_hashes "$dest" "${tmp_mod##*/}" "${tmp_ret##*/}") || return 1
+    if [ "$(printf '%s\n' "$hashes" | awk '{print $1}')" != "$(printf '%s\n' "$staged_hashes" | awk '{print $1}')" ]; then
         echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2; return 1
     fi
-    tmp=$dest/.dma-retention-pair.sha256.$$
-    "$@" rm -f -- "$tmp" && printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null &&
-        "$@" chmod 0644 -- "$tmp" && "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256" || return 1
-    tmp=''
+    "$@" sh -c 'printf "%s\n" "$1" > "$2" && chmod 0644 -- "$2"' _ "$hashes" "$tmp_sha" || return 1
+    _publish_staged_files "$dest" 4 \
+        "$tmp_mod" nvidia_rs.ko "$tmp_ret" nvidia_rs_dma_retention.ko \
+        "$tmp_sha" dma-retention-pair.sha256 "$tmp_mark" dma-retention-install.paired "$@"
 )
 
 stage_nvdriver_companions() (
@@ -522,19 +566,28 @@ copy_verified_dma_retention_pair() (
         [ ! -d "$dest/$f" ] || return 1
         [ ! -e "$dest/$f" ] || [ "$(stat -L -c '%d:%i' -- "$source/$f")" != "$(stat -L -c '%d:%i' -- "$dest/$f")" ] || return 1
     done
-    tmp=''
-    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    tmp_mod=''; tmp_ret=''; tmp_sha=''
+    trap 'for _t in "$tmp_mod" "$tmp_ret" "$tmp_sha"; do [ -z "$_t" ] || rm -f -- "$_t" >/dev/null 2>&1 || :; done' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    for f in "$module" "$retention" dma-retention-pair.sha256; do
-        tmp=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
-        cp -f -- "$source/$f" "$tmp" && chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$dest/$f" || return 1
-        tmp=''
-    done
+    tmp_mod=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+    tmp_ret=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+    tmp_sha=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+    cp -f -- "$source/$module" "$tmp_mod" && chmod 0644 -- "$tmp_mod" || return 1
+    cp -f -- "$source/$retention" "$tmp_ret" && chmod 0644 -- "$tmp_ret" || return 1
+    cp -f -- "$source/dma-retention-pair.sha256" "$tmp_sha" && chmod 0644 -- "$tmp_sha" || return 1
+    staged_hashes=$(dma_retention_pair_hashes "$dest" "${tmp_mod##*/}" "${tmp_ret##*/}") || return 1
+    src_hashes=$(dma_retention_pair_hashes "$source" "$module" "$retention") || return 1
+    [ "$(printf '%s\n' "$src_hashes" | awk '{print $1}')" = "$(printf '%s\n' "$staged_hashes" | awk '{print $1}')" ] || return 1
+    printf '%s\n' "$src_hashes" | cmp -s -- "$tmp_sha" - || return 1
+    _publish_staged_files "$dest" 3 "$tmp_mod" "$module" "$tmp_ret" "$retention" "$tmp_sha" dma-retention-pair.sha256 || return 1
     verify_dma_retention_pair "$dest" "$module" "$retention"
 )
 
 remove_introduced_retention() {
-    if [ "$#" -ne 1 ] || [ -z "$1" ] || ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
+    if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+        echo "ABORT: remove_introduced_retention requires a replacement module path." >&2; return 1
+    fi
+    if ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
         echo "ABORT: loaded DMA retention module does not match the replacement image." >&2; return 1
     fi
     if ! retention_has_refcount 0; then
