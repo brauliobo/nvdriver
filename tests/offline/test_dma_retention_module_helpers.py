@@ -493,6 +493,97 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         rm_ok = self.run_sh(f'remove_introduced_retention "{good_img}"')
         self.assertEqual((rm_ok.returncode, rm_log.read_text().strip()), (0, "nvidia_rs_dma_retention"), rm_ok.stderr)
 
+    def test_prepare_dma_retention_and_with_policy(self):
+        staged, log = self.tmp / "staged_ret.ko", self.tmp / "ops.log"
+        staged.write_bytes(b"NEW-BUILD")
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'printf "retained_dma_flr:bdf\\n"')
+        self.write_stub("modprobe", 'echo "options nvidia-rs-dma-retention retained_dma_flr=0000:b3:00.0"')
+        self.write_stub("insmod", f'printf "insmod %s\\n" "$*" >> "{log}"')
+        self.write_stub("rmmod", f'printf "rmmod %s\\n" "$*" >> "{log}"')
+
+        r_pre = self.run_sh(f'prepare_dma_retention_with_policy preflight "{staged}"')
+        self.assertEqual((r_pre.returncode, log.exists()), (0, False), r_pre.stderr)
+        r_load = self.run_sh(f'prepare_dma_retention load "{staged}"')
+        self.assertEqual((r_load.returncode, log.read_text().splitlines()), (0, [f"insmod {staged} retained_dma_flr=0000:b3:00.0"]), r_load.stderr)
+
+        ret_dir = self.sysfs / "nvidia_rs_dma_retention"
+        for sub in ("notes", "parameters", "holders"): (ret_dir / sub).mkdir(parents=True)
+        note, param, refcnt = ret_dir / "notes/.note.gnu.build-id", ret_dir / "parameters/retained_dma_flr", ret_dir / "refcnt"
+        note.write_bytes(b"NEW-BUILD"); param.write_text("0000:00:00.0\n"); refcnt.write_text("0\n")
+        for m in ("preflight", "dependency"):
+            log.unlink(missing_ok=True)
+            r = self.run_sh(f'prepare_dma_retention_with_policy {m} "{staged}" "retained_dma_flr=0000:b3:00.0"')
+            self.assertEqual((r.returncode, param.read_text(), log.exists()), (0, "0000:00:00.0\n", False), r.stderr)
+        r_pol = self.run_sh(f'prepare_dma_retention load "{staged}"')
+        self.assertEqual((r_pol.returncode, param.read_bytes().rstrip(b"\0"), log.exists()), (0, b"0000:b3:00.0", False), r_pol.stderr)
+
+        note.write_bytes(b"OLD-BUILD"); (ret_dir / "holders/nvidia_rs").write_text(""); refcnt.write_text("1\n")
+        r_pin = self.run_sh(f'prepare_dma_retention_with_policy load "{staged}"')
+        self.assertEqual((r_pin.returncode, "pinned and cannot be replaced" in r_pin.stderr, log.exists()), (2, True, False))
+        r_ok_pre = self.run_sh(f'prepare_dma_retention_with_policy preflight "{staged}"')
+        self.assertEqual((r_ok_pre.returncode, log.exists()), (0, False), r_ok_pre.stderr)
+        refcnt.write_text("2\n")
+        r_def = self.run_sh(f'prepare_dma_retention_with_policy preflight "{staged}"')
+        self.assertEqual((r_def.returncode, "is deferred" in r_def.stderr and "is pinned" in r_def.stderr), (2, True))
+        refcnt.write_text("0\n")
+        for m in ("preserve", "dependency"):
+            r_rb = self.run_sh(f'prepare_dma_retention_with_policy {m} "{staged}"')
+            self.assertEqual((r_rb.returncode, "tools/dev_reload.sh" in r_rb.stderr, log.exists()), (1, True, False), m)
+        r_rep = self.run_sh(f'prepare_dma_retention load "{staged}"')
+        self.assertEqual((r_rep.returncode, log.read_text().splitlines()), (0, ["rmmod nvidia_rs_dma_retention", f"insmod {staged} retained_dma_flr=0000:b3:00.0"]), r_rep.stderr)
+        refcnt.unlink()
+        self.assertEqual(self.run_sh(f'prepare_dma_retention_with_policy load "{staged}"').returncode, 1)
+        note.unlink()
+        r_cmp = self.run_sh(f'prepare_dma_retention_with_policy load "{staged}"')
+        self.assertEqual((r_cmp.returncode, "could not compare loaded" in r_cmp.stderr), (1, True))
+        sym = self.tmp / "sym_ret.ko"; os.symlink(staged, sym)
+        for bad in ("prepare_dma_retention load", "prepare_dma_retention_with_policy load", f'prepare_dma_retention_with_policy bogus "{staged}"', f'prepare_dma_retention_with_policy load "{sym}"', f'prepare_dma_retention_with_policy load "{self.tmp}/absent.ko"'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
+    def test_activation_loader_and_kmod_verification(self):
+        tdir, log = self.tmp / "tools", self.tmp / "loader.log"; tdir.mkdir()
+        loader = tdir / "load_nvdriver_module.sh"
+        loader.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > "{log}"\n'); loader.chmod(0o755)
+        self.write_stub("sudo", 'printf "sudo:%s\\n" "$*" > "' + str(self.tmp / "sudo_ldr.log") + '"; exec "$@"')
+        r_ldr = self.run_sh(f'activation_via_sudo=1 activation_tools_dir="{tdir}" activation_loader --verify-kmod /x')
+        self.assertEqual((r_ldr.returncode, log.read_text().strip()), (0, "--locked --verify-kmod /x"), r_ldr.stderr)
+        self.assertIn("--locked --verify-kmod /x", (self.tmp / "sudo_ldr.log").read_text())
+        loader.unlink()
+        self.assertNotEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_loader --x').returncode, 0)
+        real_ldr = self.tmp / "real.sh"; real_ldr.write_text("#!/bin/sh\n"); os.symlink(real_ldr, loader)
+        self.assertNotEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_loader --x').returncode, 0)
+
+        clean_cfg = "softdep other_mod pre: foo\nsoftdep nvidia_rs_other_* pre: foo\nsoftdep nvidia_rs[a-z]dma_retention pre: foo\n"
+        self.assertEqual(self.run_sh(f"activation_verify_kmod_softdeps <<'EOF'\n{clean_cfg}EOF").returncode, 0)
+        for pat in ("nvidia_rs", "nvidia-rs", "nvidia-rs-dma-retention", "nvidia-rs-dma_*", "nvidia_r[s-t]_dma_*"):
+            r_sd = self.run_sh(f"activation_verify_kmod_softdeps <<'EOF'\nsoftdep {pat} pre: hwmon\nEOF")
+            self.assertEqual((r_sd.returncode, "modprobe soft dependencies for" in r_sd.stderr), (1, True), pat)
+
+        pdir, other, link_dir = self.tmp / "kpair", self.tmp / "kother", self.tmp / "klink"
+        for d in (pdir, other, link_dir): d.mkdir()
+        for n in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko"):
+            (pdir / n).write_bytes(b"OK"); (other / n).write_bytes(b"ALT"); os.symlink(pdir / n, link_dir / n)
+        self.write_stub("modinfo", f'while [ "$#" -gt 1 ]; do shift; done; printf "{link_dir}/%s.ko\\n" "$1"')
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then printf "softdep other pre: x\\n"; else printf "insmod {pdir}/nvidia_rs_dma_retention.ko\\ninsmod {pdir}/nvidia_rs.ko opt=1\\n"; fi')
+        self.assertEqual(self.run_sh(f'activation_verify_kmod_selection "{pdir}"').returncode, 0)
+        self.write_stub("modprobe", 'if [ "$1" = -c ]; then printf "softdep nvidia-rs-dma-retention pre: hwmon\\n"; fi')
+        r_msd = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
+        self.assertEqual((r_msd.returncode, "modprobe soft dependencies" in r_msd.stderr), (1, True))
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then :; else printf "insmod {pdir}/nvidia_rs.ko\\n"; fi')
+        self.write_stub("modinfo", f'while [ "$#" -gt 1 ]; do shift; done; printf "{other}/%s.ko\\n" "$1"')
+        r_mi = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
+        self.assertEqual((r_mi.returncode, "kmod selects" in r_mi.stderr), (1, True))
+        self.write_stub("modinfo", f'while [ "$#" -gt 1 ]; do shift; done; printf "{pdir}/%s.ko\\n" "$1"')
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then :; else printf "insmod {other}/nvidia_rs_dma_retention.ko\\ninsmod {pdir}/nvidia_rs.ko\\n"; fi')
+        r_pl = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
+        self.assertEqual((r_pl.returncode, "kmod plans to insert" in r_pl.stderr), (1, True))
+        self.write_stub("modprobe", 'if [ "$1" = -c ]; then :; else printf "install /bin/false\\n"; fi')
+        r_no = self.run_sh(f'activation_verify_kmod_selection "{pdir}"')
+        self.assertEqual((r_no.returncode, "does not plan to insert nvidia_rs" in r_no.stderr), (1, True))
+        for bad in ("activation_verify_kmod_selection", 'activation_verify_kmod_selection ""', f'activation_verify_kmod_selection "{self.tmp}/absent"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
 
 if __name__ == "__main__":
     unittest.main()
