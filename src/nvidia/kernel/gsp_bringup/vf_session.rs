@@ -1208,6 +1208,7 @@ pub(crate) fn encode_vf_ce_caps(reply: &[u8], ce_stubbed: u32, sd: &mut [u8]) {
     copy(&mut sd[0xbf10..0xbf90], &reply[..0x80]);
     let present = rd64(reply, 0x80) & !u64::from(ce_stubbed);
     wr32(sd, 0xbf10 + 0x80, present as u32);
+    zero(&mut sd[0xaf30..0xaf30 + 20 * 8]);
     for i in 0..20 {
         if present & (1 << i) != 0 {
             let off = 0xaf30 + i * 8;
@@ -2025,10 +2026,10 @@ mod tests {
         wr32(&mut reply, 0, 0x0403_0201); wr32(&mut reply, 0x7c, 0x0807_0605);
         reply[8..10].copy_from_slice(&[0xaa, 0xbb]); reply[20..22].copy_from_slice(&[0x10, 0x20]);
         wr64(&mut reply, 0x80, (1 << 0) | (1 << 4) | (1 << 10) | (1 << 63));
-        let mut sd = [0u8; 0xbf95];
+        let mut sd = [0xa5u8; 0xbf95];
         encode_vf_ce_caps(&reply, 1 << 4, &mut sd);
-        assert_eq!((rd32(&sd, 0xbf10), rd32(&sd, 0xbf8c), rd32(&sd, 0xbf90), sd[0xbf94]), (0x0403_0201, 0x0807_0605, (1 << 0) | (1 << 10), 0));
-        assert_eq!((&sd[0xaf30..0xaf38], &sd[0xaf50..0xaf58], &sd[0xaf80..0xaf88]), (&[9, 0, 0, 0, 1, 2, 0, 0][..], &[0; 8][..], &[0x34, 0, 0, 0, 0x10, 0x20, 0, 0][..]));
+        assert_eq!((rd32(&sd, 0xbf10), rd32(&sd, 0xbf8c), rd32(&sd, 0xbf90), sd[0xbf94]), (0x0403_0201, 0x0807_0605, (1 << 0) | (1 << 10), 0xa5));
+        assert_eq!((&sd[0xaf30..0xaf38], &sd[0xaf38..0xaf40], &sd[0xaf50..0xaf58], &sd[0xaf80..0xaf88]), (&[9, 0, 0, 0, 1, 2, 0, 0][..], &[0; 8][..], &[0; 8][..], &[0x34, 0, 0, 0, 0x10, 0x20, 0, 0][..]));
         let mut guard = [0x5au8; 0xbf94];
         encode_vf_ce_caps(&reply[..0x87], 0, &mut guard);
         encode_vf_ce_caps(&reply, 0, &mut guard[..0xbf93]);
