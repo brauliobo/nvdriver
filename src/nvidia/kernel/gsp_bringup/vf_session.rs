@@ -43,6 +43,17 @@ pub(crate) const COPY_PDES_BYTES: usize = 184;
 pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
 pub(crate) const GR_ENGINES: usize = 8;
+pub(crate) const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+pub(crate) const GR_INFO_GUEST_BYTES: usize = 0xfc0;
+pub(crate) const SM_ORDER_580_ENTRIES: usize = 240;
+pub(crate) const SM_ORDER_580_ENTRY_BYTES: usize = 18;
+pub(crate) const SM_ORDER_580_STRIDE: usize = SM_ORDER_580_ENTRIES * SM_ORDER_580_ENTRY_BYTES + 4;
+pub(crate) const SM_ORDER_GUEST_ENTRY_BYTES: usize = 20;
+pub(crate) const SM_ORDER_GUEST_STRIDE: usize = 512 * SM_ORDER_GUEST_ENTRY_BYTES + 4;
+pub(crate) const SM_ORDER_GUEST_BYTES: usize = GR_ENGINES * SM_ORDER_GUEST_STRIDE;
+/// Guest device-info entry (`engineData[18]` + 36-byte tail shared across firmware layouts).
+pub(crate) const DEVICE_INFO_GUEST_ENTRY: usize = 108;
+pub(crate) const DEVICE_INFO_TAIL: usize = 36;
 /// The guest's `NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS`: 64 GPCs, no gfx fields.
 pub(crate) const FLOORSWEEPING_GUEST_STRIDE: usize = 1416;
 pub(crate) const VF_RESERVATION_NEW: u32 = 0;
@@ -1290,6 +1301,101 @@ pub(crate) fn query_static_layout(
     NvStatus::OK
 }
 
+/// What stock `kgraphicsLoadStaticInfo` (`_nv041042rm`) does when GSP-RM fails a GR static control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrStatic { Required, Optional }
+
+/// Populates GR static info and direct GR static controls, failing only where stock's GR load fails
+/// or when firmware omits/cannot convert the control size.
+pub(crate) fn populate_vf_direct_gr_static(
+    gr: &mut [u8], gr_info: &mut [u8],
+    firmware_size: impl Fn(u32) -> Option<usize>,
+    mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
+) -> Result<(), NvStatus> {
+    use {GrStatic::*, StaticLayout::*};
+    const _: () = assert!(GR_INFO_GUEST_BYTES % GR_ENGINES == 0);
+    const DIRECT: [(usize, usize, u32, StaticLayout, GrStatic); 10] = [
+        (0x14fe0, 0x00060, 0x2080_0a2e, Same, Optional), (0x15040, 0x00800, 0x2080_0a30, PerEngine, Optional),
+        (0x15840, 0x00680, 0x2080_0a32, Same, Required), (0x15ec0, 0x00048, 0x2080_0a34, Same, Optional),
+        (0x15f08, 0x03fe0, 0x2080_0b03, Same, Optional), (0x1cb28, 0x00140, 0x2080_0a2c, Same, Optional),
+        (0x1cc68, 0x00020, 0x2080_0a3d, Same, Required), (0x1cc88, 0x00100, 0x2080_0a3f, Same, Optional),
+        (0x1cd88, 0x00008, 0x2080_0a48, Same, Required), (0x1cd90, 0x03fe0, 0x2080_0b05, Same, Optional),
+    ];
+    if gr.len() < 0x1cd90 + 0x03fe0 || gr_info.is_empty() || gr_info.len() > GR_INFO_GUEST_BYTES || gr_info.len() % GR_ENGINES != 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let info = &mut gr[..GR_INFO_GUEST_BYTES];
+    if query(STATIC_KGR_GET_INFO, gr_info) == NvStatus::OK {
+        for (src, dst) in gr_info.chunks_exact(gr_info.len() / GR_ENGINES).zip(info.chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES)) {
+            copy(&mut dst[..src.len()], src);
+            zero(&mut dst[src.len()..]);
+        }
+    } else { zero(info); }
+    for (off, size, cmd, layout, rule) in DIRECT {
+        let (section, mut answered) = (&mut gr[off..off + size], None);
+        let st = query_static_layout(firmware_size(cmd), layout, section, |out| *answered.insert(query(cmd, out)));
+        match (st, answered, rule) {
+            (NvStatus::OK, ..) => {}
+            (_, Some(_), Optional) => zero(section),
+            _ => return Err(st),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
+    let Some(out) = out.get_mut(..SM_ORDER_GUEST_BYTES) else { return };
+    zero(out);
+    if reply.len() == SM_ORDER_GUEST_BYTES { copy(out, reply); return; }
+    if reply.len() != GR_ENGINES * SM_ORDER_580_STRIDE { return; }
+    let (src_counts, dst_counts) = (SM_ORDER_580_STRIDE - 4, SM_ORDER_GUEST_STRIDE - 4);
+    for (src, dst) in reply.chunks_exact(SM_ORDER_580_STRIDE).zip(out.chunks_exact_mut(SM_ORDER_GUEST_STRIDE)) {
+        for (sm, guest) in src[..src_counts].chunks_exact(SM_ORDER_580_ENTRY_BYTES).zip(dst[..dst_counts].chunks_exact_mut(SM_ORDER_GUEST_ENTRY_BYTES)) {
+            // v2F_00 inserts zeroed virtualDpcId (+10..+12) after virtualGpcId.
+            copy(&mut guest[..10], &sm[..10]);
+            copy(&mut guest[12..], &sm[10..]);
+        }
+        copy(&mut dst[dst_counts..], &src[src_counts..]);
+    }
+}
+
+/// Re-lays FIFO device-info pages (`0x2080_1112`) into `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01`
+/// (`0x1de0 + page * 3468`), updating `eng_mask` and the deduplicated notifier table (`0x1584`).
+pub(crate) fn copy_vf_fifo_device_info(
+    sd: &mut [u8], p: &mut [u8], stride: usize, eng_mask: &mut [u64; 4],
+    mut query: impl FnMut(&mut [u8]) -> NvStatus,
+) -> Result<usize, NvStatus> {
+    if stride < DEVICE_INFO_TAIL + 36 || stride > DEVICE_INFO_GUEST_ENTRY || p.len() < 12 + 32 * stride || sd.len() < 0x1de0 + 8 * 3468 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    zero(&mut sd[0x1584..0x1584 + 256 * 8]);
+    zero(&mut sd[0x1de0..0x1de0 + 8 * 3468]);
+    let (head, mut notif_count) = (stride - DEVICE_INFO_TAIL, 0usize);
+    for iter in 0..8 {
+        let (base_idx, dst) = ((iter * 32) as u32, 0x1de0 + iter * 3468);
+        zero(p); wr32(p, 0, base_idx);
+        let st = query(p);
+        if st != NvStatus::OK { return Err(st); }
+        let (num_entries, more) = ((rd32(p, 4) as usize).min(32), p[8]);
+        wr32(sd, dst, base_idx);
+        for e in 0..num_entries {
+            let (src, entry) = (12 + e * stride, dst + 4 + e * DEVICE_INFO_GUEST_ENTRY);
+            copy(&mut sd[entry..entry + head], &p[src..src + head]);
+            copy(&mut sd[entry + DEVICE_INFO_GUEST_ENTRY - DEVICE_INFO_TAIL..entry + DEVICE_INFO_GUEST_ENTRY], &p[src + head..src + stride]);
+            let (engine, mc) = (rd32(p, src + 8), rd32(p, src + 32));
+            if engine < 256 { eng_mask[(engine as usize) >> 6] |= 1u64 << (engine & 63); }
+            if engine != 0 && notif_count < 256 && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine) {
+                wr32(sd, 0x1584 + notif_count * 8, engine); wr32(sd, 0x1588 + notif_count * 8, mc);
+                notif_count += 1;
+            }
+        }
+        wr32(sd, dst + 0xd84, num_entries as u32); sd[dst + 0xd88] = more;
+        if more == 0 { return Ok(notif_count); }
+        if num_entries == 0 { return Err(status::INVALID_STATE); }
+    }
+    Err(status::INVALID_STATE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2086,5 +2192,92 @@ mod tests {
         let mut untouched = [0x33u8; 0x40];
         assert_eq!(query_static_layout(Some(0x20), StaticLayout::Prefix, &mut untouched, |_| status::INVALID_ARGUMENT), status::INVALID_ARGUMENT);
         assert!(untouched.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn populate_vf_direct_gr_static_expands_filters_and_guards() {
+        let sizes = |cmd: u32| match cmd {
+            0x2080_0a2e => Some(0x60), 0x2080_0a30 => Some(0x200), 0x2080_0a32 => Some(0x680),
+            0x2080_0a34 => Some(0x48), 0x2080_0b03 | 0x2080_0b05 => Some(0x3fe0), 0x2080_0a2c => Some(0x140),
+            0x2080_0a3d => Some(0x20), 0x2080_0a3f => Some(0x100), 0x2080_0a48 => Some(0x8), _ => None,
+        };
+        let (mut gr, mut info) = (vec![0x55u8; 0x20d74], vec![0u8; 0xe80]);
+        assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, out| {
+            if cmd == STATIC_KGR_GET_INFO { out[464..928].fill(0x42); } else { out.fill(0x77); }
+            NvStatus::OK
+        }), Ok(()));
+        assert_eq!((&gr[504..968], &gr[968..1008], gr[0x15040], gr[0x15080], gr[0x20d70]), (&[0x42; 464][..], &[0; 40][..], 0x77, 0, 0x55));
+        for (cmd, off, len) in [
+            (STATIC_KGR_GET_INFO, 0, GR_INFO_GUEST_BYTES), (0x2080_0a2e, 0x14fe0, 0x60), (0x2080_0a30, 0x15040, 0x800),
+            (0x2080_0a34, 0x15ec0, 0x48), (0x2080_0b03, 0x15f08, 0x3fe0), (0x2080_0a2c, 0x1cb28, 0x140),
+            (0x2080_0a3f, 0x1cc88, 0x100), (0x2080_0b05, 0x1cd90, 0x3fe0),
+        ] {
+            gr.fill(0x55);
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |c, out| { out.fill(0x77); if c == cmd { status::INVALID_STATE } else { NvStatus::OK } }), Ok(()));
+            assert!(gr[off..off + len].iter().all(|&b| b == 0) && gr[0x1cc68] == 0x77 && gr[0x20d70] == 0x55);
+        }
+        for cmd in [0x2080_0a32, 0x2080_0a3d, 0x2080_0a48] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |c, _| if c == cmd { status::INVALID_STATE } else { NvStatus::OK }), Err(status::INVALID_STATE));
+        }
+        for bad in [None, Some(0x40)] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, |c| if c == 0x2080_0a2e { bad } else { sizes(c) }, |c, _| { assert_ne!(c, 0x2080_0a2e); NvStatus::OK }), Err(NvStatus::NOT_SUPPORTED));
+        }
+        let mut big = vec![0u8; GR_INFO_GUEST_BYTES + 8];
+        for (gl, il) in [(0x20d6f, 0xe80), (0x20d70, 0), (0x20d70, GR_INFO_GUEST_BYTES + 8), (0x20d70, 0xe81)] {
+            assert_eq!(populate_vf_direct_gr_static(&mut gr[..gl], &mut big[..il], sizes, |_, _| panic!("called")), Err(NvStatus::NOT_SUPPORTED));
+        }
+    }
+
+    #[test]
+    fn encode_vf_sm_order_copies_expands_and_guards() {
+        let (mut r580, mut out) = (vec![0u8; GR_ENGINES * SM_ORDER_580_STRIDE], vec![0xa5u8; SM_ORDER_GUEST_BYTES + 4]);
+        for e in 0..GR_ENGINES {
+            let s = e * SM_ORDER_580_STRIDE;
+            for (i, b) in r580[s..s + SM_ORDER_580_ENTRY_BYTES].iter_mut().enumerate() { *b = (e + i + 1) as u8; }
+            wr32(&mut r580, s + SM_ORDER_580_STRIDE - 4, 0x10001 + e as u32);
+        }
+        encode_vf_sm_order(&r580, &mut out);
+        for e in 0..GR_ENGINES {
+            let (s, d) = (e * SM_ORDER_580_STRIDE, e * SM_ORDER_GUEST_STRIDE);
+            assert_eq!((&out[d..d + 10], &out[d + 10..d + 12], &out[d + 12..d + 20]), (&r580[s..s + 10], &[0, 0][..], &r580[s + 10..s + 18]));
+            assert!(out[d + SM_ORDER_580_ENTRIES * SM_ORDER_GUEST_ENTRY_BYTES..d + SM_ORDER_GUEST_STRIDE - 4].iter().all(|&b| b == 0));
+            assert_eq!(rd32(&out, d + SM_ORDER_GUEST_STRIDE - 4), 0x10001 + e as u32);
+        }
+        let r620 = vec![0x3cu8; SM_ORDER_GUEST_BYTES];
+        assert_eq!(&out[SM_ORDER_GUEST_BYTES..], &[0xa5; 4]);
+        encode_vf_sm_order(&r620, &mut out);
+        assert!(out[..SM_ORDER_GUEST_BYTES].iter().all(|&b| b == 0x3c) && &out[SM_ORDER_GUEST_BYTES..] == &[0xa5; 4]);
+        encode_vf_sm_order(&r580[..r580.len() - 1], &mut out);
+        assert!(out[..SM_ORDER_GUEST_BYTES].iter().all(|&b| b == 0) && &out[SM_ORDER_GUEST_BYTES..] == &[0xa5; 4]);
+        let mut short = vec![0x5au8; SM_ORDER_GUEST_BYTES - 1];
+        encode_vf_sm_order(&r620, &mut short);
+        assert!(short.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn copy_vf_fifo_device_info_expands_dedups_and_guards() {
+        let (mut sd, mut p, mut mask, mut page) = (vec![0xa5u8; 0x1de0 + 8 * 3468 + 4], vec![0u8; 12 + 32 * 100], [0u64; 4], 0usize);
+        let res = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |buf| {
+            page += 1; wr32(buf, 4, 2); buf[8] = u8::from(page == 1);
+            if page == 1 {
+                for w in 0..25 { wr32(buf, 12 + w * 4, 0x100 + w as u32); }
+                wr32(buf, 12 + 8, 5); wr32(buf, 12 + 32, 0x55); wr32(buf, 12 + 100 + 8, 5); wr32(buf, 12 + 100 + 32, 0x66);
+            } else {
+                wr32(buf, 12 + 8, 0); wr32(buf, 12 + 32, 0x99); wr32(buf, 12 + 100 + 8, 300); wr32(buf, 12 + 100 + 32, 0x77);
+            }
+            NvStatus::OK
+        });
+        assert_eq!((res, mask[0], rd32(&sd, 0x1584), rd32(&sd, 0x1588), rd32(&sd, 0x158c), rd32(&sd, 0x1590)), (Ok(2), (1 << 0) | (1 << 5), 5, 0x55, 300, 0x77));
+        assert!(sd[0x1594..0x1584 + 256 * 8].iter().all(|&b| b == 0) && sd[0x1de0 + 2 * 3468..0x1de0 + 8 * 3468].iter().all(|&b| b == 0));
+        assert_eq!((&sd[0x1d84..0x1de0], &sd[0x1de0 + 8 * 3468..]), (&[0xa5; 0x5c][..], &[0xa5; 4][..]));
+        let e0 = 0x1de0 + 4;
+        assert_eq!((rd32(&sd, e0), rd32(&sd, e0 + 60), rd32(&sd, e0 + 64), rd32(&sd, e0 + 68), rd32(&sd, e0 + 72), rd32(&sd, e0 + 104)), (0x100, 0x10f, 0, 0, 0x110, 0x118));
+        assert_eq!((rd32(&sd, 0x1de0 + 0xd84), sd[0x1de0 + 0xd88], rd32(&sd, 0x1de0 + 3468), rd32(&sd, 0x1de0 + 3468 + 0xd84)), (2, 1, 32, 2));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |_| status::TIMEOUT), Err(status::TIMEOUT));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { wr32(b, 4, 1); b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
+        for (sl, pl, st) in [(0x1de0 + 8 * 3468, 12 + 32 * 100, 71), (0x1de0 + 8 * 3468, 12 + 32 * 100, 109), (0x1de0 + 8 * 3468, 12 + 32 * 100 - 1, 100), (0x1de0 + 8 * 3468 - 1, 12 + 32 * 100, 100)] {
+            assert_eq!(copy_vf_fifo_device_info(&mut sd[..sl], &mut p[..pl], st, &mut mask, |_| panic!("called")), Err(status::INVALID_PARAM_STRUCT));
+        }
     }
 }
