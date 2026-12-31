@@ -2206,7 +2206,9 @@ impl VgpuSession {
         };
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
-        if self.setup_complete || self.retirement_pending.is_some() || self.has_unpublished_reply()
+        if self.setup_complete
+            || self.retirement_pending.is_some()
+            || self.has_unpublished_reply()
         {
             let prepared = backend.prepare_setup_response(resp_gpa, resp_bytes.len())?;
             let retired = self.retire_session(backend);
@@ -4478,8 +4480,23 @@ mod tests {
     macro_rules! fwd_setup_resp {
         ($($f:ident)?) => {
             type SetupResponse = usize;
-            fn prepare_setup_response(&mut self, g: u64, n: usize) -> Result<usize, i32> { if self.fail_write_gpa == Some(g) { Err(-5) } else { self.inner.prepare_setup_response(g, n) } }
-            fn finish_setup_response(&mut self, o: usize, r: Option<&[u8]>) { $(if r.is_some() { self.$f.0 += 1 } else { self.$f.1 += 1 };)? self.inner.finish_setup_response(o, r); }
+            fn prepare_setup_response(&mut self, g: u64, n: usize) -> Result<usize, i32> {
+                if self.fail_write_gpa == Some(g) {
+                    Err(-5)
+                } else {
+                    self.inner.prepare_setup_response(g, n)
+                }
+            }
+            fn finish_setup_response(&mut self, o: usize, r: Option<&[u8]>) {
+                $(
+                    if r.is_some() {
+                        self.$f.0 += 1
+                    } else {
+                        self.$f.1 += 1
+                    };
+                )?
+                self.inner.finish_setup_response(o, r);
+            }
         };
     }
     fn send_vrpc(
