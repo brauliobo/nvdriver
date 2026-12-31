@@ -361,16 +361,22 @@ else:
 PYTHON
 )
 
-copy_module_image() {
+copy_module_image() (
     [ "$#" -eq 2 ] && [ -f "$1" ] && [ -n "$2" ] && [ ! -d "$2" ] || return 1
     [ ! -e "$2" ] || [ "$(stat -L -c '%d:%i' -- "$1")" != "$(stat -L -c '%d:%i' -- "$2")" ] || return 1
     case "$1" in
-        *.ko.gz)  gzip -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
-        *.ko.xz)  xz -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
-        *.ko.zst) zstd -dc -- "$1" > "$2" || { rm -f -- "$2"; return 1; } ;;
-        *)        cp -f -- "$1" "$2" ;;
+        *.ko.gz|*.ko.xz|*.ko.zst)
+            tmp=$(mktemp "$(dirname -- "$2")/.copy_module_image.XXXXXX") || return 1
+            trap 'rm -f -- "$tmp"' EXIT
+            case "$1" in
+                *.ko.gz)  gzip -dc -- "$1" > "$tmp" || return 1 ;;
+                *.ko.xz)  xz -dc -- "$1" > "$tmp" || return 1 ;;
+                *.ko.zst) zstd -dc -- "$1" > "$tmp" || return 1 ;;
+            esac
+            chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$2" ;;
+        *) cp -f -- "$1" "$2" ;;
     esac
-}
+)
 
 module_matches_build_id() (
     [ "$#" -eq 2 ] && [ -f "$1" ] && [ -r "$1" ] && [ -r "$2" ] && [ ! -d "$2" ] || return 2
@@ -422,12 +428,11 @@ insmod_with_supported_nvdriver_args() (
     if [ "$#" -eq 0 ]; then insmod "$module"; return; fi
     parameters=$(modinfo -p -- "$module") || return 1
     compat=0
-    if printf '%s\n' "$parameters" | grep -Eq '^(uvm_sysfs_compat|uvm-sysfs-compat):'; then compat=1; fi
+    if printf '%s\n' "$parameters" | tr '-' '_' | grep -q '^uvm_sysfs_compat:'; then compat=1; fi
     for arg do
         shift
-        case "$arg" in
-            uvm_sysfs_compat|uvm-sysfs-compat|uvm_sysfs_compat=*|uvm-sysfs-compat=*) [ "$compat" = 1 ] || continue ;;
-        esac
+        arg_name=$(printf '%s\n' "${arg%%=*}" | tr '-' '_')
+        [ "$arg_name" != uvm_sysfs_compat ] || [ "$compat" = 1 ] || continue
         case "$arg" in *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;; esac
         set -- "$@" "$arg"
     done
