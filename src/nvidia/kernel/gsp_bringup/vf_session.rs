@@ -1026,7 +1026,7 @@ pub(crate) fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
     }
 }
 
-pub(crate) fn allocates_root(top: &[u8]) -> bool { matches!(le_get::u32(top, 12), Some(0 | 0x41)) }
+pub(crate) fn allocates_root(top: &[u8]) -> bool { matches!(le_get::u32(top, 12), Some(0 | 1 | 0x41)) }
 
 /// A root allocation names its new client as both `hClient` (`+0`) and `hObjectNew` (`+8`).
 pub(crate) fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
@@ -1661,7 +1661,7 @@ mod tests {
         let mut vf = empty_session();
         assert_eq!(vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), Ok(0));
         assert!(!allocates_root(&top) && !allocates_root(&top[..12]));
-        for class in [0, 0x41] { wr32(&mut top, 12, class); assert!(allocates_root(&top)); }
+        for class in [0, 1, 0x41] { wr32(&mut top, 12, class); assert!(allocates_root(&top)); }
         for (off, v) in [(0, 0x20), (4, 0), (8, 0x20)] { wr32(&mut top, off, v); }
         assert_eq!((check_root_shape(&top), check_root_shape(&top[..8])), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
         wr32(&mut top, 8, 0x21);
