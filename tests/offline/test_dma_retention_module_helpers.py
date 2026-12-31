@@ -328,13 +328,17 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         res_z = self.run_sh(f'dma_retention_pair_member "{pdir}" nvidia_rs_dma_retention')
         self.assertEqual((res_z.returncode, res_z.stdout.strip()), (0, str(zst_ret)), res_z.stderr)
         (pdir / "dirmod.ko").mkdir()
-        for bad in (f'dma_retention_pair_member "{pdir}" dirmod', f'dma_retention_pair_member "{pdir}" "bad*name"', f'dma_retention_pair_member "{pdir}" "a/b"'):
+        ext_mod = self.tmp / "ext.ko"; ext_mod.write_bytes(b"ext"); os.symlink(ext_mod, pdir / "symmod.ko")
+        for bad in (f'dma_retention_pair_member "{pdir}" dirmod', f'dma_retention_pair_member "{pdir}" symmod', f'dma_retention_pair_member "{pdir}" "bad*name"', f'dma_retention_pair_member "{pdir}" "a/b"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 
         ret.write_bytes(b"ret-img")
         exp_hashes = f"{hashlib.sha256(b'core-img').hexdigest()}  nvidia_rs.ko\n{hashlib.sha256(b'ret-img').hexdigest()}  nvidia_rs_dma_retention.ko\n"
         h = self.run_sh(f'dma_retention_pair_hashes "{pdir}"')
         self.assertEqual((h.returncode, h.stdout), (0, exp_hashes), h.stderr)
+        cd_alt = self.tmp / "cdalt"; (cd_alt / "pair").mkdir(parents=True)
+        h_cd = self.run_sh(f'cd "{self.tmp}" && CDPATH="{cd_alt}" dma_retention_pair_hashes pair')
+        self.assertEqual((h_cd.returncode, h_cd.stdout), (0, exp_hashes), h_cd.stderr)
         hc = self.run_sh(f'dma_retention_pair_hashes "{pdir}" nvidia_rs.ko nvidia_rs_dma_retention.ko.zst')
         self.assertEqual(hc.returncode, 0, hc.stderr); self.assertIn("nvidia_rs_dma_retention.ko.zst", hc.stdout)
         self.assertNotEqual(self.run_sh(f'dma_retention_pair_hashes "{self.tmp}/nope"').returncode, 0)
@@ -359,9 +363,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual((filt.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", 'msg="a b"', "ok=2"]), filt.stderr)
         only = self.run_sh("insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1")
         self.assertEqual((only.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko"]), only.stderr)
-        self.write_stub("modinfo", 'printf "uvm_sysfs_compat:Enable compat\\n"')
-        kept = self.run_sh('insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1 uvm-sysfs-compat "msg=x y"')
-        self.assertEqual((kept.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", "uvm_sysfs_compat=1", "uvm-sysfs-compat", 'msg="x y"']), kept.stderr)
+        for modinfo_param in ("uvm_sysfs_compat", "uvm-sysfs-compat"):
+            self.write_stub("modinfo", f'printf "{modinfo_param}:Enable compat\\n"')
+            kept = self.run_sh('insmod_with_supported_nvdriver_args /m/nvidia_rs.ko uvm_sysfs_compat=1 uvm-sysfs-compat "msg=x y"')
+            self.assertEqual((kept.returncode, log.read_text().splitlines()), (0, ["/m/nvidia_rs.ko", "uvm_sysfs_compat=1", "uvm-sysfs-compat", 'msg="x y"']), kept.stderr)
         self.assertNotEqual(self.run_sh('insmod_with_supported_nvdriver_args ""').returncode, 0)
 
 

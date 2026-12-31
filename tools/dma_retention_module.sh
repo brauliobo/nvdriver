@@ -385,28 +385,28 @@ module_matches_build_id() (
     cmp -s -- "$work/note" "$2"
 )
 
+_is_valid_module_name() { case "${1:-}" in ''|.|..|*[!_[:alnum:].-]*) return 1 ;; esac; }
+
 running_module_matches_build() {
-    [ "$#" -eq 2 ] && [ -n "$2" ] || return 2
-    case "$1" in ''|.|..|*[!_[:alnum:].-]*) return 2 ;; esac
+    [ "$#" -eq 2 ] && [ -n "$2" ] && _is_valid_module_name "$1" || return 2
     require_loaded_module_build_id "$1" || return 2
     module_matches_build_id "$2" "$nvdriver_sysfs_module_root/$1/notes/.note.gnu.build-id"
 }
 
 dma_retention_pair_member() (
-    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
-    case "$2" in ''|.|..|*[!_[:alnum:].-]*) return 1 ;; esac
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" || return 1
     dir=$1 name=$2
     module=$(find -H -- "$dir" -mindepth 1 -maxdepth 1 \
         \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) || return 1
     case "$module" in ''|*'
 '*) echo "Expected one installed $name module in $dir." >&2; return 1 ;; esac
-    [ -f "$module" ] || { echo "Expected one installed $name module in $dir." >&2; return 1; }
+    [ ! -L "$module" ] && [ -f "$module" ] || { echo "Expected one installed $name module in $dir." >&2; return 1; }
     printf '%s\n' "$module"
 )
 
 dma_retention_pair_hashes() (
     [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
-    cd -- "$1" || exit 1
+    CDPATH='' cd -- "$1" || exit 1
     sha256sum -- "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
 )
 
@@ -422,7 +422,7 @@ insmod_with_supported_nvdriver_args() (
     if [ "$#" -eq 0 ]; then insmod "$module"; return; fi
     parameters=$(modinfo -p -- "$module") || return 1
     compat=0
-    if printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then compat=1; fi
+    if printf '%s\n' "$parameters" | grep -Eq '^(uvm_sysfs_compat|uvm-sysfs-compat):'; then compat=1; fi
     for arg do
         shift
         case "$arg" in
