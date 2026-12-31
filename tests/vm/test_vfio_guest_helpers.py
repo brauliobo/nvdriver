@@ -6050,6 +6050,14 @@ class VgpuDriverAndMachineUuidTests(unittest.TestCase):
             with mock.patch.object(vfio, "sh", side_effect=fake_sh):
                 vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
             self.assertEqual(cmds, [])
+            # Non-empty reset_method on nvidia_rs_vfio_pci refuses passthrough; empty is allowed.
+            (dev / "reset_method").write_text("flr\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "reset_method='flr'"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            (dev / "reset_method").write_text("\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
 
             # Non-VFIO host drivers are rejected before any sysfs mutation.
             cmds.clear()

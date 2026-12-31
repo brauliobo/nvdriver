@@ -1117,6 +1117,27 @@ def ensure_all_vfio_bound(
                     entry["after"] = bound_driver(dev, sys_root=sys_root)
                 except (OSError, RuntimeError):
                     entry["after"] = "unknown"
+    check_vfio_reset_methods(bdfs, sys_root=sys_root)
+
+
+def check_vfio_reset_methods(bdfs: Sequence[str], sys_root: Path = Path("/sys")) -> None:
+    """Fail closed if any GPU target bound to `nvidia_rs_vfio_pci` advertises a hardware reset_method."""
+    for bdf in bdfs:
+        if bound_driver(bdf, sys_root=sys_root) != "nvidia_rs_vfio_pci":
+            continue
+        reset_method_path = sys_root / "bus/pci/devices" / bdf / "reset_method"
+        if reset_method_path.is_file():
+            try:
+                methods = reset_method_path.read_text().strip()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{bdf} bound to nvidia_rs_vfio_pci has unreadable reset_method: {exc}"
+                ) from exc
+            if methods:
+                raise RuntimeError(
+                    f"{bdf} bound to nvidia_rs_vfio_pci still advertises hardware reset_method={methods!r}; "
+                    "refusing to start QEMU to prevent GA10x VF FLR hang."
+                )
 
 
 def ensure_vfio_bound(
