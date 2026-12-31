@@ -5970,9 +5970,12 @@ class GuestVmlinuzTests(unittest.TestCase):
 
 class VgpuDriverAndMachineUuidTests(unittest.TestCase):
     def test_validate_vfio_driver_accepts_valid_and_rejects_unsafe(self) -> None:
-        for ok in ("vfio-pci", "nvidia_rs_vfio_pci", "v1_drv-0"):
+        for ok in vfio.ALLOWED_VFIO_DRIVERS:
             self.assertEqual(vfio.validate_vfio_driver(ok), ok)
-        for bad in ("", " ", "../vfio-pci", "vfio-pci;id", "vfio pci", "-bad", "_bad", "a/b"):
+        for bad in (
+            "", " ", "../vfio-pci", "vfio-pci;id", "vfio pci", "-bad", "_bad", "a/b",
+            "nvidia", "nouveau", "nvidia_rs", "v1_drv-0",
+        ):
             with self.assertRaises(ValueError):
                 vfio.validate_vfio_driver(bad)
 
@@ -6048,9 +6051,17 @@ class VgpuDriverAndMachineUuidTests(unittest.TestCase):
                 vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
             self.assertEqual(cmds, [])
 
+            # Non-VFIO host drivers are rejected before any sysfs mutation.
+            cmds.clear()
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaises(ValueError):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia")
+            self.assertEqual(cmds, [])
+
     def test_cli_rejects_invalid_vfio_driver_and_machine_uuid(self) -> None:
         for argv, expected in (
             (["run_vfio_guest.py", "--vfio-driver", "../bad"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", "nvidia"], "invalid VFIO driver name"),
             (["run_vfio_guest.py", "--vfio-driver", ""], "--vfio-driver must not be empty"),
             (["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"], "invalid machine UUID"),
             (["run_vfio_guest.py", "--machine-uuid", ""], "--machine-uuid must not be empty"),

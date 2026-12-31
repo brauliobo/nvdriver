@@ -425,16 +425,15 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 DEFAULT_VFIO_DRIVER = "vfio-pci"
-_VFIO_DRIVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+ALLOWED_VFIO_DRIVERS = (DEFAULT_VFIO_DRIVER, "nvidia_rs_vfio_pci")
 PCI_ID_PROPERTIES = ("device-id", "sub-vendor-id", "sub-device-id")
 
 
 def validate_vfio_driver(driver: str) -> str:
-    """Validate a Linux PCI VFIO driver name (e.g. `vfio-pci`, `nvidia_rs_vfio_pci`)."""
-    if not isinstance(driver, str) or not _VFIO_DRIVER_RE.fullmatch(driver):
-        raise ValueError(
-            f"invalid VFIO driver name {driver!r}: expected alphanumeric start with only [A-Za-z0-9_-]"
-        )
+    """Validate a Linux PCI VFIO driver name against the explicit VFIO allowlist."""
+    if not isinstance(driver, str) or driver not in ALLOWED_VFIO_DRIVERS:
+        allowed = ", ".join(ALLOWED_VFIO_DRIVERS)
+        raise ValueError(f"invalid VFIO driver name {driver!r}: must be one of {allowed}")
     return driver
 
 
