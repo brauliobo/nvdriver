@@ -8059,6 +8059,21 @@ struct P2pEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemaphoreSurfaceEntry {
+    pub client: u32,
+    pub handle: u32,
+    pub semsurf_id: u32,
+    pub sem_gpu: u32,
+    pub sem_size: u64,
+    pub sem_backing: Backing,
+    pub max_gpu: u32,
+    pub max_size: u64,
+    pub max_backing: Option<Backing>,
+    pub same_as_sem: bool,
+    pub is_64bit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapSession {
     client: u32,
     handle: u32,
@@ -9354,6 +9369,7 @@ pub struct SemSurfEntry {
     /// The same in all surfaces over one semaphore memory: the id of the first of them.
     memory_id: u32,
     pub refcount: u32,
+    pub export_refs: u32,
     pub gpu: u32,
     pub sem_pin: u32,
     pub max_pin: u32,
@@ -9832,6 +9848,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     dma_maps_nosid_pdb_live: usize,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     user_shared_data_polls_live: usize,
+    sem_surfs: Slab<SemaphoreSurfaceEntry, 0, A>,
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
@@ -9863,6 +9880,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector: [`Self::insert`] fails with `INSUFFICIENT_RESOURCES`.
     #[cfg(test)]
     pub fail_entry_insert: bool,
+    /// Test-only fault injector: [`Self::insert_sem_surf_copy_for`] fails with `INSUFFICIENT_RESOURCES`.
+    #[cfg(test)]
+    pub fail_sem_surf_copy: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -10001,6 +10021,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live: 0,
             user_shared_data_polls: Slab::new(),
             user_shared_data_polls_live: 0,
+            sem_surfs: Slab::new(),
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurfs_orphaned: false,
@@ -10022,6 +10043,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             fail_dma_map_record: false,
             #[cfg(test)]
             fail_entry_insert: false,
+            #[cfg(test)]
+            fail_sem_surf_copy: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -10790,6 +10813,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.release_backing_if_unreferenced(os, engine, gpu, size, backing);
     }
 
+    pub fn add_semsurf_export_ref(&mut self, id: u32) {
+        if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
+            s.refcount = s.refcount.saturating_add(1);
+            s.export_refs = s.export_refs.saturating_add(1);
+        }
+    }
+
+    pub fn release_semsurf_export_ref(
+        &mut self,
+        id: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        if s.export_refs == 0 {
+            return;
+        }
+        s.export_refs -= 1;
+        self.release_semsurf_ref(id, os, engine);
+    }
+
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
             return;
@@ -10800,22 +10846,112 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
+    /// Pins a semaphore surface's semaphore and optional max-submitted backings, rolling back
+    /// the semaphore pin if the max backing pin fails.
+    pub fn pin_semsurf_backings(
+        &mut self,
+        sem_gpu: u32,
+        sem_backing: Backing,
+        max_gpu: u32,
+        max_backing: Option<Backing>,
+    ) -> bool {
+        if !self.memory.pin_export(sem_gpu, sem_backing) {
+            return false;
+        }
+        if let Some(max_b) = max_backing {
+            if !self.memory.pin_export(max_gpu, max_b) {
+                self.memory.unpin_export(sem_gpu, sem_backing);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Unpins and releases a semaphore surface's semaphore and optional max-submitted backings.
+    pub fn release_semsurf_backings(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        surface: &SemaphoreSurfaceEntry,
+    ) {
+        self.unpin_and_release_backing(
+            os,
+            engine,
+            surface.sem_gpu,
+            surface.sem_size,
+            surface.sem_backing,
+        );
+        if let Some(max_b) = surface.max_backing {
+            self.unpin_and_release_backing(os, engine, surface.max_gpu, surface.max_size, max_b);
+        }
+    }
+
+    /// Frees the surfaces and orphaned aliases that [`Self::remove_gpu_except`] left without an entry.
     pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if !self.semsurfs_orphaned {
             return;
         }
         self.semsurfs_orphaned = false;
+        // Release orphaned `sem_surfs` aliases whose class entries GPU teardown already removed
+        // (including when the same handle was later reused for another object or surface instance).
+        for idx in 0..self.sem_surfs.len() {
+            let Some(alias) = self.sem_surfs[idx] else {
+                continue;
+            };
+            if self
+                .find(alias.client, alias.handle)
+                .is_none_or(|e| e.kind != Kind::SemaphoreSurface || e.instance != alias.semsurf_id)
+            {
+                self.sem_surfs[idx] = None;
+                self.release_semsurf_backings(os, engine, &alias);
+            }
+        }
+        // Remove non-callback waiters whose owning SemaphoreSurface handle was dropped by GPU
+        // teardown (or reused for a different surface instance), even if an export FD keeps the
+        // SemSurfEntry alive. Kernel callback waiters (`callback_fn != 0`) are intentionally
+        // preserved across GPU teardown until they fire or `drop_semsurf_callback_waiters` drops
+        // them (see `semsurf_poll_tests::a_close_frees_the_surfaces_that_a_gpu_teardown_left`).
+        let mut orphaned = [(0u32, 0u32, 0u32); 8];
+        loop {
+            let mut count = 0usize;
+            for w in self.semsurf_waiters.iter().flatten() {
+                let key = (w.client, w.handle, w.semsurf_id);
+                if w.callback_fn == 0
+                    && w.handle != 0
+                    && self.find(w.client, w.handle).is_none_or(|e| {
+                        e.kind != Kind::SemaphoreSurface || e.instance != w.semsurf_id
+                    })
+                    && !orphaned[..count].contains(&key)
+                {
+                    if count == orphaned.len() {
+                        break;
+                    }
+                    orphaned[count] = key;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            for &(c, h, sid) in &orphaned[..count] {
+                let detached = |w: &SemSurfWaiter| {
+                    w.callback_fn == 0 && w.client == c && w.handle == h && w.semsurf_id == sid
+                };
+                self.remove_semsurf_waiters(&detached, os);
+            }
+        }
         for idx in 0..self.semsurfs.len() {
             let Some(surface) = &mut self.semsurfs[idx] else {
                 continue;
             };
             let id = surface.id;
+            let export_refs = surface.export_refs;
             let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
-            // only entries hold references, and the teardown did not give back those of the ones it dropped
-            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            // Preserve FD-held export references alongside remaining live class entries.
+            let left = (self.entries.iter().flatten().filter(|e| names(e)).count() as u32)
+                .saturating_add(export_refs);
             if left > 0 {
-                surface.refcount = left as u32;
+                surface.refcount = left;
             } else {
                 self.drop_semsurf(id, os, engine);
             }
@@ -10923,6 +11059,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             id,
             memory_id: id,
             refcount: 1,
+            export_refs: 0,
             gpu: 1,
             sem_pin,
             max_pin: 0,
@@ -11514,6 +11651,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_pending_semsurf_work(&self) -> bool {
         self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
+    }
+
+    #[inline(never)]
+    fn remove_semsurf_handle_waiters(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
+        let of_handle = |w: &SemSurfWaiter| w.client == client && w.handle == handle;
+        self.remove_semsurf_waiters(&of_handle, os);
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -14085,6 +14228,114 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| &mut entry.state)
     }
+
+    pub fn sem_surf(&self, client: u32, handle: u32) -> Option<&SemaphoreSurfaceEntry> {
+        self.sem_surfs
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+    }
+
+    #[inline(never)]
+    pub fn dup_sem_surf(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> NvStatus {
+        let Some(src) = self.sem_surf(src_client, src_handle).copied() else {
+            return status::OK;
+        };
+        self.insert_sem_surf_copy_for(dst_client, dst_handle, &src)
+    }
+
+    #[inline(never)]
+    pub fn insert_sem_surf_copy_for(
+        &mut self,
+        dst_client: u32,
+        dst_handle: u32,
+        src: &SemaphoreSurfaceEntry,
+    ) -> NvStatus {
+        if self.sem_surf(dst_client, dst_handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        if !self.find(dst_client, dst_handle).is_some_and(|entry| {
+            entry.kind == Kind::SemaphoreSurface
+                && entry.instance == src.semsurf_id
+                && self.find_semsurf(entry.instance).is_some()
+        }) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        #[cfg(test)]
+        if self.fail_sem_surf_copy {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let Some(slot_idx) = self.sem_surfs.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        if !self.pin_semsurf_backings(src.sem_gpu, src.sem_backing, src.max_gpu, src.max_backing) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        self.sem_surfs[slot_idx] = Some(SemaphoreSurfaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            ..*src
+        });
+        status::OK
+    }
+
+    #[inline(never)]
+    pub fn clear_semsurf_slot(&mut self, idx: usize) {
+        self.sem_surfs[idx] = None;
+    }
+
+    #[inline(never)]
+    fn release_semsurf_alias(
+        &mut self,
+        client: u32,
+        handle: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        let Some(idx) = self
+            .sem_surfs
+            .iter()
+            .position(|slot| slot.is_some_and(|e| e.client == client && e.handle == handle))
+        else {
+            return;
+        };
+        let Some(surface) = self.sem_surfs[idx].as_ref() else {
+            return;
+        };
+        let (sem_gpu, sem_size, sem_backing) =
+            (surface.sem_gpu, surface.sem_size, surface.sem_backing);
+        let (max_gpu, max_size, max_backing) =
+            (surface.max_gpu, surface.max_size, surface.max_backing);
+        self.sem_surfs[idx] = None;
+        self.unpin_and_release_backing(os, engine, sem_gpu, sem_size, sem_backing);
+        if let Some(max_b) = max_backing {
+            self.unpin_and_release_backing(os, engine, max_gpu, max_size, max_b);
+        }
+    }
+
+    /// Releases a removed semaphore surface handle: drops its alias and export pins, removes
+    /// handle-scoped waiters, cancels its kernel event, and decrements the shared surface refcount.
+    #[inline(never)]
+    fn release_semsurf_object(
+        &mut self,
+        entry: &Entry,
+        owner: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        self.release_semsurf_alias(entry.client, entry.handle, os, engine);
+        if entry.instance != 0 {
+            self.remove_semsurf_handle_waiters(entry.client, entry.handle, os);
+            os.cancel_kernel_event(owner, entry.client, entry.handle);
+            self.release_semsurf_ref(entry.instance, os, engine);
+        }
+    }
     /// Allocates a unique non-overlapping GPU VA for dynamic `NV01_MEMORY_VIRTUAL` (`0x70`)
     /// / `NVOS46` (`DMA_OFFSET_FIXED_FALSE` with `in_va == 0`) and compute `SMSKED_MESSAGE`
     /// mappings, avoiding all existing `dma_maps`, `Backing::Virtual`, and matching
@@ -14983,6 +15234,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .iter()
                 .flatten()
                 .any(|(source, _)| source.client == client && source.gpu == gpu_id)
+            || self.sem_surfs.iter().flatten().any(|entry| {
+                entry.client == client && (entry.sem_gpu == gpu_id || entry.max_gpu == gpu_id)
+            })
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         self.remove_client_inner(os, client, None);
@@ -15062,6 +15316,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if entry.client == client {
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
+                    if entry.kind == Kind::SemaphoreSurface {
+                        if let Some(engine) = engine.as_mut() {
+                            self.release_semsurf_object(&entry, entry.gpu_id, os, &mut **engine);
+                        } else {
+                            let mut no_eng = channel::NoEngine;
+                            self.release_semsurf_object(&entry, entry.gpu_id, os, &mut no_eng);
+                        }
+                    }
                 }
             }
         }
@@ -17766,6 +18028,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let h_sem = if params.len() >= 4 { get(params, 0) } else { 0 };
         let h_max = if params.len() >= 8 { get(params, 4) } else { 0 };
         let mut semsurf_id = 0u32;
+        let mut pinned_sem: Option<memory::Object> = None;
+        let mut pinned_max: Option<memory::Object> = None;
+        let mut alias_slot_idx: Option<usize> = None;
         if h_sem != 0 {
             let Some(sem_mem) = self.classes.memory.find(object.client, h_sem) else {
                 return status::INVALID_OBJECT_HANDLE;
@@ -17850,6 +18115,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 id,
                 memory_id,
                 refcount: 1,
+                export_refs: 0,
                 gpu: gpu_id,
                 sem_pin: sem_pin_h,
                 max_pin: max_pin_h,
@@ -17864,6 +18130,55 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 return status::INSUFFICIENT_RESOURCES;
             }
+            // Mirror into `sem_surfs` for alias/dup and POSIX FD export/import lifecycle.
+            // System, Video, and nonzero-lock UserPages backings have a resource key for
+            // `pin_export`/`unpin_export`. 32-bit surfaces read/write the max backing as System
+            // memory, while 64-bit surfaces never read it and can accept nonzero-lock UserPages.
+            let max_entry = if same_as_sem { Some(sem_mem) } else { max_mem };
+            let pinnable = |b: memory::Backing| {
+                matches!(
+                    b,
+                    memory::Backing::System { .. } | memory::Backing::Video { .. }
+                )
+            };
+            let max_ok = |m: memory::Object| {
+                pinnable(m.backing)
+                    || (is_64bit
+                        && matches!(m.backing, memory::Backing::UserPages { lock, .. } if lock != 0))
+            };
+            if !pinnable(sem_mem.backing) || max_entry.is_some_and(|m| !max_ok(m)) {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INVALID_OBJECT_HANDLE;
+            }
+            let Some(sem_slot_idx) = self.classes.sem_surfs.alloc_slot() else {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            if !self.classes.pin_semsurf_backings(
+                sem_mem.gpu,
+                sem_mem.backing,
+                max_entry.map_or(0, |m| m.gpu),
+                max_entry.map(|m| m.backing),
+            ) {
+                self.classes.release_semsurf_ref(id, self.os, self.engine);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            self.classes.sem_surfs[sem_slot_idx] = Some(SemaphoreSurfaceEntry {
+                client: object.client,
+                handle: object.handle,
+                semsurf_id: id,
+                sem_gpu: sem_mem.gpu,
+                sem_size: sem_mem.size,
+                sem_backing: sem_mem.backing,
+                max_gpu: max_entry.map_or(0, |m| m.gpu),
+                max_size: max_entry.map_or(0, |m| m.size),
+                max_backing: max_entry.map(|m| m.backing),
+                same_as_sem,
+                is_64bit,
+            });
+            pinned_sem = Some(sem_mem);
+            pinned_max = max_entry;
+            alias_slot_idx = Some(sem_slot_idx);
             // Match `semsurfConstruct_IMPL` (`0x26a879..0x26a8bf`): initialize every slot's
             // monitored-fence threshold (`+0x10`) to `u64::MAX` when monitored fences are enabled.
             if monitored_fence {
@@ -17903,9 +18218,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_memory_id: 0,
             is_notifier: false,
         });
-        if st != status::OK && semsurf_id != 0 {
-            self.classes
-                .release_semsurf_ref(semsurf_id, self.os, self.engine);
+        if st != status::OK {
+            if let Some(m) = pinned_sem {
+                self.classes.memory.unpin_export(m.gpu, m.backing);
+            }
+            if let Some(m) = pinned_max {
+                self.classes.memory.unpin_export(m.gpu, m.backing);
+            }
+            if let Some(idx) = alias_slot_idx {
+                self.classes.clear_semsurf_slot(idx);
+            }
+            if semsurf_id != 0 {
+                self.classes
+                    .release_semsurf_ref(semsurf_id, self.os, self.engine);
+            }
         }
         st
     }
@@ -18887,22 +19213,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             self.classes
                 .remove_with_engine(object.client, object.handle, &mut *self.engine)
         else {
+            // GPU teardown can drop the class entry while its semaphore-surface alias remains.
+            self.classes
+                .release_semsurf_alias(object.client, object.handle, self.os, self.engine);
             self.classes
                 .retry_pending_native_root_releases(&mut *self.engine);
             return;
         };
-        if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
-            if !self
-                .classes
-                .has_client_semsurf_handle(object.client, entry.instance)
-            {
-                self.classes
-                    .remove_client_semsurf_waiters(object.client, entry.instance, self.os);
-                self.os
-                    .cancel_kernel_event(entry.gpu_id, object.client, object.handle);
-            }
+        if entry.kind == Kind::SemaphoreSurface {
             self.classes
-                .release_semsurf_ref(entry.instance, self.os, self.engine);
+                .release_semsurf_object(&entry, entry.gpu_id, self.os, self.engine);
         }
         if entry.kind == Kind::VaSpace {
             self.classes

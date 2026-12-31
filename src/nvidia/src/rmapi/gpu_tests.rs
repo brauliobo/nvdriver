@@ -23665,6 +23665,7 @@ mod pr10_tests {
         fail_match_offset: bool,
         fail_add_context: bool,
         ctl_fds: Vec<(i32, u64)>,
+        canceled_events: Vec<(u32, u32, u32)>,
         caps_enabled: bool,
         cap_fds: Vec<(i32, u32)>,
         acquired_caps: Vec<(u32, i32, u64)>,
@@ -23860,6 +23861,9 @@ mod pr10_tests {
                 .iter()
                 .find(|&&(f, _)| f == fd)
                 .map(|&(_, owner)| owner)
+        }
+        fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
+            self.canceled_events.push((gpu, client, handle));
         }
         fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, nv_rs_abi::NvStatus> {
             if !matches!(
@@ -39430,6 +39434,151 @@ mod pr10_tests {
             fb_info_v1_with_usable(&bars, 0, 0, &make_v1(1, 0), &mut fb_nested),
             status::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn semsurf_alias_dup_export_import_and_lifecycle() {
+        use crate::le::idx::{put_u32 as p32, put_u64 as p64};
+        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_FREE as FR};
+        const SS: u32 = CLASS_SEMAPHORE_SURFACE;
+        struct Rig(Box<Node>, TestOs, NoEngine, UserWrites);
+        impl Rig {
+            fn call(&mut self, c: Caller, cmd: u32, ws: &[u32], p: &mut [u8]) -> u32 {
+                let mut buf = [0u8; 48];
+                let (len, st) = match cmd {
+                    AL => (48, 40),
+                    CT => (32, 28),
+                    _ => (16, 12),
+                };
+                let top = &mut buf[..len];
+                for (i, &v) in ws.iter().enumerate() {
+                    p32(top, i * 4, v);
+                }
+                if (cmd == AL && !p.is_empty()) || cmd == CT {
+                    p64(top, 16, 1);
+                    p32(top, if cmd == AL { 32 } else { 24 }, p.len() as u32);
+                }
+                let req = Call {
+                    escape: cmd,
+                    caller: c,
+                    control_node: true,
+                };
+                let r = self.0.execute_full(
+                    &mut self.1,
+                    &mut self.2,
+                    &req,
+                    top,
+                    p,
+                    &mut [],
+                    &mut self.3,
+                );
+                assert_eq!(r, 0);
+                word(top, st)
+            }
+            fn ok(&mut self, c: Caller, cmd: u32, ws: &[u32], p: &mut [u8]) {
+                assert_eq!(self.call(c, cmd, ws, p), 0);
+            }
+        }
+        let mut node = Box::new(Node::new());
+        node.gpus
+            .add(gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let os = TestOs {
+            ctl_fds: vec![(7, 0x700)],
+            ..Default::default()
+        };
+        let mut r = Rig(node, os, NoEngine, UserWrites::default());
+        let c1 = caller(10, true, 1);
+        let cl1 = root(&mut r.0, &c1);
+        let (mut d1, mut d2) = (device_block(cl1), [0u8; 4]);
+        r.ok(c1, AL, &[cl1, cl1, 0x101, CLASS_DEVICE], &mut d1);
+        r.ok(c1, AL, &[cl1, 0x101, 0x102, CLASS_SUBDEVICE], &mut d2);
+        let mut sys = [0u8; memory::PARAMS];
+        p32(&mut sys, 0, 1);
+        p32(&mut sys, 24, (1 << 25) | (1 << 27));
+        p64(&mut sys, 64, 0x1000);
+        r.ok(c1, AL, &[cl1, 0x101, 0x103, memory::CLASS_SYSTEM], &mut sys);
+        let mut ss = [0u8; 16];
+        p32(&mut ss, 0, 0x103);
+        p32(&mut ss, 4, 0x103);
+        r.ok(c1, AL, &[cl1, 0x102, 0x104, SS], &mut ss);
+        r.ok(c1, AL, &[cl1, 0x102, 0x105, SS], &mut [0; 16]);
+        let alias = *r.0.classes.sem_surf(cl1, 0x104).expect("alias");
+        let ins = |n: &mut Node, h| n.classes.insert_sem_surf_copy_for(cl1, h, &alias);
+        assert_eq!(ins(&mut r.0, 0x104), status::INSERT_DUPLICATE_NAME);
+        assert_eq!(ins(&mut r.0, 0x101), status::OBJECT_NOT_FOUND);
+        let sid = r.0.classes.find(cl1, 0x104).unwrap().instance;
+        r.0.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: sid,
+                gpu: 0x0100,
+                client: cl1,
+                handle: 0x104,
+                index: 0,
+                wait_val: 10,
+                new_val: 0,
+                notify_handle: 0,
+                callback_fn: 0x1234,
+                callback_arg: 0x104,
+                os_record: 0,
+                order: 0,
+                threshold_pending: false,
+            })
+            .unwrap();
+        r.ok(c1, FR, &[cl1, 0x102, 0x104], &mut []);
+        assert!(r.0.classes.sem_surf(cl1, 0x104).is_none() && !r.0.classes.has_semsurf_waiters());
+        assert!(r
+            .1
+            .canceled_events
+            .iter()
+            .any(|&(_, cl, h)| cl == cl1 && h == 0x104));
+        r.ok(c1, FR, &[cl1, cl1, cl1], &mut []);
+        assert_eq!(r.1.freed_pages.len(), 1);
+
+        // Distinct sem/max backings + GPU teardown with export ref cleans up orphaned
+        // alias and non-callback waiter and releases each backing once on final export release.
+        r.1.freed_pages.clear();
+        let cl3 = root(&mut r.0, &c1);
+        let mut d3 = device_block(cl3);
+        r.ok(c1, AL, &[cl3, cl3, 0x301, CLASS_DEVICE], &mut d3);
+        r.ok(c1, AL, &[cl3, 0x301, 0x302, CLASS_SUBDEVICE], &mut d2);
+        r.ok(c1, AL, &[cl3, 0x301, 0x303, memory::CLASS_SYSTEM], &mut sys);
+        r.ok(c1, AL, &[cl3, 0x301, 0x304, memory::CLASS_SYSTEM], &mut sys);
+        let mut ss2 = [0u8; 16];
+        p32(&mut ss2, 0, 0x303);
+        p32(&mut ss2, 4, 0x304);
+        r.ok(c1, AL, &[cl3, 0x302, 0x305, SS], &mut ss2);
+        r.ok(c1, FR, &[cl3, 0x301, 0x303], &mut []);
+        r.ok(c1, FR, &[cl3, 0x301, 0x304], &mut []);
+        let sid2 = r.0.classes.find(cl3, 0x305).unwrap().instance;
+        r.0.classes.add_semsurf_export_ref(sid2);
+        r.0.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: sid2,
+                gpu: 0x0100,
+                client: cl3,
+                handle: 0x305,
+                index: 0,
+                wait_val: 9,
+                new_val: 0,
+                notify_handle: 0,
+                callback_fn: 0,
+                callback_arg: 0,
+                os_record: 0,
+                order: 0,
+                threshold_pending: false,
+            })
+            .unwrap();
+        r.0.classes.remove_gpu_except(0x0100, |_| false);
+        r.0.classes.reap_semsurfs(&mut r.1, &mut r.2);
+        assert!(r.0.classes.sem_surf(cl3, 0x305).is_none() && !r.0.classes.has_semsurf_waiters());
+        assert_eq!(r.0.classes.find_semsurf(sid2).unwrap().refcount, 1);
+        assert!(r.1.freed_pages.is_empty());
+        r.0.classes
+            .release_semsurf_export_ref(sid2, &mut r.1, &mut r.2);
+        assert!(r.0.classes.find_semsurf(sid2).is_none());
+        assert_eq!(r.1.freed_pages.len(), 2);
     }
 }
 
