@@ -1382,11 +1382,16 @@ pub(crate) fn copy_vf_fifo_device_info(
             let (src, entry) = (12 + e * stride, dst + 4 + e * DEVICE_INFO_GUEST_ENTRY);
             copy(&mut sd[entry..entry + head], &p[src..src + head]);
             copy(&mut sd[entry + DEVICE_INFO_GUEST_ENTRY - DEVICE_INFO_TAIL..entry + DEVICE_INFO_GUEST_ENTRY], &p[src + head..src + stride]);
-            let (engine, mc) = (rd32(p, src + 8), rd32(p, src + 32));
-            if engine < 256 { eng_mask[(engine as usize) >> 6] |= 1u64 << (engine & 63); }
-            if engine != 0 && notif_count < 256 && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine) {
-                wr32(sd, 0x1584 + notif_count * 8, engine); wr32(sd, 0x1588 + notif_count * 8, mc);
-                notif_count += 1;
+            let engine = nv_rs_core::gpu::ga10x_gsp::rm_to_nv2080_engine_type(rd32(p, src + 8)).unwrap_or(0);
+            let mc = rd32(p, src + 32);
+            wr32(sd, entry + 8, engine);
+            if engine != 0 {
+                eng_mask[(engine as usize) >> 6] |= 1u64 << (engine & 63);
+                if notif_count < 256 && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine) {
+                    wr32(sd, 0x1584 + notif_count * 8, engine);
+                    wr32(sd, 0x1588 + notif_count * 8, mc);
+                    notif_count += 1;
+                }
             }
         }
         wr32(sd, dst + 0xd84, num_entries as u32); sd[dst + 0xd88] = more;
@@ -2258,21 +2263,27 @@ mod tests {
     fn copy_vf_fifo_device_info_expands_dedups_and_guards() {
         let (mut sd, mut p, mut mask, mut page) = (vec![0xa5u8; 0x1de0 + 8 * 3468 + 4], vec![0u8; 12 + 32 * 100], [0u64; 4], 0usize);
         let res = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |buf| {
-            page += 1; wr32(buf, 4, 2); buf[8] = u8::from(page == 1);
+            page += 1; buf[8] = u8::from(page == 1);
             if page == 1 {
+                wr32(buf, 4, 3);
                 for w in 0..25 { wr32(buf, 12 + w * 4, 0x100 + w as u32); }
-                wr32(buf, 12 + 8, 5); wr32(buf, 12 + 32, 0x55); wr32(buf, 12 + 100 + 8, 5); wr32(buf, 12 + 100 + 32, 0x66);
+                // RM 0x1d (NVDEC0) -> NV2080 0x13 (duplicated), RM 0x13 (COPY10) -> NV2080 0x34.
+                wr32(buf, 12 + 8, 0x1d); wr32(buf, 12 + 32, 0x55);
+                wr32(buf, 12 + 100 + 8, 0x1d); wr32(buf, 12 + 100 + 32, 0x66);
+                wr32(buf, 12 + 200 + 8, 0x13); wr32(buf, 12 + 200 + 32, 0x77);
             } else {
-                wr32(buf, 12 + 8, 0); wr32(buf, 12 + 32, 0x99); wr32(buf, 12 + 100 + 8, 300); wr32(buf, 12 + 100 + 32, 0x77);
+                wr32(buf, 4, 2);
+                wr32(buf, 12 + 8, 0); wr32(buf, 12 + 32, 0x99);
+                wr32(buf, 12 + 100 + 8, 300); wr32(buf, 12 + 100 + 32, 0x88);
             }
             NvStatus::OK
         });
-        assert_eq!((res, mask[0], rd32(&sd, 0x1584), rd32(&sd, 0x1588), rd32(&sd, 0x158c), rd32(&sd, 0x1590)), (Ok(2), (1 << 0) | (1 << 5), 5, 0x55, 300, 0x77));
+        assert_eq!((res, mask[0], rd32(&sd, 0x1584), rd32(&sd, 0x1588), rd32(&sd, 0x158c), rd32(&sd, 0x1590)), (Ok(2), (1 << 0x13) | (1 << 0x34), 0x13, 0x55, 0x34, 0x77));
         assert!(sd[0x1594..0x1584 + 256 * 8].iter().all(|&b| b == 0) && sd[0x1de0 + 2 * 3468..0x1de0 + 8 * 3468].iter().all(|&b| b == 0));
         assert_eq!((&sd[0x1d84..0x1de0], &sd[0x1de0 + 8 * 3468..]), (&[0xa5; 0x5c][..], &[0xa5; 4][..]));
-        let e0 = 0x1de0 + 4;
-        assert_eq!((rd32(&sd, e0), rd32(&sd, e0 + 60), rd32(&sd, e0 + 64), rd32(&sd, e0 + 68), rd32(&sd, e0 + 72), rd32(&sd, e0 + 104)), (0x100, 0x10f, 0, 0, 0x110, 0x118));
-        assert_eq!((rd32(&sd, 0x1de0 + 0xd84), sd[0x1de0 + 0xd88], rd32(&sd, 0x1de0 + 3468), rd32(&sd, 0x1de0 + 3468 + 0xd84)), (2, 1, 32, 2));
+        let (e0, e2, p2e1) = (0x1de0 + 4, 0x1de0 + 4 + 2 * 108, 0x1de0 + 3468 + 4 + 108);
+        assert_eq!((rd32(&sd, e0), rd32(&sd, e0 + 8), rd32(&sd, e2 + 8), rd32(&sd, p2e1 + 8), rd32(&sd, e0 + 60), rd32(&sd, e0 + 64), rd32(&sd, e0 + 68), rd32(&sd, e0 + 72), rd32(&sd, e0 + 104)), (0x100, 0x13, 0x34, 0, 0x10f, 0, 0, 0x110, 0x118));
+        assert_eq!((rd32(&sd, 0x1de0 + 0xd84), sd[0x1de0 + 0xd88], rd32(&sd, 0x1de0 + 3468), rd32(&sd, 0x1de0 + 3468 + 0xd84)), (3, 1, 32, 2));
         assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |_| status::TIMEOUT), Err(status::TIMEOUT));
         assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
         assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |b| { wr32(b, 4, 1); b[8] = 1; NvStatus::OK }), Err(status::INVALID_STATE));
