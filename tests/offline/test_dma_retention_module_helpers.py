@@ -1,4 +1,4 @@
-"""Offline unit tests for DMA-retention sysfs, policy, workspace, and lock helpers."""
+"""Offline unit tests for DMA-retention sysfs, policy, workspace, journal, and lock helpers."""
 import fcntl, os, subprocess, tempfile, unittest
 from pathlib import Path
 
@@ -184,6 +184,78 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("sudo", "exit 1")
         sudo_fail = self.run_sh('rc=0; activation_via_sudo=1 acquire_dma_retention_lock || rc=$?; (true <&8) 2>/dev/null && exit 99; exit "$rc"')
         self.assertEqual(sudo_fail.returncode, 1)
+
+    def test_activation_configure_validate_and_write_journal(self):
+        restore, default_ws, aid = self.tmp / "restore", self.run_dir / "core-rollback", "a" * 32
+        restore.mkdir(); default_ws.mkdir()
+        for args in ('""', '"rel/dir"', '"/tmp/a b"', '"/tmp/a\nb"', f'"{restore}" bogus', f'"{restore}" install extra'):
+            self.assertNotEqual(self.run_sh(f"activation_configure_journal {args}").returncode, 0, args)
+        cfg = self.run_sh(f'activation_configure_journal "{restore}" && printf "%s|%s|%s|%s\\n" "$activation_owner" "$installation_snapshot" "$journal_version" "$journal_kind"')
+        self.assertEqual((cfg.returncode, cfg.stdout.strip()), (0, f"install|{restore / 'module-installation'}|v3|activation"), cfg.stderr)
+        base_a = f"journal_kind=activation stage_dir=/tmp/s staged_identity=1:2 previous_identity=- previous_core_instance=1:4 activation_id={aid} restore_activation_id=restore-{aid}"
+        for ok in (base_a, "journal_kind=disk stage_dir=/tmp/s staged_identity=1:2 previous_identity=1:3"):
+            self.assertEqual(self.run_sh(f"{ok} activation_validate_journal").returncode, 0, ok)
+        for bad in (
+            f"{base_a} stage_dir=rel", f'{base_a} stage_dir="/tmp/a b"', f'{base_a} staged_identity="1:2 1:3"',
+            f'{base_a} previous_identity="1:3\nevil"', f'{base_a} previous_core_instance="1:4 x"',
+            f'{base_a} activation_id="{aid} x" restore_activation_id="restore-{aid} x"',
+            "journal_kind=disk stage_dir=/tmp/s staged_identity=1:2 previous_identity=1:3 previous_core_instance=1:4",
+            f"journal_kind=disk stage_dir=/tmp/s staged_identity=1:2 previous_identity=1:3 activation_id={aid}",
+            "journal_kind=bogus stage_dir=/tmp/s staged_identity=1:2 previous_identity=1:3",
+        ):
+            self.assertNotEqual(self.run_sh(f"{bad} activation_validate_journal").returncode, 0, bad)
+        markers = [restore / n for n in ("depmod-pending", "disk-rollback-done", "restored-core-instance", "legacy-restore-pending")]
+        for m in markers: m.write_text("stale\n")
+        res = self.run_sh(
+            f'activation_configure_journal "{restore}" dev-reload && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && '
+            f'activation_new_identity && activation_write_journal "1:4 $activation_id $restore_activation_id" && activation_read_journal && '
+            f'ws=$(activation_pending_workspace dev-reload) && printf "%s|%s|%s|%s\\n" "$journal_version" "$journal_kind" "$stage_dir" "$ws"'
+        )
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, f"v3|activation|/tmp/stage|{restore}"), res.stderr)
+        self.assertTrue(all(not m.exists() for m in markers))
+        cust = self.run_sh(f'activation_configure_journal "{restore}" install && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=- journal_kind=disk && activation_write_journal')
+        self.assertEqual((cust.returncode, (restore / "module-installation").read_text()), (0, "v3 disk /tmp/stage 1:2 -\n"), cust.stderr)
+        self.assertTrue((self.run_dir / "activation.pending").read_text().startswith("install "))
+        def_inst = self.run_sh(f'activation_configure_journal "{default_ws}" install && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"')
+        self.assertEqual((def_inst.returncode, (self.run_dir / "activation.pending").read_text()), (0, ""), def_inst.stderr)
+        for kind, extra in (("disk", "1:4"), ("disk", " "), ("activation", ""), ("activation", f"1:4 {aid}"), ("activation", f"1:4 {aid} restore-{aid} extra"), ("activation", f"1:4 {aid} restore-{aid}\nevil")):
+            r = self.run_sh(f'activation_configure_journal "{restore}" stage1 && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 journal_kind={kind} && activation_write_journal "{extra}"')
+            self.assertNotEqual(r.returncode, 0, (kind, extra))
+        for stub_body, glob_pat in (
+            ('if [ "$1" = mv ] && case "$*" in *module-installation) true;; *) false;; esac; then exit 1; fi; exec "$@"', "module-installation.*"),
+            ('if [ "$1" = tee ] && case "$*" in *activation.pending.*) true;; *) false;; esac; then : > "$3"; exit 1; fi; exec "$@"', "activation.pending.*"),
+            ('if [ "$1" = mv ] && case "$*" in *activation.pending) true;; *) false;; esac; then exit 1; fi; exec "$@"', "activation.pending.*"),
+        ):
+            self.write_stub("sudo", stub_body)
+            fail = self.run_sh(f'activation_via_sudo=1; activation_configure_journal "{restore}" dev-reload && stage_dir=/tmp/stage staged_identity=1:2 previous_identity=1:3 && activation_write_journal "1:4 {aid} restore-{aid}"')
+            self.assertNotEqual(fail.returncode, 0, glob_pat)
+            self.assertEqual(list(restore.glob(glob_pat)) + list(self.run_dir.glob(glob_pat)), [], glob_pat)
+
+    def test_activation_read_journal(self):
+        restore, aid = self.tmp / "restore", "b" * 32
+        restore.mkdir(); snap = restore / "module-installation"
+        v3 = f"v3 activation /tmp/s 1:2 1:3 1:4 {aid} restore-{aid}"
+        for content, expected in (
+            (f"{v3}\n", f"v3|activation|/tmp/s|1:2|1:3|1:4|{aid}|restore-{aid}"), ("v3 disk /tmp/s 1:2 -", "v3|disk|/tmp/s|1:2|-|||"),
+            (f"v2 /tmp/s 1:2 1:3 1:4 {aid} restore-{aid}\n", f"v2|activation|/tmp/s|1:2|1:3|1:4|{aid}|restore-{aid}"),
+            (f"/tmp/s 1:2 1:3 1:4 {aid}\n", f"v1|activation|/tmp/s|1:2|1:3|1:4|{aid}|restore-{aid}"),
+            (f"/tmp/s 1:2 1:3 1:4 {aid} restore-{aid}\n", f"v1|activation|/tmp/s|1:2|1:3|1:4|{aid}|restore-{aid}"),
+        ):
+            snap.write_text(content)
+            r = self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal && printf "%s|%s|%s|%s|%s|%s|%s|%s\\n" "$journal_version" "$journal_kind" "$stage_dir" "$staged_identity" "$previous_identity" "$previous_core_instance" "$activation_id" "$restore_activation_id"')
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, expected), (content, r.stderr))
+        for bad in (
+            "", "\n", "\n\n", f"{v3}\n\n", f"{v3}\nextra\n", f"v4 activation /tmp/s 1:2 1:3 1:4 {aid} restore-{aid}\n",
+            f"v1 /tmp/s 1:2 1:3 1:4 {aid} restore-{aid}\n", f"{v3} extra\n", "v3 disk /tmp/s 1:2 - extra\n",
+            f"v2 /tmp/s 1:2 1:3 1:4 {aid} restore-{aid} extra\n", f"/tmp/s 1:2 1:3 1:4 {aid} restore-{aid} extra\n",
+            f"v3 activation rel/s 1:2 1:3 1:4 {aid} restore-{aid}\n", f"v3 activation /tmp/s - 1:3 1:4 {aid} restore-{aid}\n",
+            f"v3 activation /tmp/s 1:2 bad 1:4 {aid} restore-{aid}\n", f"v3 activation /tmp/s 1:2 1:3 1:4 {aid} wrong\n",
+        ):
+            snap.write_text(bad)
+            r = self.run_sh(f'activation_configure_journal "{restore}" && activation_read_journal')
+            self.assertNotEqual(r.returncode, 0, repr(bad)); self.assertIn("unrecognized nvdriver activation journal", r.stderr, repr(bad))
+        self.write_stub("sudo", "exit 1"); snap.write_text("v3 disk /tmp/s 1:2 -\n")
+        self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_configure_journal "{restore}" && activation_via_sudo=1 activation_read_journal').returncode, 0)
 
 
 if __name__ == "__main__":

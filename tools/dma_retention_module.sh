@@ -1,5 +1,5 @@
 #!/bin/sh
-# Foundation helpers for DMA-retention sysfs state, policy, workspace, and locking.
+# Foundation helpers for DMA-retention sysfs state, policy, workspace, journal, and locking.
 
 nvdriver_sysfs_module_root=${NVDRIVER_SYSFS_MODULE_ROOT:-/sys/module}
 nvdriver_proc_root=${NVDRIVER_PROC_ROOT:-/proc}
@@ -206,6 +206,112 @@ RECORD
         *) echo "ABORT: invalid nvdriver activation workspace." >&2; return 1 ;;
     esac
 )
+
+# shellcheck disable=SC2034
+activation_configure_journal() {
+    [ "$#" -le 2 ] || return 1
+    case "${1:-}" in /*) case "$1" in *[[:space:]]*) return 1 ;; esac ;; *) return 1 ;; esac
+    case "${2:-install}" in install|dev-reload|stage1) ;; *) return 1 ;; esac
+    restore_dir=$1; activation_owner=${2:-install}; activation_pending=$nvdriver_activation_pending
+    binding_snapshot=$restore_dir/pci-bindings; alias_snapshot=$restore_dir/device-aliases
+    installation_snapshot=$restore_dir/module-installation; dependency_restore_pending=$restore_dir/depmod-pending
+    disk_rollback_done=$restore_dir/disk-rollback-done; restored_core_snapshot=$restore_dir/restored-core-instance
+    legacy_restore_pending=$restore_dir/legacy-restore-pending; configuration_snapshot=$restore_dir/configuration
+    stock_modules_snapshot=$restore_dir/stock-modules; journal_version=v3; journal_kind=activation
+}
+
+activation_validate_journal() {
+    case "${stage_dir:-}" in /*) ;; *) return 1 ;; esac
+    case "${stage_dir:-}${staged_identity:-}${previous_identity:-}${previous_core_instance:-}${activation_id:-}${restore_activation_id:-}" in *[[:space:]]*) return 1 ;; esac
+    if [ "${journal_kind:-}" = disk ]; then
+        [ -z "${previous_core_instance:-}" ] && [ -z "${activation_id:-}" ] && [ -z "${restore_activation_id:-}" ] &&
+            printf '%s %s\n' "${staged_identity:-}" "${previous_identity:-}" |
+            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$'
+        return
+    fi
+    [ "${journal_kind:-}" = activation ] &&
+        printf '%s %s %s\n' "${staged_identity:-}" "${previous_identity:-}" "${previous_core_instance:-}" |
+        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' &&
+        [ -n "${activation_id:-}" ] && [ "${#activation_id}" -eq 32 ] &&
+        [ "${restore_activation_id:-}" = "restore-$activation_id" ] &&
+        printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'
+}
+
+activation_write_journal() (
+    previous_core_instance=''; activation_id=''; restore_activation_id=''; extra=''; valid=1
+    case "$#:${activation_owner:-}:${restore_dir:-}" in
+        0:install:/*|0:dev-reload:/*|0:stage1:/*|1:install:/*|1:dev-reload:/*|1:stage1:/*)
+            case "$restore_dir" in *[[:space:]]*) valid=0 ;; esac ;;
+        *) valid=0 ;;
+    esac
+    [ -n "${installation_snapshot:-}" ] && [ -n "${activation_pending:-}" ] || valid=0
+    if [ "$valid" -eq 1 ] && [ "${journal_kind:-}" = disk ]; then
+        [ -z "${1:-}" ] || valid=0
+    elif [ "$valid" -eq 1 ] && [ "${journal_kind:-}" = activation ]; then
+        case "${1:-}" in ''|*'
+'*) valid=0 ;; esac
+        [ "$valid" -ne 1 ] || { IFS=' ' read -r previous_core_instance activation_id restore_activation_id extra <<RECORD
+$1
+RECORD
+            [ -z "$extra" ] || valid=0; }
+    else valid=0; fi
+    if [ "$valid" -ne 1 ] || ! activation_validate_journal; then
+        echo "ABORT: invalid nvdriver activation journal." >&2; return 1
+    fi
+    journal_line="v3 $journal_kind $stage_dir $staged_identity $previous_identity"
+    [ "$journal_kind" = disk ] || journal_line="$journal_line $previous_core_instance $activation_id $restore_activation_id"
+    journal_file=$installation_snapshot.$$
+    if ! printf '%s\n' "$journal_line" | activation_root tee -- "$journal_file" >/dev/null ||
+        ! activation_root mv -f -- "$journal_file" "$installation_snapshot"; then
+        activation_root rm -f -- "$journal_file" >/dev/null 2>&1 || :; return 1
+    fi
+    activation_root rm -f -- "$dependency_restore_pending" "$disk_rollback_done" \
+        "$restored_core_snapshot" "$legacy_restore_pending" || return
+    pending_file=$activation_pending.$$; pending_ok=0
+    if [ "$activation_owner" = install ] && [ "$restore_dir" = "$nvdriver_default_rollback_workspace" ]; then
+        if : | activation_root tee -- "$pending_file" >/dev/null; then pending_ok=1; fi
+    elif process=$(activation_identity "$nvdriver_proc_root/$$") &&
+        printf '%s %s %s %s\n' "$activation_owner" "$$" "$process" "$restore_dir" |
+        activation_root tee -- "$pending_file" >/dev/null; then
+        pending_ok=1
+    fi
+    if [ "$pending_ok" -ne 1 ] || ! activation_root mv -f -- "$pending_file" "$activation_pending"; then
+        activation_root rm -f -- "$pending_file" >/dev/null 2>&1 || :; return 1
+    fi
+)
+
+activation_read_journal() {
+    [ -n "${installation_snapshot:-}" ] || return 1
+    _activation_journal=$(activation_root cat -- "$installation_snapshot" && printf '.') || return
+    _activation_journal=${_activation_journal%.}; _activation_journal=${_activation_journal%'
+'}
+    case "$_activation_journal" in ''|*'
+'*) echo "ABORT: unrecognized nvdriver activation journal." >&2; return 1 ;; esac
+    journal_kind=activation; stage_dir=''; staged_identity=''; previous_identity=''
+    previous_core_instance=''; activation_id=''; restore_activation_id=''; _extra=''
+    case "$_activation_journal" in
+        v3\ *) IFS=' ' read -r journal_version journal_kind stage_dir staged_identity previous_identity \
+            previous_core_instance activation_id restore_activation_id _extra <<RECORD
+$_activation_journal
+RECORD
+            ;;
+        v2\ *) IFS=' ' read -r journal_version stage_dir staged_identity previous_identity \
+            previous_core_instance activation_id restore_activation_id _extra <<RECORD
+$_activation_journal
+RECORD
+            ;;
+        /*) journal_version=v1
+            IFS=' ' read -r stage_dir staged_identity previous_identity \
+                previous_core_instance activation_id restore_activation_id _extra <<RECORD
+$_activation_journal
+RECORD
+            restore_activation_id=${restore_activation_id:-restore-$activation_id} ;;
+        *) journal_version=unknown ;;
+    esac
+    if [ "$journal_version" = unknown ] || [ -n "$_extra" ] || ! activation_validate_journal; then
+        echo "ABORT: unrecognized nvdriver activation journal." >&2; return 1
+    fi
+}
 
 acquire_dma_retention_lock() {
     case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
