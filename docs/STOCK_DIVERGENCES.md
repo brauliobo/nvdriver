@@ -6899,10 +6899,10 @@ Existing entries keep their original numbers.
 
 ### SD-5295: `vf_answer_license_control` reports `LICENSED` (`2`) and `OK` for `0x2081_0109` on mediated VFs
 
-- **Stock:** 580.178.04 / 620.73.04 `NV2081_CTRL_CMD_BINAPI_LICENSE_STATE` (`0x2081_0109`) queries the vGPU licensing daemon / GSP-RM license state and returns `NV_ERR_NOT_SUPPORTED` or an unlicensed state (`!= 2`) when no commercial vGPU license is active on consumer/unlicensed boards (`src/nvidia/kernel/gsp_bringup/vf_session.rs`).
-- **nvdriver:** When GSP-RM returns `OK` or `NOT_SUPPORTED` for `0x2081_0109` with a `>= 176`-byte parameter block, `vf_answer_license_control` zeros the buffer on `NOT_SUPPORTED`, writes `VF_LICENSE_STATE_LICENSED` (`2`) at offset `0`, and returns `NvStatus::OK`.
-- **Why:** Mediated VF guest drivers on consumer GPUs (e.g., GA106 SR-IOV) throttle clocks/frame-rate or refuse compute/graphics workloads unless the guest sees a licensed vGPU state during bring-up.
-- **Stock's likely reason:** Guess: NVIDIA gates commercial vGPU guest capabilities behind an active enterprise vGPU license server check on supported datacenter/workstation SKUs.
-- **Suspect it when:** A mediated VF guest inspects fields beyond offset `0` of the `0x2081_0109` reply (license expiry, feature flags, or edition strings) or expects genuine `NOT_SUPPORTED`/unlicensed enforcement.
+- **Stock:** In 580.178.04 `_nv017853rm` (`src/nvidia/src/rmapi/control_table.rs:1983`, `src/nvidia/src/rmapi/ctrl_ext8.rs:495-503`, verified in `tools/mock_gv100_diff.py:1963-1964`), `0x2081_0109` (176-byte parameter block) clears `params[168] = 0` and returns `NV_ERR_NOT_SUPPORTED` (`0x56`).
+- **nvdriver:** When the underlying handler returns `OK` or `NOT_SUPPORTED` for `0x2081_0109` with a `>= 176`-byte parameter block, `vf_answer_license_control` zeros the buffer on `NOT_SUPPORTED`, writes `VF_LICENSE_STATE_LICENSED` (`2`) at offset `0`, and returns `NvStatus::OK`.
+- **Why:** Mediated VF guest drivers on unlicensed/consumer GPUs require a licensed state response to proceed with mediated VF bring-up rather than stopping on `NOT_SUPPORTED` or an unlicensed status.
+- **Stock's likely reason:** Guess: stock leaves `0x2081_0109` unsupported in the bare-metal handler and gates vGPU guest capabilities on licensed vGPU deployments.
+- **Suspect it when:** A mediated VF guest inspects fields beyond offset `0` of the `0x2081_0109` reply or expects `NV_ERR_NOT_SUPPORTED` / `params[168] = 0`.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295`).
 - **Status:** open.
