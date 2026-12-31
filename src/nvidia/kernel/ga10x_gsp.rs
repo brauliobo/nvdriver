@@ -1524,6 +1524,8 @@ pub(crate) struct Ga10xGsp {
     watched_malformed_next: usize,
     /// Unwatched malformed synchronous reply awaiting an optional `watch_last_request()` promotion.
     last_failed_malformed: (u32, u32),
+    /// `(function, seq)` currently awaited by a synchronous wait read (`0` = none).
+    awaited: (u32, u32),
     /// `(function, seq)` of the most recent failed synchronous RPC (`0` = none), preserved across `flush_async`.
     last_failed: (u32, u32),
     /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
@@ -3503,7 +3505,7 @@ impl Ga10xGsp {
         });
         if let Some((f, s)) = ident {
             self.fail_matching_owed(f, s, EIO);
-            self.settle_malformed_watch(f, s, true);
+            self.settle_malformed_watch(f, s, self.awaited == (f, s));
         }
         Ok(MsgRead::Dropped)
     }
@@ -3692,6 +3694,7 @@ impl Ga10xGsp {
     /// [`Self::wait`] with its deadline as a time of the clock.
     #[inline(never)]
     fn wait_until(&mut self, function: u32, seq: u32, rx: &mut [u8], end: u64) -> Result<(u32, usize), i32> {
+        self.last_failed_malformed = (0, 0);
         loop {
             self.drain_logs();
             if self.ada_tpc_ovr.is_active() {
@@ -3720,7 +3723,12 @@ impl Ga10xGsp {
             };
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
             let read = match self.posted_room_for_read(function, seq, poll_us) {
-                Ok(true) => self.recv(poll_us).inspect_err(|&e| self.fail_waiting_owed(e)),
+                Ok(true) => {
+                    self.awaited = if function < 0x1000 { (function, seq) } else { (0, 0) };
+                    let r = self.recv(poll_us).inspect_err(|&e| self.fail_waiting_owed(e));
+                    self.awaited = (0, 0);
+                    r
+                }
                 Ok(false) => Ok(None),
                 Err(e) => Err(e),
             };
@@ -5906,12 +5914,16 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        self.last_failed_malformed = (0, 0);
         // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 1 ms
         // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
         loop {
-            match self.poll_gmc(function, seq, end) {
+            self.awaited = (function, seq);
+            let poll = self.poll_gmc(function, seq, end);
+            self.awaited = (0, 0);
+            match poll {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => {
@@ -8555,7 +8567,7 @@ impl Ga10xGsp {
                     // Match available (function, sequence) before discarding so a truncated/oversized
                     // owed reply fails promptly with EIO instead of hanging for 10 s.
                     self.fail_matching_owed(function, sequence, EIO);
-                    self.settle_malformed_watch(function, sequence, true);
+                    self.settle_malformed_watch(function, sequence, self.awaited == (function, sequence));
                     return Ok(());
                 }
             }
@@ -13162,12 +13174,39 @@ mod tests {
             assert_eq!((g.drain_events(), g.drain_events()), (0, 0));
             assert!(g.answered.is_none() && g.awaits_late_reply(m0) && !g.awaits_late_reply(m1));
             assert!(!g.watched_malformed.contains(&(f, 99)));
-            // Unwatched malformed reply 99 dropped before its request times out: a later watch must not await it.
-            (g.rpc_seq = 100, g.mark_stale(f, 99));
-            let m99 = g.watch_last_request().unwrap();
-            assert!(!g.awaits_late_reply(m99));
-            (g.release_late_reply(m1), g.release_late_reply(m0), g.release_late_reply(m99));
+            (g.release_late_reply(m1), g.release_late_reply(m0));
         });
+        // Malformed awaited 580 reply followed by an unrelated malformed record stays staged across timeout,
+        // and a subsequent request reusing `(f, 2)` invalidates the staged settlement.
+        struct RegsGuard;
+        impl Drop for RegsGuard {
+            fn drop(&mut self) {
+                // SAFETY: resets the single-threaded kernel-unit test adapter switch.
+                unsafe { super::fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: enables the single-threaded kernel-unit test adapter switch for `on_rpc_timeout`.
+        unsafe { super::fixture_gsp_regs(true) };
+        let _regs = RegsGuard;
+        with_test_rm_replies(&[(f, ok); 2], |g| {
+            let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+            let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
+            for (pg, seq) in [(0, 2), (1, 99)] {
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 24, seq).unwrap();
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 8, bad).unwrap();
+            }
+            g.rpc_seq = 3;
+            let mut rx = [0u8; 64];
+            assert_eq!(g.wait_until(f, 2, &mut rx, now_ns() + 2_000_000), Err(super::ETIMEDOUT));
+            let m2 = g.watch_last_request().unwrap();
+            assert!(g.answered.is_none() && !g.awaits_late_reply(m2));
+            g.release_late_reply(m2);
+            assert_eq!(g.wait_until(f, 2, &mut rx, now_ns()), Err(super::ETIMEDOUT));
+            let m2b = g.watch_last_request().unwrap();
+            assert!(g.awaits_late_reply(m2b));
+            g.release_late_reply(m2b);
+        });
+        drop(_regs);
         let (r0, r1, r5) = (test_gmc_rm_ctrl_record(0, 0, 0), test_gmc_rm_ctrl_record(1, 0, 0), test_gmc_rm_ctrl_record(5, 0, 0));
         with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &r0), (NVDM_TYPE_RM_RPC, &r1), (NVDM_TYPE_RM_RPC, &r5)], |g| {
             while g.take_posted_event().is_some() {}
