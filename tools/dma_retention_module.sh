@@ -32,8 +32,11 @@ save_module_parameters() (
         [ -n "$name" ] || continue
         activation_root test -r "$params_dir/$name" && activation_root cat -- "$params_dir/$name" > "$stage/parameter.$name" || exit 1
     done || return 1
-    rm -f -- "$2"/parameter.* || return 1
     for f in "$stage"/parameter.*; do [ -f "$f" ] || continue; mv -f -- "$f" "$2/" || return 1; done
+    for f in "$2"/parameter.*; do
+        [ -f "$f" ] || continue
+        printf '%s\n' "$entries" | grep -Fxq -- "${f##*/parameter.}" || rm -f -- "$f" || return 1
+    done
 )
 
 saved_module_parameter_names() (
