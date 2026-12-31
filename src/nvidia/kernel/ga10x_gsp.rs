@@ -1204,7 +1204,7 @@ pub(crate) struct Ga10xGsp {
     /// Requests a caller keeps waiting on after the transport gave up on their reply: `(function, sequence)`.
     /// Unlike the stale ring, an entry stays recognized when its reply arrives even if later stale records wrap.
     watched: [(u32, u32); LATE_REPLY_WATCHES],
-    watched_next: usize,
+    watched_len: usize,
     /// `(function, seq)` of the most recent failed synchronous RPC (`0` = none), preserved across `flush_async`.
     last_failed: (u32, u32),
     /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
@@ -3061,15 +3061,19 @@ impl Ga10xGsp {
         if function == 0 {
             return None;
         }
-        if self.watched.iter().any(|&w| w == (function, seq)) {
+        let len = self.watched_len.min(self.watched.len());
+        if self.watched[..len].iter().any(|&w| w == (function, seq)) {
             return Some(StaleMark { function, seq });
         }
-        let slot = self
-            .watched
-            .iter()
-            .position(|w| w.0 == 0)
-            .unwrap_or(self.watched_next % self.watched.len());
-        self.watched_next = slot + 1;
+        let slot = if len < self.watched.len() {
+            self.watched_len = len + 1;
+            len
+        } else {
+            for i in 1..self.watched.len() {
+                self.watched[i - 1] = core::hint::black_box(self.watched[i]);
+            }
+            self.watched.len() - 1
+        };
         self.watched[slot] = (function, seq);
         Some(StaleMark { function, seq })
     }
@@ -3082,15 +3086,19 @@ impl Ga10xGsp {
         !self.answered_since(mark.seq)
     }
 
-    /// The caller no longer waits on `mark`.
+    /// The caller no longer waits on `mark`, compacting active watches to preserve oldest-first order.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
-        if let Some(watch) = self
-            .watched
-            .iter_mut()
-            .find(|w| w.0 == mark.function && w.1 == mark.seq)
+        let len = self.watched_len.min(self.watched.len());
+        if let Some(pos) = self.watched[..len]
+            .iter()
+            .position(|w| w.0 == mark.function && w.1 == mark.seq)
         {
-            *watch = (0, 0);
+            for i in pos + 1..len {
+                self.watched[i - 1] = core::hint::black_box(self.watched[i]);
+            }
+            self.watched_len = len - 1;
+            self.watched[len - 1] = (0, 0);
         }
     }
 
@@ -12161,9 +12169,11 @@ mod tests {
         struct RegsReset;
         impl Drop for RegsReset {
             fn drop(&mut self) {
+                // SAFETY: resets single-threaded kernel-unit register fixture state on exit/unwind.
                 unsafe { fixture_gsp_read_fails_once(0, 0); fixture_gsp_regs_of(core::ptr::null_mut()); fixture_gsp_regs(false); }
             }
         }
+        // SAFETY: enables the single-threaded kernel-unit register fixture; reset by `_guard`.
         unsafe { fixture_gsp_regs(true) };
         let _guard = RegsReset;
         let regs = Regs(core::ptr::null_mut());
@@ -12171,14 +12181,17 @@ mod tests {
         assert_eq!(regs.rd_checked(0x0010_0400), Ok(0xdead_beef));
         regs.wr(0x0010_0404, 0xcafe_babe);
         assert_eq!(regs.rd_checked(0x0010_0404), Ok(0xcafe_babe));
+        // SAFETY: arms a one-shot EIO injection in the single-threaded register fixture.
         unsafe { fixture_gsp_read_fails_once(0x0010_0400, EIO) };
         assert_eq!((regs.rd_checked(0x0010_0400), regs.rd_checked(0x0010_0400)), (Err(EIO), Ok(0xdead_beef)));
         with_test_pci(|pci| {
+            // SAFETY: binds the register fixture to `pci` for the lifetime of this closure.
             unsafe { fixture_gsp_regs_of(pci) };
             let pci_regs = Regs(pci);
             assert_eq!((pci_regs.wr_checked(0x0010_0408, 0x1234_5678), pci_regs.rd_checked(0x0010_0408)), (Ok(()), Ok(0x1234_5678)));
             test_pci_remove(pci);
             assert_eq!((pci_regs.rd_checked(0x0010_0408), pci_regs.wr_checked(0x0010_0408, 1)), (Err(ENODEV), Err(ENODEV)));
+            // SAFETY: detaches `pci` from the register fixture before `with_test_pci` closes it.
             unsafe { fixture_gsp_regs_of(core::ptr::null_mut()) };
         });
     }
@@ -12227,13 +12240,17 @@ mod tests {
             marks.push(m);
         }
         gsp.release_late_reply(marks[1]);
-        assert!(gsp.awaits_late_reply(marks[1]));
+        assert!(gsp.awaits_late_reply(marks[1]) && gsp.watched_len == LATE_REPLY_WATCHES - 1);
         (gsp.rpc_seq = 21, gsp.mark_stale(f, 20));
         let reused = gsp.watch_last_request().unwrap();
-        assert_eq!(gsp.watched[1], (f, 20));
+        assert_eq!(gsp.watched[LATE_REPLY_WATCHES - 1], (f, 20));
         (gsp.rpc_seq = 22, gsp.mark_stale(f, 21), gsp.rpc_seq = 23);
         let evicted = gsp.watch_last_request().unwrap();
-        assert!(gsp.watched[2] == (f, 21) && !gsp.watched.contains(&(f, 12)));
+        assert!(
+            gsp.watched[LATE_REPLY_WATCHES - 1] == (f, 21)
+                && !gsp.watched.contains(&(f, 10))
+                && gsp.watched.contains(&(f, 12))
+        );
         gsp.note_answered(12);
         assert!(
             !gsp.awaits_late_reply(marks[0])
