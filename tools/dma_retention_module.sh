@@ -366,7 +366,7 @@ copy_module_image() (
     [ ! -e "$2" ] || [ "$(stat -L -c '%d:%i' -- "$1")" != "$(stat -L -c '%d:%i' -- "$2")" ] || return 1
     case "$1" in
         *.ko.gz|*.ko.xz|*.ko.zst)
-            tmp=$(mktemp "$(dirname -- "$2")/.copy_module_image.XXXXXX") || return 1
+            tmp=$(mktemp -- "$(dirname -- "$2")/.copy_module_image.XXXXXX") || return 1
             trap 'rm -f -- "$tmp"' EXIT
             case "$1" in
                 *.ko.gz)  gzip -dc -- "$1" > "$tmp" || return 1 ;;

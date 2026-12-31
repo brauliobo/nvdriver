@@ -295,6 +295,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         keep_out = img_dir / "keep_out.ko"; keep_out.write_bytes(b"KEEP-EXISTING")
         self.assertNotEqual(self.run_sh(f'copy_module_image "{corrupt}" "{keep_out}"').returncode, 0)
         self.assertEqual((keep_out.read_bytes(), list(img_dir.glob(".copy_module_image.*"))), (b"KEEP-EXISTING", []))
+        dash_dir = img_dir / "-dir"; dash_dir.mkdir()
+        r_dash = self.run_sh(f'cd "{img_dir}" && copy_module_image m.ko.gz -dir/out.ko')
+        self.assertEqual((r_dash.returncode, (dash_dir / "out.ko").read_bytes()), (0, b"GZ-KO-DATA"), r_dash.stderr)
         gz_orig = gz.read_bytes(); gz_link = img_dir / "link.ko.gz"; os.symlink(gz, gz_link)
         for alias in (gz, gz_link):
             self.assertNotEqual(self.run_sh(f'copy_module_image "{gz}" "{alias}"').returncode, 0, alias)
