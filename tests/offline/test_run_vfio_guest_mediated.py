@@ -92,10 +92,13 @@ class MediatedHelperTests(unittest.TestCase):
 
 class MediatedCliDispatchTests(unittest.TestCase):
     def _run_cli_error(self, argv: list[str], *, sys_root: Path = Path("/nonexistent"), taint: Path = Path("/nonexistent")) -> str:
-        err = io.StringIO()
-        with mock.patch.object(sys, "argv", ["run_vfio_guest.py", *argv]), contextlib.redirect_stderr(err), \
-             contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            rvg._main(rvg.SignalFlag(), sys_root=sys_root, taint_file=taint)
+        err, flag = io.StringIO(), rvg.SignalFlag()
+        try:
+            with mock.patch.object(sys, "argv", ["run_vfio_guest.py", *argv]), contextlib.redirect_stderr(err), \
+                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                rvg._main(flag, sys_root=sys_root, taint_file=taint)
+        finally:
+            flag.restore()
         self.assertEqual(cm.exception.code, 2)
         return err.getvalue()
 
@@ -178,7 +181,8 @@ class MediatedCliDispatchTests(unittest.TestCase):
                     st.enter_context(mock.patch.object(rvg, n))
                     for n in ("validate_vfio_targets", "ensure_all_vfio_bound", "find_audio_sibling_bdf", "check_vfio_reset_methods")
                 )
-                self.assertEqual(rvg._main(rvg.SignalFlag(), sys_root=sr, taint_file=taint), 0)
+                flag = rvg.SignalFlag(); st.callback(flag.restore)
+                self.assertEqual(rvg._main(flag, sys_root=sr, taint_file=taint), 0)
             self.assertEqual(seen, {
                 "driver": "stock", "series": rvg.MEDIATED_GUEST_SERIES,
                 "pci_ids": {"device-id": 0x1E30, "sub-vendor-id": 4318, "sub-device-id": 0x12BA},
