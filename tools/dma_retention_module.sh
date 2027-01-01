@@ -1279,19 +1279,23 @@ activation_restore_pair() (
     dir=$1 override=${2:-} target=${3:-}
     snap=$(activation_snapshot_root "$dir") || return
     bid_kind=$(_activation_path_kind "$snap/core-build-id") || return
+    no_core_kind=$(_activation_path_kind "$snap/no-core") || return
     core_kind=$(_activation_path_kind "$nvdriver_sysfs_module_root/nvidia_rs") || return
-    if [ "$bid_kind" = f ] && [ "$core_kind" != d ]; then
-        module=$snap/nvidia_rs.ko
-        if ! module_matches_build_id "$module" "$snap/core-build-id" ||
-            ! restore_saved_retention "$dir" 1 ||
-            ! restore_saved_module "$snap" nvidia_rs "$override" "$target"; then
-            echo "ABORT: the previous module pair could not be restored. The nvidia_rs core is unloaded." >&2
-            return 1
+    if [ "$core_kind" != d ]; then
+        if [ "$bid_kind" = f ]; then
+            module=$snap/nvidia_rs.ko
+            if ! module_matches_build_id "$module" "$snap/core-build-id" ||
+                ! restore_saved_retention "$dir" 1 ||
+                ! restore_saved_module "$snap" nvidia_rs "$override" "$target"; then
+                echo "ABORT: the previous module pair could not be restored. The nvidia_rs core is unloaded." >&2
+                return 1
+            fi
+            echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
+            return 0
         fi
-        echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
-    else
-        restore_saved_retention "$dir" 1
+        [ "$no_core_kind" = f ] || { echo "ABORT: incomplete snapshot; missing core-build-id and no-core marker." >&2; return 1; }
     fi
+    restore_saved_retention "$dir" 1
 )
 
 load_core_dependencies() (
