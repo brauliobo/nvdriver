@@ -320,7 +320,7 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
             if found["nvidia-uvm"] is not None:
                 uvm_ko = stage_kmod(Path(found["nvidia-uvm"]), dst_dir, "nvidia-uvm", dir_fd=dfd, trusted_owner=bool(override))
                 uvm_ver = module_version(uvm_ko)
-                if override is None and ver is not None and uvm_ver is not None and uvm_ver != ver:
+                if stock_series is not None and override is None and ver is not None and uvm_ver is not None and uvm_ver != ver:
                     ko.unlink(missing_ok=True)
                     uvm_ko.unlink(missing_ok=True)
                     continue

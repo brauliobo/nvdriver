@@ -114,6 +114,20 @@ class MediatedHelperTests(unittest.TestCase):
                     rvg.stage_stock_modules(None, kver, Path(tmp) / "dst-uvm", stock_series="620")
                 self.assertFalse((Path(tmp) / "dst-uvm/nvidia.ko").exists())  # refused nvidia.ko is unstaged
 
+                (series / "nvidia-uvm.ko").write_bytes(b"UVM621")
+                versions = {"nvidia.ko": "620.10", "nvidia-uvm.ko": "620.11"}
+                with mock.patch.object(rvg, "module_version", side_effect=lambda p: versions[Path(p).name]), \
+                        self.assertRaisesRegex(ValueError, "620-series nvidia.ko"):
+                    rvg.stage_stock_modules(None, kver, Path(tmp) / "dst-mismatch", stock_series="620")
+                self.assertFalse((Path(tmp) / "dst-mismatch/nvidia.ko").exists())  # a mismatched pair is unstaged
+                self.assertFalse((Path(tmp) / "dst-mismatch/nvidia-uvm.ko").exists())
+
+                legacy = root / "target/stock-580-kmods"; legacy.mkdir(parents=True)
+                (legacy / "nvidia.ko").write_bytes(b"NV580"); (legacy / "nvidia-uvm.ko").write_bytes(b"UVM580")
+                with mock.patch.object(rvg, "module_version", side_effect=lambda p: versions[Path(p).name]):
+                    rec = rvg.stage_stock_modules(None, kver, Path(tmp) / "dst-legacy")  # without a series the pair is not checked
+                self.assertEqual((rec["dir"], rec["version"], rec["uvm_staged"]), (str(legacy), "620.10", True))
+
             ov = Path(tmp) / "ov"
             ov.mkdir()
             (ov / "nvidia.ko").write_bytes(b"NV580")
