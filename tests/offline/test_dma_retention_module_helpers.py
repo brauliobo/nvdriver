@@ -826,20 +826,21 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
     def test_device_alias_helpers(self):
         tdir, log = self.tmp / "alias_tools", self.tmp / "alias.log"; tdir.mkdir()
         bscript = tdir / "bind_dev_nodes.sh"
-        bscript.write_text(f'#!/bin/bash\nif [ "$1" = --list-bound ]; then printf "0\\n2\\n"; else printf "%s\\n" "$*" >> "{log}"; fi\n')
+        bscript.write_text(f'#!/bin/bash\nif [ "$1" = --list-bound ]; then printf "nvidiactl\\nnvidia0\\nnvidia2\\n"; else printf "%s\\n" "$*" >> "{log}"; fi\n')
         bscript.chmod(0o755)
         r_ls = self.run_sh(f'activation_tools_dir="{tdir}" activation_snapshot_aliases')
-        self.assertEqual((r_ls.returncode, r_ls.stdout.splitlines()), (0, ["0", "2"]), r_ls.stderr)
-        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind').returncode, log.exists(), self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bogus 0').returncode), (0, False, 1))
+        self.assertEqual((r_ls.returncode, r_ls.stdout.splitlines()), (0, ["nvidiactl", "nvidia0", "nvidia2"]), r_ls.stderr)
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind').returncode, log.exists(), self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bogus nvidia0').returncode), (0, False, 1))
         r_ub = self.run_sh(f'activation_tools_dir="{tdir}" activation_unbind_current_aliases')
-        self.assertEqual((r_ub.returncode, log.read_text().splitlines()), (0, ["--unbind --only 0 2"]), r_ub.stderr)
+        self.assertEqual((r_ub.returncode, log.read_text().splitlines()), (0, ["--unbind --only nvidiactl nvidia0 nvidia2"]), r_ub.stderr)
 
-        snap = self.tmp / "device-aliases"; snap.write_text("0\n1\n2\n"); log.unlink()
-        r_rs = self.run_sh(f'activation_tools_dir="{tdir}" alias_snapshot="{snap}" activation_restore_alias_snapshot 1')
-        self.assertEqual((r_rs.returncode, log.read_text().splitlines(), self.run_sh(f'activation_tools_dir="{tdir}" activation_restore_alias_snapshot').returncode), (0, ["--bind --only 0 2"], 1), r_rs.stderr)
-        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind -x').returncode, 1)
+        snap = self.tmp / "device-aliases"; snap.write_text("nvidiactl\nnvidia-uvm\nnvidia-modeset\nnvidia0\nnvidia1\nnvidia12\n"); log.unlink()
+        r_rs = self.run_sh(f'activation_tools_dir="{tdir}" alias_snapshot="{snap}" activation_restore_alias_snapshot nvidia1')
+        self.assertEqual((r_rs.returncode, log.read_text().splitlines(), self.run_sh(f'activation_tools_dir="{tdir}" activation_restore_alias_snapshot').returncode), (0, ["--bind --only nvidiactl nvidia-uvm nvidia-modeset nvidia0 nvidia12"], 1), r_rs.stderr)
+        for bad_alias in ("-x", "0", "nvidia", "nvidia00", "nvidia01", "nvidia1a"):
+            self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind "{bad_alias}"').returncode, 1, bad_alias)
         bscript.unlink(); real_sh = self.tmp / "real_bind.sh"; real_sh.write_text("#!/bin/bash\n"); os.symlink(real_sh, bscript)
-        for cmd in ("activation_snapshot_aliases", "activation_bind_aliases --bind 0"):
+        for cmd in ("activation_snapshot_aliases", "activation_bind_aliases --bind nvidia0"):
             self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" {cmd}').returncode, 1, cmd)
 
 
