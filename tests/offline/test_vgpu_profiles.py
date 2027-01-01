@@ -137,24 +137,37 @@ class ProfileTests(unittest.TestCase):
     def test_stop_guests_term_and_kill_escalation(self):
         self.assertGreaterEqual(vgpu_profiles.TERM_GRACE_S, run_vfio_guest.RUNNER_STOP_MAX_S)
         prev_sig = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
-        clean = mock.Mock(pid=101); clean.poll.side_effect = [None, None, 0, 0]
-        stubborn = mock.Mock(pid=102); stubborn.poll.side_effect = [None, None, None, None]
+        clean = mock.Mock(pid=101, returncode=None); clean.poll.side_effect = [None, None, 0, 0]
+        stubborn = mock.Mock(pid=102, returncode=None); stubborn.poll.side_effect = [None, None, None, None]
         stubborn.wait.side_effect = [subprocess.TimeoutExpired("x", 0), subprocess.TimeoutExpired("x", 0)]
-        gone = mock.Mock(pid=103); gone.poll.side_effect = [None, None, None, -9]; gone.send_signal.side_effect = ProcessLookupError; gone.kill.side_effect = ProcessLookupError
+        reaped_reused = mock.Mock(pid=103, returncode=0); reaped_reused.poll.return_value = 0
+        reaped_free = mock.Mock(pid=104, returncode=0); reaped_free.poll.return_value = 0
         err = io.StringIO()
-        with mock.patch.object(vgpu_profiles, "_descendant_pids", side_effect=[[4141], [4242, 4343], [], [4242, 4343], []]), \
-             mock.patch.object(vgpu_profiles, "_pid_starttime", side_effect=lambda p: 100 if p in (4141, 4242) else (200 if p == 4343 else None)), \
-             mock.patch.object(vgpu_profiles, "_pid_matches", side_effect=lambda p, _s: p != 4343), \
+        start_seq = {101: [None], 103: [777], 104: [None], 4141: [100, 100, 100, 100], 4242: [200, 200, 200, 200], 4343: [300, 999, 999], 4444: [None, None]}
+        def fake_start(pid: int) -> int | None:
+            vals = start_seq.get(pid)
+            return vals.pop(0) if vals and len(vals) > 1 else (vals[0] if vals else None)
+        with mock.patch.object(vgpu_profiles, "_descendant_pids", side_effect=[[4141], [4242, 4343, 4444], [4242, 4343, 4444]]) as desc, \
+             mock.patch.object(vgpu_profiles, "_pid_starttime", side_effect=fake_start), \
              mock.patch.object(vgpu_profiles.os, "getpgrp", return_value=9999), \
              mock.patch.object(vgpu_profiles.os, "getpgid", side_effect=lambda p: p), \
-             mock.patch.object(vgpu_profiles.os, "killpg", side_effect=[None, None, None, None, ProcessLookupError]) as killpg, \
-             mock.patch.object(vgpu_profiles.os, "kill", side_effect=[None, None, None, None]) as kill, \
+             mock.patch.object(vgpu_profiles.os, "killpg") as killpg, \
+             mock.patch.object(vgpu_profiles.os, "kill") as kill, \
              contextlib.redirect_stderr(err):
-            _stop_guests([clean, stubborn, gone], term_grace_s=0.0, kill_wait_s=0.0, vfs=["0000:02:00.0", "0000:02:00.1", "0000:02:00.2"])
+            _stop_guests(
+                [clean, stubborn, reaped_reused, reaped_free],
+                term_grace_s=0.0, kill_wait_s=0.0,
+                vfs=["0000:02:00.0", "0000:02:00.1", "0000:02:00.2", "0000:02:00.3"],
+            )
         clean.send_signal.assert_called_once_with(signal.SIGTERM); clean.kill.assert_not_called()
         stubborn.send_signal.assert_called_once_with(signal.SIGTERM)
-        killpg.assert_any_call(4141, signal.SIGKILL); killpg.assert_any_call(102, signal.SIGKILL); killpg.assert_any_call(4242, signal.SIGKILL)
+        self.assertNotIn(mock.call(103), desc.call_args_list)
+        self.assertNotIn(mock.call(104), desc.call_args_list)
+        killpg.assert_any_call(4141, signal.SIGKILL); killpg.assert_any_call(102, signal.SIGKILL)
+        killpg.assert_any_call(4242, signal.SIGKILL); killpg.assert_any_call(104, signal.SIGKILL)
+        self.assertNotIn(mock.call(103, signal.SIGKILL), killpg.call_args_list)
         self.assertNotIn(mock.call(4343, signal.SIGKILL), kill.call_args_list)
+        self.assertNotIn(mock.call(4444, signal.SIGKILL), kill.call_args_list)
         self.assertIn("0000:02:00.0", err.getvalue()); self.assertIn("4141", err.getvalue())
         self.assertIn("0000:02:00.1", err.getvalue()); self.assertIn("102", err.getvalue()); self.assertIn("4242", err.getvalue())
         self.assertEqual((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)), prev_sig)

@@ -192,9 +192,9 @@ def _snapshot_descendants(root_pid: int, own_pgrp: int) -> tuple[dict[int, int |
 
 def _pid_matches(pid: int, expected_start: int | None) -> bool:
     if expected_start is None:
-        return True
+        return False
     current = _pid_starttime(pid)
-    return current == expected_start
+    return current is not None and current == expected_start
 
 
 def _stop_guests(
@@ -214,7 +214,7 @@ def _stop_guests(
         own_pgrp = os.getpgrp()
         tracked: list[tuple[dict[int, int | None], set[int]]] = []
         for guest in guests:
-            if isinstance(getattr(guest, "pid", None), int):
+            if getattr(guest, "returncode", None) is None and isinstance(getattr(guest, "pid", None), int):
                 tracked.append(_snapshot_descendants(guest.pid, own_pgrp))
             else:
                 tracked.append(({}, set()))
@@ -242,7 +242,7 @@ def _stop_guests(
                         guest.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     guest.wait(timeout=kill_wait_s)
-            elif isinstance(getattr(guest, "pid", None), int):
+            elif isinstance(getattr(guest, "pid", None), int) and _pid_starttime(guest.pid) is None:
                 with contextlib.suppress(OSError):
                     os.killpg(guest.pid, signal.SIGKILL)
             for pgid in pgids:
