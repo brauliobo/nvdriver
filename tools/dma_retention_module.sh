@@ -2,6 +2,7 @@
 # Foundation helpers for DMA-retention sysfs state, policy, workspace, journal, and locking.
 
 nvdriver_sysfs_module_root=${NVDRIVER_SYSFS_MODULE_ROOT:-/sys/module}
+nvdriver_sysfs_pci_root=${NVDRIVER_SYSFS_PCI_ROOT:-/sys/bus/pci}
 nvdriver_proc_root=${NVDRIVER_PROC_ROOT:-/proc}
 nvdriver_activation_pending=${NVDRIVER_ACTIVATION_PENDING:-/run/nvdriver-activation.pending}
 nvdriver_dma_retention_lock=${NVDRIVER_DMA_RETENTION_LOCK:-/run/nvdriver-dma-retention.lock}
@@ -861,4 +862,108 @@ activation_restore_stock() (
         fi
     done
     return "$status"
+)
+
+activation_binding_identity() { [ "$#" -eq 1 ] && [ -n "$1" ] && stat -Lc '%d:%i' -- "$1"; }
+
+activation_verify_binding() (
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] && [ -n "$1" ] && validate_retention_policy_value "$1" && [ -n "$2" ] || return 1
+    bdf=$1 expected=$2 path=${3:-$nvdriver_sysfs_pci_root/devices/$1}
+    if ! current=$(activation_binding_identity "$path" 2>/dev/null) || [ "$current" != "$expected" ]; then
+        echo "ABORT: the PCI function at $bdf differs from the rollback snapshot." >&2
+        return 1
+    fi
+)
+
+activation_require_bound_binding() (
+    [ "$#" -ge 1 ] && [ "$#" -le 2 ] && [ -n "$1" ] && validate_retention_policy_value "$1" || return 1
+    bdf=$1 identity=${2:-} path=$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$1
+    if [ ! -e "$path" ]; then
+        echo "ABORT: could not restore the nvidia_rs binding for $bdf; the driver did not bind the saved PCI function." >&2
+        return 1
+    fi
+    [ -z "$identity" ] || activation_verify_binding "$bdf" "$identity" "$path"
+)
+
+activation_snapshot_bindings() (
+    for device in "$nvdriver_sysfs_pci_root"/drivers/nvidia_rs/????:*:*.*; do
+        [ -e "$device" ] || continue
+        bdf=${device##*/}
+        [ -n "$bdf" ] && validate_retention_policy_value "$bdf" || return 1
+        identity=$(activation_binding_identity "$device") || return
+        printf '%s %s\n' "$bdf" "$identity"
+    done
+)
+
+activation_resolve_gpu_bindings() (
+    script=${activation_tools_dir:-tools}/read_nvdriver_gpu_minors.py
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    activation_root timeout 5 python3 -- "$script"
+)
+
+activation_authorized_bindings() (
+    [ "$#" -eq 2 ] || return 1
+    allowed=$1 target=$2
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf _identity || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        case ",$target," in
+            ",*,"|*",$bdf,"*) ;;
+            *) echo "ABORT: $bdf is outside the recorded replacement binding targets." >&2; return 1 ;;
+        esac
+        case ",$allowed," in
+            *",$bdf,"*) ;;
+            *) echo "Refusing rollback: rerun with NV_RS_DEV_RELOAD_BDF=$bdf for a single GPU, or authorize all replacement GPUs with NV_RS_DEV_RELOAD_RECOVERY_BDFS." >&2; return 1 ;;
+        esac
+    done <<RECORD
+$records
+RECORD
+    [ -z "$records" ] || printf '%s\n' "$records"
+)
+
+activation_unbind_replacement() (
+    [ "$#" -eq 2 ] && [ -n "$2" ] || return 1
+    records=$1 unbind=$2
+    while read -r bdf identity _extra || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        [ -z "$_extra" ] || return 1
+        activation_core_has_id "${activation_id:-}" || return
+        activation_verify_binding "$bdf" "$identity" "$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$bdf" || return
+        "$unbind" "$bdf" || return
+    done <<RECORD
+$records
+RECORD
+)
+
+activation_snapshot_aliases() (
+    script=${activation_tools_dir:-tools}/bind_dev_nodes.sh
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    activation_root bash -- "$script" --list-bound
+)
+
+activation_bind_aliases() (
+    case "${1:-}" in --bind|--unbind) mode=$1 ;; *) return 1 ;; esac
+    script=${activation_tools_dir:-tools}/bind_dev_nodes.sh
+    [ ! -L "$script" ] && [ -f "$script" ] || return 1
+    shift
+    [ "$#" -gt 0 ] || return 0
+    activation_root bash -- "$script" "$mode" --only "$@"
+)
+
+activation_unbind_current_aliases() (
+    aliases=$(activation_snapshot_aliases) || return
+    set -f; set --
+    for alias in $aliases; do set -- "$@" "$alias"; done
+    activation_bind_aliases --unbind "$@"
+)
+
+activation_restore_alias_snapshot() (
+    [ -n "${alias_snapshot:-}" ] || return 1
+    native_alias=${1:-}
+    aliases=$(activation_root cat -- "$alias_snapshot") || return
+    set -f; set --
+    for alias in $aliases; do
+        [ "$alias" = "$native_alias" ] || set -- "$@" "$alias"
+    done
+    activation_bind_aliases --bind "$@"
 )

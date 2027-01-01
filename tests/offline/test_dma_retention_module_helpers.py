@@ -18,6 +18,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.base_env = {
             **os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "NVDRIVER_SYSFS_MODULE_ROOT": str(self.sysfs), "NVDRIVER_PROC_ROOT": str(self.proc),
+            "NVDRIVER_SYSFS_PCI_ROOT": str(self.tmp / "sys" / "bus" / "pci"),
             "NVDRIVER_ACTIVATION_PENDING": str(self.run_dir / "activation.pending"),
             "NVDRIVER_DMA_RETENTION_LOCK": str(self.run_dir / "dma-retention.lock"),
             "NVDRIVER_DEFAULT_ROLLBACK_WORKSPACE": str(self.run_dir / "core-rollback"),
@@ -756,6 +757,89 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.write_stub("modprobe", 'exit 0')
         r_no_ld = self.run_sh(f'stock_modules_snapshot="{snap}" activation_restore_stock')
         self.assertEqual((r_no_ld.returncode, "modprobe status 0" in r_no_ld.stderr), (1, True))
+
+    def test_pci_binding_and_resolve_helpers(self):
+        pci = self.tmp / "sys" / "bus" / "pci"
+        devs, drv = pci / "devices", pci / "drivers" / "nvidia_rs"
+        devs.mkdir(parents=True); drv.mkdir(parents=True)
+        b1, b2 = "0000:b3:00.0", "0000:b4:00.0"
+        d1, d2 = devs / b1, devs / b2
+        d1.mkdir(); d2.mkdir(); os.symlink(d1, drv / b1)
+        st1, st2 = d1.stat(), d2.stat()
+        id1, id2 = f"{st1.st_dev}:{st1.st_ino}", f"{st2.st_dev}:{st2.st_ino}"
+
+        r_id = self.run_sh(f'activation_binding_identity "{drv / b1}"')
+        self.assertEqual((r_id.returncode, r_id.stdout.strip()), (0, id1), r_id.stderr)
+        for bad in ("activation_binding_identity", 'activation_binding_identity ""', f'activation_binding_identity "{devs}/absent"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertEqual((self.run_sh(f'activation_verify_binding "{b1}" "{id1}"').returncode, self.run_sh(f'activation_verify_binding "{b1}" "{id1}" "{drv / b1}"').returncode), (0, 0))
+        r_mis = self.run_sh(f'activation_verify_binding "{b1}" "{id2}"')
+        self.assertEqual((r_mis.returncode, f"the PCI function at {b1} differs from the rollback snapshot." in r_mis.stderr), (1, True))
+        for bad in (f'activation_verify_binding "{b1}"', f'activation_verify_binding "bad-bdf" "{id1}"', f'activation_verify_binding "{b1}" ""', 'activation_require_bound_binding "bad-bdf"'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+        self.assertEqual((self.run_sh(f'activation_require_bound_binding "{b1}"').returncode, self.run_sh(f'activation_require_bound_binding "{b1}" "{id1}"').returncode, self.run_sh(f'activation_require_bound_binding "{b1}" "{id2}"').returncode), (0, 0, 1))
+        r_unb = self.run_sh(f'activation_require_bound_binding "{b2}" "{id2}"')
+        self.assertEqual((r_unb.returncode, f"could not restore the nvidia_rs binding for {b2}" in r_unb.stderr), (1, True))
+
+        os.symlink(d2, drv / b2)
+        r_sn = self.run_sh("activation_snapshot_bindings")
+        self.assertEqual((r_sn.returncode, r_sn.stdout.splitlines()), (0, [f"{b1} {id1}", f"{b2} {id2}"]), r_sn.stderr)
+        (drv / "zzzz:zz:zz.z").mkdir()
+        self.assertEqual(self.run_sh("activation_snapshot_bindings").returncode, 1)
+        (drv / "zzzz:zz:zz.z").rmdir()
+
+        for targ in ("*", f"{b1},{b2}"):
+            r_ok = self.run_sh(f'activation_authorized_bindings "{b1},{b2}" "{targ}"')
+            self.assertEqual((r_ok.returncode, r_ok.stdout.splitlines()), (0, [f"{b1} {id1}", f"{b2} {id2}"]), r_ok.stderr)
+        r_out = self.run_sh(f'activation_authorized_bindings "{b1},{b2}" "{b1}"')
+        self.assertEqual((r_out.returncode, f"{b2} is outside the recorded replacement binding targets." in r_out.stderr), (1, True))
+        r_ref = self.run_sh(f'activation_authorized_bindings "{b1}" "*"')
+        self.assertEqual((r_ref.returncode, f"NV_RS_DEV_RELOAD_BDF={b2}" in r_ref.stderr), (1, True))
+        self.assertEqual(self.run_sh('activation_authorized_bindings "only-one"').returncode, 1)
+
+        aid_path = self.sysfs / "nvidia_rs" / "parameters" / "activation_id"
+        aid_path.parent.mkdir(parents=True); aid_path.write_text("act123\n")
+        unb_log = self.tmp / "unbind.log"
+        r_uok = self.run_sh(f'cb() {{ printf "%s\\n" "$1" >> "{unb_log}"; }}; activation_id=act123 activation_unbind_replacement "$(printf "{b1} {id1}\\n{b2} {id2}")" cb')
+        self.assertEqual((r_uok.returncode, unb_log.read_text().splitlines()), (0, [b1, b2]), r_uok.stderr)
+        unb_log.unlink()
+        for bad_cmd in (
+            f'cb() {{ echo "$1" >> "{unb_log}"; }}; activation_id=wrong activation_unbind_replacement "{b1} {id1}" cb',
+            f'cb() {{ echo "$1" >> "{unb_log}"; }}; activation_id=act123 activation_unbind_replacement "{b1} {id2}" cb',
+            f'cb() {{ echo "$1" >> "{unb_log}"; }}; activation_id=act123 activation_unbind_replacement "{b1} {id1} extra" cb',
+            f'activation_id=act123 activation_unbind_replacement "{b1} {id1}" ""',
+        ):
+            self.assertNotEqual(self.run_sh(bad_cmd).returncode, 0, bad_cmd)
+        self.assertFalse(unb_log.exists())
+
+        tdir = self.tmp / "tools"; tdir.mkdir(); rscript = tdir / "read_nvdriver_gpu_minors.py"
+        rscript.write_text('print("0000:b3:00.0 0")\n')
+        sudo_log = self.tmp / "resolve_sudo.log"
+        self.write_stub("sudo", f'printf "%s\\n" "$*" > "{sudo_log}"; exec "$@"')
+        r_res = self.run_sh(f'activation_via_sudo=1 activation_tools_dir="{tdir}" activation_resolve_gpu_bindings')
+        self.assertEqual((r_res.returncode, r_res.stdout.strip(), f"timeout 5 python3 -- {rscript}" in sudo_log.read_text()), (0, "0000:b3:00.0 0", True), r_res.stderr)
+        rscript.unlink()
+        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_resolve_gpu_bindings').returncode, 1)
+        real_py = self.tmp / "real.py"; real_py.write_text("print(1)\n"); os.symlink(real_py, rscript)
+        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_resolve_gpu_bindings').returncode, 1)
+
+    def test_device_alias_helpers(self):
+        tdir, log = self.tmp / "alias_tools", self.tmp / "alias.log"; tdir.mkdir()
+        bscript = tdir / "bind_dev_nodes.sh"
+        bscript.write_text(f'#!/bin/bash\nif [ "$1" = --list-bound ]; then printf "0\\n2\\n"; else printf "%s\\n" "$*" >> "{log}"; fi\n')
+        bscript.chmod(0o755)
+        r_ls = self.run_sh(f'activation_tools_dir="{tdir}" activation_snapshot_aliases')
+        self.assertEqual((r_ls.returncode, r_ls.stdout.splitlines()), (0, ["0", "2"]), r_ls.stderr)
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind').returncode, log.exists(), self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bogus 0').returncode), (0, False, 1))
+        r_ub = self.run_sh(f'activation_tools_dir="{tdir}" activation_unbind_current_aliases')
+        self.assertEqual((r_ub.returncode, log.read_text().splitlines()), (0, ["--unbind --only 0 2"]), r_ub.stderr)
+
+        snap = self.tmp / "device-aliases"; snap.write_text("0\n1\n2\n"); log.unlink()
+        r_rs = self.run_sh(f'activation_tools_dir="{tdir}" alias_snapshot="{snap}" activation_restore_alias_snapshot 1')
+        self.assertEqual((r_rs.returncode, log.read_text().splitlines(), self.run_sh(f'activation_tools_dir="{tdir}" activation_restore_alias_snapshot').returncode), (0, ["--bind --only 0 2"], 1), r_rs.stderr)
+        bscript.unlink(); real_sh = self.tmp / "real_bind.sh"; real_sh.write_text("#!/bin/bash\n"); os.symlink(real_sh, bscript)
+        for cmd in ("activation_snapshot_aliases", "activation_bind_aliases --bind 0"):
+            self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" {cmd}').returncode, 1, cmd)
 
 
 if __name__ == "__main__":
