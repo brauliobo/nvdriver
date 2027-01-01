@@ -1,4 +1,4 @@
-import contextlib, errno, io, json, sys, tempfile, unittest, uuid
+import contextlib, errno, io, json, signal, subprocess, sys, tempfile, unittest, uuid
 from pathlib import Path
 from unittest import mock
 
@@ -6,7 +6,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
 import run_vfio_guest  # noqa: E402
 import vgpu_profiles  # noqa: E402
-from vgpu_profiles import DRIVER, configure, guest_command, main, parse_profiles  # noqa: E402
+from vgpu_profiles import DRIVER, _stop_guests, configure, guest_command, main, parse_profiles, run_guests  # noqa: E402
 
 
 def _make_pci(root: Path, pf_driver="nvidia_rs", has_mediator=True, numvfs=2, totalvfs=8, autoprobe=None, vf_specs=None, extra_dev=None) -> Path:
@@ -144,3 +144,31 @@ class ProfileTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 main(["--pf", "01:00.0", str(pfile)])
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_main_cli_runs_guests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "p.json"; pfile.write_text(json.dumps([{"vram_mb": 2048}]))
+            applied = [("0000:02:00.0", "2048 0 0 u1")]
+            with mock.patch.object(vgpu_profiles, "configure", return_value=applied), \
+                    mock.patch.object(vgpu_profiles, "run_guests", return_value=7) as rg, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--pf", "0000:b3:00.0", "--cmd", "true", "--log-dir", tmp, str(pfile)]), 7)
+            self.assertEqual(rg.call_args.args[1:], ([{"vram_mb": 2048}], "true", Path(tmp)))
+
+    def test_stop_guests_escalates_to_sigkill(self):
+        stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+        procs = [subprocess.Popen([sys.executable, "-c", stubborn], stdout=subprocess.PIPE),
+                 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])]
+        self.assertEqual(procs[0].stdout.readline().strip(), b"ready")
+        _stop_guests(procs, grace=0.5)
+        self.assertEqual([proc.returncode for proc in procs], [-signal.SIGKILL, -signal.SIGTERM])
+
+    def test_run_guests_logs_and_reports_failure(self):
+        applied = [("0000:02:00.0", "2048 0 0 u1"), ("0000:02:00.1", "2048 0 0 u2")]
+        ok, bad = [sys.executable, "-c", "print('guest ok')"], [sys.executable, "-c", "import sys; sys.exit(3)"]
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / "logs"
+            with mock.patch.object(vgpu_profiles, "guest_command", side_effect=[ok, ok]):
+                self.assertEqual(run_guests(applied, [{}, {}], "ignored", logs), 0)
+            with mock.patch.object(vgpu_profiles, "guest_command", side_effect=[ok, bad]):
+                self.assertEqual(run_guests(applied, [{}, {}], "ignored", logs), 1)
+            self.assertEqual(Path(logs, "0000:02:00.0.log").read_text().strip(), "guest ok")

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
+import signal
+import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,6 +19,7 @@ RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
 PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
+GRACE_SECONDS = 10.0
 
 
 def parse_profiles(data: object) -> list[dict[str, int]]:
@@ -138,10 +144,67 @@ def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str)
     return argv
 
 
+def _stop_guests(procs: list[subprocess.Popen[bytes]], grace: float = GRACE_SECONDS) -> None:
+    """SIGTERM every guest, SIGKILL the ones still running after the grace period, and reap them all.
+
+    SIGINT/SIGTERM are ignored while stopping (main thread only) and their handlers are restored afterwards."""
+    main = threading.current_thread() is threading.main_thread()
+    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)} if main else {}
+    try:
+        for proc in procs:
+            with contextlib.suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                proc.wait()
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+def run_guests(applied: list[tuple[str, str]], profiles: list[dict[str, int]], command: str, log_dir: Path) -> int:
+    """Run one guest per configured VF, each logging to its own file. Returns 0 only if every guest succeeds.
+
+    SIGTERM is deferred while the guests are spawned; a deferred SIGTERM stops them before any wait. Any error
+    or interrupt stops the guests already started."""
+    procs: list[subprocess.Popen[bytes]] = []
+    deferred: list[int] = []
+    main = threading.current_thread() is threading.main_thread()
+    old = signal.signal(signal.SIGTERM, lambda signum, _frame: deferred.append(signum)) if main else None
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for (vf, snapshot), profile in zip(applied, profiles, strict=True):
+            with (log_dir / f"{vf}.log").open("wb") as log:
+                argv = guest_command(vf, snapshot, profile, command)
+                procs.append(subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT))
+    except BaseException:
+        _stop_guests(procs)
+        raise
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+    if deferred:
+        _stop_guests(procs)
+        return 128 + signal.SIGTERM
+    try:
+        codes = [proc.wait() for proc in procs]
+    except BaseException:
+        _stop_guests(procs)
+        raise
+    return 0 if not any(codes) else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
     parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
+    parser.add_argument("--cmd", help="command to run in a VFIO guest on each VF after configuring them")
+    parser.add_argument("--log-dir", type=Path, default=Path("guest-logs"), help="per-VF guest log directory (with --cmd)")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pf):
         parser.error("--pf must be a PCI BDF with its domain")
@@ -151,7 +214,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print("\n".join(vf for vf, _ in applied), flush=True)
-    return 0
+    if args.cmd is None:
+        return 0
+    return run_guests(applied, profiles, args.cmd, args.log_dir)
 
 
 if __name__ == "__main__":
