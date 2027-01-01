@@ -909,11 +909,14 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual((r_rs.returncode, existing.read_text(), created.exists()), (0, "orig\n", False), r_rs.stderr)
 
         sc_log, rm_log = self.tmp / "systemctl.log", self.tmp / "rm.log"
-        self.write_stub("systemctl", f'printf "%s\\n" "$*" >> "{sc_log}"')
-        self.write_stub("rm", f'printf "%s\\n" "$*" >> "{rm_log}"; case "$*" in *fail.conf) exit 7;; esac')
-        (snap / "paths").write_text("/etc/systemd/system/nvdriver-test.service\n/etc/fail.conf\n")
-        r_sd = self.run_sh(f"{env} activation_restore_configuration")
-        self.assertEqual((r_sd.returncode, sc_log.read_text().splitlines(), rm_log.read_text().splitlines()), (7, ["daemon-reload"], ["-f -- /etc/systemd/system/nvdriver-test.service", "-f -- /etc/fail.conf"]), r_sd.stderr)
+        sc_stub = self.write_stub("systemctl", f'printf "%s\\n" "$*" >> "{sc_log}"')
+        rm_stub = self.write_stub("rm", f'printf "%s\\n" "$*" >> "{rm_log}"; case "$*" in *fail.conf) exit 7;; esac')
+        try:
+            (snap / "paths").write_text("/etc/systemd/system/nvdriver-test.service\n/etc/fail.conf\n")
+            r_sd = self.run_sh(f"{env} activation_restore_configuration")
+            self.assertEqual((r_sd.returncode, sc_log.read_text().splitlines(), rm_log.read_text().splitlines()), (7, ["daemon-reload"], ["-f -- /etc/systemd/system/nvdriver-test.service", "-f -- /etc/fail.conf"]), r_sd.stderr)
+        finally:
+            sc_stub.unlink(); rm_stub.unlink()
 
         sudo_stub = self.write_stub("sudo", "exit 1")
         try:
@@ -922,7 +925,15 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         finally:
             sudo_stub.unlink()
         nl_dir = self.tmp / "nl_real\n"; nl_dir.mkdir(); nl_link = self.tmp / "nl_alias"; os.symlink(nl_dir, nl_link)
+        tee_stub = self.write_stub("tee", 'while [ "$#" -gt 1 ]; do shift; done; printf "/trunc" > "$1"; exit 1')
+        try:
+            prev_paths = (snap / "paths").read_text()
+            self.assertNotEqual(self.run_sh(f'{env} activation_save_configuration "{cfg_dir}/partial.conf"').returncode, 0)
+            self.assertEqual(((snap / "paths").read_text(), list(snap.glob(".paths.*"))), (prev_paths, []))
+        finally:
+            tee_stub.unlink()
         for bad in (
+            f'{env} activation_save_configuration "{cfg_dir}/sub"',
             f'{env} activation_save_configuration rel/path',
             f'{env} activation_save_configuration "$(printf "/a\\n/b")"',
             f'{env} activation_install_configuration 0644 "{src}" "{nl_link}/mod.conf"',

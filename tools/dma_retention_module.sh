@@ -978,7 +978,7 @@ activation_restore_alias_snapshot() (
 
 _activation_path_kind() {
     [ "$#" -eq 1 ] && [ -n "$1" ] &&
-        activation_root sh -c 'if [ -f "$1" ]; then printf f; elif [ -e "$1" ] || [ -L "$1" ]; then printf e; else printf n; fi' _ "$1"
+        activation_root sh -c 'if [ ! -L "$1" ] && [ -d "$1" ]; then printf d; elif [ -f "$1" ]; then printf f; elif [ -e "$1" ] || [ -L "$1" ]; then printf e; else printf n; fi' _ "$1"
 }
 
 activation_refresh_dependencies() (
@@ -1047,16 +1047,26 @@ activation_save_configuration() (
     parent=$(_activation_readlink_line -m "$(dirname -- "$1")") || return
     case "$parent" in /) path=/$base ;; /*) path=$parent/$base ;; *) return 1 ;; esac
     activation_root install -d -m 0700 -- "$configuration_snapshot" || return
+    saved=''
     paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
     if [ "$paths_kind" = f ]; then
         saved=$(activation_root cat -- "$configuration_snapshot/paths") || return
         if printf '%s\n' "$saved" | grep -Fxq -- "$path"; then return 0; fi
     fi
     path_kind=$(_activation_path_kind "$path") || return
+    [ "$path_kind" != d ] || return 1
     if [ "$path_kind" != n ]; then
         activation_root cp -a --parents -- "$path" "$configuration_snapshot" || return
     fi
-    printf '%s\n' "$path" | activation_root tee -a -- "$configuration_snapshot/paths" >/dev/null
+    tmp=''
+    trap '[ -z "$tmp" ] || activation_root rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    tmp=$(activation_root mktemp -- "$configuration_snapshot/.paths.XXXXXX") || return
+    { [ -z "$saved" ] || printf '%s\n' "$saved"; printf '%s\n' "$path"; } |
+        activation_root tee -- "$tmp" >/dev/null &&
+        activation_root chmod 0600 -- "$tmp" &&
+        activation_root mv -fT -- "$tmp" "$configuration_snapshot/paths" || return
+    tmp=''
 )
 
 activation_write_configuration() (
