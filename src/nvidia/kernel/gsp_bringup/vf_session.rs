@@ -2195,6 +2195,8 @@ pub(crate) fn vf_idle_channels_gsp(gpu_id: u32, gfid: Gfid, payload: &[u8]) -> O
     Some(rm_status(gpu.rpc_scratch(func::IDLE_CHANNELS, total).map(|(st, _)| st)))
 }
 
+// stock divergence SD-5452: while a page-directory hold is active, invalidate every PDB (PDB 0)
+// instead of the guest-requested PDB, so no translation cached under the held directory survives.
 fn effective_invalidate_pdb(slot: &VfVmmuSlot, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
     let pdb = slot.invalidate_pdb(pdb_gpa, reg_val)?;
     Ok(if slot.page_directory_hold.is_some() { 0 } else { pdb })
