@@ -921,9 +921,12 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 {env} activation_save_configuration "{existing}"').returncode, 0)
         finally:
             sudo_stub.unlink()
+        nl_dir = self.tmp / "nl_real\n"; nl_dir.mkdir(); nl_link = self.tmp / "nl_alias"; os.symlink(nl_dir, nl_link)
         for bad in (
             f'{env} activation_save_configuration rel/path',
             f'{env} activation_save_configuration "$(printf "/a\\n/b")"',
+            f'{env} activation_install_configuration 0644 "{src}" "{nl_link}/mod.conf"',
+            f'printf "x\\n" | {env} activation_write_configuration "{nl_link}/mod.conf"',
             f'{env} activation_write_configuration ""',
             f'{env} activation_install_configuration 0644 "{src}" ""',
             "activation_restore_configuration",

@@ -1023,6 +1023,18 @@ activation_commit() {
     activation_root rm -f -- "$activation_pending"
 }
 
+_activation_readlink_line() {
+    _rl=$(activation_root readlink "$1" -- "$2" && printf '.') || return
+    _rl=${_rl%.}; _rl=${_rl%'
+'}
+    case "$_rl" in
+        /*) case "$_rl" in *'
+'*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$_rl"
+}
+
 activation_save_configuration() (
     [ "$#" -eq 1 ] && [ -n "${configuration_snapshot:-}" ] || return 1
     case "$1" in
@@ -1032,7 +1044,7 @@ activation_save_configuration() (
     esac
     base=$(basename -- "$1") || return 1
     case "$base" in ''|/|.|..) return 1 ;; esac
-    parent=$(activation_root readlink -m -- "$(dirname -- "$1")") || return
+    parent=$(_activation_readlink_line -m "$(dirname -- "$1")") || return
     case "$parent" in /) path=/$base ;; /*) path=$parent/$base ;; *) return 1 ;; esac
     activation_root install -d -m 0700 -- "$configuration_snapshot" || return
     paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
@@ -1049,7 +1061,7 @@ activation_save_configuration() (
 
 activation_write_configuration() (
     [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
-    target=$(activation_root readlink -f -- "$1") || return
+    target=$(_activation_readlink_line -f "$1") || return
     activation_save_configuration "$target" || return
     activation_root tee -- "$target" >/dev/null
 )
