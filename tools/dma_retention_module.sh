@@ -947,6 +947,9 @@ activation_bind_aliases() (
     [ ! -L "$script" ] && [ -f "$script" ] || return 1
     shift
     [ "$#" -gt 0 ] || return 0
+    for alias in "$@"; do
+        case $alias in ''|*[!0-9]*) echo "ABORT: device alias $alias is not a numeric node id." >&2; return 1 ;; esac
+    done
     activation_root bash -- "$script" "$mode" --only "$@"
 )
 

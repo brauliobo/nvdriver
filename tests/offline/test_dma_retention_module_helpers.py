@@ -837,6 +837,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         snap = self.tmp / "device-aliases"; snap.write_text("0\n1\n2\n"); log.unlink()
         r_rs = self.run_sh(f'activation_tools_dir="{tdir}" alias_snapshot="{snap}" activation_restore_alias_snapshot 1')
         self.assertEqual((r_rs.returncode, log.read_text().splitlines(), self.run_sh(f'activation_tools_dir="{tdir}" activation_restore_alias_snapshot').returncode), (0, ["--bind --only 0 2"], 1), r_rs.stderr)
+        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" activation_bind_aliases --bind -x').returncode, 1)
         bscript.unlink(); real_sh = self.tmp / "real_bind.sh"; real_sh.write_text("#!/bin/bash\n"); os.symlink(real_sh, bscript)
         for cmd in ("activation_snapshot_aliases", "activation_bind_aliases --bind 0"):
             self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" {cmd}').returncode, 1, cmd)
