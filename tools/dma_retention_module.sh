@@ -1148,7 +1148,7 @@ activation_previous_core_is_loaded() (
     override='' target='' id_rc=0
     activation_core_has_id "${restore_activation_id:-}" || id_rc=$?
     if [ "$id_rc" -eq 0 ]; then
-        override=activation_id; target=${activation_restore_target:-}
+        override="activation_id=$restore_activation_id"; target=${activation_restore_target:-}
     elif [ "$id_rc" -ne 1 ]; then
         return "$id_rc"
     else

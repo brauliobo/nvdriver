@@ -969,7 +969,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         rs_snap = restore / "restored-core-instance"; rs_snap.write_text(f"{inst}\n")
         env = f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{inst}" legacy_restore_pending="{leg}" restored_core_snapshot="{rs_snap}" activation_restore_target="t=1"'
         self.assertEqual((self.run_sh(f'{env} restore_activation_id=act-1 activation_previous_core_is_loaded').returncode, self.run_sh(f'{env} restore_activation_id=other activation_previous_core_is_loaded').returncode), (0, 0))
-        self.assertEqual(log.read_text().splitlines(), [f"--locked --check-saved-core-options {restore} activation_id t=1", f"--locked --check-saved-core-options {restore}  t=1"])
+        self.assertEqual(log.read_text().splitlines(), [f"--locked --check-saved-core-options {restore} activation_id=act-1 t=1", f"--locked --check-saved-core-options {restore}  t=1"])
+        (restore / "parameter.activation_id").write_text("old\n"); (core / "parameters/t").write_text("1\n")
+        self.assertEqual(self.run_sh(f'{env} activation_tools_dir="{Path(__file__).resolve().parents[2] / "tools"}" restore_activation_id=act-1 activation_previous_core_is_loaded').returncode, 0)
         rs_snap.write_text("0:0\n")
         self.assertNotEqual(self.run_sh(f'{env} restore_activation_id=other activation_previous_core_is_loaded').returncode, 0)
 
