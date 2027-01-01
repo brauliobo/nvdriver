@@ -678,6 +678,7 @@ save_loaded_retention() (
     retention=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
     if [ -d "$retention" ]; then
         require_loaded_module_build_id nvidia_rs_dma_retention || return 1
+        rm -f -- "$3/no-retention" || return 1
         copy_module_image "$retention/notes/.note.gnu.build-id" "$3/retention-build-id" || return 1
         save_retention_image "$@" || return 1
         [ ! -L "$3/retention-parameters" ] && mkdir -p -- "$3/retention-parameters" || return 1
