@@ -89,3 +89,20 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_2nd), self.assertRaises(OSError) as ctx:
                 configure(pci, "0000:01:00.0", parse_profiles([{"vram_mb": 2048}, {"vram_mb": 4096}]))
             self.assertEqual((ctx.exception.errno, "already committed VFs: 0000:02:00.0" in str(ctx.exception)), (errno.EBUSY, True))
+
+    def test_configure_rolls_back_vfs_enabled_before_validation_failure(self):
+        p1, real_write = parse_profiles([{"vram_mb": 2048}]), vgpu_profiles.write_setting
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = _make_pci(Path(tmp), numvfs=0, autoprobe=1, vf_specs=[("0000:02:00.0", "vfio-pci")])
+            with self.assertRaisesRegex(ValueError, "bound to vfio-pci"): configure(pci, "0000:01:00.0", p1)
+            pf = pci / "devices/0000:01:00.0"
+            self.assertEqual([(pf / "sriov_numvfs").read_text(), (pf / "sriov_drivers_autoprobe").read_text()], ["0\n", "1\n"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = _make_pci(Path(tmp), numvfs=0, autoprobe=1, vf_specs=[("0000:01:00.4", DRIVER)])
+            def fail_rollback(path: Path, val: str | int) -> None:
+                if path.name == "rescan": raise OSError(errno.EIO, "rescan failed", str(path))
+                if path.name == "sriov_numvfs" and val == 0: raise OSError(errno.EBUSY, "busy", str(path))
+                real_write(path, val)
+            with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_rollback), self.assertRaises(OSError) as ctx:
+                configure(pci, "0000:01:00.0", p1)
+            self.assertIn("may stay enabled", str(ctx.exception))

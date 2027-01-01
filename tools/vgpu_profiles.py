@@ -35,6 +35,15 @@ def write_setting(path: Path, value: str | int) -> None:
     path.write_text(f"{value}\n", encoding="ascii")
 
 
+def disable_vfs(numvfs: Path, cause: str) -> None:
+    """Roll back VFs enabled by configure(); a failed rollback is reported because the VFs may stay enabled."""
+    try:
+        write_setting(numvfs, 0)
+    except OSError as exc:
+        msg = f"{cause}; also failed disabling VFs, which may stay enabled (run: echo 0 > {numvfs}): {exc.strerror or exc}"
+        raise OSError(exc.errno, msg, exc.filename) from exc
+
+
 def pf_bus(pf: Path) -> Path:
     """The PF's own bus, whose rescan assigns the new VFs' BARs; a rescan through the root port leaves them unset."""
     return pf.resolve().parent / "pci_bus" / pf.name.rsplit(":", 1)[0]
@@ -62,11 +71,8 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
             write_setting(numvfs, count)
             try:
                 write_setting(pf_bus(pf) / "rescan", 1)
-            except BaseException:
-                try:
-                    write_setting(numvfs, 0)
-                except OSError:
-                    pass
+            except BaseException as exc:
+                disable_vfs(numvfs, f"rescan failed: {exc}")
                 raise
         finally:
             try:
@@ -75,13 +81,18 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
                 msg = f"failed restoring {autoprobe} to {original}: {exc.strerror or exc} (run: echo {original} > {autoprobe})"
                 raise OSError(exc.errno, msg, exc.filename) from exc
 
-    vfs = [(pf / f"virtfn{i}").resolve(strict=True) for i in range(count)]
-    for vf in vfs:
-        if driver(vf) not in (None, DRIVER):
-            raise ValueError(f"VF {vf.name} is bound to {driver(vf)}")
-        group_devices = vf / "iommu_group" / "devices"
-        if {dev.name for dev in group_devices.iterdir()} != {vf.name}:
-            raise ValueError(f"VF {vf.name} needs its own IOMMU group")
+    try:
+        vfs = [(pf / f"virtfn{i}").resolve(strict=True) for i in range(count)]
+        for vf in vfs:
+            if driver(vf) not in (None, DRIVER):
+                raise ValueError(f"VF {vf.name} is bound to {driver(vf)}")
+            group_devices = vf / "iommu_group" / "devices"
+            if {dev.name for dev in group_devices.iterdir()} != {vf.name}:
+                raise ValueError(f"VF {vf.name} needs its own IOMMU group")
+    except BaseException as exc:
+        if current == 0:
+            disable_vfs(numvfs, str(exc))
+        raise
 
     applied: list[tuple[str, str]] = []
     for vf, profile in zip(vfs, profiles, strict=True):
