@@ -174,8 +174,10 @@ class MediatedCliDispatchTests(unittest.TestCase):
                     st.enter_context(mock.patch.object(rvg, k, return_value=v))
                 for k, fn in (("build_initramfs", _init), ("build_qemu_cmd", _qcmd), ("run_qemu_streaming", _stream)):
                     st.enter_context(mock.patch.object(rvg, k, side_effect=fn))
-                m_val, m_bind, m_audio = (st.enter_context(mock.patch.object(rvg, n))
-                                          for n in ("validate_vfio_targets", "ensure_all_vfio_bound", "find_audio_sibling_bdf"))
+                m_val, m_bind, m_audio, m_reset = (
+                    st.enter_context(mock.patch.object(rvg, n))
+                    for n in ("validate_vfio_targets", "ensure_all_vfio_bound", "find_audio_sibling_bdf", "check_vfio_reset_methods")
+                )
                 self.assertEqual(rvg._main(rvg.SignalFlag(), sys_root=sr, taint_file=taint), 0)
             self.assertEqual(seen, {
                 "driver": "stock", "series": rvg.MEDIATED_GUEST_SERIES,
@@ -183,3 +185,4 @@ class MediatedCliDispatchTests(unittest.TestCase):
                 "profile": (dev / "vgpu_active_profile", "2048 128 0 gen7"),
             })
             m_val.assert_not_called(); m_bind.assert_not_called(); m_audio.assert_not_called()
+            m_reset.assert_called_once_with([bdf], sys_root=sr)

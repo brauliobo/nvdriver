@@ -306,25 +306,27 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                 raise ValueError(f"{d}: cannot look up the stock modules: {exc.strerror}") from exc
             if found["nvidia"] is None:
                 continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            ko = stage_kmod(Path(found["nvidia"]), dst_dir, "nvidia", dir_fd=dfd, trusted_owner=bool(override))
+            ver = module_version(ko)
+            if stock_series is not None and override is None and (ver or "").split(".")[0] != stock_series:
+                ko.unlink(missing_ok=True)
+                continue
             if found["nvidia-uvm"] is None and (require_uvm or not override):
+                ko.unlink(missing_ok=True)
                 raise ValueError(f"{d}: no nvidia-uvm.ko (or .zst/.xz/.gz); the UVM tests and every automatically "
                                  "selected stock source need it")
-            dst_dir.mkdir(parents=True, exist_ok=True)
+            staged_list = [ko]
+            if found["nvidia-uvm"] is not None:
+                staged_list.append(stage_kmod(Path(found["nvidia-uvm"]), dst_dir, "nvidia-uvm", dir_fd=dfd, trusted_owner=bool(override)))
             mods = {}
-            for name, fname in found.items():
-                if fname is not None:
-                    ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd, trusted_owner=bool(override))
-                    digest = file_sha256(str(ko))
-                    if digest is None:
-                        raise ValueError(f"{ko}: cannot hash staged stock module")
-                    mods[ko.name] = digest
+            for staged in staged_list:
+                digest = file_sha256(str(staged))
+                if digest is None:
+                    raise ValueError(f"{staged}: cannot hash staged stock module")
+                mods[staged.name] = digest
         finally:
             os.close(dfd)
-        ver = module_version(dst_dir / "nvidia.ko")
-        if stock_series is not None and override is None and (ver or "").split(".")[0] != stock_series:
-            for name in mods:
-                (dst_dir / name).unlink(missing_ok=True)
-            continue
         uvm_staged = "nvidia-uvm.ko" in mods
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
                 "uvm_staged": uvm_staged,
@@ -4419,6 +4421,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                                   record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
                                   audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
+        else:
+            check_vfio_reset_methods(bdfs, sys_root=sys_root)
         check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
