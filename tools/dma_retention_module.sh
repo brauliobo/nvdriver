@@ -1239,6 +1239,9 @@ activation_recover() {
 activation_reload_udev_rules() (
     activation_root udevadm control --reload-rules || return
     [ "${1:-}" = activation ] || return 0
+    activation_root udevadm trigger --settle --action=add --subsystem-match=nvidia-rs-compat \
+        --sysname-match='nvidiactl' --sysname-match='nvidia[0-9]*' \
+        --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' --sysname-match='nvidia-rs-uvm' || return
     activation_root udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
     records=$(activation_snapshot_bindings) || return
     while read -r bdf _identity || [ -n "$bdf" ]; do
@@ -1262,8 +1265,13 @@ activation_stage_reload_pair() (
     if [ ! -f "$retention" ] || [ ! -r "$retention" ]; then
         echo "ABORT: cannot read staged nvidia_rs_dma_retention module $retention." >&2; return 1
     fi
+    created=''
+    trap '[ -z "$created" ] || rm -rf -- "$created" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     mkdir -- "$destination" || return
-    cp -- "$core" "$retention" "$destination/"
+    created=$destination
+    cp -- "$core" "$retention" "$destination/" || return
+    created=''
 )
 
 activation_restore_pair() (

@@ -1021,6 +1021,7 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
             (r_act.returncode, udev_log.read_text().splitlines()),
             (0, [
                 "control --reload-rules",
+                "trigger --settle --action=add --subsystem-match=nvidia-rs-compat --sysname-match=nvidiactl --sysname-match=nvidia[0-9]* --sysname-match=nvidia-rs-rmapi-gpu[0-9]* --sysname-match=nvidia-rs-uvm",
                 "trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
                 f"trigger --settle --action=add --subsystem-match=drm --parent-match={pci_dev.resolve()} --sysname-match=card[0-9]* --sysname-match=renderD[0-9]*",
             ]),
@@ -1046,6 +1047,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         r_no_ret = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
         self.assertEqual((r_no_ret.returncode, "cannot read staged nvidia_rs_dma_retention" in r_no_ret.stderr, dst.exists()), (1, True, False))
         ret.write_bytes(b"RET")
+        cp_stub = self.write_stub("cp", "exit 7")
+        try:
+            self.assertEqual((self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"').returncode, dst.exists()), (7, False))
+        finally:
+            cp_stub.unlink()
         r_ok = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
         self.assertEqual((r_ok.returncode, (dst / "nvidia_rs.ko").read_bytes(), (dst / "nvidia_rs_dma_retention.ko").read_bytes()), (0, b"CORE", b"RET"), r_ok.stderr)
         self.assertNotEqual(self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"').returncode, 0)
