@@ -3638,27 +3638,76 @@ mod tests {
 
     #[test]
     fn vf_tlb_invalidate_issues_pf_and_vf_invalidate_and_clears_the_gfid() {
+        unsafe extern "C" {
+            fn fixture_access_reset();
+            fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+        }
         struct FixtureGuard;
         impl Drop for FixtureGuard {
             fn drop(&mut self) {
-                // SAFETY: fixture switch without arguments; kernel-unit tests run single-threaded.
-                unsafe { fixture_gsp_regs(false) };
+                // SAFETY: fixture switches without pointer args; kernel-unit tests run single-threaded.
+                unsafe {
+                    fixture_tlb_invalidate_stuck(false);
+                    fixture_gsp_regs(false);
+                }
             }
+        }
+        fn logged_writes() -> std::vec::Vec<(u64, u32)> {
+            let mut out = std::vec::Vec::new();
+            let (mut i, mut kind, mut off, mut val) = (0u32, 0u32, 0u64, 0u32);
+            // SAFETY: reads bounded fixture log entries into stack locals.
+            while unsafe { fixture_access(i, &mut kind, &mut off, &mut val) } {
+                if kind == u32::from(b'w') {
+                    out.push((off, val));
+                }
+                i += 1;
+            }
+            out
         }
         // SAFETY: fixture switch without arguments; kernel-unit tests run single-threaded.
         unsafe { fixture_gsp_regs(true) };
         let _guard = FixtureGuard;
         // SAFETY: an all-zero Ga10xMem is valid (as in the ga10x_mem TLB test); only the registers are used.
         let mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+
+        // SAFETY: resets the single-threaded fixture access log.
+        unsafe { fixture_access_reset() };
         vf_tlb_invalidate(&mem, G1, 0).unwrap();
+        let w1 = logged_writes();
+        let arm1 = w1.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G1.get() << 26)).unwrap();
+        let pf1 = w1.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c3)).unwrap();
+        let clr1 = w1.iter().rposition(|&e| e == (u64::from(VF_INVALIDATE_GFID), 0)).unwrap();
+        assert!(arm1 < pf1 && pf1 < clr1);
         assert_eq!(mem.regs.rd(0x0010_0cbc), 0xc3);
         assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc3);
         assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // SAFETY: resets the single-threaded fixture access log.
+        unsafe { fixture_access_reset() };
         vf_tlb_invalidate(&mem, G2, 0x1000).unwrap();
+        let w2 = logged_writes();
+        let arm2 = w2.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G2.get() << 26)).unwrap();
+        let pf2 = w2.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c1)).unwrap();
+        let clr2 = w2.iter().rposition(|&e| e == (u64::from(VF_INVALIDATE_GFID), 0)).unwrap();
+        assert!(arm2 < pf2 && pf2 < clr2);
         assert_eq!(mem.regs.rd(0x0010_0cb8), 0x10);
         assert_eq!(mem.regs.rd(0x0010_0cec), 0);
         assert_eq!(mem.regs.rd(0x0010_0cbc), 0xc1);
         assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc1);
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // Timeout path: PF invalidate stays busy -> returns ETIMEDOUT and still clears VF_INVALIDATE_GFID.
+        // SAFETY: toggles stuck-TLB fixture flag and resets access log.
+        unsafe {
+            fixture_tlb_invalidate_stuck(true);
+            fixture_access_reset();
+        }
+        assert_eq!(vf_tlb_invalidate(&mem, G2, 0), Err(ETIMEDOUT));
+        let wt = logged_writes();
+        let armt = wt.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G2.get() << 26)).unwrap();
+        let pft = wt.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c3)).unwrap();
+        assert!(armt < pft);
         assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
     }
 }
