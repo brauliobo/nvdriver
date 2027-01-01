@@ -1640,22 +1640,17 @@ pub(super) fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
 
 pub(crate) fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     gpu.mem.client_last = last;
-    let info = &gpu.mem.info;
     let bar1_end = if !gpu.dyn_bar1.is_active()
         && gpu.mem.bar1_mapped != 0
-        && gpu.mem.bar1_mapped < info.fb_length
+        && gpu.mem.bar1_mapped < gpu.mem.info.fb_length
     {
         gpu.mem.bar1_mapped
     } else {
         0
     };
-    let vbios = rmapi_node::Ga10xVbiosFacts { reopened: true, ..Default::default() };
     // SAFETY: Caller holds `NodeLockGuard`, serializing `rmapi_node` GPU facts updates.
     unsafe {
-        rmapi_node::ga10x_facts(
-            gpu.gpu_id, gpu.mem.client_base, last, info.uuid,
-            info.is_mobile, None, info.gcx, &vbios, bar1_end,
-        )
+        rmapi_node::update_ga10x_video_region(gpu.gpu_id, gpu.mem.client_base, last, bar1_end)
     };
 }
 

@@ -1070,6 +1070,33 @@ pub(crate) unsafe fn ga10x_facts(
     }
 }
 
+/// Updates only the published client video-memory range and BAR1 mappable end for `gpu_id`,
+/// preserving all previously populated VBIOS/board facts (clocks, ECC, chip SKU, UUID, etc.).
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn update_ga10x_video_region(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    bar1_mappable_end: u64,
+) {
+    // SAFETY: Caller holds the RM API node lock; `RMAPI_NODE_PTR` is checked non-null.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+        }
+        (*node_ptr)
+            .classes
+            .memory
+            .set_bar1_mappable_end(gpu_id, bar1_mappable_end);
+    }
+}
+
 /// ACPI NVPCF notify `0xc0` (`rm_acpi_nvpcf_notify`). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_nvpcf_event() {
@@ -20328,6 +20355,19 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
     assert_eq!(facts.power_limit_mw, 260_000);
     assert_eq!(facts.vbios_chip_sku, *b"1E3\0");
+    // Updating only the video-memory limit must preserve all populated VBIOS/board facts.
+    // SAFETY: Single-threaded kernel-unit test holding the engine-pool test lock.
+    unsafe { crate::rmapi_node::update_ga10x_video_region(gpu_id, 0x1000, 0x1800, 0x800) };
+    // SAFETY: `raw` is live for the duration of `node` above.
+    let updated = unsafe { (*raw).gpus.facts(gpu_id) }.expect("updated facts");
+    assert_eq!(
+        updated.video,
+        Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0x1000, last: 0x1800 })
+    );
+    assert_eq!(updated.vbios_chip_sku, *b"1E3\0");
+    assert_eq!(updated.vbios_ecc_capable, Some(true));
+    assert_eq!(updated.vbios_clocks, Some(expected_clocks));
+    assert_eq!(updated.uuid, [7; 16]);
     assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
     // The published pair also feeds the procfs Video BIOS line and the native fallback controls.
     let (mut revision, mut oem) = (0u32, 0u32);
