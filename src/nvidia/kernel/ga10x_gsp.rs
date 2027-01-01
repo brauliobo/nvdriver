@@ -3571,10 +3571,14 @@ impl Ga10xGsp {
         }
     }
 
+    fn malformed_slot_reusable(&self, slot: (u32, u32)) -> bool {
+        slot.0 == 0 || self.answered_since(slot.1)
+    }
+
     fn free_malformed_slots(&self) -> usize {
         self.watched_malformed
             .iter()
-            .filter(|w| w.0 == 0 || self.answered_since(w.1))
+            .filter(|&&w| self.malformed_slot_reusable(w))
             .count()
     }
 
@@ -3585,7 +3589,7 @@ impl Ga10xGsp {
         if let Some(slot) = self
             .watched_malformed
             .iter()
-            .position(|w| w.0 == 0 || self.answered_since(w.1))
+            .position(|&w| self.malformed_slot_reusable(w))
         {
             self.watched_malformed[slot] = (function, seq);
         }
@@ -3700,10 +3704,16 @@ impl Ga10xGsp {
         })
     }
 
+    fn conflicts_with_recorded(&self, function: u32, seq: u32) -> bool {
+        let len = self.watched_len.min(self.watched.len());
+        self.watched[..len].iter().any(|w| w.0 != 0 && w.1 == seq && w.0 != function)
+            || self.stale.iter().any(|s| s.0 != 0 && s.1 == seq && s.0 != function)
+    }
+
     /// Recognizes stale or watched late replies (even after stale wrap) and advances `answered`.
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
         let known = self.take_stale_slot(function, seq) | self.remove_watched(function, seq);
-        if known || self.issued_reply(function, seq) {
+        if known || (!self.conflicts_with_recorded(function, seq) && self.issued_reply(function, seq)) {
             self.note_answered(seq);
         }
         if known {
@@ -13352,6 +13362,10 @@ mod tests {
             assert_eq!(g.wait_until(f, 2, &mut rx, now_ns()), Err(super::ETIMEDOUT));
             let m2b = g.watch_last_request().unwrap();
             assert!(g.awaits_late_reply(m2b));
+            assert!(!g.take_stale(f + 1, 2));
+            assert!(g.answered.is_none() && g.awaits_late_reply(m2b));
+            assert!(g.take_stale(f, 2));
+            assert!(g.answered == Some(2) && !g.awaits_late_reply(m2b));
             g.release_late_reply(m2b);
         });
         drop(_regs);
