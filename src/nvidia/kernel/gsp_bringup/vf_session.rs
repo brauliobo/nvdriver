@@ -858,8 +858,7 @@ impl VfSession {
     pub(crate) fn disable_unfollowed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
         let Some(i) = self.channel_index(gfid, client, handle) else { return };
         let ch = self.channels[i];
-        let chram = self.runlists.get(ch.runlist as usize).map_or(0, |r| r.chram);
-        if ch.userd_hold == UserdHold::Disabled || chram == 0 { return; }
+        if ch.userd_hold == UserdHold::Disabled { return; }
         let mut written = ch.userd_hold == UserdHold::Unconfirmed { written: true };
         let hold = self.chram_reg(ch).ok_or(EIO).and_then(|reg| hold_channel(ram, reg, &mut written));
         self.channels[i].userd_hold = hold.unwrap_or(UserdHold::Unconfirmed { written });
@@ -2659,6 +2658,11 @@ mod tests {
 
         vf.channels[i] = VfChannel { runlist: 99, userd_hold: UserdHold::Disabled, ..vf.channels[i] };
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.channels[i] = VfChannel { runlist: 2, chid: 5, userd_hold: UserdHold::Open, ..vf.channels[i] };
+        vf.runlists[2].chram = 0;
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert!(vf.channels[i].userd_hold == UserdHold::Unconfirmed { written: false } && !confirm_runlist_holds(&mut vf, &ram, 2));
+        vf.runlists[2].chram = 0x4000;
         vf.channels[i] = VfChannel { runlist: 2, chid: u32::MAX, userd_hold: UserdHold::Open, ..vf.channels[i] };
         vf.disable_unfollowed_channel(&ram, G1, 1, 3);
         assert_eq!(vf.channels[i].userd_hold, UserdHold::Unconfirmed { written: false });
