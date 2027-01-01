@@ -106,3 +106,13 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_rollback), self.assertRaises(OSError) as ctx:
                 configure(pci, "0000:01:00.0", p1)
             self.assertIn("may stay enabled", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = _make_pci(Path(tmp), numvfs=0, autoprobe=1, vf_specs=[("0000:01:00.4", DRIVER)])
+            def fail_all(path: Path, val: str | int) -> None:
+                if path.name == "rescan" or (path.name == "sriov_numvfs" and val == 0) or (path.name == "sriov_drivers_autoprobe" and val == 1):
+                    raise OSError(errno.EIO, "io", str(path))
+                real_write(path, val)
+            with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_all), self.assertRaises(OSError) as ctx:
+                configure(pci, "0000:01:00.0", p1)
+            self.assertIn(f"echo 1 > {pci / 'devices/0000:01:00.0/sriov_drivers_autoprobe'}", str(ctx.exception))
+            self.assertIn(f"echo 0 > {pci / 'devices/0000:01:00.0/sriov_numvfs'}", str(ctx.exception))

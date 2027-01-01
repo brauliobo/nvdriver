@@ -67,18 +67,25 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
         autoprobe = pf / "sriov_drivers_autoprobe"
         original = int(autoprobe.read_text())
         write_setting(autoprobe, 0)
+        rollback_error: OSError | None = None
         try:
             write_setting(numvfs, count)
             try:
                 write_setting(pf_bus(pf) / "rescan", 1)
             except BaseException as exc:
-                disable_vfs(numvfs, f"rescan failed: {exc}")
+                try:
+                    disable_vfs(numvfs, f"rescan failed: {exc}")
+                except OSError as rb_exc:
+                    rollback_error = rb_exc
+                    raise
                 raise
         finally:
             try:
                 write_setting(autoprobe, original)
             except OSError as exc:
                 msg = f"failed restoring {autoprobe} to {original}: {exc.strerror or exc} (run: echo {original} > {autoprobe})"
+                if rollback_error is not None:
+                    msg = f"{msg}; {rollback_error}"
                 raise OSError(exc.errno, msg, exc.filename) from exc
 
     try:
