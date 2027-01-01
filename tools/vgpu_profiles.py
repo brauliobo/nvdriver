@@ -338,7 +338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
     parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
     parser.add_argument("--cmd", help="Guest workload command. If omitted, configure the VFs only")
-    parser.add_argument("--logs", type=Path, default=Path("target/vgpu-profiles"), help="Guest log directory")
+    parser.add_argument("--logs", type=Path, default=TOOLS_DIR.parent / "target/vgpu-profiles", help="Guest log directory")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pf):
         parser.error("--pf must be a PCI BDF with its domain")
