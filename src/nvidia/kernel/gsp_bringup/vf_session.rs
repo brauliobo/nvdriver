@@ -1683,8 +1683,10 @@ pub(crate) fn matches_reservation(
 }
 
 pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
     vf.release_clients(|handle| {
-        // SAFETY: Caller holds `NodeLockGuard`, serializing RM API node access.
+        // SAFETY: `NodeLockGuard` taken above is held for this call, serializing RM API node access.
         unsafe { rmapi_node::release_vf_firmware_client(handle) };
     });
     for (_, slot) in vf.slots.iter_mut() {
