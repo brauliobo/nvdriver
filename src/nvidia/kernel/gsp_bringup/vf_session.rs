@@ -48,6 +48,8 @@ pub(crate) const COPY_PDES_BYTES: usize = 184;
 pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
 pub(crate) const GR_ENGINES: usize = 8;
+pub(crate) const GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
+pub(crate) const STATIC_KGR_GET_FLOORSWEEPING_MASKS: u32 = 0x2080_0a26;
 pub(crate) const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
 pub(crate) const GR_INFO_GUEST_BYTES: usize = 0xfc0;
 pub(crate) const SM_ORDER_580_ENTRIES: usize = 240;
@@ -1842,6 +1844,181 @@ pub(crate) fn write_vgpu_static_data_fields(
     true
 }
 
+#[inline(never)]
+pub(crate) fn populate_vgpu_static_blobs(
+    gpu_id: u32,
+    vram_bytes: u64,
+    profile_name: &[u8; 64],
+    fb_bus_width: u32,
+    fbp_mask: u32,
+    l2_cache_bytes: u32,
+    sd: &mut [u8],
+    gr: &mut [u8],
+) -> bool {
+    if sd.len() < VGPU_STATIC_DATA_BYTES || gr.len() < VGPU_GR_STATIC_INFO_BYTES {
+        return false;
+    }
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    let Some(gpu) = pf(gpu_id) else {
+        return false;
+    };
+    let Ok(geometry) = VmmuGeometry::read(&mut bar0(gpu.pci), ArchFamily::Ampere) else {
+        return false;
+    };
+    let info = &gpu.mem.info;
+    let (client, dev, subdev, uuid) = (info.client, info.device, info.subdevice, info.uuid);
+    if client == 0 || dev == 0 || subdev == 0 {
+        return false;
+    }
+
+    zero(sd);
+    zero(gr);
+
+    // --- 1. GET_CONSOLIDATED_GR_STATIC_INFO (0x20d70 = 134,512 bytes) ---
+    let sm_order_bytes =
+        if gpu.gmc() { SM_ORDER_GUEST_BYTES } else { GR_ENGINES * SM_ORDER_580_STRIDE };
+    let Ok((0, Some(reply))) =
+        gpu.rm_control_in_scratch(client, subdev, GET_GLOBAL_SM_ORDER, sm_order_bytes, |_| Ok(()))
+    else {
+        return false;
+    };
+    encode_vf_sm_order(reply, &mut gr[0x00fc0..0x00fc0 + SM_ORDER_GUEST_BYTES]);
+
+    let abi = firmware_abi(gpu);
+    let Some(gr_info_size) = firmware_param_size(abi, STATIC_KGR_GET_INFO) else {
+        return false;
+    };
+    let Ok(mut gr_info) = ga10x_mem::params(gr_info_size) else {
+        return false;
+    };
+    if populate_vf_direct_gr_static(
+        gr,
+        gr_info.get(),
+        |cmd| firmware_param_size(abi, cmd),
+        |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine.
+    {
+        let Some(fs_size) = firmware_param_size(abi, STATIC_KGR_GET_FLOORSWEEPING_MASKS) else {
+            return false;
+        };
+        let stride = fs_size / GR_ENGINES;
+        let Some(gpcs) =
+            (fs_size % GR_ENGINES == 0).then(|| floorsweeping_gpcs(stride)).flatten()
+        else {
+            return false;
+        };
+        let Ok(mut p) = ga10x_mem::params(fs_size) else {
+            return false;
+        };
+        let p = p.get();
+        if query_pf_ctrl_into(gpu, client, subdev, STATIC_KGR_GET_FLOORSWEEPING_MASKS, p)
+            != NvStatus::OK
+        {
+            return false;
+        }
+        let guest = &mut gr[0x19ee8..0x19ee8 + GR_ENGINES * FLOORSWEEPING_GUEST_STRIDE];
+        for (src, dst) in
+            p.chunks_exact(stride).zip(guest.chunks_exact_mut(FLOORSWEEPING_GUEST_STRIDE))
+        {
+            encode_floorsweeping(src, gpcs, dst);
+        }
+    }
+
+    // --- 2. GET_STATIC_DATA (0x12ebc = 77,500 bytes) ---
+    // Direct PF subdevice controls whose SDK layout == 620.73.04 wire layout:
+    for (cmd, range) in [
+        (0x2080_0808, 0x1118..0x1118 + 0x30),   // BIOS_GET_SKU_INFO
+        (0x2080_01b0, 0xbfc0..0xbfc0 + 0x504),  // GPU_GET_CONSTRUCTED_FALCON_INFO
+        (0x2080_0a40, 0xc4d0..0xc4d0 + 0x6004), // INTERNAL_GET_DEVICE_INFO_TABLE
+        (0x2080_0a1c, 0x124d8..0x124d8 + 0x28), // INTERNAL_MEMSYS_GET_STATIC_CONFIG
+    ] {
+        let _ = query_pf_ctrl_into(gpu, client, subdev, cmd, &mut sd[range]);
+    }
+
+    // CE_GET_ALL_CAPS (0x20802a0a) and the v2E_0A blob have caps at +0x00 and present at +0x80.
+    let ce_stubbed = gpu.mem.ce_stubbed
+        | if gpu.mem.ce_class_db {
+            0
+        } else {
+            nv_rs_core::gpu::gsp_split_turing::LEGACY_SPLIT_STUBBED_CE_MASK
+        };
+    {
+        let Ok(mut p) = ga10x_mem::params(136) else { return false };
+        let p = p.get();
+        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, p) == NvStatus::OK {
+            encode_vf_ce_caps(p, ce_stubbed, sd);
+        }
+    }
+
+    // VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01 (off=0x1de0, 8 * 3468 bytes) + engineList bitmask.
+    let mut eng_mask = [0u64; 4];
+    let stride = if gpu.gmc() {
+        nv_rs_core::gpu::gsp_gmc::rm_layout::device_info_entry_bytes()
+    } else {
+        100
+    };
+    let Ok(mut entries) = ga10x_mem::params(12 + 32 * stride) else {
+        return false;
+    };
+    let query = |p: &mut [u8]| forward_pf_control(gpu, client, subdev, 0x2080_1112, p);
+    let Ok(notif_count) =
+        copy_vf_fifo_device_info(sd, entries.get(), stride, &mut eng_mask, query)
+    else {
+        return false;
+    };
+    if notif_count > 0 {
+        wr32(sd, 0x1580, notif_count as u32);
+    }
+    populate_vgpu_intr_tables_from_kernel(gpu, client, subdev, sd, notif_count);
+
+    let mut method = [0u8; 4];
+    let _ = query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a08, &mut method);
+    let mut caps = [0u8; 48];
+    let fifo_caps =
+        (query_pf_ctrl_into(gpu, client, dev, 0x0080_1109, &mut caps) == NvStatus::OK).then(|| {
+            let mut out = [0u8; 23];
+            copy(&mut out, &caps[..23]);
+            out
+        });
+    mask_stubbed_ces(&mut eng_mask, ce_stubbed);
+    let fields = VgpuStaticDataFields {
+        vram_bytes,
+        profile_name,
+        fb_bus_width,
+        fbp_mask,
+        l2_cache_bytes,
+        uuid,
+        method_buffer_raw: rd32(&method, 0),
+        fifo_caps,
+        eng_mask,
+        vmmu_segment_bytes: geometry.segment_bytes(),
+    };
+    if !write_vgpu_static_data_fields(sd, &fields) {
+        return false;
+    }
+
+    // VGPU_FB_GET_LTC_INFO_FOR_FBP_v2D_03 (off=0xb160, 24 * 12 bytes = 288):
+    // SDK 0x20801328 is 20 bytes; wire v2D_03 uses the first 12 bytes (fbpIndex, ltcMask, ltcCount).
+    for fbp in 0..24u32 {
+        let mut ltc_sdk = [0u8; 20];
+        wr32(&mut ltc_sdk, 0, fbp);
+        if forward_pf_control(gpu, client, subdev, 0x2080_1328, &mut ltc_sdk) == NvStatus::OK {
+            let off = 0xb160 + (fbp as usize) * 12;
+            copy(&mut sd[off..off + 12], &ltc_sdk[..12]);
+        } else {
+            break;
+        }
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,5 +3217,23 @@ mod tests {
         let sat = VgpuStaticDataFields { method_buffer_raw: u32::MAX, ..edge };
         assert!(write_vgpu_static_data_fields(&mut sd2, &sat));
         assert_eq!(rd32(&sd2, s + 0x158), 0xffff_f000);
+    }
+
+    #[test]
+    fn populate_vgpu_static_blobs_guards_buffers_and_unknown_gpu() {
+        let profile = [0u8; 64];
+        let mut short_sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES - 1];
+        let mut gr = vec![0x5au8; VGPU_GR_STATIC_INFO_BYTES];
+        assert!(!populate_vgpu_static_blobs(0, 0, &profile, 0, 0, 0, &mut short_sd, &mut gr));
+        assert!(short_sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
+
+        let mut sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES];
+        let mut short_gr = vec![0x5au8; VGPU_GR_STATIC_INFO_BYTES - 1];
+        assert!(!populate_vgpu_static_blobs(0, 0, &profile, 0, 0, 0, &mut sd, &mut short_gr));
+        assert!(sd.iter().all(|&b| b == 0xa5) && short_gr.iter().all(|&b| b == 0x5a));
+
+        // Unknown GPU ID returns false without mutating buffers.
+        assert!(!populate_vgpu_static_blobs(0xdead_beef, 0, &profile, 0, 0, 0, &mut sd, &mut gr));
+        assert!(sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
     }
 }
