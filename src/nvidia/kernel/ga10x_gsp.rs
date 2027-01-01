@@ -3704,19 +3704,11 @@ impl Ga10xGsp {
         })
     }
 
-    fn conflicts_with_recorded(&self, function: u32, seq: u32) -> bool {
-        let len = self.watched_len.min(self.watched.len());
-        self.watched[..len].iter().any(|w| w.0 != 0 && w.1 == seq && w.0 != function)
-            || self.stale.iter().any(|s| s.0 != 0 && s.1 == seq && s.0 != function)
-    }
-
     /// Recognizes stale or watched late replies (even after stale wrap) and advances `answered`.
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
         let known = self.take_stale_slot(function, seq) | self.remove_watched(function, seq);
-        if known || (!self.conflicts_with_recorded(function, seq) && self.issued_reply(function, seq)) {
-            self.note_answered(seq);
-        }
         if known {
+            self.note_answered(seq);
             self.note_rpc_outcome(None); // late, but GSP-RM answers
         }
         known
@@ -13362,7 +13354,8 @@ mod tests {
             assert_eq!(g.wait_until(f, 2, &mut rx, now_ns()), Err(super::ETIMEDOUT));
             let m2b = g.watch_last_request().unwrap();
             assert!(g.awaits_late_reply(m2b));
-            assert!(!g.take_stale(f + 1, 2));
+            g.rpc_seq = 5;
+            assert!(!g.take_stale(f + 1, 2) && !g.take_stale(f + 1, 3));
             assert!(g.answered.is_none() && g.awaits_late_reply(m2b));
             assert!(g.take_stale(f, 2));
             assert!(g.answered == Some(2) && !g.awaits_late_reply(m2b));
