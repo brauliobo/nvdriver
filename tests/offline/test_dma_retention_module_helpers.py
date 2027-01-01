@@ -695,6 +695,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         r_un = self.run_sh(f'activation_snapshot_pair "{rdir}" "{pdir}" "{ret_cand}"')
         cur1 = rdir / os.readlink(rdir / "current")
         self.assertEqual((r_un.returncode, cur1.name.startswith("snapshot."), (cur1 / "no-core").is_file(), (cur1 / "no-retention").is_file(), (cur1 / "core-instance").read_text(), escape.exists(), (rdir / "snapshot.stale").exists()), (0, True, True, True, "-\n", True, False), r_un.stderr)
+        # Self-referential current -> current must not delete the newly published current symlink.
+        (rdir / "current").unlink(); os.symlink("current", rdir / "current")
+        r_self = self.run_sh(f'activation_snapshot_pair "{rdir}" "{pdir}" "{ret_cand}"')
+        cur1 = rdir / os.readlink(rdir / "current")
+        self.assertEqual((r_self.returncode, (rdir / "current").is_symlink(), cur1.is_dir()), (0, True, True), r_self.stderr)
 
         for mod, bid, pname, pval in (("nvidia_rs", b"CORE-ID", "debug", "1"), ("nvidia_rs_dma_retention", b"RET-ID", "retained_dma_flr", "0000:b3:00.0"), ("nvidia_rs_modeset", b"MODE-ID", "flag", "2")):
             m = self.sysfs / mod; (m / "notes").mkdir(parents=True); (m / "parameters").mkdir(parents=True)
@@ -732,6 +737,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual((self.run_sh(f'stock_modules_snapshot="{snap}" activation_unload_stock').returncode, rm_log.exists()), (1, False))
 
         self.assertEqual(self.run_sh(f'stock_modules_snapshot="{self.tmp}/absent" activation_restore_stock').returncode, 0)
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 stock_modules_snapshot="{snap}" activation_restore_stock').returncode, 0)
+        finally:
+            sudo_stub.unlink()
         snap.write_text("nvidia\nnvidia_uvm\nnvidia_modeset\nnvidia_drm\n")
         loaded_file.write_text("Module Size Used\nnvidia 2 0\n")
         mp_log = self.tmp / "modprobe.log"

@@ -759,7 +759,7 @@ activation_snapshot_pair() (
     prev_gen=''
     if [ -L "$dir/current" ]; then prev_gen=$(readlink -- "$dir/current") || prev_gen=''; fi
     work=''; link_tmp=''
-    trap '[ -z "$work" ] || rm -rf -- "$work" >/dev/null 2>&1 || :; [ -z "$link_tmp" ] || rm -f -- "$link_tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'if [ -n "$work" ]; then [ "$(readlink -- "$dir/current" 2>/dev/null || :)" = "$(basename -- "$work")" ] || rm -rf -- "$work" >/dev/null 2>&1 || :; fi; [ -z "$link_tmp" ] || rm -f -- "$link_tmp" >/dev/null 2>&1 || :' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     work=$(mktemp -d -- "$dir/snapshot.XXXXXX") || return 1
     link_tmp=$(mktemp -u -- "$dir/.current.tmp.XXXXXX") || return 1
@@ -797,7 +797,7 @@ activation_snapshot_pair() (
     ln -s -- "$gen_name" "$link_tmp" || return 1
     mv -fT -- "$link_tmp" "$dir/current" || return 1
     work=''; link_tmp=''
-    case "$prev_gen" in ''|.|..|*/*|"$gen_name") ;; *) rm -rf -- "${dir:?}/$prev_gen" ;; esac
+    case "$prev_gen" in snapshot.*) case "$prev_gen" in */*|"$gen_name") ;; *) rm -rf -- "${dir:?}/$prev_gen" ;; esac ;; esac
     for stale in "$dir"/snapshot.*; do
         [ -d "$stale" ] || continue
         [ "$(basename -- "$stale")" = "$gen_name" ] || rm -rf -- "$stale"
@@ -835,7 +835,8 @@ activation_unload_stock() (
 
 activation_restore_stock() (
     [ -n "${stock_modules_snapshot:-}" ] || return 1
-    activation_root test -f "$stock_modules_snapshot" || return 0
+    _snap_present=$(activation_root sh -c 'if [ -f "$1" ]; then printf y; else printf n; fi' _ "$stock_modules_snapshot") || return
+    [ "$_snap_present" = y ] || return 0
     modules=$(activation_root cat -- "$stock_modules_snapshot") || return
     loaded=$(lsmod) || return
     status=0
