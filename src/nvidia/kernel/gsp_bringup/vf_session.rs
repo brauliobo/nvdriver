@@ -2113,39 +2113,10 @@ pub(crate) fn populate_vgpu_static_blobs(
     true
 }
 
-pub(crate) fn invalidate_pf(mem: &Ga10xMem) -> Result<(), i32> {
-    mem.fb_flush()?;
-    invalidate_tlb(mem, 0)?;
-    if mem.info.bar1_pde != 0 {
-        invalidate_tlb(mem, mem.info.bar1_pde)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn invalidate_tlb(mem: &Ga10xMem, pdb: u64) -> Result<(), i32> {
-    const MMU_INVALIDATE: u32 = 0x0010_0cbc;
-    let wait = || {
-        if crate::ga10x_gsp::poll_busy(100_000, || mem.regs.rd(MMU_INVALIDATE) & (1 << 31) == 0) {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
-    };
-    wait()?;
-    if pdb == 0 {
-        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c3)?;
-    } else {
-        mem.regs.wr_checked(0x0010_0cb8, (((pdb >> 12) as u32) & 0x0fff_ffff) << 4)?;
-        mem.regs.wr_checked(0x0010_0cec, ((pdb >> 40) & 0xf_ffff) as u32)?;
-        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c1)?;
-    }
-    wait()?;
-    mem.tlb_invalidate(pdb)
-}
-
 pub(crate) fn vf_tlb_invalidate(mem: &Ga10xMem, gfid: Gfid, pdb: u64) -> Result<(), i32> {
-    mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26)?;
-    let result = invalidate_tlb(mem, pdb);
+    // The GFID is cleared even when arming it or the invalidate fails.
+    let armed = mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26);
+    let result = armed.and_then(|()| mem.tlb_invalidate(pdb));
     mem.regs.wr_checked(VF_INVALIDATE_GFID, 0).and(result)
 }
 
@@ -2228,6 +2199,7 @@ pub(crate) fn vf_invalidate_tlb_gsp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ga10x_gsp::fixture_gsp_regs;
     use nv_rs_core::gpu::{
         chip_arch::ArchFamily, registers::RegisterIo, sriov_vgpu::MAX_VF_VMMU_GFIDS,
     };
@@ -3641,5 +3613,21 @@ mod tests {
         });
         assert_eq!(effective_invalidate_pdb(&slot, 0x1000, 0x8001_0005), Ok(0));
         assert_eq!(effective_invalidate_pdb(&slot, slot.bytes, 0x8001_0005), Err(status::INVALID_ADDRESS));
+    }
+
+    #[test]
+    fn vf_tlb_invalidate_issues_one_invalidate_and_clears_the_gfid() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid (as in the ga10x_mem TLB test); only the registers are used.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        vf_tlb_invalidate(&mem, G1, 0).unwrap();
+        assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc3);
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+        vf_tlb_invalidate(&mem, G2, 0x1000).unwrap();
+        assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc1);
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
     }
 }
