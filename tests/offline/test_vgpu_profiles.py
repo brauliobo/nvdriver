@@ -141,13 +141,15 @@ class ProfileTests(unittest.TestCase):
         stubborn = mock.Mock(pid=102); stubborn.poll.side_effect = [None, None, None]; stubborn.wait.side_effect = [subprocess.TimeoutExpired("x", 0), -9]
         gone = mock.Mock(pid=103); gone.poll.side_effect = [None, None, None]; gone.send_signal.side_effect = ProcessLookupError; gone.kill.side_effect = ProcessLookupError
         err = io.StringIO()
-        with mock.patch.object(vgpu_profiles, "_child_pids", side_effect=[[4242], []]), \
-             mock.patch.object(vgpu_profiles.os, "killpg", side_effect=[None, ProcessLookupError]) as killpg, \
+        with mock.patch.object(vgpu_profiles, "_descendant_pids", side_effect=[[4242], []]), \
+             mock.patch.object(vgpu_profiles.os, "getpgid", return_value=4242), \
+             mock.patch.object(vgpu_profiles.os, "killpg", side_effect=[None, None, ProcessLookupError]) as killpg, \
              mock.patch.object(vgpu_profiles.os, "kill", side_effect=[None, None]), \
              contextlib.redirect_stderr(err):
             _stop_guests([clean, stubborn, gone], term_grace_s=0.0, vfs=["0000:02:00.0", "0000:02:00.1", "0000:02:00.2"])
         clean.send_signal.assert_called_once_with(signal.SIGTERM); clean.kill.assert_not_called()
-        stubborn.send_signal.assert_called_once_with(signal.SIGTERM); killpg.assert_any_call(102, signal.SIGKILL)
+        stubborn.send_signal.assert_called_once_with(signal.SIGTERM)
+        killpg.assert_any_call(102, signal.SIGKILL); killpg.assert_any_call(4242, signal.SIGKILL)
         self.assertIn("0000:02:00.1", err.getvalue()); self.assertIn("4242", err.getvalue())
         self.assertEqual((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)), prev_sig)
 
@@ -170,6 +172,13 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(vgpu_profiles.subprocess, "Popen", side_effect=popen_with_sigint), mock.patch.object(vgpu_profiles, "_stop_guests") as stop, self.assertRaises(KeyboardInterrupt):
                 run_guests(applied[:1], profiles[:1], "true", logs)
             stop.assert_called_once_with([spawned], vfs=["0000:02:00.0"])
+            prev_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            try:
+                with mock.patch.object(vgpu_profiles.subprocess, "Popen", return_value=mock.Mock(wait=mock.Mock(return_value=0))):
+                    self.assertEqual(run_guests(applied[:1], profiles[:1], "true", logs), [0])
+                    self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            finally:
+                signal.signal(signal.SIGHUP, prev_hup)
 
     def test_main_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

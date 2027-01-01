@@ -150,15 +150,24 @@ def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str)
     return argv
 
 
-def _child_pids(pid: int) -> list[int]:
-    children: list[int] = []
-    task_dir = Path(f"/proc/{pid}/task")
-    if not task_dir.is_dir():
-        return children
-    for path in task_dir.glob("*/children"):
-        with contextlib.suppress(OSError, ValueError):
-            children.extend(int(tok) for tok in path.read_text().split())
-    return children
+def _descendant_pids(root_pid: int) -> list[int]:
+    seen: list[int] = []
+    queue = [root_pid]
+    visited = {root_pid}
+    while queue:
+        pid = queue.pop(0)
+        task_dir = Path(f"/proc/{pid}/task")
+        if not task_dir.is_dir():
+            continue
+        for path in task_dir.glob("*/children"):
+            with contextlib.suppress(OSError, ValueError):
+                for tok in path.read_text().split():
+                    cpid = int(tok)
+                    if cpid not in visited:
+                        visited.add(cpid)
+                        seen.append(cpid)
+                        queue.append(cpid)
+    return seen
 
 
 def _stop_guests(
@@ -170,7 +179,7 @@ def _stop_guests(
     """Stop and reap started guest runners (SIGTERM, wait, then process-group SIGKILL)."""
     restore_handlers: list[tuple[signal.Signals, object]] = []
     if threading.current_thread() is threading.main_thread():
-        for handled_sig in (signal.SIGINT, signal.SIGTERM):
+        for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             restore_handlers.append((handled_sig, signal.signal(handled_sig, signal.SIG_IGN)))
     try:
         running = [guest for guest in guests if guest.poll() is None]
@@ -183,17 +192,27 @@ def _stop_guests(
                 if guest.poll() is None:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         guest.wait(timeout=max(0.0, deadline - time.monotonic()))
+        own_pgrp = os.getpgrp()
         for idx, guest in enumerate(guests):
             if guest.poll() is None:
-                children = _child_pids(guest.pid) if isinstance(getattr(guest, "pid", None), int) else []
+                descendants = _descendant_pids(guest.pid) if isinstance(getattr(guest, "pid", None), int) else []
+                pgids: set[int] = set()
+                for cpid in descendants:
+                    with contextlib.suppress(OSError):
+                        pgid = os.getpgid(cpid)
+                        if pgid != own_pgrp:
+                            pgids.add(pgid)
                 try:
                     os.killpg(guest.pid, signal.SIGKILL)
                 except OSError:
                     with contextlib.suppress(OSError):
                         guest.kill()
                 guest.wait()
+                for pgid in pgids:
+                    with contextlib.suppress(OSError):
+                        os.killpg(pgid, signal.SIGKILL)
                 survivors: list[int] = []
-                for cpid in children:
+                for cpid in descendants:
                     with contextlib.suppress(OSError):
                         os.kill(cpid, signal.SIGKILL)
                     try:
@@ -228,7 +247,9 @@ def run_guests(applied: Sequence[tuple[str, str]], profiles: Sequence[dict[str, 
             if signum == int(signal.SIGINT):
                 raise KeyboardInterrupt
             raise SystemExit(128 + signum)
-        for handled_sig in (signal.SIGINT, signal.SIGTERM):
+        for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            if handled_sig is signal.SIGHUP and signal.getsignal(handled_sig) == signal.SIG_IGN:
+                continue
             restore_handlers.append((handled_sig, signal.signal(handled_sig, _handle_cancel)))
     try:
         for (vf, snapshot), profile in zip(applied, profiles, strict=True):
