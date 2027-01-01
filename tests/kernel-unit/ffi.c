@@ -2387,23 +2387,24 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
 }
-/* The PRAMIN window lock (pci_adapter.c): single-threaded host fixture checks lock balance. */
+/* The PRAMIN window lock (pci_adapter.c): single-threaded host fixture checks lock balance & owner. */
 static unsigned int fixture_pramin_lock_depth;
+static void *fixture_pramin_lock_pci;
 void nv_rs_pci_pramin_lock(void *pci)
 {
-    (void)pci;
     if (fixture_pramin_lock_depth++)
         abort();
+    fixture_pramin_lock_pci = pci;
 }
 void nv_rs_pci_pramin_unlock(void *pci)
 {
-    (void)pci;
-    if (!fixture_pramin_lock_depth--)
+    if (!fixture_pramin_lock_depth-- || fixture_pramin_lock_pci != pci)
         abort();
+    fixture_pramin_lock_pci = NULL;
 }
 int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
 {
-    if (!fixture_pramin_lock_depth)
+    if (!fixture_pramin_lock_depth || fixture_pramin_lock_pci != pci)
         abort();
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_pramin_zero\n", stderr);
