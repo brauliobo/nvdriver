@@ -2,9 +2,11 @@
 """Configure one SR-IOV VF per vGPU profile through sysfs."""
 from __future__ import annotations
 
+import sys
 import uuid
 from pathlib import Path
 
+RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
 PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
@@ -62,7 +64,14 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
         write_setting(autoprobe, 0)
         try:
             write_setting(numvfs, count)
-            write_setting(pf_bus(pf) / "rescan", 1)
+            try:
+                write_setting(pf_bus(pf) / "rescan", 1)
+            except BaseException:
+                try:
+                    write_setting(numvfs, 0)
+                except OSError:
+                    pass
+                raise
         finally:
             write_setting(autoprobe, original)
 
@@ -92,3 +101,12 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
             raise
         applied.append((vf.name, snapshot))
     return applied
+
+
+def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str) -> list[str]:
+    argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
+            "--profile-snapshot", snapshot, "--cmd", command]
+    for name in PCI_IDS:
+        if name in profile:
+            argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
+    return argv
