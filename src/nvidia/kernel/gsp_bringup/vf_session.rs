@@ -866,11 +866,16 @@ impl VfSession {
     }
 
     /// Re-enables a channel disabled while its USERD was unfollowed and reads the enable back.
+    /// Invalidates `Disabled` to `Unconfirmed { written: true }` before writing so an ambiguous
+    /// write or readback failure is reconciled on later USERD moves, hold checks, or enable retries.
     pub(crate) fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
         let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
         let ch = self.channels[i];
-        if ch.userd_hold != UserdHold::Disabled { return Ok(()); }
+        if !matches!(ch.userd_hold, UserdHold::Disabled | UserdHold::Unconfirmed { written: true }) {
+            return Ok(());
+        }
         let reg = self.chram_reg(ch).ok_or(EIO)?;
+        self.channels[i].userd_hold = UserdHold::Unconfirmed { written: true };
         ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL)?;
         let state = ram.read(reg)?;
         if state == u32::MAX || state & CHRAM_ENABLE == 0 { return Err(EIO); }
@@ -2622,14 +2627,21 @@ mod tests {
         assert_eq!(ram.writes.get(), 1);
 
         ram.fail_w.set(true); ram.ignore_w.set(true);
-        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_hold), (Err(EIO), UserdHold::Unconfirmed { written: true }));
         ram.fail_w.set(false);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
         ram.state.set(u32::MAX);
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
         vf.runlists[2].chram = 0;
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
-        vf.runlists[2].chram = 0x4000; ram.ignore_w.set(false);
+        // Enable write succeeds on hardware, readback fails -> hold is Unconfirmed so a later
+        // USERD move (or confirm_runlist_holds) still disables hardware instead of trusting Disabled.
+        vf.runlists[2].chram = 0x4000; ram.ignore_w.set(false); ram.fail_r.set(true);
+        vf.channels[i].userd_hold = UserdHold::Disabled;
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), ram.state.get(), vf.channels[i].userd_hold), (Err(EIO), CHRAM_ENABLE, UserdHold::Unconfirmed { written: true }));
+        ram.fail_r.set(false);
+        let red = vf.follow_userd(&ram, G1, 1, 3, Some(u1)).unwrap();
+        assert_eq!((red.userd_hold, ram.state.get()), (UserdHold::Disabled, 0));
         assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_hold, ram.state.get()), (Ok(()), UserdHold::Open, CHRAM_ENABLE));
 
         ram.fail_r.set(true);
