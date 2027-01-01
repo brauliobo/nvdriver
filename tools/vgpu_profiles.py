@@ -69,7 +69,11 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
                     pass
                 raise
         finally:
-            write_setting(autoprobe, original)
+            try:
+                write_setting(autoprobe, original)
+            except OSError as exc:
+                msg = f"failed restoring {autoprobe} to {original}: {exc.strerror or exc} (run: echo {original} > {autoprobe})"
+                raise OSError(exc.errno, msg, exc.filename) from exc
 
     vfs = [(pf / f"virtfn{i}").resolve(strict=True) for i in range(count)]
     for vf in vfs:

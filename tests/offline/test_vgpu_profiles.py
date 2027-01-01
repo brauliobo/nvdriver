@@ -74,6 +74,14 @@ class ProfileTests(unittest.TestCase):
                 configure(pci, "0000:01:00.0", p1)
                 self.assertEqual((pci / "devices/pci_bus/0000:01/rescan").read_text(), "1\n")
         with tempfile.TemporaryDirectory() as tmp:
+            pci = _make_pci(Path(tmp), numvfs=0, autoprobe=1, vf_specs=[("0000:01:00.4", DRIVER)])
+            def fail_restore(path: Path, val: str | int) -> None:
+                if path.name == "sriov_drivers_autoprobe" and val == 1: raise OSError(errno.EIO, "io", str(path))
+                real_write(path, val)
+            with mock.patch.object(vgpu_profiles, "write_setting", side_effect=fail_restore), self.assertRaises(OSError) as ctx:
+                configure(pci, "0000:01:00.0", p1)
+            self.assertIn(f"echo 1 > {pci / 'devices/0000:01:00.0/sriov_drivers_autoprobe'}", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as tmp:
             pci = _make_pci(Path(tmp))
             def fail_2nd(path: Path, val: str | int) -> None:
                 if (path.parent.name, path.name) == ("0000:02:00.1", "vgpu_profile"): raise OSError(errno.EBUSY, "busy", str(path))
