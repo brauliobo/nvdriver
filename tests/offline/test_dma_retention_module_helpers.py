@@ -900,6 +900,9 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual((r_sv.returncode, (snap / "paths").read_text().splitlines()), (0, [str(existing), str(created)]), r_sv.stderr)
         r_wr = self.run_sh(f'printf "written\\n" | {env} activation_write_configuration "{link}"')
         self.assertEqual((r_wr.returncode, existing.read_text(), (snap / "paths").read_text().splitlines()), (0, "written\n", [str(existing), str(created)]), r_wr.stderr)
+        # Equivalent normalized paths (./ and sub/..) must not overwrite the original snapshot backup.
+        (cfg_dir / "sub").mkdir()
+        self.assertEqual(self.run_sh(f'{env} activation_save_configuration "{cfg_dir}/./mod.conf" && {env} activation_save_configuration "{cfg_dir}/sub/../mod.conf"').returncode, 0)
         r_in = self.run_sh(f'{env} activation_install_configuration 0644 "{src}" "{created}"')
         self.assertEqual((r_in.returncode, created.read_text()), (0, "installed\n"), r_in.stderr)
         r_rs = self.run_sh(f"{env} activation_restore_configuration")
@@ -907,10 +910,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
 
         sc_log, rm_log = self.tmp / "systemctl.log", self.tmp / "rm.log"
         self.write_stub("systemctl", f'printf "%s\\n" "$*" >> "{sc_log}"')
-        self.write_stub("rm", f'printf "%s\\n" "$*" >> "{rm_log}"')
-        (snap / "paths").write_text("/etc/systemd/system/nvdriver-test.service\n")
+        self.write_stub("rm", f'printf "%s\\n" "$*" >> "{rm_log}"; case "$*" in *fail.conf) exit 7;; esac')
+        (snap / "paths").write_text("/etc/systemd/system/nvdriver-test.service\n/etc/fail.conf\n")
         r_sd = self.run_sh(f"{env} activation_restore_configuration")
-        self.assertEqual((r_sd.returncode, sc_log.read_text().splitlines(), rm_log.read_text().splitlines()), (0, ["daemon-reload"], ["-f -- /etc/systemd/system/nvdriver-test.service"]), r_sd.stderr)
+        self.assertEqual((r_sd.returncode, sc_log.read_text().splitlines(), rm_log.read_text().splitlines()), (7, ["daemon-reload"], ["-f -- /etc/systemd/system/nvdriver-test.service", "-f -- /etc/fail.conf"]), r_sd.stderr)
 
         sudo_stub = self.write_stub("sudo", "exit 1")
         try:

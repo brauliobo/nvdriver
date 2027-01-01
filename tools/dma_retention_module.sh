@@ -1030,17 +1030,21 @@ activation_save_configuration() (
 '*) return 1 ;; esac ;;
         *) return 1 ;;
     esac
+    base=$(basename -- "$1") || return 1
+    case "$base" in ''|/|.|..) return 1 ;; esac
+    parent=$(activation_root readlink -m -- "$(dirname -- "$1")") || return
+    case "$parent" in /) path=/$base ;; /*) path=$parent/$base ;; *) return 1 ;; esac
     activation_root install -d -m 0700 -- "$configuration_snapshot" || return
     paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
     if [ "$paths_kind" = f ]; then
         saved=$(activation_root cat -- "$configuration_snapshot/paths") || return
-        if printf '%s\n' "$saved" | grep -Fxq -- "$1"; then return 0; fi
+        if printf '%s\n' "$saved" | grep -Fxq -- "$path"; then return 0; fi
     fi
-    path_kind=$(_activation_path_kind "$1") || return
+    path_kind=$(_activation_path_kind "$path") || return
     if [ "$path_kind" != n ]; then
-        activation_root cp -a --parents -- "$1" "$configuration_snapshot" || return
+        activation_root cp -a --parents -- "$path" "$configuration_snapshot" || return
     fi
-    printf '%s\n' "$1" | activation_root tee -a -- "$configuration_snapshot/paths" >/dev/null
+    printf '%s\n' "$path" | activation_root tee -a -- "$configuration_snapshot/paths" >/dev/null
 )
 
 activation_write_configuration() (
@@ -1061,23 +1065,24 @@ activation_restore_configuration() (
     paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
     [ "$paths_kind" = f ] || return 0
     paths=$(activation_root cat -- "$configuration_snapshot/paths") || return
-    reload_systemd=0
+    reload_systemd=0 restore_rc=0
     while IFS= read -r path || [ -n "$path" ]; do
         [ -n "$path" ] || continue
-        case "$path" in /*) ;; *) return 1 ;; esac
-        saved_kind=$(_activation_path_kind "$configuration_snapshot$path") || return
-        if [ "$saved_kind" != n ]; then
-            activation_root cp -a --remove-destination -- "$configuration_snapshot$path" "$path" || return
-        else
-            activation_root rm -f -- "$path" || return
-        fi
+        case "$path" in /*) ;; *) restore_rc=1; break ;; esac
         case "$path" in
             /etc/systemd/system/*|/run/systemd/system/*|/usr/lib/systemd/system/*) reload_systemd=1 ;;
         esac
+        saved_kind=$(_activation_path_kind "$configuration_snapshot$path") || { restore_rc=$?; break; }
+        if [ "$saved_kind" != n ]; then
+            activation_root cp -a --remove-destination -- "$configuration_snapshot$path" "$path" || { restore_rc=$?; break; }
+        else
+            activation_root rm -f -- "$path" || { restore_rc=$?; break; }
+        fi
     done <<RECORD
 $paths
 RECORD
     if [ "$reload_systemd" -eq 1 ]; then
-        activation_root systemctl daemon-reload
+        activation_root systemctl daemon-reload || [ "$restore_rc" -ne 0 ] || restore_rc=$?
     fi
+    return "$restore_rc"
 )
