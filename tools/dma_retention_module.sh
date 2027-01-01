@@ -1326,3 +1326,110 @@ activation_activate_recorded_core() (
     activation_load_recorded_retention "$snapshot" || return
     insmod_with_supported_nvdriver_args "$module" "$@"
 )
+
+activation_load_staged() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] || return 1
+    case "$2" in --staged|--retention) ;; *) return 1 ;; esac
+    tool_dir=$1 mode=$2; shift 2
+    snapshot=${NVDRIVER_ACTIVATION_SNAPSHOT:-}
+    if [ "${1:-}" = --rollback-snapshot ]; then
+        [ "$#" -ge 2 ] && [ -n "$2" ] || return 1
+        snapshot=$2
+        verify_retention_rollback_snapshot "$snapshot" || return
+        shift 2
+    elif [ -n "$snapshot" ]; then
+        running_module_matches_build nvidia_rs_dma_retention "$snapshot/replacement/nvidia_rs_dma_retention.ko" || return
+    fi
+    module=$(dma_retention_pair_member "$tool_dir" nvidia_rs) || return
+    retention=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention) || return
+    pair_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX") || return
+    trap 'rm -rf -- "$pair_dir"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    copy_verified_dma_retention_pair "$tool_dir" "$pair_dir" "${module##*/}" "${retention##*/}" || return
+    module=$pair_dir/${module##*/}
+    retention=$pair_dir/${retention##*/}
+    if [ -n "$snapshot" ]; then
+        retention_image=$retention
+        case "$retention_image" in
+            *.ko.gz|*.ko.xz|*.ko.zst)
+                retention_image=$pair_dir/nvidia_rs_dma_retention.ko
+                copy_module_image "$retention" "$retention_image" || return
+                ;;
+        esac
+        if ! cmp -s -- "$retention_image" "$snapshot/replacement/nvidia_rs_dma_retention.ko"; then
+            echo "ABORT: the staged DMA retention image differs from the activation record." >&2
+            return 1
+        fi
+        if [ "$mode" = --retention ]; then
+            activation_load_recorded_retention "$snapshot"
+            return
+        fi
+        activation_activate_recorded_core "$snapshot" "$module" "$@"
+        return
+    fi
+    if [ "$mode" = --retention ]; then
+        prepare_dma_retention dependency "$retention" "$@"
+    else
+        load_core_dependencies "$module" || return
+        activate_dma_retention_pair_preserving "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+    fi
+)
+
+activation_load_from_path() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    module=$1; shift
+    retention=$(dirname -- "$module")/nvidia_rs_dma_retention.ko
+    load_core_dependencies "$module" || return
+    activate_dma_retention_pair_preserving "$retention" insmod -- "$module" "$@"
+)
+
+load_dma_retention_pair() {
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    with_dma_retention_lock activate_dma_retention_pair "$@"
+}
+
+activate_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    retention=$1; shift
+    activate_dma_retention_pair_transaction load "$retention" "$@"
+)
+
+activate_dma_retention_pair_preserving() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    activate_dma_retention_pair_transaction preserve "$@"
+)
+
+activate_dma_retention_pair_transaction() (
+    [ "$#" -ge 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    mode=$1 retention=$2; shift 2
+    sysfs=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
+    policy=$(configured_retention_policy) || return
+    instance=''; previous_policy=''
+    sysfs_kind=$(_activation_path_kind "$sysfs") || return
+    if [ "$sysfs_kind" = d ]; then
+        instance=$(activation_root stat -c '%d:%i' -- "$sysfs") || return
+        param_kind=$(_activation_path_kind "$sysfs/parameters/retained_dma_flr") || return
+        if [ -n "$policy" ] && [ "$param_kind" != n ]; then
+            read_module_parameter "$sysfs/parameters/retained_dma_flr" || return
+            previous_policy="retained_dma_flr=$parameter_value"
+        fi
+    fi
+    activation_status=0; prepared=0
+    if prepare_dma_retention_with_policy "$mode" "$retention" ${policy:+"$policy"}; then
+        prepared=1
+        "$@" || activation_status=$?
+    else
+        activation_status=$?
+    fi
+    [ "$activation_status" -ne 0 ] || return 0
+    if [ -z "$instance" ] && [ "$prepared" -eq 1 ]; then
+        remove_introduced_retention "$retention" ||
+            echo "ABORT: could not remove DMA retention after failed core activation." >&2
+    elif [ -n "$previous_policy" ] && [ "$previous_policy" != "$policy" ]; then
+        current_instance=$(activation_root stat -c '%d:%i' -- "$sysfs" 2>/dev/null) || current_instance=''
+        if [ "$current_instance" != "$instance" ] || ! apply_retention_policy "$previous_policy"; then
+            echo "ABORT: could not restore DMA retention policy after failed core activation." >&2
+        fi
+    fi
+    return "$activation_status"
+)
