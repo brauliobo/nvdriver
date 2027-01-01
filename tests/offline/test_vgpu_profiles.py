@@ -172,3 +172,10 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(vgpu_profiles, "guest_command", side_effect=[ok, bad]):
                 self.assertEqual(run_guests(applied, [{}, {}], "ignored", logs), 1)
             self.assertEqual(Path(logs, "0000:02:00.0.log").read_text().strip(), "guest ok")
+            prev_term = signal.getsignal(signal.SIGTERM)
+            proc = mock.Mock(); proc.wait.side_effect = lambda: signal.raise_signal(signal.SIGTERM)
+            with mock.patch.object(vgpu_profiles.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(vgpu_profiles, "_stop_guests") as stop:
+                self.assertEqual(run_guests(applied[:1], [{}], "ignored", logs), 128 + signal.SIGTERM)
+            stop.assert_called_once_with([proc])
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)

@@ -170,33 +170,43 @@ def _stop_guests(procs: list[subprocess.Popen[bytes]], grace: float = GRACE_SECO
 def run_guests(applied: list[tuple[str, str]], profiles: list[dict[str, int]], command: str, log_dir: Path) -> int:
     """Run one guest per configured VF, each logging to its own file. Returns 0 only if every guest succeeds.
 
-    SIGTERM is deferred while the guests are spawned; a deferred SIGTERM stops them before any wait. Any error
+    SIGTERM is deferred while the guests are spawned and cancels waiting guests via `_stop_guests`. Any error
     or interrupt stops the guests already started."""
     procs: list[subprocess.Popen[bytes]] = []
     deferred: list[int] = []
+    spawning = True
     main = threading.current_thread() is threading.main_thread()
-    old = signal.signal(signal.SIGTERM, lambda signum, _frame: deferred.append(signum)) if main else None
+
+    def _on_sigterm(signum: int, _frame: object) -> None:
+        deferred.append(signum)
+        if not spawning:
+            raise SystemExit(128 + signal.SIGTERM)
+
+    old = signal.signal(signal.SIGTERM, _on_sigterm) if main else None
     try:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        for (vf, snapshot), profile in zip(applied, profiles, strict=True):
-            with (log_dir / f"{vf}.log").open("wb") as log:
-                argv = guest_command(vf, snapshot, profile, command)
-                procs.append(subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT))
-    except BaseException:
-        _stop_guests(procs)
-        raise
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            for (vf, snapshot), profile in zip(applied, profiles, strict=True):
+                with (log_dir / f"{vf}.log").open("wb") as log:
+                    argv = guest_command(vf, snapshot, profile, command)
+                    procs.append(subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT))
+            spawning = False
+            if deferred:
+                _stop_guests(procs)
+                return 128 + signal.SIGTERM
+            codes = [proc.wait() for proc in procs]
+        except SystemExit:
+            _stop_guests(procs)
+            if deferred:
+                return 128 + signal.SIGTERM
+            raise
+        except BaseException:
+            _stop_guests(procs)
+            raise
+        return 0 if not any(codes) else 1
     finally:
         if old is not None:
             signal.signal(signal.SIGTERM, old)
-    if deferred:
-        _stop_guests(procs)
-        return 128 + signal.SIGTERM
-    try:
-        codes = [proc.wait() for proc in procs]
-    except BaseException:
-        _stop_guests(procs)
-        raise
-    return 0 if not any(codes) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
