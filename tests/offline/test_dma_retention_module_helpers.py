@@ -1006,6 +1006,98 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         rec_sh = f'v() {{ echo v >> "{ev}"; }}; td() {{ echo td >> "{ev}"; rm -rf "{core}"; }}; rd() {{ echo rd >> "{ev}"; }}; {base} journal_kind=activation activation_id=act-new activation_recover v td rd'
         self.assertEqual((self.run_sh(rec_sh).returncode, ev.read_text().splitlines()), (0, ["v", "td", "v", "rd"]))
 
+    def test_udev_reload_and_stage_reload_pair_helpers(self):
+        udev_log = self.tmp / "udevadm.log"
+        self.write_stub("udevadm", f'printf "%s\\n" "$*" >> "{udev_log}"')
+        pci_dev = self.tmp / "sys" / "bus" / "pci" / "devices" / "0000:b3:00.0"
+        pci_drv = self.tmp / "sys" / "bus" / "pci" / "drivers" / "nvidia_rs"
+        pci_dev.mkdir(parents=True); pci_drv.mkdir(parents=True)
+        os.symlink(pci_dev, pci_drv / "0000:b3:00.0")
+        r_non = self.run_sh("activation_reload_udev_rules")
+        self.assertEqual((r_non.returncode, udev_log.read_text().splitlines()), (0, ["control --reload-rules"]), r_non.stderr)
+        udev_log.unlink()
+        r_act = self.run_sh("activation_reload_udev_rules activation")
+        self.assertEqual(
+            (r_act.returncode, udev_log.read_text().splitlines()),
+            (0, [
+                "control --reload-rules",
+                "trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
+                f"trigger --settle --action=add --subsystem-match=drm --parent-match={pci_dev.resolve()} --sysname-match=card[0-9]* --sysname-match=renderD[0-9]*",
+            ]),
+            r_act.stderr,
+        )
+        self.assertNotEqual(self.run_sh('activation_snapshot_bindings() { printf "../bad 1:2\\n"; }; activation_reload_udev_rules activation').returncode, 0)
+        nl_dev = self.tmp / "sys" / "bus" / "pci" / "devices" / "bad\ndev"; nl_dev.mkdir(parents=True)
+        (pci_drv / "0000:b3:00.0").unlink(); os.symlink(nl_dev, pci_drv / "0000:b3:00.0")
+        self.assertNotEqual(self.run_sh("activation_reload_udev_rules activation").returncode, 0)
+        (pci_drv / "0000:b3:00.0").unlink(); os.symlink(pci_dev, pci_drv / "0000:b3:00.0")
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh("activation_via_sudo=1 activation_reload_udev_rules activation").returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        src, dst = self.tmp / "stage_src", self.tmp / "stage_dst"
+        src.mkdir(); core = src / "nvidia_rs.ko"; ret = src / "nvidia_rs_dma_retention.ko"
+        for bad in ("activation_stage_reload_pair", f'activation_stage_reload_pair "" "{dst}"', f'activation_stage_reload_pair "{core}" ""', f'activation_stage_reload_pair "{core}" "{dst}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertFalse(dst.exists())
+        core.write_bytes(b"CORE")
+        r_no_ret = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
+        self.assertEqual((r_no_ret.returncode, "cannot read staged nvidia_rs_dma_retention" in r_no_ret.stderr, dst.exists()), (1, True, False))
+        ret.write_bytes(b"RET")
+        r_ok = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
+        self.assertEqual((r_ok.returncode, (dst / "nvidia_rs.ko").read_bytes(), (dst / "nvidia_rs_dma_retention.ko").read_bytes()), (0, b"CORE", b"RET"), r_ok.stderr)
+        self.assertNotEqual(self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"').returncode, 0)
+
+    def test_restore_pair_dependencies_and_activation_helpers(self):
+        dep_log, ins_log = self.tmp / "dep.log", self.tmp / "ins.log"
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'if [ "$1" = -F ]; then printf "drm,,nvidia_rs_dma_retention,nvidia-rs-dma-retention,i2c_core\\n"; else printf "uvm_sysfs_compat:c\\n"; fi')
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then exit 0; fi; printf "%s\\n" "$*" >> "{dep_log}"')
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{ins_log}"')
+
+        r_dep = self.run_sh("load_core_dependencies /m/nvidia_rs.ko")
+        self.assertEqual((r_dep.returncode, dep_log.read_text().splitlines()), (0, ["-- drm", "-- i2c_core"]), r_dep.stderr)
+        for bad in ("load_core_dependencies", 'load_core_dependencies ""', "load_core_dependencies a b"):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        snap = self.tmp / "snap"; snap.mkdir()
+        (snap / "core-build-id").write_bytes(b"CORE-BID"); (snap / "nvidia_rs.ko").write_bytes(b"CORE-BID")
+        (snap / "no-retention").write_text(""); (snap / "parameter.debug").write_text("1\n")
+        r_rp = self.run_sh(f'activation_restore_pair "{snap}" "override=1" "target=2"')
+        self.assertEqual((r_rp.returncode, "previous nvidia_rs core restored" in r_rp.stderr, ins_log.read_text().splitlines()), (0, True, [f"{snap}/nvidia_rs.ko debug=1 override=1 target=2"]), r_rp.stderr)
+        (snap / "nvidia_rs.ko").write_bytes(b"WRONG")
+        r_fail = self.run_sh(f'activation_restore_pair "{snap}"')
+        self.assertEqual((r_fail.returncode, "could not be restored" in r_fail.stderr), (1, True))
+        (self.sysfs / "nvidia_rs").mkdir(parents=True)
+        self.assertEqual(self.run_sh(f'activation_restore_pair "{snap}"').returncode, 0)
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_restore_pair "{snap}"').returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        (snap / "replacement").mkdir(); (snap / "replacement" / "nvidia_rs_dma_retention.ko").write_bytes(b"RET-BID")
+        (snap / "replacement" / "retention-policy").write_text("\n")
+        core_mod = self.tmp / "new_core.ko"; core_mod.write_bytes(b"NEW-CORE")
+        dep_log.unlink(); ins_log.unlink()
+        r_act = self.run_sh(f'activation_activate_snapshot "{snap}" "{core_mod}" runtime_engines=1')
+        self.assertEqual(
+            (r_act.returncode, dep_log.read_text().splitlines(), ins_log.read_text().splitlines()),
+            (0, ["-- drm", "-- i2c_core"], [f"{snap}/replacement/nvidia_rs_dma_retention.ko", f"{core_mod} runtime_engines=1"]),
+            r_act.stderr,
+        )
+        for bad in ("activation_activate_snapshot", f'activation_activate_snapshot "{snap}"', 'activation_activate_snapshot "" /m', "activation_activate_recorded_core", f'activation_activate_recorded_core "{snap}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        loader = ROOT / "tools" / "load_nvdriver_module.sh"
+        ins_log.unlink()
+        for argv in (["--locked", "--recover-pair", str(snap)], ["--locked", "--replace-retention", str(snap), str(core_mod), "k=1"]):
+            proc = subprocess.run(["sh", str(loader), *argv], env=self.base_env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, (argv, proc.stderr))
+        self.assertEqual(ins_log.read_text().splitlines(), [f"{snap}/replacement/nvidia_rs_dma_retention.ko", f"{core_mod} k=1"])
+
 
 if __name__ == "__main__":
     unittest.main()

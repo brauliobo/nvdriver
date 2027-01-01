@@ -1235,3 +1235,82 @@ activation_recover() {
     activation_recover_disk || return
     [ "${journal_kind:-}" = disk ] || activation_recover_devices "$@"
 }
+
+activation_reload_udev_rules() (
+    activation_root udevadm control --reload-rules || return
+    [ "${1:-}" = activation ] || return 0
+    activation_root udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf _identity || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        validate_retention_policy_value "$bdf" || return 1
+        device=$(_activation_readlink_line -f "$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$bdf") || return
+        activation_root udevadm trigger --settle --action=add --subsystem-match=drm --parent-match="$device" \
+            --sysname-match='card[0-9]*' --sysname-match='renderD[0-9]*' || return
+    done <<RECORD
+$records
+RECORD
+)
+
+activation_stage_reload_pair() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    core=$1 destination=$2
+    if [ ! -f "$core" ] || [ ! -r "$core" ]; then
+        echo "ABORT: cannot read staged nvidia_rs module $core." >&2; return 1
+    fi
+    retention=$(dirname -- "$core")/nvidia_rs_dma_retention.ko
+    if [ ! -f "$retention" ] || [ ! -r "$retention" ]; then
+        echo "ABORT: cannot read staged nvidia_rs_dma_retention module $retention." >&2; return 1
+    fi
+    mkdir -- "$destination" || return
+    cp -- "$core" "$retention" "$destination/"
+)
+
+activation_restore_pair() (
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || return 1
+    dir=$1 override=${2:-} target=${3:-}
+    snap=$(activation_snapshot_root "$dir") || return
+    bid_kind=$(_activation_path_kind "$snap/core-build-id") || return
+    core_kind=$(_activation_path_kind "$nvdriver_sysfs_module_root/nvidia_rs") || return
+    if [ "$bid_kind" = f ] && [ "$core_kind" != d ]; then
+        module=$snap/nvidia_rs.ko
+        if ! module_matches_build_id "$module" "$snap/core-build-id" ||
+            ! restore_saved_retention "$dir" 1 ||
+            ! restore_saved_module "$snap" nvidia_rs "$override" "$target"; then
+            echo "ABORT: the previous module pair could not be restored. The nvidia_rs core is unloaded." >&2
+            return 1
+        fi
+        echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
+    else
+        restore_saved_retention "$dir" 1
+    fi
+)
+
+load_core_dependencies() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    dependencies=$(modinfo -F depends -- "$1") || return 1
+    IFS=,
+    set -f
+    for dependency in $dependencies; do
+        [ -n "$dependency" ] || continue
+        case "$dependency" in
+            nvidia_rs_dma_retention|nvidia-rs-dma-retention) ;;
+            *) modprobe -- "$dependency" || return 1 ;;
+        esac
+    done
+)
+
+activation_activate_snapshot() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    snapshot=$1 module=$2; shift 2
+    verify_retention_rollback_snapshot "$snapshot" || return
+    activation_activate_recorded_core "$snapshot" "$module" "$@"
+)
+
+activation_activate_recorded_core() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    snapshot=$1 module=$2; shift 2
+    load_core_dependencies "$module" || return
+    activation_load_recorded_retention "$snapshot" || return
+    insmod_with_supported_nvdriver_args "$module" "$@"
+)
