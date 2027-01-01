@@ -147,7 +147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--pf must be a PCI BDF with its domain")
     try:
         profiles = parse_profiles(json.loads(args.profiles.read_text()))
-        applied = configure(Path("/sys/bus/pci"), args.pf, profiles)
+        applied = configure(Path("/sys/bus/pci"), args.pf.lower(), profiles)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print("\n".join(vf for vf, _ in applied), flush=True)

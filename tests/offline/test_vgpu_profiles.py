@@ -138,9 +138,9 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pfile = Path(tmp) / "p.json"; pfile.write_text(json.dumps([{"vram_mb": 2048, "device_id": 0x1234}]))
             applied, out = [("0000:02:00.0", "2048 0 0 u1")], io.StringIO()
-            with mock.patch.object(vgpu_profiles, "configure", return_value=applied), contextlib.redirect_stdout(out):
-                self.assertEqual(main(["--pf", "0000:01:00.0", str(pfile)]), 0)
-            self.assertEqual(out.getvalue().strip(), "0000:02:00.0")
+            with mock.patch.object(vgpu_profiles, "configure", return_value=applied) as cfg, contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--pf", "0000:B3:00.0", str(pfile)]), 0)
+            self.assertEqual((out.getvalue().strip(), cfg.call_args.args[1]), ("0000:02:00.0", "0000:b3:00.0"))
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 main(["--pf", "01:00.0", str(pfile)])
             self.assertEqual(ctx.exception.code, 2)
