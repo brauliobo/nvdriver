@@ -1,10 +1,12 @@
-import errno, sys, tempfile, unittest, uuid
+import contextlib, errno, io, json, signal, subprocess, sys, tempfile, unittest, uuid
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+TOOLS = Path(__file__).resolve().parents[2] / "tools"
+sys.path[:0] = [str(TOOLS), str(TOOLS / "vm")]
+import run_vfio_guest  # noqa: E402
 import vgpu_profiles  # noqa: E402
-from vgpu_profiles import DRIVER, configure, parse_profiles  # noqa: E402
+from vgpu_profiles import DRIVER, _stop_guests, configure, guest_command, main, parse_profiles, run_guests  # noqa: E402
 
 
 def _make_pci(root: Path, pf_driver="nvidia_rs", has_mediator=True, numvfs=2, totalvfs=8, autoprobe=None, vf_specs=None, extra_dev=None) -> Path:
@@ -28,11 +30,11 @@ def _make_pci(root: Path, pf_driver="nvidia_rs", has_mediator=True, numvfs=2, to
 
 class ProfileTests(unittest.TestCase):
     def test_parse_profiles(self):
-        valid = [{"vram_mb": 2048, "bar1_mb": 128, "plugin_heap_mb": 64},
-                 {"vram_mb": 0, "bar1_mb": 0, "plugin_heap_mb": 0}, {}]
+        valid = [{"vram_mb": 2048, "bar1_mb": 128, "plugin_heap_mb": 64, "device_id": 0x1234, "sub_vendor_id": 0x10DE, "sub_device_id": 0xFFFE},
+                 {"vram_mb": 0, "bar1_mb": 0, "plugin_heap_mb": 0, "device_id": 1}, {}]
         self.assertEqual(parse_profiles(valid), valid)
         for data in ([], {}, [None], [{"vram_mb": True}], [{"vram_mb": -1}], [{"vram_mb": 1 << 32}], [{"bar1_mb": 30}],
-                     [{"plugin_heap_mb": 32}], [{"device_id": 0x1234}], [{"channels": 8}]):
+                     [{"plugin_heap_mb": 32}], [{"device_id": 0}], [{"device_id": 0xFFFF}], [{"sub_vendor_id": True}], [{"channels": 8}]):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 parse_profiles(data)
 
@@ -116,3 +118,56 @@ class ProfileTests(unittest.TestCase):
                 configure(pci, "0000:01:00.0", p1)
             self.assertIn(f"echo 1 > {pci / 'devices/0000:01:00.0/sriov_drivers_autoprobe'}", str(ctx.exception))
             self.assertIn(f"echo 0 > {pci / 'devices/0000:01:00.0/sriov_numvfs'}", str(ctx.exception))
+
+    def test_guest_command_and_runner_parser(self):
+        snap = "2048 128 0 9c4856ab-3600-4fb4-9319-5c6239088bf8"
+        plain = guest_command("0000:02:00.0", snap, {"vram_mb": 2048}, "true")
+        self.assertEqual(plain[2:], ["--mediated-vf", "--bdf", "0000:02:00.0", "--rombar-off", "--profile-snapshot", snap, "--cmd", "true"])
+        full = guest_command("0000:02:00.0", snap, {"device_id": 0x1234, "sub_vendor_id": 0x10DE, "sub_device_id": 0x0001}, "true")
+        self.assertEqual(full[-6:], ["--pci-device-id", "0x1234", "--pci-sub-vendor-id", "0x10de", "--pci-sub-device-id", "0x0001"])
+        for argv in (plain, full):
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", argv[1:]), mock.patch.object(run_vfio_guest, "root_refusal", return_value="parsed-ok"), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                run_vfio_guest._main(run_vfio_guest.SignalFlag())
+            self.assertEqual((ctx.exception.code, "parsed-ok" in err.getvalue()), (2, True))
+
+    def test_stop_guests_term_and_kill_escalation(self):
+        prev_sig = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+        clean = mock.Mock(); clean.poll.side_effect = [None, None, 0, 0]
+        stubborn = mock.Mock(); stubborn.poll.side_effect = [None, None, None]; stubborn.wait.side_effect = [subprocess.TimeoutExpired("x", 0), -9]
+        gone = mock.Mock(); gone.poll.side_effect = [None, None, None]; gone.send_signal.side_effect = ProcessLookupError; gone.kill.side_effect = ProcessLookupError
+        _stop_guests([clean, stubborn, gone], term_grace_s=0.0)
+        clean.send_signal.assert_called_once_with(signal.SIGTERM); clean.kill.assert_not_called()
+        stubborn.send_signal.assert_called_once_with(signal.SIGTERM); stubborn.kill.assert_called_once_with()
+        self.assertEqual((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)), prev_sig)
+
+    def test_run_guests_success_failure_and_cleanup(self):
+        applied, profiles = [("0000:02:00.0", "2048 0 0 u1"), ("0000:02:00.1", "4096 0 0 u2")], [{"vram_mb": 2048}, {"vram_mb": 4096}]
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / "logs"
+            procs = [mock.Mock(wait=mock.Mock(return_value=rc)) for rc in (0, 1)]
+            with mock.patch.object(vgpu_profiles.subprocess, "Popen", side_effect=procs):
+                self.assertEqual(run_guests(applied, profiles, "true", logs), [0, 1])
+            self.assertTrue((logs / "0000:02:00.0.log").is_file() and (logs / "0000:02:00.1.log").is_file())
+            first = mock.Mock()
+            with mock.patch.object(vgpu_profiles.subprocess, "Popen", side_effect=[first, OSError("spawn")]), mock.patch.object(vgpu_profiles, "_stop_guests") as stop, self.assertRaises(OSError):
+                run_guests(applied, profiles, "true", logs)
+            stop.assert_called_once_with([first])
+            interrupted = mock.Mock(wait=mock.Mock(side_effect=KeyboardInterrupt))
+            with mock.patch.object(vgpu_profiles.subprocess, "Popen", return_value=interrupted), mock.patch.object(vgpu_profiles, "_stop_guests") as stop, self.assertRaises(KeyboardInterrupt):
+                run_guests(applied[:1], profiles[:1], "true", logs)
+            stop.assert_called_once_with([interrupted])
+
+    def test_main_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "p.json"; pfile.write_text(json.dumps([{"vram_mb": 2048, "device_id": 0x1234}]))
+            applied, out = [("0000:02:00.0", "2048 0 0 u1")], io.StringIO()
+            with mock.patch.object(vgpu_profiles, "configure", return_value=applied), mock.patch.object(vgpu_profiles, "run_guests") as rg, contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--pf", "0000:01:00.0", str(pfile)]), 0)
+            self.assertEqual((out.getvalue().strip(), rg.called), ("0000:02:00.0", False))
+            with mock.patch.object(vgpu_profiles, "configure", return_value=applied), mock.patch.object(vgpu_profiles, "run_guests", side_effect=[[0], [0, 2]]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--pf", "0000:01:00.0", str(pfile), "--cmd", "true"]), 0)
+                self.assertEqual(main(["--pf", "0000:01:00.0", str(pfile), "--cmd", "true"]), 1)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                main(["--pf", "01:00.0", str(pfile)])
+            self.assertEqual(ctx.exception.code, 2)

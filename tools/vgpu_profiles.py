@@ -1,23 +1,36 @@
 #!/usr/bin/env python3
-"""Configure one SR-IOV VF per vGPU profile through sysfs."""
+"""Configure one SR-IOV VF per profile and optionally run a VFIO guest per VF."""
 from __future__ import annotations
 
+import argparse
+import contextlib
+import json
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
+RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
+PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
 
 
 def parse_profiles(data: object) -> list[dict[str, int]]:
     if not isinstance(data, list) or not data:
         raise ValueError("profiles must be a nonempty JSON array")
     for profile in data:
-        if not isinstance(profile, dict) or profile.keys() - set(SETTINGS):
-            raise ValueError(f"profile fields must be one of {', '.join(SETTINGS)}")
+        if not isinstance(profile, dict) or profile.keys() - {*SETTINGS, *PCI_IDS}:
+            raise ValueError(f"profile fields must be one of {', '.join((*SETTINGS, *PCI_IDS))}")
         for key, value in profile.items():
-            if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
-                raise ValueError(f"{key} must be an integer between 0 and {0xFFFFFFFF}")
+            minimum, maximum = (1, 0xFFFE) if key in PCI_IDS else (0, 0xFFFFFFFF)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
         bar1 = profile.get("bar1_mb", 0)
         if bar1 & (bar1 - 1):
             raise ValueError("bar1_mb must be a power of two or zero")
@@ -119,3 +132,101 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
             raise
         applied.append((vf.name, snapshot))
     return applied
+
+
+def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str) -> list[str]:
+    argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
+            "--profile-snapshot", snapshot, "--cmd", command]
+    for name in PCI_IDS:
+        if name in profile:
+            argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
+    return argv
+
+
+def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: float = 12.0) -> None:
+    """Stop and reap started guest runners (SIGTERM, wait, then SIGKILL)."""
+    restore_handlers: list[tuple[signal.Signals, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        for handled_sig in (signal.SIGINT, signal.SIGTERM):
+            restore_handlers.append((handled_sig, signal.signal(handled_sig, signal.SIG_IGN)))
+    try:
+        running = [guest for guest in guests if guest.poll() is None]
+        if running:
+            for guest in running:
+                with contextlib.suppress(OSError):
+                    guest.send_signal(signal.SIGTERM)
+            deadline = time.monotonic() + term_grace_s
+            for guest in running:
+                if guest.poll() is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        guest.wait(timeout=max(0.0, deadline - time.monotonic()))
+        for guest in guests:
+            if guest.poll() is None:
+                with contextlib.suppress(OSError):
+                    guest.kill()
+                guest.wait()
+    finally:
+        for handled_sig, previous_handler in restore_handlers:
+            signal.signal(handled_sig, previous_handler)
+
+
+def run_guests(applied: Sequence[tuple[str, str]], profiles: Sequence[dict[str, int]], command: str, logs: Path) -> list[int]:
+    logs.mkdir(parents=True, exist_ok=True)
+    guests: list[subprocess.Popen[bytes]] = []
+    previous_sigterm: object | None = None
+    defer_sigterm = False
+    pending_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: object) -> None:
+            nonlocal pending_sigterm
+            if defer_sigterm:
+                pending_sigterm = True
+                return
+            raise SystemExit(128 + int(signal.SIGTERM))
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        for (vf, snapshot), profile in zip(applied, profiles, strict=True):
+            with (logs / f"{vf}.log").open("w") as log:
+                defer_sigterm = True
+                try:
+                    guest = subprocess.Popen(guest_command(vf, snapshot, profile, command), stdout=log, stderr=subprocess.STDOUT)
+                    guests.append(guest)
+                finally:
+                    defer_sigterm = False
+                if pending_sigterm:
+                    raise SystemExit(128 + int(signal.SIGTERM))
+        return [guest.wait() for guest in guests]
+    except BaseException:
+        _stop_guests(guests)
+        raise
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
+    parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
+    parser.add_argument("--cmd", help="Guest workload command. If omitted, configure the VFs only")
+    parser.add_argument("--logs", type=Path, default=Path("target/vgpu-profiles"), help="Guest log directory")
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pf):
+        parser.error("--pf must be a PCI BDF with its domain")
+    try:
+        profiles = parse_profiles(json.loads(args.profiles.read_text()))
+        applied = configure(Path("/sys/bus/pci"), args.pf, profiles)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print("\n".join(vf for vf, _ in applied), flush=True)
+    if args.cmd is None:
+        return 0
+    try:
+        results = run_guests(applied, profiles, args.cmd, args.logs)
+    except OSError as exc:
+        parser.error(str(exc))
+    return int(any(results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
