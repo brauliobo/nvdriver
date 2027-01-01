@@ -107,6 +107,22 @@ impl VfReservation {
     pub(crate) const fn new_for_test(state: u32) -> Self {
         Self(AtomicU32::new(state))
     }
+
+    pub(crate) const fn owned_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) const fn scrubbing_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_SCRUBBING))
+    }
+
+    pub(crate) fn own_for_test(&self) {
+        self.set_state(VF_RESERVATION_OWNED);
+    }
+
+    pub(crate) fn released_for_test(&self) -> bool {
+        self.released()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +632,17 @@ pub(crate) struct VfSession {
 impl VfSession {
     pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
         client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_client_handle(&mut self, client: u32) {
+        self.clients[0].handle = client;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
+        self.slots[gfid].reservation = Some(reservation);
+        self.slots[gfid].ready = !self.slots[gfid].scrubbing();
     }
 
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
@@ -1636,6 +1663,35 @@ pub(crate) fn has_vf_session_for(gpu_id: u32) -> bool {
     #[cfg(not(test))]
     let _lock = NodeLockGuard::acquire();
     pf(gpu_id).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VfProvision {
+    Ready,
+    Rejected,
+    Retiring,
+}
+
+pub(crate) fn matches_reservation(
+    vf: &VfSession,
+    gfid: Gfid,
+    reservation: &VfReservation,
+) -> bool {
+    vf.slots[gfid]
+        .reservation
+        .is_some_and(|owner| core::ptr::eq(owner, reservation))
+}
+
+pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    vf.release_clients(|handle| {
+        // SAFETY: Caller holds `NodeLockGuard`, serializing RM API node access.
+        unsafe { rmapi_node::release_vf_firmware_client(handle) };
+    });
+    for (_, slot) in vf.slots.iter_mut() {
+        if slot.reservation.is_some() {
+            slot.finish_retirement();
+        }
+    }
 }
 
 pub(super) fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
@@ -3235,5 +3291,56 @@ mod tests {
         // Unknown GPU ID returns false without mutating buffers.
         assert!(!populate_vgpu_static_blobs(0xdead_beef, 0, &profile, 0, 0, 0, &mut sd, &mut gr));
         assert!(sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn vf_reservation_helpers_matches_and_confirm_pf_vfs_reset() {
+        static SCRUB: VfReservation = VfReservation::scrubbing_for_test();
+        static OWNED: VfReservation = VfReservation::owned_for_test();
+        static FRESH: VfReservation = VfReservation::owned_for_test();
+        let mut vf = empty_session();
+
+        assert_ne!(VfProvision::Ready, VfProvision::Rejected);
+        assert_ne!(VfProvision::Rejected, VfProvision::Retiring);
+        assert!(!SCRUB.released_for_test() && !OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB));
+
+        vf.test_seed_client_handle(0xc1e0_0001);
+        assert!(vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.owns_client_handle(0) && !vf.owns_client_handle(0xc1e0_0002));
+
+        vf.slots[G1] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G1, &SCRUB);
+        assert!(matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G1, &OWNED));
+        assert!(vf.has_reservations() && vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.pf_chid_limit() == PF_CHIDS as usize);
+
+        let base = vf.slots[G1].base;
+        let mut writes = 0usize;
+        assert!(!scrub_vf_framebuffer(base, 0x2_0000, |_, _| {
+            if !vf.slots[G1].scrubbing() {
+                return false;
+            }
+            writes += 1;
+            vf.cancel_scrubs();
+            true
+        }));
+        assert_eq!(writes, 1);
+        assert!(!SCRUB.released_for_test());
+
+        vf.slots[G2] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G2, &OWNED);
+        assert!(vf.slot(G2).is_some() && !vf.has_only_provisional_reservations());
+
+        confirm_pf_vfs_reset(&mut vf);
+        assert!(!vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert_eq!(vf.pf_chid_limit(), usize::MAX);
+        assert!(SCRUB.released_for_test() && OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G2, &OWNED));
+
+        FRESH.own_for_test();
+        vf.reserve_for_test(G1, &FRESH);
+        assert!(matches_reservation(&vf, G1, &FRESH) && !FRESH.released_for_test());
     }
 }
