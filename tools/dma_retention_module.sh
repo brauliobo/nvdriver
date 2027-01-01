@@ -31,9 +31,13 @@ read_module_parameter() {
 }
 
 save_module_parameters() (
-    params_dir=$nvdriver_sysfs_module_root/$1/parameters
+    mod_dir=$nvdriver_sysfs_module_root/$1 params_dir=$nvdriver_sysfs_module_root/$1/parameters
     [ -d "$2" ] || return 1
-    entries=$(activation_root sh -c 'test -d "$1" && test -r "$1" && test -x "$1" && ls -1A -- "$1"' _ "$params_dir") || return 1
+    entries=$(activation_root sh -c '
+        test -d "$1" || exit 1
+        if [ ! -e "$2" ] && [ ! -L "$2" ]; then exit 0; fi
+        test -d "$2" && test -r "$2" && test -x "$2" && ls -1A -- "$2"
+    ' _ "$mod_dir" "$params_dir") || return 1
     stage=$(mktemp -d "$2/.parameter.stage.XXXXXX") || return 1
     trap 'rm -rf -- "$stage"' EXIT
     printf '%s\n' "$entries" | while IFS= read -r name; do
@@ -60,7 +64,11 @@ saved_module_parameter_names() (
 )
 
 saved_module_parameters_match() (
-    activation_root test -d "$nvdriver_sysfs_module_root/$2/parameters" || return 1
+    activation_root sh -c '
+        test -d "$1" || exit 1
+        if [ ! -e "$2" ] && [ ! -L "$2" ]; then exit 0; fi
+        test -d "$2" && test -r "$2" && test -x "$2"
+    ' _ "$nvdriver_sysfs_module_root/$2" "$nvdriver_sysfs_module_root/$2/parameters" || return 1
     names=$(saved_module_parameter_names "$1" "${3:-}" "${4:-}") || return
     for name in $names; do
         read_module_parameter "$1/parameter.$name" || return 1

@@ -614,6 +614,11 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         self.assertEqual((r_ld.returncode, (w_ld / "no-retention").exists(), (w_ld / "retention-build-id").read_bytes(), (w_ld / "nvidia_rs_dma_retention.ko").read_bytes(), (w_ld / "retention-parameters/parameter.retained_dma_flr").read_text()), (0, False, b"RET-ID", b"RET-ID", "0000:b3:00.0\n"), r_ld.stderr)
         extra = self.tmp / "extra_ret.ko"; extra.write_bytes(b"RET-ID"); (pdir / "nvidia_rs_dma_retention.ko.gz").unlink()
         self.assertEqual(self.run_sh(f'save_retention_image "{rdir}" "{pdir}" "{w_ld}" "{extra}"').returncode, 0)
+        # Loaded retention module without sysfs parameters/ directory (e.g. current pci_dma_retention.c).
+        (ret_sys / "parameters/retained_dma_flr").unlink(); (ret_sys / "parameters").rmdir()
+        r_np = self.run_sh(f'save_loaded_retention "{rdir}" "{pdir}" "{w_ld}" "{extra}" && restore_saved_retention "{w_ld}" 0 && verify_retention_rollback_snapshot "{w_ld}"')
+        self.assertEqual((r_np.returncode, list((w_ld / "retention-parameters").iterdir())), (0, []), r_np.stderr)
+        self.assertNotEqual(self.run_sh(f'saved_module_parameters_match "{w_ld}/retention-parameters" nvidia_rs_dma_retention "retained_dma_flr=0000:b3:00.0"').returncode, 0)
         (ret_sys / "notes/.note.gnu.build-id").unlink()
         for bad in (f'save_loaded_retention "{rdir}" "{pdir}" "{w_ld}"', f'save_loaded_retention "{rdir}" "{pdir}"', f'save_retention_image "{self.tmp}/no" "{pdir}" "{w_ld}"'):
             self.assertEqual(self.run_sh(bad).returncode, 1, bad)
