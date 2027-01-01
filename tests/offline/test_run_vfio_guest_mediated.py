@@ -89,6 +89,38 @@ class MediatedHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different profile"):
                 rvg.run_qemu_streaming([sys.executable, "-c", stub], Path(tmp) / "bad.log", 10.0, profile=(p, "snap-2"))
 
+    def test_stock_series_filter_and_uvm_staging(self) -> None:
+        kver = "no-such-kver-for-tests"  # no /usr/lib/modules entry, so the dkms default is skipped
+        with tempfile.TemporaryDirectory() as tmp:
+            root, series = Path(tmp) / "root", Path(tmp) / "root/target/stock-620-kmods"
+            series.mkdir(parents=True)
+            with mock.patch.object(rvg, "ROOT", root):
+                (series / "nvidia.ko").write_bytes(b"NV620")
+                (series / "nvidia-uvm.ko").write_bytes(b"UVM620")
+                with mock.patch.object(rvg, "module_version", return_value="620.10"):
+                    rec = rvg.stage_stock_modules(None, kver, Path(tmp) / "dst", stock_series="620")
+                self.assertEqual((rec["source"], rec["dir"], rec["version"], rec["uvm_staged"], rec["uvm_loaded"]),
+                                 ("default", str(series), "620.10", True, None))
+                self.assertEqual(rec["modules"].keys(), {"nvidia.ko", "nvidia-uvm.ko"})
+
+                with mock.patch.object(rvg, "module_version", return_value="580.1"), \
+                        self.assertRaisesRegex(ValueError, "620-series nvidia.ko"):
+                    rvg.stage_stock_modules(None, kver, Path(tmp) / "dst-series", stock_series="620")
+                self.assertFalse((Path(tmp) / "dst-series/nvidia.ko").exists())  # a skipped candidate is unstaged
+
+                (series / "nvidia-uvm.ko").unlink()
+                with mock.patch.object(rvg, "module_version", return_value="620.10"), \
+                        self.assertRaisesRegex(ValueError, "no nvidia-uvm.ko"):
+                    rvg.stage_stock_modules(None, kver, Path(tmp) / "dst-uvm", stock_series="620")
+                self.assertFalse((Path(tmp) / "dst-uvm/nvidia.ko").exists())  # refused nvidia.ko is unstaged
+
+            ov = Path(tmp) / "ov"
+            ov.mkdir()
+            (ov / "nvidia.ko").write_bytes(b"NV580")
+            with mock.patch.object(rvg, "module_version", return_value="580.1"):
+                rec = rvg.stage_stock_modules(ov, kver, Path(tmp) / "dst-ov", stock_series="620")  # an override is never filtered
+            self.assertEqual((rec["source"], rec["uvm_staged"], rec["uvm_loaded"], rec["version"]), ("override", False, False, "580.1"))
+
 
 class MediatedCliDispatchTests(unittest.TestCase):
     def _run_cli_error(self, argv: list[str], *, sys_root: Path = Path("/nonexistent"), taint: Path = Path("/nonexistent")) -> str:
@@ -101,13 +133,6 @@ class MediatedCliDispatchTests(unittest.TestCase):
             flag.restore()
         self.assertEqual(cm.exception.code, 2)
         return err.getvalue()
-
-    def test_initramfs_staging_dir_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as s1, contextlib.ExitStack() as s2:
-            base = Path(tmp)
-            d1, d2 = rvg.initramfs_staging_dir(base, "vf-stock", True, s1), rvg.initramfs_staging_dir(base, "vf-stock", True, s2)
-            self.assertNotEqual(d1, d2); self.assertTrue(d1.is_dir() and d2.is_dir())
-            self.assertEqual(rvg.initramfs_staging_dir(base, "tag", False, s1), base / "tag")
 
     def test_cli_flag_validation(self) -> None:
         bdf = "0000:02:00.4"

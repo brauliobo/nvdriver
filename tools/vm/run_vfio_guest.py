@@ -3908,20 +3908,6 @@ def run_self_check() -> int:
     return 0
 
 
-def initramfs_staging_dir(base: Path, tag: str, mediated_vf: bool, stack: ExitStack) -> Path:
-    """Return the per-launch staging directory for initramfs construction.
-
-    Mediated VF launches get an isolated temporary directory so overlapping launches for the
-    same BDF and driver cannot overwrite each other's initramfs before QEMU reads it.
-    """
-    base.mkdir(parents=True, exist_ok=True)
-    if mediated_vf:
-        return Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{tag}-", dir=base)))
-    out_dir = base / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
-    return out_dir
-
-
 # The pending "prepare" report (registered by _main before its first publish, cleared right before the
 # hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
 _PREPARE: Dict[str, Any] = {}
