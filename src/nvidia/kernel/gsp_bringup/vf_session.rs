@@ -3731,10 +3731,15 @@ mod tests {
             if offset == u64::from(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE) {
                 panic!("VF invalidate must not run after PF invalidate timeout");
             }
-            if is_write && offset == u64::from(VF_INVALIDATE_GFID) && unsafe { *value } == 0 {
-                return EIO;
+            if is_write && offset == u64::from(VF_INVALIDATE_GFID) {
+                // SAFETY: `nv_rs_pci_write32_irq_after` passes a non-null aligned pointer to its stack `value`.
+                let written = unsafe { *value };
+                if written == 0 {
+                    return EIO;
+                }
             }
             if !is_write && offset == 0x0010_0cbc {
+                // SAFETY: `nv_rs_pci_read32_irq` passes a non-null aligned pointer to its output `u32`.
                 unsafe { *value = 1 << 31 };
             }
             0
