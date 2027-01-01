@@ -2331,7 +2331,7 @@ void fixture_tlb_invalidate_stuck(bool stuck)
     tlb_inv_stuck = stuck;
     if (!stuck && gsp_regs_on) {
         for (unsigned i = 0; i < gsp_reg_count; i++) {
-            if (gsp_reg_offsets[i] == 0x00b830b0u)
+            if (gsp_reg_offsets[i] == 0x00b830b0u || gsp_reg_offsets[i] == 0x00100cbcu)
                 gsp_reg_values[i] &= ~(1u << 31);
         }
     }
@@ -2434,7 +2434,7 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
         if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
             value = 0;
-        else if (offset == 0x00b830b0u && !tlb_inv_stuck)
+        else if ((offset == 0x00b830b0u || offset == 0x00100cbcu) && !tlb_inv_stuck)
             value &= ~(1u << 31);
         else if (offset == 0x00000160u && !pmc_en_set_ignored)
             *gsp_reg(0x00000140u) |= value;
