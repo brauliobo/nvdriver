@@ -4075,6 +4075,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}
     if args.mediated_vf and (not args.bdf or len(bdfs) != 1 or not _BDF_RE.fullmatch(bdfs[0])):
         ap.error("--mediated-vf requires one explicit VF BDF")
+    if args.mediated_vf and args.pass_audio:
+        ap.error("--pass-audio is not supported with --mediated-vf (the VF is passed alone)")
     if args.profile_snapshot and not args.mediated_vf:
         ap.error("--profile-snapshot requires --mediated-vf")
     if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):

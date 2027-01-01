@@ -140,6 +140,7 @@ class MediatedCliDispatchTests(unittest.TestCase):
             (["--mediated-vf"], "one explicit VF BDF"), (["--mediated-vf", "--bdf", "bad"], "one explicit VF BDF"),
             (["--mediated-vf", "--bdf", bdf, "--bdf", "0000:02:00.5"], "one explicit VF BDF"),
             (["--mediated-vf", "--bdf", bdf, "--driver", "rust"], "--mediated-vf"),
+            (["--mediated-vf", "--bdf", bdf, "--pass-audio"], "--pass-audio is not supported with --mediated-vf"),
             (["--profile-snapshot", "snap1"], "--profile-snapshot requires --mediated-vf"),
             (["--mediated-vf", "--bdf", bdf, "--profile-snapshot", ""], "--profile-snapshot must not be empty"),
             (["--pci-device-id", "0x1e30"], "PCI ID overrides require --mediated-vf"),
@@ -188,7 +189,7 @@ class MediatedCliDispatchTests(unittest.TestCase):
             def _stream(*a: object, **kw: object) -> tuple[str, int, bool]:
                 seen["profile"] = kw["profile"]
                 return ("NV_RS_VFIO_BOOT_OK\nNV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\n", 0, False)
-            argv = ["run_vfio_guest.py", "--mediated-vf", "--bdf", bdf, "--pass-audio",
+            argv = ["run_vfio_guest.py", "--mediated-vf", "--bdf", bdf,
                     "--profile-snapshot", "2048 128 0 gen7",
                     "--pci-device-id", "0x1e30", "--pci-sub-vendor-id", "4318", "--pci-sub-device-id", "0x12ba"]
             with contextlib.ExitStack() as st:
