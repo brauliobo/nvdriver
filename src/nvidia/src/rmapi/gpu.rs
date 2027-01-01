@@ -3155,6 +3155,9 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// True once [`Self::set_temp_celsius`] recorded a valid reading (disambiguates live 0 °C
+    /// from unknown 0).
+    pub temp_celsius_known: bool,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
     pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
@@ -3293,6 +3296,8 @@ pub struct GpuFacts {
     /// since the current worker started (`stock divergence SD-3278`).
     pub live_energy_mj: u64,
     pub live_power_mw: u32,
+    /// The sensor inputs that `live_power_mw` was made from, when the CPU read them.
+    pub live_power_inputs: Option<crate::rmapi::nvml_ctrl::PowerInputs>,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
     /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
@@ -3689,6 +3694,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            temp_celsius_known: false,
             hbm_celsius: None,
             gv100_hotspot: None,
             gpu_initialized: false,
@@ -3741,6 +3747,7 @@ impl GpuFacts {
             power_cap_time_ns: 0,
             live_energy_mj: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
+            live_power_inputs: None,
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
@@ -4370,6 +4377,22 @@ impl GpuFacts {
     fn counts_dram_ecc_only(&self) -> bool {
         self.is_pascal() && self.ecc_enabled
     }
+    /// Records a live temperature reading (`None` clears back to unknown).
+    pub fn set_temp_celsius(&mut self, reading: Option<i32>) {
+        self.temp_celsius = reading.unwrap_or(0);
+        self.temp_celsius_known = reading.is_some();
+    }
+
+    /// Returns the last valid temperature recorded via [`Self::set_temp_celsius`], preserving
+    /// `Some(0)` and negative readings while failing closed (`None`) when unknown or cleared.
+    pub const fn known_temp_celsius(&self) -> Option<i32> {
+        if self.temp_celsius_known {
+            Some(self.temp_celsius)
+        } else {
+            None
+        }
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -20376,7 +20399,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
@@ -21698,7 +21724,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
-                crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_system_execute_v2_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
             ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(

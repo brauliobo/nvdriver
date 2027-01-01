@@ -149,6 +149,16 @@ pub struct HwmonSample {
 }
 const _: () = assert!(core::mem::size_of::<HwmonSample>() == 128);
 
+/// Validates a whole-degree temperature returned by GSP-RM `0x2080_0513` (`1..=150 °C`)
+/// and converts it to signed Celsius for `HwmonSample` and `GpuFacts::set_temp_celsius`.
+pub const fn gsp_valid_temp_c(c: u32) -> Option<i32> {
+    if matches!(c, 1..=150) {
+        Some(c as i32)
+    } else {
+        None
+    }
+}
+
 /// A `CLOCK_MONOTONIC` time in nanoseconds as the low 32 bits of its milliseconds ([`HwmonSample::source_time_ms`]).
 pub const fn monotonic_ms(ns: u64) -> u32 {
     (ns / 1_000_000) as u32
@@ -168,7 +178,7 @@ impl HwmonSample {
     /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
     /// cached fallback defaults (such as 30 C / 830 mV).
     pub fn from_optional_readings(
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         gpc_khz: Option<u32>,
         mclk_khz: Option<u32>,
@@ -225,10 +235,10 @@ impl HwmonSample {
         }
     }
 
-    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
-    pub fn set_temp_c(&mut self, c: u32) {
-        if c > 0 && c <= 150 {
-            self.temp_mc = (c * 1000) as i32;
+    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `-40..=150` °C.
+    pub fn set_temp_c(&mut self, c: i32) {
+        if (super::thermal_power::DIE_TEMP_MIN_C..=150).contains(&c) {
+            self.temp_mc = c * 1000;
             self.valid_mask |= VALID_TEMP;
         }
     }
@@ -1671,6 +1681,19 @@ mod tests {
         assert_eq!(full.gpu_util_pct, 0);
         assert_eq!(full.mem_util_pct, 100);
         assert_eq!(full.valid_mask & VALID_VOLT, 0);
+
+        // Zero and sub-zero cold-ambient temperatures publish valid millidegrees C;
+        // readings outside -40..=150 C stay masked out.
+        let cold_zero = HwmonSample::from_optional_readings(Some(0), None, None, None, None, None);
+        assert_eq!(cold_zero.valid_mask, VALID_TEMP);
+        assert_eq!(cold_zero.temp_mc, 0);
+        let cold_neg = HwmonSample::from_optional_readings(Some(-12), None, None, None, None, None);
+        assert_eq!(cold_neg.valid_mask, VALID_TEMP);
+        assert_eq!(cold_neg.temp_mc, -12_000);
+        let too_cold = HwmonSample::from_optional_readings(Some(-41), None, None, None, None, None);
+        assert_eq!(too_cold.valid_mask, 0);
+        let too_hot = HwmonSample::from_optional_readings(Some(151), None, None, None, None, None);
+        assert_eq!(too_hot.valid_mask, 0);
     }
 
     /// A RUSD buffer of the active profile's size in host memory.

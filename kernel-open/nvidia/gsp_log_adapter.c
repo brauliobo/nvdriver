@@ -4,6 +4,9 @@
  * LibOS log ring (LOGINIT, LOGRM, ...) as Rust lays it out (Ga10xGsp::log_read). GSP keeps writing
  * the rings whether or not anyone reads, so reading costs nothing until a file is opened, and the
  * kernel log stays free of per-frame records. tools/gsp_log_decode.py turns the stream into records.
+ *
+ * Beside it, writing 1 to end_programs ends the GPU work of every program without a reset of the GPU
+ * (-ENODEV on a GPU without GSP-RM).
  */
 #include <linux/debugfs.h>
 #include <linux/mutex.h>
@@ -11,11 +14,13 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include "entry_gate.h"
 #include "gsp_log_adapter.h"
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern ssize_t nv_rs_ga10x_gsp_log_read(u32 gpu_id, u64 off, u8 *dst, size_t len, u32 *layout);
+extern int nv_rs_ga10x_end_programs(u32 gpu_id);
 
 #define NV_RS_GSP_LOG_CHUNK (64u * 1024u)
 
@@ -89,6 +94,33 @@ static const struct file_operations nv_rs_gsp_log_fops = {
 	.llseek = default_llseek,
 };
 
+static ssize_t nv_rs_end_programs_write(struct file *file, const char __user *ubuf, size_t count,
+					loff_t *ppos)
+{
+	bool on;
+	int ret = kstrtobool_from_user(ubuf, count, &on);
+
+	if (ret)
+		return ret;
+	if (!on)
+		return -EINVAL;
+	/* not a sleeping enter: removing the file waits for this writer, also while the system sleeps */
+	ret = nv_rs_gate_try_enter();
+	if (ret)
+		return ret;
+	nv_rs_rmapi_node_lock();
+	ret = nv_rs_ga10x_end_programs((u32)(uintptr_t)file->private_data);
+	nv_rs_rmapi_node_unlock();
+	nv_rs_gate_exit();
+	return ret ? ret : count;
+}
+
+static const struct file_operations nv_rs_end_programs_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = nv_rs_end_programs_write,
+};
+
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id)
 {
 	struct dentry *dir;
@@ -104,6 +136,8 @@ void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id)
 	if (nv_rs_gsp_log_root) {
 		dir = debugfs_create_dir(pci_name(pdev), nv_rs_gsp_log_root);
 		debugfs_create_file("gsp_logs", 0400, dir, (void *)(uintptr_t)gpu_id, &nv_rs_gsp_log_fops);
+		debugfs_create_file("end_programs", 0200, dir, (void *)(uintptr_t)gpu_id,
+				    &nv_rs_end_programs_fops);
 	}
 	mutex_unlock(&nv_rs_gsp_log_lock);
 }

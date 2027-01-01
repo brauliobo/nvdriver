@@ -1001,7 +1001,11 @@ static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool 
 		p->sgt = NULL;
 	}
 	if (p->dma_dev) {
+#ifdef KBUILD_MODNAME
+		kobject_put(&p->dma_dev->kobj);
+#else
 		put_device(p->dma_dev);
+#endif
 		p->dma_dev = NULL;
 	}
 	if (p->pages) {
@@ -1331,6 +1335,8 @@ struct nv_rs_hda_wake_ctx {
 	unsigned int count;
 };
 
+/* stock divergence SD-5247: HDA codec dynamic-power wake gated behind -DNV_RS_GPL_PM_RUNTIME=1. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 static int nv_rs_wake_hda_child(struct device *child, void *data)
 {
 	struct nv_rs_hda_wake_ctx *ctx = data;
@@ -1398,6 +1404,27 @@ void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
 		}
 	}
 }
+#else
+/* Non-GPL module builds omit HDA child runtime-PM waking because pm_runtime_* and
+ * device_for_each_child are EXPORT_SYMBOL_GPL. Build with -DNV_RS_GPL_PM_RUNTIME=1
+ * to restore immediate codec wake before ELD updates. */
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs)
+{
+	(void)hda_pdev;
+	(void)devs;
+	(void)max_devs;
+	return 0U;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count)
+{
+	(void)devs;
+	(void)count;
+}
+#endif
 
 EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_get);
 EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_put);
