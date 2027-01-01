@@ -1233,6 +1233,34 @@ pub(crate) fn is_confirming_page_directory_control(
     hold.covered_by(client, device, vaspace, all_channels, ch_id)
 }
 
+pub(crate) const fn is_gpfifo_class(class: u32) -> bool {
+    nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+        || matches!(class, 0xc76f | 0xcb6f)
+}
+
+/// The mediator converts no embedded pointer, so a VF control goes to GSP-RM only as a block
+/// without one, and no GPFIFO channel is allocated through the generic escape.
+pub(crate) fn admit_vf_escape_for_abi(
+    abi: super::GspAbiVersion,
+    escape: u32,
+    top: &[u8],
+) -> Result<(), NvStatus> {
+    let refused = match escape {
+        0x2a => !nv_rs_core::gpu::gsp_pointer_controls::vf_forwards_flat(
+            abi,
+            le_get::u32(top, 8).ok_or(NvStatus::INVALID_ARGUMENT)?,
+        ),
+        0x2b => is_gpfifo_class(le_get::u32(top, 12).ok_or(NvStatus::INVALID_ARGUMENT)?),
+        _ => false,
+    };
+    if refused { Err(NvStatus::NOT_SUPPORTED) } else { Ok(()) }
+}
+
+pub(crate) fn admit_vf_escape(gpu: &Ga10xGpu, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
+    admit_vf_escape_for_abi(abi, escape, top)
+}
+
 /// Adapts R620-resized tail-extended alloc params (`0xa06c` 32->20, `0x9067` 16->12) to R580 GSP-RM.
 pub(crate) fn vf_alloc_params_for_firmware<'a>(gmc: bool, class: u32, p: &'a mut [u8]) -> &'a mut [u8] {
     if gmc { return p; }
@@ -3349,5 +3377,86 @@ mod tests {
         FRESH.own_for_test();
         vf.reserve_for_test(G1, &FRESH);
         assert!(matches_reservation(&vf, G1, &FRESH) && !FRESH.released_for_test());
+    }
+
+    #[test]
+    fn admit_vf_escape_and_gpfifo_class_policy() {
+        for class in [0xc56f, 0xc76f, 0xca6f, 0xcb6f] {
+            assert!(is_gpfifo_class(class), "{class:#x}");
+        }
+        for class in [0x80, 0x2080, 0x9067, 0xa06c] {
+            assert!(!is_gpfifo_class(class), "{class:#x}");
+        }
+
+        let mut top = [0u8; 16];
+        for abi in [super::super::GspAbiVersion::R580, super::super::GspAbiVersion::R620] {
+            wr32(&mut top, 8, 0x2080_1116);
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Ok(()));
+            for cmd in [0x2080_0122, 0x5080_0101, 0xb06f_010d] {
+                wr32(&mut top, 8, cmd);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top[..11]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &[]), Err(NvStatus::INVALID_ARGUMENT));
+
+            for class in [0xc56f, 0xc76f, 0xcb6f] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            for class in [0x80, 0x9067, 0xa06c] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Ok(()));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..15]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..12]), Err(NvStatus::INVALID_ARGUMENT));
+
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x29, &[]), Ok(()));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x27, &top[..4]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn channel_doorbell_and_token_lookup_edge_cases() {
+        let mut vf = empty_session();
+        let ci = vf.record_client_alloc(0, G1, 1, 0x100, Ok(0)).unwrap();
+        let slot = vf.free_channel_slot(G1).unwrap();
+        let ch = VfChannel {
+            gfid: G1,
+            client: 0x100,
+            handle: 0x20,
+            runlist: 2,
+            guest_chid: 4,
+            ..VfChannel::EMPTY
+        };
+        assert_eq!(vf.record_channel_alloc(slot, ch, Ok(0), |_, _| {}), Ok(()));
+        let tok = (2 << 16) | 4;
+
+        // Doorbell lookup finds live allocated channel within VF's partition only.
+        assert_eq!(vf.channel_for_doorbell(G1, 2, 4).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_doorbell(G1, 3, 4).is_none());
+        assert!(vf.channel_for_doorbell(G1, 2, 5).is_none());
+        assert!(vf.channel_for_doorbell(G2, 2, 4).is_none());
+        // Unreserved slot blocks token lookup even though doorbell lookup succeeds.
+        assert!(vf.channel_for_token(G1, tok).is_none());
+
+        vf.slots[G1] = ready_slot();
+        assert_eq!(vf.channel_for_token(G1, tok).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_token(G1, (3 << 16) | 4).is_none());
+        assert!(vf.channel_for_token(G2, tok).is_none());
+
+        // Non-allocated phase or non-live lifetime hides the channel from both lookups.
+        vf.channels[slot].phase = VfChannelPhase::Retiring;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].phase = VfChannelPhase::Allocated;
+        vf.channels[slot].lifetime = RmObjectLifetime::AllocUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].lifetime = RmObjectLifetime::Live;
+
+        // Inactive client blocks token lookup.
+        vf.clients[ci].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_some());
+        assert!(vf.channel_for_token(G1, tok).is_none());
     }
 }
