@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
 import signal
 import subprocess
@@ -15,7 +16,13 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from vm.run_vfio_guest import RUNNER_STOP_MAX_S  # noqa: E402
+
+RUNNER = TOOLS_DIR / "vm/run_vfio_guest.py"
+TERM_GRACE_S = RUNNER_STOP_MAX_S + 5.0
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
 PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
@@ -143,8 +150,24 @@ def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str)
     return argv
 
 
-def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: float = 12.0) -> None:
-    """Stop and reap started guest runners (SIGTERM, wait, then SIGKILL)."""
+def _child_pids(pid: int) -> list[int]:
+    children: list[int] = []
+    task_dir = Path(f"/proc/{pid}/task")
+    if not task_dir.is_dir():
+        return children
+    for path in task_dir.glob("*/children"):
+        with contextlib.suppress(OSError, ValueError):
+            children.extend(int(tok) for tok in path.read_text().split())
+    return children
+
+
+def _stop_guests(
+    guests: Sequence[subprocess.Popen[bytes]],
+    *,
+    term_grace_s: float = TERM_GRACE_S,
+    vfs: Sequence[str] | None = None,
+) -> None:
+    """Stop and reap started guest runners (SIGTERM, wait, then process-group SIGKILL)."""
     restore_handlers: list[tuple[signal.Signals, object]] = []
     if threading.current_thread() is threading.main_thread():
         for handled_sig in (signal.SIGINT, signal.SIGTERM):
@@ -160,11 +183,29 @@ def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: flo
                 if guest.poll() is None:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         guest.wait(timeout=max(0.0, deadline - time.monotonic()))
-        for guest in guests:
+        for idx, guest in enumerate(guests):
             if guest.poll() is None:
-                with contextlib.suppress(OSError):
-                    guest.kill()
+                children = _child_pids(guest.pid) if isinstance(getattr(guest, "pid", None), int) else []
+                try:
+                    os.killpg(guest.pid, signal.SIGKILL)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        guest.kill()
                 guest.wait()
+                survivors: list[int] = []
+                for cpid in children:
+                    with contextlib.suppress(OSError):
+                        os.kill(cpid, signal.SIGKILL)
+                    try:
+                        os.kill(cpid, 0)
+                        survivors.append(cpid)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        survivors.append(cpid)
+                if survivors:
+                    label = vfs[idx] if vfs and idx < len(vfs) else f"runner pid {guest.pid}"
+                    print(f"WARNING: VF {label} runner killed with surviving child PIDs: {survivors}", file=sys.stderr, flush=True)
     finally:
         for handled_sig, previous_handler in restore_handlers:
             signal.signal(handled_sig, previous_handler)
@@ -173,35 +214,46 @@ def _stop_guests(guests: Sequence[subprocess.Popen[bytes]], *, term_grace_s: flo
 def run_guests(applied: Sequence[tuple[str, str]], profiles: Sequence[dict[str, int]], command: str, logs: Path) -> list[int]:
     logs.mkdir(parents=True, exist_ok=True)
     guests: list[subprocess.Popen[bytes]] = []
-    previous_sigterm: object | None = None
-    defer_sigterm = False
-    pending_sigterm = False
+    started_vfs: list[str] = []
+    restore_handlers: list[tuple[signal.Signals, object]] = []
+    defer_signals = False
+    pending_signal: int | None = None
     if threading.current_thread() is threading.main_thread():
-        def _handle_sigterm(_signum: int, _frame: object) -> None:
-            nonlocal pending_sigterm
-            if defer_sigterm:
-                pending_sigterm = True
+        def _handle_cancel(signum: int, _frame: object) -> None:
+            nonlocal pending_signal
+            if defer_signals:
+                if pending_signal is None:
+                    pending_signal = signum
                 return
-            raise SystemExit(128 + int(signal.SIGTERM))
-        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            if signum == int(signal.SIGINT):
+                raise KeyboardInterrupt
+            raise SystemExit(128 + signum)
+        for handled_sig in (signal.SIGINT, signal.SIGTERM):
+            restore_handlers.append((handled_sig, signal.signal(handled_sig, _handle_cancel)))
     try:
         for (vf, snapshot), profile in zip(applied, profiles, strict=True):
             with (logs / f"{vf}.log").open("w") as log:
-                defer_sigterm = True
+                defer_signals = True
                 try:
-                    guest = subprocess.Popen(guest_command(vf, snapshot, profile, command), stdout=log, stderr=subprocess.STDOUT)
+                    guest = subprocess.Popen(
+                        guest_command(vf, snapshot, profile, command),
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
                     guests.append(guest)
+                    started_vfs.append(vf)
                 finally:
-                    defer_sigterm = False
-                if pending_sigterm:
-                    raise SystemExit(128 + int(signal.SIGTERM))
+                    defer_signals = False
+                if pending_signal == int(signal.SIGINT):
+                    raise KeyboardInterrupt
+                if pending_signal is not None:
+                    raise SystemExit(128 + pending_signal)
         return [guest.wait() for guest in guests]
     except BaseException:
-        _stop_guests(guests)
+        _stop_guests(guests, vfs=started_vfs)
         raise
     finally:
-        if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+        for handled_sig, previous_handler in restore_handlers:
+            signal.signal(handled_sig, previous_handler)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
