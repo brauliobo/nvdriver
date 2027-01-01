@@ -588,6 +588,93 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         for bad in ("activation_verify_kmod_selection", 'activation_verify_kmod_selection ""', f'activation_verify_kmod_selection "{self.tmp}/absent"'):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 
+    def test_save_matching_loaded_and_retention_image(self):
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        note, dst, wrong, good_gz = (self.tmp / n for n in ("want.note", "saved.ko", "wrong.ko", "good.ko.gz"))
+        note.write_bytes(b"MATCH-ID"); wrong.write_bytes(b"WRONG-ID"); good_gz.write_bytes(gzip.compress(b"MATCH-ID"))
+        self.write_stub("modinfo", f'printf "%s\\n" "{wrong}"')
+        r_ok = self.run_sh(f'save_matching_module_image nvidia_rs "{note}" "{dst}" "{self.tmp}/missing.ko" "{wrong}" "{good_gz}"')
+        self.assertEqual((r_ok.returncode, dst.read_bytes(), list(self.tmp.glob(".save_match.*"))), (0, b"MATCH-ID", []), r_ok.stderr)
+        dst.write_bytes(b"KEEP")
+        r_miss = self.run_sh(f'save_matching_module_image nvidia_rs "{note}" "{dst}" "{wrong}"')
+        self.assertEqual((r_miss.returncode, "No on-disk nvidia_rs module matches" in r_miss.stderr, dst.read_bytes(), list(self.tmp.glob(".save_match.*"))), (1, True, b"KEEP", []))
+        for bad in (f'save_matching_module_image ../bad "{note}" "{dst}"', f'save_matching_module_image nvidia_rs "{self.tmp}/no" "{dst}"', f'save_matching_module_image nvidia_rs "{note}" "{self.tmp}"'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
+        rdir, pdir, w_un, w_ld = (self.tmp / n for n in ("rdir", "pdir", "w_un", "w_ld"))
+        for d in (rdir, pdir, w_un, w_ld): d.mkdir()
+        r_un = self.run_sh(f'save_loaded_retention "{rdir}" "{pdir}" "{w_un}"')
+        self.assertEqual((r_un.returncode, (w_un / "no-retention").is_file(), (w_un / "no-retention").is_symlink()), (0, True, False), r_un.stderr)
+        ret_sys = self.sysfs / "nvidia_rs_dma_retention"
+        (ret_sys / "notes").mkdir(parents=True); (ret_sys / "parameters").mkdir(parents=True)
+        (ret_sys / "notes/.note.gnu.build-id").write_bytes(b"RET-ID"); (ret_sys / "parameters/retained_dma_flr").write_text("0000:b3:00.0\n")
+        (rdir / "nvidia_rs_dma_retention.ko").write_bytes(b"STALE"); (pdir / "nvidia_rs_dma_retention.ko.gz").write_bytes(gzip.compress(b"RET-ID"))
+        r_ld = self.run_sh(f'save_loaded_retention "{rdir}" "{pdir}" "{w_ld}"')
+        self.assertEqual((r_ld.returncode, (w_ld / "retention-build-id").read_bytes(), (w_ld / "nvidia_rs_dma_retention.ko").read_bytes(), (w_ld / "retention-parameters/parameter.retained_dma_flr").read_text()), (0, b"RET-ID", b"RET-ID", "0000:b3:00.0\n"), r_ld.stderr)
+        extra = self.tmp / "extra_ret.ko"; extra.write_bytes(b"RET-ID"); (pdir / "nvidia_rs_dma_retention.ko.gz").unlink()
+        self.assertEqual(self.run_sh(f'save_retention_image "{rdir}" "{pdir}" "{w_ld}" "{extra}"').returncode, 0)
+        (ret_sys / "notes/.note.gnu.build-id").unlink()
+        for bad in (f'save_loaded_retention "{rdir}" "{pdir}" "{w_ld}"', f'save_loaded_retention "{rdir}" "{pdir}"', f'save_retention_image "{self.tmp}/no" "{pdir}" "{w_ld}"'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
+    def test_restore_saved_retention_and_verify_snapshot(self):
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'printf "retained_dma_flr:bdf\\n"')
+        ops, ret_sys = self.tmp / "ret_ops.log", self.sysfs / "nvidia_rs_dma_retention"
+        self.write_stub("rmmod", f'printf "rmmod %s\\n" "$*" >> "{ops}"; rm -rf -- "{ret_sys}"')
+        self.write_stub("insmod", f'printf "insmod %s\\n" "$*" >> "{ops}"; mkdir -p "{ret_sys}/notes" "{ret_sys}/parameters"; cat -- "$1" > "{ret_sys}/notes/.note.gnu.build-id"; printf "0\\n" > "{ret_sys}/refcnt"; val=""; shift; for a in "$@"; do case "$a" in retained_dma_flr=*) val=${{a#*=}};; esac; done; printf "%s\\n" "$val" > "{ret_sys}/parameters/retained_dma_flr"')
+
+        rdir = self.tmp / "rb"; snap, rep = rdir / "current", rdir / "replacement"
+        snap.mkdir(parents=True); rep.mkdir()
+        (snap / "no-retention").write_bytes(b""); (rep / "nvidia_rs_dma_retention.ko").write_bytes(b"REP-ID")
+        self.assertEqual(self.run_sh(f'restore_saved_retention "{rdir}" 0 && verify_retention_rollback_snapshot "{rdir}"').returncode, 0)
+        (ret_sys / "notes").mkdir(parents=True); (ret_sys / "notes/.note.gnu.build-id").write_bytes(b"REP-ID"); (ret_sys / "refcnt").write_text("0\n")
+        self.assertEqual((self.run_sh(f'restore_saved_retention "{rdir}" 0').returncode, self.run_sh(f'verify_retention_rollback_snapshot "{rdir}"').returncode), (1, 1))
+        r_rm = self.run_sh(f'restore_saved_retention "{rdir}" 1')
+        self.assertEqual((r_rm.returncode, ret_sys.exists(), ops.read_text().splitlines()), (0, False, ["rmmod nvidia_rs_dma_retention"]), r_rm.stderr)
+
+        (snap / "no-retention").unlink()
+        (snap / "retention-build-id").write_bytes(b"SNAP-ID"); (snap / "nvidia_rs_dma_retention.ko").write_bytes(b"SNAP-ID")
+        (snap / "retention-parameters").mkdir(); (snap / "retention-parameters/parameter.retained_dma_flr").write_text("0000:b3:00.0\n")
+        (ret_sys / "notes").mkdir(parents=True); (ret_sys / "parameters").mkdir(parents=True)
+        (ret_sys / "notes/.note.gnu.build-id").write_bytes(b"SNAP-ID"); (ret_sys / "parameters/retained_dma_flr").write_text("0000:b3:00.0\n"); (ret_sys / "refcnt").write_text("0\n")
+        self.assertEqual(self.run_sh(f'restore_saved_retention "{rdir}" 0 && verify_retention_rollback_snapshot "{rdir}"').returncode, 0)
+
+        (ret_sys / "parameters/retained_dma_flr").write_text("0000:00:00.0\n")
+        r_drift = self.run_sh(f'restore_saved_retention "{rdir}" 0')
+        self.assertEqual((r_drift.returncode, "differs from the snapshot" in r_drift.stderr), (1, True))
+        r_fix = self.run_sh(f'restore_saved_retention "{rdir}" 1')
+        self.assertEqual((r_fix.returncode, (ret_sys / "parameters/retained_dma_flr").read_bytes().rstrip(b"\0")), (0, b"0000:b3:00.0"), r_fix.stderr)
+
+        (ret_sys / "notes/.note.gnu.build-id").write_bytes(b"OTHER-ID"); ops.unlink(missing_ok=True)
+        self.assertEqual(self.run_sh(f'restore_saved_retention "{rdir}" 0').returncode, 1)
+        r_rel = self.run_sh(f'restore_saved_retention "{rdir}" 1')
+        self.assertEqual((r_rel.returncode, (ret_sys / "notes/.note.gnu.build-id").read_bytes(), ops.read_text().splitlines()), (0, b"SNAP-ID", ["rmmod nvidia_rs_dma_retention", f"insmod {snap / 'nvidia_rs_dma_retention.ko'} retained_dma_flr=0000:b3:00.0"]), r_rel.stderr)
+
+        ext_ko = self.tmp / "ext_ret.ko"; ext_ko.write_bytes(b"SNAP-ID")
+        (snap / "nvidia_rs_dma_retention.ko").write_bytes(b"CORRUPT")
+        r_cor = self.run_sh(f'verify_retention_rollback_snapshot "{rdir}"')
+        self.assertEqual((r_cor.returncode, "cannot verify the saved DMA retention state" in r_cor.stderr), (1, True))
+        (snap / "nvidia_rs_dma_retention.ko").unlink(); os.symlink(ext_ko, snap / "nvidia_rs_dma_retention.ko")
+        self.assertEqual(self.run_sh(f'verify_retention_rollback_snapshot "{rdir}"').returncode, 1)
+        (snap / "nvidia_rs_dma_retention.ko").unlink()
+        for bad in (f'verify_retention_rollback_snapshot "{rdir}"', f'restore_saved_retention "{rdir}" 2', f'restore_saved_retention "{self.tmp}/no" 0', "verify_retention_rollback_snapshot"):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
+    def test_restore_saved_desktop_modules(self):
+        rdir = self.tmp / "desk"; snap, log = rdir / "current", self.tmp / "desk_insmod.log"
+        for mod in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            (snap / mod).mkdir(parents=True); (snap / mod / f"{mod}.ko").write_bytes(b"KO")
+        (snap / "nvidia_rs_modeset/parameter.flag").write_text("1\n"); (self.sysfs / "nvidia_rs_drm").mkdir(parents=True)
+        self.write_stub("modinfo", 'printf "flag:f\\n"'); self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{log}"')
+        r_ok = self.run_sh(f'restore_saved_desktop_modules "{rdir}"')
+        self.assertEqual((r_ok.returncode, log.read_text().splitlines()), (0, [f"{snap / 'nvidia_rs_modeset/nvidia_rs_modeset.ko'} flag=1"]), r_ok.stderr)
+        self.write_stub("insmod", "exit 1")
+        r_fail = self.run_sh(f'restore_saved_desktop_modules "{rdir}"')
+        self.assertEqual((r_fail.returncode, "rollback incomplete; could not restore nvidia_rs_modeset." in r_fail.stderr), (1, True))
+        for bad in ("restore_saved_desktop_modules", f'restore_saved_desktop_modules "{self.tmp}/no"'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
 
 if __name__ == "__main__":
     unittest.main()

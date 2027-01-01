@@ -645,3 +645,99 @@ PLAN
     if [ "$seen_core" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs." >&2; return 1; fi
     if [ "$seen_retention" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs_dma_retention." >&2; return 1; fi
 )
+
+save_matching_module_image() (
+    [ "$#" -ge 3 ] && _is_valid_module_name "$1" && [ -f "$2" ] && [ -r "$2" ] && [ -n "$3" ] && [ ! -d "$3" ] || return 1
+    name=$1 note=$2 destination=$3; shift 3
+    installed=$(modinfo -n -- "$name" 2>/dev/null) || installed=''
+    tmp=$(mktemp -- "$(dirname -- "$destination")/.save_match.XXXXXX") || return 1
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    for module in "$installed" "$@"; do
+        [ -n "$module" ] && [ -f "$module" ] && [ -r "$module" ] || continue
+        copy_module_image "$module" "$tmp" || continue
+        if module_matches_build_id "$tmp" "$note"; then
+            mv -fT -- "$tmp" "$destination" || return 1
+            tmp=''; return 0
+        fi
+    done
+    echo "ABORT: No on-disk $name module matches the loaded build ID." >&2; return 1
+)
+
+save_retention_image() (
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -d "$1" ] && [ -n "$2" ] && [ -d "$3" ] || return 1
+    snap_dir=$(activation_snapshot_root "$1") || return 1
+    save_matching_module_image nvidia_rs_dma_retention "$3/retention-build-id" "$3/nvidia_rs_dma_retention.ko" \
+        "$snap_dir/nvidia_rs_dma_retention.ko" "$1/nvidia_rs_dma_retention.ko" "$2/nvidia_rs_dma_retention.ko" \
+        "$2/nvidia_rs_dma_retention.ko.gz" "$2/nvidia_rs_dma_retention.ko.xz" "$2/nvidia_rs_dma_retention.ko.zst" \
+        "kernel-open/nvidia_rs_dma_retention.ko" ${4:+"$4"}
+)
+
+save_loaded_retention() (
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -d "$3" ] || return 1
+    retention=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
+    if [ -d "$retention" ]; then
+        require_loaded_module_build_id nvidia_rs_dma_retention || return 1
+        copy_module_image "$retention/notes/.note.gnu.build-id" "$3/retention-build-id" || return 1
+        save_retention_image "$@" || return 1
+        [ ! -L "$3/retention-parameters" ] && mkdir -p -- "$3/retention-parameters" || return 1
+        save_module_parameters nvidia_rs_dma_retention "$3/retention-parameters"
+    else
+        install -m 0644 -T -- /dev/null "$3/no-retention"
+    fi
+)
+
+restore_saved_retention() (
+    [ "$#" -eq 2 ] && [ -d "$1" ] || return 1
+    case "$2" in 0|1) ;; *) return 1 ;; esac
+    dir=$1 replace=$2; snap=$(activation_snapshot_root "$dir") || return 1
+    sysfs=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
+    [ ! -L "$snap/no-retention" ] || return 1
+    if [ -f "$snap/no-retention" ]; then
+        [ -d "$sysfs" ] || return 0
+        [ "$replace" = 1 ] || return 1
+        remove_introduced_retention "$dir/replacement/nvidia_rs_dma_retention.ko"; return
+    fi
+    [ ! -L "$snap/retention-build-id" ] && [ -f "$snap/retention-build-id" ] && [ -s "$snap/retention-build-id" ] || return 1
+    if [ -d "$sysfs" ] && [ -r "$sysfs/notes/.note.gnu.build-id" ] &&
+        cmp -s -- "$snap/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
+        [ "$replace" != 1 ] || with_saved_module_parameters "$snap/retention-parameters" "" "" apply_retention_policy || return
+    else
+        [ "$replace" = 1 ] || return 1
+        retention=$snap/nvidia_rs_dma_retention.ko
+        [ ! -L "$retention" ] && [ -f "$retention" ] &&
+            module_matches_build_id "$retention" "$snap/retention-build-id" || return 1
+        with_saved_module_parameters "$snap/retention-parameters" "" "" \
+            prepare_dma_retention_with_policy restore "$retention" || return
+        [ -d "$sysfs" ] && [ -r "$sysfs/notes/.note.gnu.build-id" ] &&
+            cmp -s -- "$snap/retention-build-id" "$sysfs/notes/.note.gnu.build-id" || return 1
+    fi
+    saved_module_parameters_match "$snap/retention-parameters" nvidia_rs_dma_retention || {
+        echo "ABORT: the loaded DMA retention policy differs from the snapshot." >&2; return 1
+    }
+)
+
+verify_retention_rollback_snapshot() (
+    if [ "$#" -eq 1 ] && [ -d "$1" ] && snap=$(activation_snapshot_root "$1") &&
+        restore_saved_retention "$1" 0 &&
+        { { [ ! -L "$snap/no-retention" ] && [ -f "$snap/no-retention" ]; } ||
+            { [ ! -L "$snap/nvidia_rs_dma_retention.ko" ] && [ -f "$snap/nvidia_rs_dma_retention.ko" ] &&
+                module_matches_build_id "$snap/nvidia_rs_dma_retention.ko" "$snap/retention-build-id"; }; }; then
+        return 0
+    fi
+    echo "ABORT: cannot verify the saved DMA retention state and rollback image." >&2; return 1
+)
+
+restore_saved_desktop_modules() (
+    [ "$#" -eq 1 ] && [ -d "$1" ] || return 1
+    snap=$(activation_snapshot_root "$1") || return 1
+    modules=$(nvdriver_companion_modules) || return 1
+    while IFS= read -r name; do
+        [ -n "$name" ] && [ -d "$snap/$name" ] && [ ! -d "$nvdriver_sysfs_module_root/$name" ] || continue
+        restore_saved_module "$snap/$name" "$name" "" || {
+            echo "ABORT: rollback incomplete; could not restore $name." >&2; return 1
+        }
+    done <<MODULES
+$modules
+MODULES
+)
