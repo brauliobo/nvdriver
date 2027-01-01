@@ -1,5 +1,6 @@
-import json, socket, sys, tempfile, threading, time, unittest
+import contextlib, io, json, socket, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/vm"))
 import run_vfio_guest as rvg  # noqa: E402
@@ -87,3 +88,98 @@ class MediatedHelperTests(unittest.TestCase):
             self.assertEqual(rvg.run_qemu_streaming([sys.executable, "-c", stub], Path(tmp) / "ok.log", 10.0, profile=(p, "snap-1")), ("RESUMED\n", 0, False))
             with self.assertRaisesRegex(RuntimeError, "different profile"):
                 rvg.run_qemu_streaming([sys.executable, "-c", stub], Path(tmp) / "bad.log", 10.0, profile=(p, "snap-2"))
+
+
+class MediatedCliDispatchTests(unittest.TestCase):
+    def _run_cli_error(self, argv: list[str], *, sys_root: Path = Path("/nonexistent"), taint: Path = Path("/nonexistent")) -> str:
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["run_vfio_guest.py", *argv]), contextlib.redirect_stderr(err), \
+             contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rvg._main(rvg.SignalFlag(), sys_root=sys_root, taint_file=taint)
+        self.assertEqual(cm.exception.code, 2)
+        return err.getvalue()
+
+    def test_initramfs_staging_dir_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as s1, contextlib.ExitStack() as s2:
+            base = Path(tmp)
+            d1, d2 = rvg.initramfs_staging_dir(base, "vf-stock", True, s1), rvg.initramfs_staging_dir(base, "vf-stock", True, s2)
+            self.assertNotEqual(d1, d2); self.assertTrue(d1.is_dir() and d2.is_dir())
+            self.assertEqual(rvg.initramfs_staging_dir(base, "tag", False, s1), base / "tag")
+
+    def test_cli_flag_validation(self) -> None:
+        bdf = "0000:02:00.4"
+        for argv, pat in [
+            (["--mediated-vf"], "one explicit VF BDF"), (["--mediated-vf", "--bdf", "bad"], "one explicit VF BDF"),
+            (["--mediated-vf", "--bdf", bdf, "--bdf", "0000:02:00.5"], "one explicit VF BDF"),
+            (["--mediated-vf", "--bdf", bdf, "--driver", "rust"], "--mediated-vf"),
+            (["--profile-snapshot", "snap1"], "--profile-snapshot requires --mediated-vf"),
+            (["--mediated-vf", "--bdf", bdf, "--profile-snapshot", ""], "--profile-snapshot must not be empty"),
+            (["--pci-device-id", "0x1e30"], "PCI ID overrides require --mediated-vf"),
+            (["--mediated-vf", "--bdf", bdf, "--pci-device-id", "0"], "0x0001 and 0xfffe"),
+            (["--mediated-vf", "--bdf", bdf, "--pci-sub-vendor-id", "0xffff"], "0x0001 and 0xfffe"),
+            (["--mediated-vf", "--bdf", bdf, "--pci-sub-device-id", "-1"], "0x0001 and 0xfffe"),
+        ]:
+            with self.subTest(argv=argv): self.assertRegex(self._run_cli_error(argv), pat)
+
+    def _make_sysfs(self, root: Path, bdf: str, *, driver: str = "nvidia_rs_vfio_pci",
+                    is_vf: bool = True, own_group: bool = True) -> Path:
+        dev, drv = root / "bus/pci/devices" / bdf, root / "bus/pci/drivers" / driver
+        dev.mkdir(parents=True); drv.mkdir(parents=True, exist_ok=True)
+        (dev / "driver").symlink_to(drv)
+        if is_vf:
+            pf = root / "bus/pci/devices/0000:02:00.0"; pf.mkdir(parents=True, exist_ok=True)
+            (dev / "physfn").symlink_to(pf)
+        grp = dev / "iommu_group/devices"; (grp / bdf).mkdir(parents=True)
+        if not own_group: (grp / "0000:02:00.5").mkdir()
+        return dev
+
+    def test_mediated_vf_dispatch_and_sysfs_checks(self) -> None:
+        bdf = "0000:02:00.4"
+        with tempfile.TemporaryDirectory() as tmp:
+            t, taint = Path(tmp), Path(tmp) / "taint"; taint.write_text("0\n", encoding="ascii")
+            for label, kw, pat in [
+                ("not-vf", {"is_vf": False}, "SR-IOV VF bound to nvidia_rs_vfio_pci"),
+                ("wrong-drv", {"driver": "vfio-pci"}, "SR-IOV VF bound to nvidia_rs_vfio_pci"),
+                ("shared-iommu", {"own_group": False}, "own IOMMU group"),
+            ]:
+                with self.subTest(label=label), contextlib.ExitStack() as st:
+                    sr, out_dir = t / f"sys-{label}", t / f"run-{label}"
+                    self._make_sysfs(sr, bdf, **kw); out_dir.mkdir()
+                    for k, v in (("root_refusal", None), ("validate_inputs", None), ("make_out_dir", out_dir),
+                                 ("check_host_aperture", None), ("hole64_gb_for", 32)):
+                        st.enter_context(mock.patch.object(rvg, k, return_value=v))
+                    self.assertRegex(self._run_cli_error(["--mediated-vf", "--bdf", bdf], sys_root=sr, taint=taint), pat)
+
+            sr, run_dir, seen = t / "sys-ok", t / "run-ok", {}
+            dev = self._make_sysfs(sr, bdf); run_dir.mkdir()
+            def _init(*a: object, **kw: object) -> dict[str, object]:
+                seen["driver"], seen["series"] = a[2], kw["stock_series"]
+                return {"version": "620.10", "uvm_staged": True, "uvm_loaded": None, "modules": {}, "source": "default", "dir": "/d"}
+            def _qcmd(*a: object, **kw: object) -> list[str]:
+                seen["pci_ids"] = kw["pci_ids"]; return ["qemu-system-x86_64"]
+            def _stream(*a: object, **kw: object) -> tuple[str, int, bool]:
+                seen["profile"] = kw["profile"]
+                return ("NV_RS_VFIO_BOOT_OK\nNV_RS_VFIO_RUN_END rc=0\nNV_RS_VFIO_RMMOD_OK\n", 0, False)
+            argv = ["run_vfio_guest.py", "--mediated-vf", "--bdf", bdf, "--pass-audio",
+                    "--profile-snapshot", "2048 128 0 gen7",
+                    "--pci-device-id", "0x1e30", "--pci-sub-vendor-id", "4318", "--pci-sub-device-id", "0x12ba"]
+            with contextlib.ExitStack() as st:
+                st.enter_context(mock.patch.object(sys, "argv", argv))
+                st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                for k, v in (("root_refusal", None), ("validate_inputs", None), ("make_out_dir", run_dir),
+                             ("check_host_aperture", None), ("hole64_gb_for", 32), ("file_sha256", "0" * 64),
+                             ("guest_devices", []), ("tree_identity", {"head": "abc"}), ("ignored_inputs", {}),
+                             ("host_userspace_digests", {}), ("host_firmware_digests", {}), ("lock_all", []),
+                             ("check_clean_unload", True)):
+                    st.enter_context(mock.patch.object(rvg, k, return_value=v))
+                for k, fn in (("build_initramfs", _init), ("build_qemu_cmd", _qcmd), ("run_qemu_streaming", _stream)):
+                    st.enter_context(mock.patch.object(rvg, k, side_effect=fn))
+                m_val, m_bind, m_audio = (st.enter_context(mock.patch.object(rvg, n))
+                                          for n in ("validate_vfio_targets", "ensure_all_vfio_bound", "find_audio_sibling_bdf"))
+                self.assertEqual(rvg._main(rvg.SignalFlag(), sys_root=sr, taint_file=taint), 0)
+            self.assertEqual(seen, {
+                "driver": "stock", "series": rvg.MEDIATED_GUEST_SERIES,
+                "pci_ids": {"device-id": 0x1E30, "sub-vendor-id": 4318, "sub-device-id": 0x12BA},
+                "profile": (dev / "vgpu_active_profile", "2048 128 0 gen7"),
+            })
+            m_val.assert_not_called(); m_bind.assert_not_called(); m_audio.assert_not_called()

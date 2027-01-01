@@ -277,7 +277,7 @@ def open_trusted_dir(path: Path) -> int:
 
 
 def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
-                        require_uvm: bool = False) -> Dict[str, Any]:
+                        require_uvm: bool = False, stock_series: Optional[str] = None) -> Dict[str, Any]:
     """The only stock-module path: resolve on the host, copy into `dst_dir`, and let the guest load those bytes.
 
     The source directory (the override, else dkms then target/stock-580-kmods) is opened once and every
@@ -287,7 +287,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     stays None until the guest emits `NV_RS_VFIO_UVM_LOADED`). A missing directory moves on to the next
     default source; any other error opening it is reported, not skipped.
     Returns the report record: source kind, directory, per-module SHA-256 of the staged bytes, version."""
-    default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
+    series_dir = f"target/stock-{stock_series or '580'}-kmods"
+    default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / series_dir]
     for d in [override] if override else default:
         try:
             # the checkout and dkms defaults are trusted as the tool itself; a caller-named directory is not
@@ -319,12 +320,18 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                     mods[ko.name] = digest
         finally:
             os.close(dfd)
+        ver = module_version(dst_dir / "nvidia.ko")
+        if stock_series is not None and override is None and (ver or "").split(".")[0] != stock_series:
+            for name in mods:
+                (dst_dir / name).unlink(missing_ok=True)
+            continue
         uvm_staged = "nvidia-uvm.ko" in mods
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
                 "uvm_staged": uvm_staged,
                 "uvm_loaded": False if not uvm_staged else None,
-                "version": module_version(dst_dir / "nvidia.ko")}
-    raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
+                "version": ver}
+    series_label = f"{stock_series}-series " if stock_series and not override else ""
+    raise ValueError(f"no stock {series_label}nvidia.ko the guest can load (--stock-kmods-dir, dkms, {series_dir})")
 
 # nvidia_rs imports from this module, and insmod resolves no dependencies: the guest loads it first.
 RUST_HELPER_KO = "nvidia_rs_dma_retention.ko"
@@ -2866,6 +2873,7 @@ def build_initramfs(
     stock_kmods_dir: Optional[Path] = None,
     rust_ko: Optional[Path] = None,
     require_uvm: bool = False,
+    stock_series: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the initramfs and a private copy of the kernel image in `work`; for the stock driver also
     stage its modules there and return their record (None for the Rust driver)."""
@@ -2922,7 +2930,7 @@ def build_initramfs(
     stage_guest_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
-    stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
+    stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm, stock_series=stock_series) if driver == "stock" else None
     if driver != "stock":
         if rust_ko is None:
             raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
@@ -3898,6 +3906,20 @@ def run_self_check() -> int:
     return 0
 
 
+def initramfs_staging_dir(base: Path, tag: str, mediated_vf: bool, stack: ExitStack) -> Path:
+    """Return the per-launch staging directory for initramfs construction.
+
+    Mediated VF launches get an isolated temporary directory so overlapping launches for the
+    same BDF and driver cannot overwrite each other's initramfs before QEMU reads it.
+    """
+    base.mkdir(parents=True, exist_ok=True)
+    if mediated_vf:
+        return Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{tag}-", dir=base)))
+    out_dir = base / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
 # The pending "prepare" report (registered by _main before its first publish, cleared right before the
 # hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
 _PREPARE: Dict[str, Any] = {}
@@ -3975,7 +3997,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         default=None,
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
-    ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--mediated-vf", action="store_true", help="Use one VF already bound to nvidia_rs_vfio_pci")
+    ap.add_argument("--profile-snapshot", help="Start only with this committed VF profile and generation")
+    for name in PCI_ID_PROPERTIES:
+        ap.add_argument(f"--pci-{name}", type=lambda value: int(value, 0), help="Override a mediated VF's guest PCI ID")
+    ap.add_argument("--driver", choices=("rust", "stock"), default=None,
+                    help="Driver to load inside the VM (default: rust, or stock with --mediated-vf)")
     ap.add_argument(
         "--vfio-driver",
         default=DEFAULT_VFIO_DRIVER,
@@ -4052,9 +4079,22 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.timeout <= 0:
         ap.error("--timeout must be a positive number of seconds")
     for opt in ("cmd", "expect_stock_version", "romfile", "acpi_rom", "home_mount", "stock_kmods_dir", "out_dir",
-                "vfio_driver", "machine_uuid"):
+                "vfio_driver", "machine_uuid", "profile_snapshot"):
         if getattr(args, opt, None) == "":  # an unset shell variable must not read as "option not given"
             ap.error(f"--{opt.replace('_', '-')} must not be empty")
+    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    pci_ids = {name: value for name in PCI_ID_PROPERTIES
+               if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}
+    if args.mediated_vf and (not args.bdf or len(bdfs) != 1 or not _BDF_RE.fullmatch(bdfs[0])):
+        ap.error("--mediated-vf requires one explicit VF BDF")
+    if args.profile_snapshot and not args.mediated_vf:
+        ap.error("--profile-snapshot requires --mediated-vf")
+    if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):
+        ap.error("PCI ID overrides require --mediated-vf and IDs between 0x0001 and 0xfffe")
+    try:
+        args.driver = guest_driver(args.mediated_vf, args.driver)
+    except ValueError as exc:
+        ap.error(str(exc))
     try:
         args.vfio_driver = validate_vfio_driver(args.vfio_driver)
         if args.machine_uuid is not None:
@@ -4080,7 +4120,6 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if why:
         ap.error(why)
     flag.install()  # first thing in the live path, before any workspace exists; record-only
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
@@ -4172,6 +4211,15 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     hole64_gb = hole64_gb_for(bdfs)
     if cpu_override is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
+    stock_series = MEDIATED_GUEST_SERIES if args.mediated_vf else None
+    if args.mediated_vf:
+        bdf = bdfs[0]
+        if bound_driver(bdf, sys_root=sys_root) != "nvidia_rs_vfio_pci" or not (sys_root / "bus/pci/devices" / bdf / "physfn").is_symlink():
+            ap.error(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
+        try:
+            require_own_iommu_group(bdf, sys_root=sys_root)
+        except RuntimeError as error:
+            ap.error(str(error))
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
     rust_module = stage_rust_module(out_dir / "rust") if args.driver == "rust" else None
     stock = build_initramfs(
@@ -4186,6 +4234,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         stock_kmods_dir=stock_kmods_dir,
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
         require_uvm=args.require_uvm or args.cmd == DEFAULT_GUEST_CMD,  # only a custom --cmd may go without UVM
+        stock_series=stock_series,
     )
     kernel_sha256 = file_sha256(str(vmlinuz_path))
     if kernel_sha256 is None:
@@ -4223,14 +4272,17 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
     audio_siblings: Dict[str, str] = {}
-    if args.pass_audio or args.with_companions:
+    if not args.mediated_vf and (args.pass_audio or args.with_companions):
         audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
     # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
-    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
-    plans = validate_vfio_targets(
-        bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None,
-        vfio_driver=args.vfio_driver,
-    )
+    audio_bdfs: Dict[str, str] = audio_siblings if (args.pass_audio and not args.mediated_vf) else {}
+    if args.mediated_vf:
+        plans = [list(bdfs)]
+    else:
+        plans = validate_vfio_targets(
+            bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None,
+            vfio_driver=args.vfio_driver,
+        )
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
@@ -4270,7 +4322,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         pidfile=pidfile,
         acpi_rom=bool(acpi_rom_copy),
         machine_uuid=args.machine_uuid,
+        pci_ids=pci_ids or None,
     )
+    profile = (sys_root / "bus/pci/devices" / bdfs[0] / "vgpu_active_profile", args.profile_snapshot) if args.profile_snapshot else None
     if acpi_rom_ssdt is not None:  # the path is only knowable from the finished device plan
         try:
             path = guest_acpi_path(qemu_cmd, bdfs[0])
@@ -4361,15 +4415,16 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         flag.check()
         # Staging, builds and digests ran since the first taint check; AGENTS.md section 2: no GPU work after an oops.
         check_oops_taint(taint_file, "the first unbind")
-        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
-                              record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
-                              audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
+        if not args.mediated_vf:
+            ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
+                                  record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
+                                  audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
         check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
             qemu_cmd, log_out, args.timeout, digest=log_digest, pass_fds=lock_fds,
-            flag=flag, on_start=_guest_started)
+            flag=flag, on_start=_guest_started, profile=profile)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
         for line in serial_lines(out):
