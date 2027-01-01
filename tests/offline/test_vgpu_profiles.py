@@ -142,6 +142,7 @@ class ProfileTests(unittest.TestCase):
         gone = mock.Mock(pid=103); gone.poll.side_effect = [None, None, None]; gone.send_signal.side_effect = ProcessLookupError; gone.kill.side_effect = ProcessLookupError
         err = io.StringIO()
         with mock.patch.object(vgpu_profiles, "_descendant_pids", side_effect=[[4242], []]), \
+             mock.patch.object(vgpu_profiles.os, "getpgrp", return_value=9999), \
              mock.patch.object(vgpu_profiles.os, "getpgid", return_value=4242), \
              mock.patch.object(vgpu_profiles.os, "killpg", side_effect=[None, None, ProcessLookupError]) as killpg, \
              mock.patch.object(vgpu_profiles.os, "kill", side_effect=[None, None]), \

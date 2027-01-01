@@ -178,10 +178,11 @@ def _stop_guests(
 ) -> None:
     """Stop and reap started guest runners (SIGTERM, wait, then process-group SIGKILL)."""
     restore_handlers: list[tuple[signal.Signals, object]] = []
-    if threading.current_thread() is threading.main_thread():
-        for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            restore_handlers.append((handled_sig, signal.signal(handled_sig, signal.SIG_IGN)))
     try:
+        if threading.current_thread() is threading.main_thread():
+            for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                restore_handlers.append((handled_sig, signal.getsignal(handled_sig)))
+                signal.signal(handled_sig, signal.SIG_IGN)
         running = [guest for guest in guests if guest.poll() is None]
         if running:
             for guest in running:
@@ -237,21 +238,23 @@ def run_guests(applied: Sequence[tuple[str, str]], profiles: Sequence[dict[str, 
     restore_handlers: list[tuple[signal.Signals, object]] = []
     defer_signals = False
     pending_signal: int | None = None
-    if threading.current_thread() is threading.main_thread():
-        def _handle_cancel(signum: int, _frame: object) -> None:
-            nonlocal pending_signal
-            if defer_signals:
-                if pending_signal is None:
-                    pending_signal = signum
-                return
-            if signum == int(signal.SIGINT):
-                raise KeyboardInterrupt
-            raise SystemExit(128 + signum)
-        for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            if handled_sig is signal.SIGHUP and signal.getsignal(handled_sig) == signal.SIG_IGN:
-                continue
-            restore_handlers.append((handled_sig, signal.signal(handled_sig, _handle_cancel)))
     try:
+        if threading.current_thread() is threading.main_thread():
+            def _handle_cancel(signum: int, _frame: object) -> None:
+                nonlocal pending_signal
+                if defer_signals:
+                    if pending_signal is None:
+                        pending_signal = signum
+                    return
+                if signum == int(signal.SIGINT):
+                    raise KeyboardInterrupt
+                raise SystemExit(128 + signum)
+            for handled_sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous = signal.getsignal(handled_sig)
+                if handled_sig is signal.SIGHUP and previous == signal.SIG_IGN:
+                    continue
+                restore_handlers.append((handled_sig, previous))
+                signal.signal(handled_sig, _handle_cancel)
         for (vf, snapshot), profile in zip(applied, profiles, strict=True):
             with (logs / f"{vf}.log").open("w") as log:
                 defer_signals = True
