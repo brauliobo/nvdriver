@@ -2136,6 +2136,8 @@ fn invalidate_tlb(mem: &Ga10xMem, pdb: u64) -> Result<(), i32> {
 
 pub(crate) fn vf_tlb_invalidate(mem: &Ga10xMem, gfid: Gfid, pdb: u64) -> Result<(), i32> {
     // Arm the PF PRI MMU GFID selector for the 0x100cbc invalidate; clear it on every path.
+    // A selector-clear failure takes precedence over an invalidate error because leaving
+    // `VF_INVALIDATE_GFID` armed would misroute subsequent PF invalidations.
     let armed = mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26);
     let result = armed.and_then(|()| invalidate_tlb(mem, pdb));
     mem.regs.wr_checked(VF_INVALIDATE_GFID, 0).and(result)
@@ -3642,12 +3644,17 @@ mod tests {
             fn fixture_access_reset();
             fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
             fn fixture_tlb_invalidate_stuck(stuck: bool);
+            fn fixture_gsp_reg_touched(offset: u64) -> bool;
+            fn fixture_irq_regs(
+                model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
         }
         struct FixtureGuard;
         impl Drop for FixtureGuard {
             fn drop(&mut self) {
                 // SAFETY: fixture switches without pointer args; kernel-unit tests run single-threaded.
                 unsafe {
+                    fixture_irq_regs(None);
                     fixture_tlb_invalidate_stuck(false);
                     fixture_gsp_regs(false);
                 }
@@ -3697,9 +3704,11 @@ mod tests {
         assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc1);
         assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
 
-        // Timeout path: PF invalidate stays busy -> returns ETIMEDOUT and still clears VF_INVALIDATE_GFID.
-        // SAFETY: toggles stuck-TLB fixture flag and resets access log.
+        // Timeout path: PF invalidate stays busy -> returns ETIMEDOUT, skips VF invalidate, and clears GFID.
+        // SAFETY: re-initializes the single-threaded fixture register window and enables stuck-TLB mode.
         unsafe {
+            fixture_gsp_regs(false);
+            fixture_gsp_regs(true);
             fixture_tlb_invalidate_stuck(true);
             fixture_access_reset();
         }
@@ -3708,6 +3717,30 @@ mod tests {
         let armt = wt.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G2.get() << 26)).unwrap();
         let pft = wt.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c3)).unwrap();
         assert!(armt < pft);
+        // SAFETY: queries the single-threaded fixture touch table.
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE)) });
         assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // Simultaneous PF timeout + selector-clear write failure: selector-clear error wins and VF window is untouched.
+        unsafe extern "C" fn stuck_and_clear_fails(
+            _pci: *mut c_void,
+            offset: u64,
+            value: *mut u32,
+            is_write: bool,
+        ) -> i32 {
+            if offset == u64::from(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE) {
+                panic!("VF invalidate must not run after PF invalidate timeout");
+            }
+            if is_write && offset == u64::from(VF_INVALIDATE_GFID) && unsafe { *value } == 0 {
+                return EIO;
+            }
+            if !is_write && offset == 0x0010_0cbc {
+                unsafe { *value = 1 << 31 };
+            }
+            0
+        }
+        // SAFETY: installs single-threaded register model callback cleared by `FixtureGuard`.
+        unsafe { fixture_irq_regs(Some(stuck_and_clear_fails)) };
+        assert_eq!(vf_tlb_invalidate(&mem, G2, 0), Err(EIO));
     }
 }
