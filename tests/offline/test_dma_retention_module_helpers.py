@@ -1258,6 +1258,10 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         r_ok = self.run_sh(f'cd "{self.tmp}" && activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock && [ -n "$lock_holder_pid" ] && ! (true <&9) 2>/dev/null && ! flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && [ -z "$lock_holder_pid" ] && ! (true >&8) 2>/dev/null && flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && printf "ok\\n"', env)
         self.assertEqual((r_ok.returncode, r_ok.stdout.strip(), list(tmp_sub.iterdir())), (0, "ok", []), r_ok.stderr)
 
+        unsafe = self.tmp / "unsafe-tools"; unsafe.mkdir(); unsafe.chmod(0o777)
+        (unsafe / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{unsafe}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+
         (self.run_dir / "activation.pending").write_text("")
         self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
         self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock --recovery && release_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (0, []))

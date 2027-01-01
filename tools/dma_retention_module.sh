@@ -400,7 +400,8 @@ with_dma_retention_lock() (
 
 acquire_sudo_dma_retention_lock() {
     case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
-    _lock_helper=${activation_tools_dir:-$PWD/tools}/dma_retention_module.sh
+    case "${activation_tools_dir:-}" in /*) ;; *) echo "ABORT: activation_tools_dir must be an absolute path." >&2; return 1 ;; esac
+    _lock_helper=$activation_tools_dir/dma_retention_module.sh
     [ ! -L "$_lock_helper" ] && [ -f "$_lock_helper" ] || return 1
     sudo sh -c ':' || return 1
     lock_channels=$(mktemp -d -- "${TMPDIR:-/tmp}/nvdriver-lock.XXXXXX") || return 1
@@ -409,6 +410,9 @@ acquire_sudo_dma_retention_lock() {
     fi
     (
         sudo -n sh -c '
+            # Root checks the helper and its directory are owned by the running uid and not group/other-writable, then sources that same path.
+            [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+            [ -z "$(find "$1" "$(dirname "$1")" -maxdepth 0 \( ! -user "$(id -u)" -o -perm -020 -o -perm -002 \) -print)" ] || exit 1
             . "$1"
             acquire_dma_retention_lock "$2" || exit 1
             printf "locked\n"
