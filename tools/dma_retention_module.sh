@@ -975,3 +975,109 @@ activation_restore_alias_snapshot() (
     done
     activation_bind_aliases --bind "$@"
 )
+
+_activation_path_kind() {
+    [ "$#" -eq 1 ] && [ -n "$1" ] &&
+        activation_root sh -c 'if [ -f "$1" ]; then printf f; elif [ -e "$1" ] || [ -L "$1" ]; then printf e; else printf n; fi' _ "$1"
+}
+
+activation_refresh_dependencies() (
+    [ -n "${activation_kernel_release:-}" ] || return 0
+    case "$activation_kernel_release" in -*|*[[:space:]]*) return 1 ;; esac
+    activation_root depmod -a -- "$activation_kernel_release"
+)
+
+activation_publish_files() (
+    [ "${stage_dir:-}" != - ] || return 0
+    [ -n "${stage_dir:-}" ] && [ -n "${INSTALL_DIR:-}" ] || return 1
+    exchange_module_directories "$stage_dir" "$INSTALL_DIR" activation_root || return
+    activation_refresh_dependencies
+)
+
+activation_restore_files() (
+    [ "${stage_dir:-}" != - ] || return 0
+    [ -n "${stage_dir:-}" ] && [ -n "${INSTALL_DIR:-}" ] && [ -n "${dependency_restore_pending:-}" ] || return 1
+    live_identity=$(activation_identity "$INSTALL_DIR") || return
+    displaced_identity=$(activation_identity "$stage_dir") || return
+    if [ "$live_identity" = "${staged_identity:-}" ] && [ "$displaced_identity" = "${previous_identity:-}" ]; then
+        activation_root install -m 0644 -T -- /dev/null "$dependency_restore_pending" || return
+        exchange_module_directories "$INSTALL_DIR" "$stage_dir" activation_root || {
+            echo "ABORT: could not restore the previous installation at $stage_dir." >&2; return 1
+        }
+    elif [ "$live_identity" != "${previous_identity:-}" ] || [ "$displaced_identity" != "${staged_identity:-}" ]; then
+        echo "ABORT: cannot identify the previous and staged installations at $INSTALL_DIR and $stage_dir." >&2
+        return 1
+    else
+        pending=$(_activation_path_kind "$dependency_restore_pending") || return
+        [ "$pending" != n ] || return 0
+    fi
+    if ! activation_refresh_dependencies; then
+        echo "ABORT: could not refresh module dependencies after rollback. Preserving $stage_dir." >&2
+        return 1
+    fi
+)
+
+activation_commit() {
+    [ -n "${activation_pending:-}" ] || return 1
+    if [ "$#" -gt 0 ]; then "$@" || return; fi
+    activation_root rm -f -- "$activation_pending"
+}
+
+activation_save_configuration() (
+    [ "$#" -eq 1 ] && [ -n "${configuration_snapshot:-}" ] || return 1
+    case "$1" in
+        /*) case "$1" in *'
+'*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    activation_root install -d -m 0700 -- "$configuration_snapshot" || return
+    paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
+    if [ "$paths_kind" = f ]; then
+        saved=$(activation_root cat -- "$configuration_snapshot/paths") || return
+        if printf '%s\n' "$saved" | grep -Fxq -- "$1"; then return 0; fi
+    fi
+    path_kind=$(_activation_path_kind "$1") || return
+    if [ "$path_kind" != n ]; then
+        activation_root cp -a --parents -- "$1" "$configuration_snapshot" || return
+    fi
+    printf '%s\n' "$1" | activation_root tee -a -- "$configuration_snapshot/paths" >/dev/null
+)
+
+activation_write_configuration() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    target=$(activation_root readlink -f -- "$1") || return
+    activation_save_configuration "$target" || return
+    activation_root tee -- "$target" >/dev/null
+)
+
+activation_install_configuration() (
+    [ "$#" -eq 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    activation_save_configuration "$3" || return
+    activation_root install -m "$1" -T -- "$2" "$3"
+)
+
+activation_restore_configuration() (
+    [ -n "${configuration_snapshot:-}" ] || return 1
+    paths_kind=$(_activation_path_kind "$configuration_snapshot/paths") || return
+    [ "$paths_kind" = f ] || return 0
+    paths=$(activation_root cat -- "$configuration_snapshot/paths") || return
+    reload_systemd=0
+    while IFS= read -r path || [ -n "$path" ]; do
+        [ -n "$path" ] || continue
+        case "$path" in /*) ;; *) return 1 ;; esac
+        saved_kind=$(_activation_path_kind "$configuration_snapshot$path") || return
+        if [ "$saved_kind" != n ]; then
+            activation_root cp -a --remove-destination -- "$configuration_snapshot$path" "$path" || return
+        else
+            activation_root rm -f -- "$path" || return
+        fi
+        case "$path" in
+            /etc/systemd/system/*|/run/systemd/system/*|/usr/lib/systemd/system/*) reload_systemd=1 ;;
+        esac
+    done <<RECORD
+$paths
+RECORD
+    if [ "$reload_systemd" -eq 1 ]; then
+        activation_root systemctl daemon-reload
+    fi
+)

@@ -843,6 +843,90 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         for cmd in ("activation_snapshot_aliases", "activation_bind_aliases --bind nvidia0"):
             self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" {cmd}').returncode, 1, cmd)
 
+    def test_publish_restore_depmod_and_commit_helpers(self):
+        dep_log = self.tmp / "depmod.log"
+        self.write_stub("depmod", f'printf "%s\\n" "$*" >> "{dep_log}"')
+        self.assertEqual((self.run_sh("activation_refresh_dependencies").returncode, dep_log.exists()), (0, False))
+        self.assertEqual((self.run_sh("activation_kernel_release=6.8.0-test activation_refresh_dependencies").returncode, dep_log.read_text().splitlines()), (0, ["-a -- 6.8.0-test"]))
+        for bad in ("-x", "6.8 bad"):
+            self.assertEqual(self.run_sh(f'activation_kernel_release="{bad}" activation_refresh_dependencies').returncode, 1, bad)
+
+        live, stage, dep_pend = self.tmp / "live", self.tmp / "stage", self.tmp / "dep.pending"
+        live.mkdir(); stage.mkdir(); (live / "v").write_text("old"); (stage / "v").write_text("new")
+        prev_st, stg_st = live.stat(), stage.stat()
+        prev_id, stg_id = f"{prev_st.st_dev}:{prev_st.st_ino}", f"{stg_st.st_dev}:{stg_st.st_ino}"
+        env = f'INSTALL_DIR="{live}" stage_dir="{stage}" previous_identity="{prev_id}" staged_identity="{stg_id}" dependency_restore_pending="{dep_pend}" activation_kernel_release=6.8.0'
+        dep_log.unlink()
+        self.assertEqual((self.run_sh(f'stage_dir=- activation_publish_files').returncode, self.run_sh(f'stage_dir=- activation_restore_files').returncode, dep_log.exists()), (0, 0, False))
+        self.assertEqual((self.run_sh("activation_publish_files").returncode, self.run_sh("activation_restore_files").returncode), (1, 1))
+        r_pub = self.run_sh(f"{env} activation_publish_files")
+        self.assertEqual((r_pub.returncode, (live / "v").read_text(), (stage / "v").read_text(), dep_log.read_text().splitlines()), (0, "new", "old", ["-a -- 6.8.0"]), r_pub.stderr)
+
+        dep_log.unlink()
+        r_res = self.run_sh(f"{env} activation_restore_files")
+        self.assertEqual((r_res.returncode, (live / "v").read_text(), (stage / "v").read_text(), dep_pend.is_file(), dep_log.read_text().splitlines()), (0, "old", "new", True, ["-a -- 6.8.0"]), r_res.stderr)
+        dep_log.unlink()
+        r_rep = self.run_sh(f"{env} activation_restore_files")
+        self.assertEqual((r_rep.returncode, dep_log.read_text().splitlines()), (0, ["-a -- 6.8.0"]), r_rep.stderr)
+        dep_pend.unlink(); dep_log.unlink()
+        self.assertEqual((self.run_sh(f"{env} activation_restore_files").returncode, dep_log.exists()), (0, False))
+
+        r_mis = self.run_sh(f'INSTALL_DIR="{live}" stage_dir="{stage}" previous_identity="0:0" staged_identity="{stg_id}" dependency_restore_pending="{dep_pend}" activation_restore_files')
+        self.assertEqual((r_mis.returncode, "cannot identify the previous and staged installations" in r_mis.stderr), (1, True))
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f"activation_via_sudo=1 {env} activation_restore_files").returncode, 0)
+        finally:
+            sudo_stub.unlink()
+        self.write_stub("depmod", "exit 1"); dep_pend.write_text("")
+        r_df = self.run_sh(f"{env} activation_restore_files")
+        self.assertEqual((r_df.returncode, "could not refresh module dependencies after rollback" in r_df.stderr), (1, True))
+
+        pend = self.run_dir / "activation.pending"; pend.write_text("x"); cb_log = self.tmp / "commit.log"
+        self.assertEqual(self.run_sh("activation_commit").returncode, 1)
+        self.assertEqual((self.run_sh(f'activation_pending="{pend}" activation_commit false').returncode, pend.exists()), (1, True))
+        r_cm = self.run_sh(f'cb() {{ printf "%s\\n" "$*" > "{cb_log}"; }}; activation_pending="{pend}" activation_commit cb ok')
+        self.assertEqual((r_cm.returncode, pend.exists(), cb_log.read_text().strip()), (0, False, "ok"), r_cm.stderr)
+
+    def test_configuration_snapshot_write_install_and_restore(self):
+        snap, cfg_dir = self.tmp / "cfg-snap", self.tmp / "etc"
+        cfg_dir.mkdir(); existing = cfg_dir / "mod.conf"; existing.write_text("orig\n")
+        created = cfg_dir / "new.conf"; src = self.tmp / "src.conf"; src.write_text("installed\n")
+        link = cfg_dir / "link.conf"; os.symlink(existing, link)
+        env = f'configuration_snapshot="{snap}"'
+
+        self.assertEqual(self.run_sh(f"{env} activation_restore_configuration").returncode, 0)
+        r_sv = self.run_sh(f'{env} activation_save_configuration "{existing}" && {env} activation_save_configuration "{existing}" && {env} activation_save_configuration "{created}"')
+        self.assertEqual((r_sv.returncode, (snap / "paths").read_text().splitlines()), (0, [str(existing), str(created)]), r_sv.stderr)
+        r_wr = self.run_sh(f'printf "written\\n" | {env} activation_write_configuration "{link}"')
+        self.assertEqual((r_wr.returncode, existing.read_text(), (snap / "paths").read_text().splitlines()), (0, "written\n", [str(existing), str(created)]), r_wr.stderr)
+        r_in = self.run_sh(f'{env} activation_install_configuration 0644 "{src}" "{created}"')
+        self.assertEqual((r_in.returncode, created.read_text()), (0, "installed\n"), r_in.stderr)
+        r_rs = self.run_sh(f"{env} activation_restore_configuration")
+        self.assertEqual((r_rs.returncode, existing.read_text(), created.exists()), (0, "orig\n", False), r_rs.stderr)
+
+        sc_log, rm_log = self.tmp / "systemctl.log", self.tmp / "rm.log"
+        self.write_stub("systemctl", f'printf "%s\\n" "$*" >> "{sc_log}"')
+        self.write_stub("rm", f'printf "%s\\n" "$*" >> "{rm_log}"')
+        (snap / "paths").write_text("/etc/systemd/system/nvdriver-test.service\n")
+        r_sd = self.run_sh(f"{env} activation_restore_configuration")
+        self.assertEqual((r_sd.returncode, sc_log.read_text().splitlines(), rm_log.read_text().splitlines()), (0, ["daemon-reload"], ["-f -- /etc/systemd/system/nvdriver-test.service"]), r_sd.stderr)
+
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f"activation_via_sudo=1 {env} activation_restore_configuration").returncode, 0)
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 {env} activation_save_configuration "{existing}"').returncode, 0)
+        finally:
+            sudo_stub.unlink()
+        for bad in (
+            f'{env} activation_save_configuration rel/path',
+            f'{env} activation_save_configuration "$(printf "/a\\n/b")"',
+            f'{env} activation_write_configuration ""',
+            f'{env} activation_install_configuration 0644 "{src}" ""',
+            "activation_restore_configuration",
+        ):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
 
 if __name__ == "__main__":
     unittest.main()
