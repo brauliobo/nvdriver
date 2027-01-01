@@ -318,7 +318,13 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                                  "selected stock source need it")
             staged_list = [ko]
             if found["nvidia-uvm"] is not None:
-                staged_list.append(stage_kmod(Path(found["nvidia-uvm"]), dst_dir, "nvidia-uvm", dir_fd=dfd, trusted_owner=bool(override)))
+                uvm_ko = stage_kmod(Path(found["nvidia-uvm"]), dst_dir, "nvidia-uvm", dir_fd=dfd, trusted_owner=bool(override))
+                uvm_ver = module_version(uvm_ko)
+                if override is None and ver is not None and uvm_ver is not None and uvm_ver != ver:
+                    ko.unlink(missing_ok=True)
+                    uvm_ko.unlink(missing_ok=True)
+                    continue
+                staged_list.append(uvm_ko)
             mods = {}
             for staged in staged_list:
                 digest = file_sha256(str(staged))
@@ -906,6 +912,13 @@ def require_own_iommu_group(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
     members = {p.name for p in group.iterdir()} if group.is_dir() else set()
     if members != {bdf}:
         raise RuntimeError(f"{bdf} needs its own IOMMU group (members: {sorted(members)})")
+
+
+def validate_mediated_vf(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
+    """Confirm `bdf` is an SR-IOV VF bound to `nvidia_rs_vfio_pci` in its own IOMMU group."""
+    if bound_driver(bdf, sys_root=sys_root) != "nvidia_rs_vfio_pci" or not (sys_root / "bus/pci/devices" / bdf / "physfn").is_symlink():
+        raise RuntimeError(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
+    require_own_iommu_group(bdf, sys_root=sys_root)
 
 
 def check_no_gpu_framebuffer(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
@@ -4203,11 +4216,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     stock_series = MEDIATED_GUEST_SERIES if args.mediated_vf else None
     if args.mediated_vf:
-        bdf = bdfs[0]
-        if bound_driver(bdf, sys_root=sys_root) != "nvidia_rs_vfio_pci" or not (sys_root / "bus/pci/devices" / bdf / "physfn").is_symlink():
-            ap.error(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
         try:
-            require_own_iommu_group(bdf, sys_root=sys_root)
+            validate_mediated_vf(bdfs[0], sys_root=sys_root)
         except RuntimeError as error:
             ap.error(str(error))
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
@@ -4410,6 +4420,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                                   record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
                                   audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
         else:
+            validate_mediated_vf(bdfs[0], sys_root=sys_root)
             check_vfio_reset_methods(bdfs, sys_root=sys_root)
         check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
