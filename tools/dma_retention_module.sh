@@ -106,8 +106,11 @@ retention_has_refcount() (
 )
 
 activation_core_has_id() (
-    [ -n "${1:-}" ] || return 1
-    loaded_id=$(activation_root cat "$nvdriver_sysfs_module_root/nvidia_rs/parameters/activation_id" 2>/dev/null) || return
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    param=$nvdriver_sysfs_module_root/nvidia_rs/parameters/activation_id
+    kind=$(_activation_path_kind "$param") || return 2
+    [ "$kind" = f ] || return 1
+    loaded_id=$(activation_root cat -- "$param") || return 2
     [ "$loaded_id" = "$1" ]
 )
 
@@ -1108,3 +1111,127 @@ RECORD
     fi
     return "$restore_rc"
 )
+
+_activation_write_atomic() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] || return 1
+    tmp=''
+    trap '[ -z "$tmp" ] || activation_root rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    tmp=$(activation_root mktemp -- "$(dirname -- "$1")/.tmp.XXXXXX") || return
+    printf '%s\n' "$2" | activation_root tee -- "$tmp" >/dev/null &&
+        activation_root chmod 0600 -- "$tmp" && activation_root mv -fT -- "$tmp" "$1" || return
+    tmp=''
+)
+
+activation_remove_replacement() {
+    [ "$#" -gt 0 ] && [ -n "$1" ] || return 1
+    _id_rc=0; activation_core_has_id "${activation_id:-}" || _id_rc=$?
+    if [ "$_id_rc" -ne 0 ]; then
+        if [ "$_id_rc" -eq 1 ]; then
+            echo "ABORT: the loaded nvidia_rs core was not activated by this ${activation_label:-install}; unload it, then retry." >&2
+            if [ -n "${legacy_restore_pending:-}" ]; then
+                _leg=$(_activation_path_kind "$legacy_restore_pending") || return
+                [ "$_leg" != f ] || echo "A legacy core restore was in progress. See interrupted rollback in docs/INSTALL.md." >&2
+            fi
+        fi
+        return "$_id_rc"
+    fi
+    "$@"
+}
+
+activation_previous_core_is_loaded() (
+    [ -n "${restore_dir:-}" ] || return 1
+    snap_dir=$(activation_snapshot_root "$restore_dir") || return
+    core=$nvdriver_sysfs_module_root/nvidia_rs
+    activation_root cmp -s -- "$snap_dir/core-build-id" "$core/notes/.note.gnu.build-id" || return
+    instance=$(activation_identity "$core") || return
+    override='' target='' id_rc=0
+    activation_core_has_id "${restore_activation_id:-}" || id_rc=$?
+    if [ "$id_rc" -eq 0 ]; then
+        override=activation_id; target=${activation_restore_target:-}
+    elif [ "$id_rc" -ne 1 ]; then
+        return "$id_rc"
+    else
+        leg=n
+        [ -z "${legacy_restore_pending:-}" ] || leg=$(_activation_path_kind "$legacy_restore_pending") || return
+        if [ "$instance" != "${previous_core_instance:-}" ] || [ "$leg" = f ]; then
+            [ -n "${restored_core_snapshot:-}" ] && rs_kind=$(_activation_path_kind "$restored_core_snapshot") || return
+            [ "$rs_kind" = f ] && activation_root grep -Fxq -- "$instance" "$restored_core_snapshot" || return
+            target=${activation_restore_target:-}
+        fi
+    fi
+    activation_loader --check-saved-core-options "$restore_dir" "$override" "$target"
+)
+
+activation_record_replacement() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    saved=$1/replacement/nvidia_rs_dma_retention.ko
+    saved_kind=$(_activation_path_kind "$saved") || return
+    if [ "$saved_kind" = f ]; then
+        id1=$(activation_root stat -L -c '%d:%i' -- "$saved") &&
+            id2=$(activation_root stat -L -c '%d:%i' -- "$2") || return
+        [ "$id1" != "$id2" ] || return 0
+    fi
+    activation_root install -d -m 0700 -- "$1/replacement" && activation_root cp -- "$2" "$saved"
+)
+
+activation_preflight_retention() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    activation_record_replacement "$1" "$2" || return
+    policy=$(configured_retention_policy) || return
+    _activation_write_atomic "$1/replacement/retention-policy" "$policy" || return
+    prepare_dma_retention_with_policy preflight "$1/replacement/nvidia_rs_dma_retention.ko" ${policy:+"$policy"}
+)
+
+activation_load_recorded_retention() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    policy=$(activation_root cat -- "$1/replacement/retention-policy") || return
+    prepare_dma_retention_with_policy load "$1/replacement/nvidia_rs_dma_retention.ko" ${policy:+"$policy"}
+)
+
+activation_restore_snapshot() (
+    [ -n "${restore_dir:-}" ] || return 1
+    override='' core=$nvdriver_sysfs_module_root/nvidia_rs
+    snap_dir=$(activation_snapshot_root "$restore_dir") || return
+    no_core=$(_activation_path_kind "$snap_dir/no-core") || return
+    if [ "$no_core" = f ]; then activation_loader --recover-pair "$restore_dir"; return; fi
+    if [ -d "$core" ]; then activation_previous_core_is_loaded && activation_loader --recover-pair "$restore_dir"; return; fi
+    has_id=$(_activation_path_kind "$snap_dir/parameter.activation_id") || return
+    if [ "$has_id" = f ]; then
+        [ -n "${restore_activation_id:-}" ] || return 1
+        override="activation_id=$restore_activation_id"
+    else
+        [ -n "${legacy_restore_pending:-}" ] && activation_root touch -- "$legacy_restore_pending" || return
+    fi
+    activation_loader --recover-pair "$restore_dir" "$override" "${activation_restore_target:-}" || return
+    if [ -z "$override" ]; then
+        [ -n "${restored_core_snapshot:-}" ] && restored=$(activation_identity "$core") &&
+            _activation_write_atomic "$restored_core_snapshot" "$restored" || return
+    fi
+    activation_previous_core_is_loaded || {
+        echo "ABORT: recovery incomplete; the loaded nvidia_rs core differs from the saved activation." >&2; return 1
+    }
+)
+
+activation_recover_disk() (
+    [ -n "${disk_rollback_done:-}" ] || return 1
+    done_kind=$(_activation_path_kind "$disk_rollback_done") || return
+    [ "$done_kind" != f ] || return 0
+    activation_restore_files && activation_restore_configuration && activation_root touch -- "$disk_rollback_done"
+)
+
+activation_recover_devices() {
+    [ "$#" -eq 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    "$1" || return
+    if [ -d "$nvdriver_sysfs_module_root/nvidia_rs" ] && ! activation_previous_core_is_loaded; then
+        activation_remove_replacement "$2" || return
+    fi
+    "$1" || return
+    activation_restore_snapshot || return
+    "$3"
+}
+
+activation_recover() {
+    activation_recover_disk || return
+    [ "${journal_kind:-}" = disk ] || activation_recover_devices "$@"
+}

@@ -944,6 +944,66 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         ):
             self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
 
+    def test_core_identity_replacement_and_preflight_helpers(self):
+        core = self.sysfs / "nvidia_rs"
+        (core / "parameters").mkdir(parents=True); (core / "notes").mkdir(parents=True)
+        (core / "parameters" / "activation_id").write_text("act-1\n")
+        (core / "notes" / ".note.gnu.build-id").write_bytes(b"BID1")
+        restore, tdir, log = self.tmp / "rst", self.tmp / "tdir", self.tmp / "ldr.log"
+        restore.mkdir(); tdir.mkdir(); (restore / "core-build-id").write_bytes(b"BID1")
+        ldr = tdir / "load_nvdriver_module.sh"
+        ldr.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'); ldr.chmod(0o755)
+        self.assertEqual((self.run_sh("activation_core_has_id act-1").returncode, self.run_sh("activation_core_has_id other").returncode, self.run_sh('activation_core_has_id ""').returncode), (0, 1, 1))
+        leg = restore / "legacy-restore-pending"; leg.write_text("")
+        r_mis = self.run_sh(f'activation_id=other legacy_restore_pending="{leg}" activation_remove_replacement echo ran')
+        self.assertEqual((r_mis.returncode, "not activated by this install" in r_mis.stderr, "legacy core restore" in r_mis.stderr, r_mis.stdout), (1, True, True, ""))
+        self.assertEqual((self.run_sh('activation_id=act-1 activation_remove_replacement printf ok').stdout, self.run_sh("activation_id=act-1 activation_remove_replacement").returncode), ("ok", 1))
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            r_sf = self.run_sh(f'activation_via_sudo=1 activation_id=act-1 activation_remove_replacement echo ran')
+            self.assertEqual((self.run_sh("activation_via_sudo=1 activation_core_has_id act-1").returncode, r_sf.returncode, "not activated" in r_sf.stderr), (2, 2, False))
+        finally:
+            sudo_stub.unlink()
+
+        inst = f"{core.stat().st_dev}:{core.stat().st_ino}"
+        rs_snap = restore / "restored-core-instance"; rs_snap.write_text(f"{inst}\n")
+        env = f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{inst}" legacy_restore_pending="{leg}" restored_core_snapshot="{rs_snap}" activation_restore_target="t=1"'
+        self.assertEqual((self.run_sh(f'{env} restore_activation_id=act-1 activation_previous_core_is_loaded').returncode, self.run_sh(f'{env} restore_activation_id=other activation_previous_core_is_loaded').returncode), (0, 0))
+        self.assertEqual(log.read_text().splitlines(), [f"--locked --check-saved-core-options {restore} activation_id t=1", f"--locked --check-saved-core-options {restore}  t=1"])
+        rs_snap.write_text("0:0\n")
+        self.assertNotEqual(self.run_sh(f'{env} restore_activation_id=other activation_previous_core_is_loaded').returncode, 0)
+
+        img = self.tmp / "ret.ko"; img.write_bytes(b"RET"); op_log = self.tmp / "ret_ops.log"
+        self.write_stub("modprobe", 'echo "options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.0"')
+        self.write_stub("modinfo", 'printf "retained_dma_flr:bdf\\n"')
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{op_log}"')
+        self.assertEqual(self.run_sh(f'activation_preflight_retention "{restore}" "{img}" && activation_record_replacement "{restore}" "{restore}/replacement/nvidia_rs_dma_retention.ko" && activation_load_recorded_retention "{restore}"').returncode, 0)
+        self.assertEqual(((restore / "replacement" / "retention-policy").read_text(), op_log.read_text().splitlines()), ("retained_dma_flr=0000:b3:00.0\n", [f"{restore}/replacement/nvidia_rs_dma_retention.ko retained_dma_flr=0000:b3:00.0"]))
+        tee_stub = self.write_stub("tee", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f'activation_preflight_retention "{restore}" "{img}"').returncode, 0)
+            self.assertEqual(list((restore / "replacement").glob(".tmp.*")), [])
+        finally: tee_stub.unlink()
+
+    def test_snapshot_restore_and_recovery_helpers(self):
+        restore, tdir, log = self.tmp / "rec", self.tmp / "tdir", self.tmp / "rec.log"
+        restore.mkdir(); tdir.mkdir(); core = self.sysfs / "nvidia_rs"
+        ldr = tdir / "load_nvdriver_module.sh"
+        ldr.write_text(f'#!/bin/sh\nprintf "ldr:%s\\n" "$*" >> "{log}"\ncase "$*" in *--recover-pair*) [ -f "{restore}/no-core" ] && exit 0; mkdir -p "{core}/notes" "{core}/parameters"; printf "BID1" > "{core}/notes/.note.gnu.build-id"; case "$*" in *activation_id=restore-1*) printf "restore-1\\n" > "{core}/parameters/activation_id" ;; esac ;; esac\n')
+        ldr.chmod(0o755); (restore / "no-core").write_text("")
+        base = f'activation_tools_dir="{tdir}" restore_dir="{restore}" restore_activation_id=restore-1 legacy_restore_pending="{restore}/leg" restored_core_snapshot="{restore}/rs" disk_rollback_done="{restore}/done" stage_dir=- configuration_snapshot="{restore}/cfg"'
+        self.assertEqual((self.run_sh(f"{base} activation_restore_snapshot").returncode, log.read_text().splitlines()), (0, [f"ldr:--locked --recover-pair {restore}"]))
+        (restore / "no-core").unlink(); (restore / "core-build-id").write_bytes(b"BID1"); (restore / "parameter.activation_id").write_text("old\n"); log.unlink()
+        self.assertEqual((self.run_sh(f"{base} activation_restore_snapshot").returncode, f"ldr:--locked --recover-pair {restore} activation_id=restore-1 " in log.read_text()), (0, True))
+        for p in (core / "parameters/activation_id", core / "notes/.note.gnu.build-id"): p.unlink()
+        (core / "parameters").rmdir(); (core / "notes").rmdir(); core.rmdir(); (restore / "parameter.activation_id").unlink(); log.unlink()
+        self.assertEqual((self.run_sh(f"{base} activation_restore_snapshot").returncode, (restore / "leg").is_file(), (restore / "rs").is_file()), (0, True, True))
+        self.assertEqual((self.run_sh(f"{base} journal_kind=disk activation_recover").returncode, (restore / "done").is_file()), (0, True))
+        (core / "notes/.note.gnu.build-id").write_bytes(b"OTHER"); (core / "parameters/activation_id").write_text("act-new\n")
+        ev = self.tmp / "ev.log"
+        rec_sh = f'v() {{ echo v >> "{ev}"; }}; td() {{ echo td >> "{ev}"; rm -rf "{core}"; }}; rd() {{ echo rd >> "{ev}"; }}; {base} journal_kind=activation activation_id=act-new activation_recover v td rd'
+        self.assertEqual((self.run_sh(rec_sh).returncode, ev.read_text().splitlines()), (0, ["v", "td", "v", "rd"]))
+
 
 if __name__ == "__main__":
     unittest.main()
