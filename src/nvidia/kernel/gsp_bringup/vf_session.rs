@@ -9,7 +9,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::ga10x::is_ga10x_ambiguous_staged;
-use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
+use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT};
 use crate::ga10x_mem;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
@@ -21,7 +21,7 @@ use nv_rs_core::{
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
         vf_client_fields::{self, ClientFields},
     },
-    le::{get as le_get, idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero}},
+    le::{get as le_get, idx::{copy, put_u32 as wr32, put_u64 as wr64, u16 as rd16, u32 as rd32, u64 as rd64, zero}},
     rmapi::{r620_translate::CMD_BINARY_API_108, status},
     vgpu_mediator::{
         CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
@@ -1401,6 +1401,111 @@ pub(crate) fn copy_vf_fifo_device_info(
     Err(status::INVALID_STATE)
 }
 
+/// Encodes `0x2080_0a5c` static interrupt and subtree tables into guest `VGPU_STATIC_DATA`
+/// (`0xbca0..0xbea8`, `0x12648..0x12688`) and resolves `notif_count` notifier `mc_eng` tags at
+/// `0x1584..0x1584 + notif_count * 8` to non-stall vectors.
+pub(crate) fn encode_vf_intr_tables(
+    table: &[u8], sd: &mut [u8], notif_count: usize,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    if table.len() < nv_rs_core::gpu::ga10x_gsp::INTR_KERNEL_TABLE_BYTES_580
+        || sd.len() < 0x12688 || notif_count > 256
+    {
+        return None;
+    }
+    zero(&mut sd[0xbca0..0xbca0 + 0x208]);
+    let subtree = &table[0x808..table.len().min(0x848)];
+    let dst = &mut sd[0x12648..0x12688];
+    copy(&mut dst[..subtree.len()], subtree);
+    zero(&mut dst[subtree.len()..]);
+    let table_len = (rd32(table, 0) as usize).min(128);
+    let (mut static_cnt, mut has_doorbell, mut max_static_vec, mut max_notif_vec) =
+        (0usize, false, 0u32, 0u32);
+    let write_static = |sd: &mut [u8], idx: usize, ty: u32, mask: u32, v: u32| {
+        let off = 0xbca0 + 4 + idx * 16;
+        wr32(sd, off, ty); wr32(sd, off + 4, mask); wr32(sd, off + 8, v); wr32(sd, off + 12, v);
+    };
+    for i in 0..table_len {
+        let eoff = 4 + i * 16;
+        let eng_idx = rd16(table, eoff);
+        let (pmc_mask, vec_stall, vec_nonstall) =
+            (rd32(table, eoff + 4), rd32(table, eoff + 8), rd32(table, eoff + 12));
+        let intr_type = match eng_idx {
+            61 => 1, 63 => 2, 64 => 3, 59 => 4, 62 => 5, 60 => 6, 1 => 7, 73 => 8,
+            160..=167 => 9 + u32::from(eng_idx - 160),
+            _ => 0,
+        };
+        if intr_type != 0 && static_cnt < 32 {
+            let v = if vec_stall < 256 { vec_stall } else if vec_nonstall < 256 { vec_nonstall } else { u32::MAX };
+            if v < 256 && v > max_static_vec { max_static_vec = v; }
+            if intr_type == 8 { has_doorbell = true; }
+            write_static(sd, static_cnt, intr_type, pmc_mask, v);
+            static_cnt += 1;
+        }
+    }
+    if !has_doorbell && static_cnt < 32 {
+        write_static(sd, static_cnt, 8, u32::MAX, 129);
+        static_cnt += 1;
+    }
+    wr32(sd, 0xbca0, static_cnt as u32);
+    let safe_gin = table.get(0x848..0x84c).map_or(255, |gin| rd32(gin, 0).min(255));
+    wr32(sd, 0xbca0 + 0x204, safe_gin);
+    for k in 0..notif_count {
+        let off = 0x1588 + k * 8;
+        let mc_eng = rd32(sd, off);
+        let mut found = u32::MAX;
+        for i in 0..table_len {
+            let eoff = 4 + i * 16;
+            if u32::from(rd16(table, eoff)) == mc_eng {
+                let vec_nonstall = rd32(table, eoff + 12);
+                if vec_nonstall < 256 { found = vec_nonstall; }
+                break;
+            }
+        }
+        if found < 256 && found > max_notif_vec { max_notif_vec = found; }
+        wr32(sd, off, found);
+    }
+    Some((static_cnt as u32, table_len as u32, max_static_vec, safe_gin, max_notif_vec))
+}
+
+/// Rejects an unavailable-device all-ones readback on either 32-bit half of a 64-bit PDB entry
+/// so an unreadable instance-block word can never be mistaken for an entry needing no rewrite.
+pub(crate) fn check_pdb_entry(entry: Result<u64, i32>) -> Result<u64, i32> {
+    match entry {
+        Ok(v) if (v as u32) == u32::MAX || ((v >> 32) as u32) == u32::MAX => Err(EIO),
+        other => other,
+    }
+}
+
+/// Rewrites in-window VRAM PDB SPAs (`0x200` and subcontexts `0x2a0 + sc * 16`) to VF GPAs,
+/// replaying any interrupted `pending_write` first and preserving it on write failure.
+pub(crate) fn patch_vf_pdb_entries(
+    slot_base: u64, slot_bytes: u64, instance: VfChannelBacking,
+    pdb_flush_pending: &mut bool, pending_write: &mut PendingPdbWrite,
+    mut read_entry: impl FnMut(u64) -> Result<u64, i32>,
+    mut write_entry: impl FnMut(u64, u64) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if pending_write.active {
+        *pdb_flush_pending = true;
+        write_entry(pending_write.addr, pending_write.value)?;
+        *pending_write = PendingPdbWrite::NONE;
+    }
+    for off in core::iter::once(0x200).chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
+        let Some(addr) = instance.address(off, 8) else { return Ok(()); };
+        let entry = check_pdb_entry(read_entry(addr))?;
+        let spa = entry & 0xff_ffff_f000;
+        if entry & 3 == 0
+            && let Some(gpa) = spa.checked_sub(slot_base).filter(|&gpa| gpa < slot_bytes)
+        {
+            let patched = (entry & !0xff_ffff_f000) | gpa;
+            *pdb_flush_pending = true;
+            *pending_write = PendingPdbWrite { addr, value: patched, active: true };
+            write_entry(addr, patched)?;
+            *pending_write = PendingPdbWrite::NONE;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2290,5 +2395,90 @@ mod tests {
         for (sl, pl, st) in [(0x1de0 + 8 * 3468, 12 + 32 * 100, 71), (0x1de0 + 8 * 3468, 12 + 32 * 100, 109), (0x1de0 + 8 * 3468, 12 + 32 * 100 - 1, 100), (0x1de0 + 8 * 3468 - 1, 12 + 32 * 100, 100)] {
             assert_eq!(copy_vf_fifo_device_info(&mut sd[..sl], &mut p[..pl], st, &mut mask, |_| panic!("called")), Err(status::INVALID_PARAM_STRUCT));
         }
+    }
+
+    #[test]
+    fn encode_vf_intr_tables_maps_synthesizes_resolves_and_guards() {
+        let put_e = |t: &mut [u8], i: usize, eng: u16, mask: u32, vs: u32, vn: u32| {
+            let o = 4 + i * 16;
+            t[o..o + 2].copy_from_slice(&eng.to_le_bytes());
+            wr32(t, o + 4, mask); wr32(t, o + 8, vs); wr32(t, o + 12, vn);
+        };
+        let (mut sd, mut t) = (vec![0xa5u8; 0x1268c], vec![0u8; 0x850]);
+        t[0x808..0x848].fill(0x66);
+        wr32(&mut t, 0x848, 300);
+        wr32(&mut t, 0, 5);
+        put_e(&mut t, 0, 61, 0x11, 20, 99);
+        put_e(&mut t, 1, 63, 0x22, 300, 40);
+        put_e(&mut t, 2, 167, 0x33, 300, 400);
+        put_e(&mut t, 3, 999, 0x44, 10, 55);
+        put_e(&mut t, 4, 1, 0x55, 70, 500);
+        for (k, tag) in [999u32, 1, 777].into_iter().enumerate() { wr32(&mut sd, 0x1588 + k * 8, tag); }
+        assert_eq!(encode_vf_intr_tables(&t[..0x840], &mut sd, 3), Some((5, 5, 70, 255, 55)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca0 + 0x204)), (5, 255));
+        assert_eq!([rd32(&sd, 0xbca4), rd32(&sd, 0xbca8), rd32(&sd, 0xbcac), rd32(&sd, 0xbcb0)], [1, 0x11, 20, 20]);
+        assert_eq!([rd32(&sd, 0xbcb4), rd32(&sd, 0xbcbc), rd32(&sd, 0xbcc4), rd32(&sd, 0xbccc)], [2, 40, 16, u32::MAX]);
+        assert_eq!([rd32(&sd, 0xbce4), rd32(&sd, 0xbce8), rd32(&sd, 0xbcec), rd32(&sd, 0xbcf0)], [8, u32::MAX, 129, 129]);
+        assert!(sd[0xbcf4..0xbca0 + 0x204].iter().all(|&b| b == 0));
+        assert_eq!((rd32(&sd, 0x1588), rd32(&sd, 0x1590), rd32(&sd, 0x1598)), (55, u32::MAX, u32::MAX));
+        assert_eq!((&sd[0x12648..0x12680], &sd[0x12680..0x12688], &sd[0x12688..]), (&[0x66; 56][..], &[0; 8][..], &[0xa5; 4][..]));
+        assert_eq!((sd[0x159c], sd[0xbc9f], sd[0xbca0 + 0x208], sd[0x12647]), (0xa5, 0xa5, 0xa5, 0xa5));
+
+        wr32(&mut t, 0, 2);
+        put_e(&mut t, 0, 73, 0x77, 32, 42);
+        put_e(&mut t, 1, 59, 0x88, 12, 13);
+        wr32(&mut sd, 0x1588, 73);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 1), Some((2, 2, 32, 255, 42)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca4), rd32(&sd, 0xbca8), rd32(&sd, 0xbcac), rd32(&sd, 0x1588)), (2, 8, 0x77, 32, 42));
+        assert!(sd[0xbcc4..0xbca0 + 0x204].iter().all(|&b| b == 0) && &sd[0x12648..0x12688] == &[0x66; 64]);
+        wr32(&mut t, 0x848, 37);
+        wr32(&mut t, 0, 33);
+        for i in 0..33 { put_e(&mut t, i, 60, i as u32, 10, 11); }
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 0), Some((32, 33, 10, 37, 0)));
+        assert_eq!((rd32(&sd, 0xbca0), rd32(&sd, 0xbca0 + 0x204), rd32(&sd, 0xbca4 + 31 * 16)), (32, 37, 6));
+        assert_eq!(encode_vf_intr_tables(&t[..0x83f], &mut sd, 0), None);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd[..0x12687], 0), None);
+        assert_eq!(encode_vf_intr_tables(&t, &mut sd, 257), None);
+    }
+
+    #[test]
+    fn check_pdb_entry_and_patch_vf_pdb_entries_rewrite_and_replay() {
+        assert_eq!((check_pdb_entry(Ok(u64::from(u32::MAX))), check_pdb_entry(Ok(u64::from(u32::MAX) << 32)), check_pdb_entry(Err(-19)), check_pdb_entry(Ok(0x1000))), (Err(EIO), Err(EIO), Err(-19), Ok(0x1000)));
+        let (base, bytes) = (0x2_4000_0000u64, 0x0400_0000u64);
+        let inst = VfChannelBacking { gpa: 0x2000, spa: base + 0x2000, bytes: 0x1000 };
+        let (mut flush, mut pend, mut writes) = (false, PendingPdbWrite::NONE, Vec::new());
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| {
+            Ok(match a - inst.spa {
+                0x200 => (base + 0x4000) | 0x4,
+                0x2a0 => (base + 0x8000) | 0x8,
+                0x2b0 => (base + 0x9000) | 0x2,
+                0x2c0 => (base - 0x1000) | 0x4,
+                0x2d0 => (base + bytes) | 0x4,
+                _ => 0x0002_0002,
+            })
+        }, |a, v| { writes.push((a - inst.spa, v)); Ok(()) }), Ok(()));
+        assert_eq!((flush, pend.active, writes), (true, false, vec![(0x200, 0x4004), (0x2a0, 0x8008)]));
+
+        let (mut flush, mut pend) = (false, PendingPdbWrite::NONE);
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == inst.spa + 0x200 { u64::from(u32::MAX) } else { 0 }), |_, _| panic!("write")), Err(EIO));
+        assert!(!flush && !pend.active);
+
+        let short = VfChannelBacking { bytes: 0x2a0, ..inst };
+        assert_eq!(patch_vf_pdb_entries(u64::MAX - 0x1000, 0x4000, short, &mut flush, &mut pend, |_| Ok(0x0002_0000), |_, _| panic!("write")), Ok(()));
+        assert!(!flush && !pend.active);
+
+        let (pdb_addr, mem) = (inst.spa + 0x200, core::cell::Cell::new((base + 0x1000) | 0x4));
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == pdb_addr { mem.get() } else { 0x0002_0002 }), |a, v| {
+            mem.set((mem.get() & 0xffff_ffff_0000_0000) | u64::from(v as u32));
+            assert_eq!((a, v), (pdb_addr, 0x1004));
+            Err(EIO)
+        }), Err(EIO));
+        assert_eq!((flush, &pend, mem.get()), (true, &PendingPdbWrite { addr: pdb_addr, value: 0x1004, active: true }, 0x2_0000_1004));
+        assert_eq!(patch_vf_pdb_entries(base, bytes, inst, &mut flush, &mut pend, |a| Ok(if a == pdb_addr { mem.get() } else { 0x0002_0002 }), |a, v| {
+            assert_eq!((a, v), (pdb_addr, 0x1004));
+            mem.set(v);
+            Ok(())
+        }), Ok(()));
+        assert_eq!((pend.active, mem.get()), (false, 0x1004));
     }
 }
