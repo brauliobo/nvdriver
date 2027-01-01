@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from contextlib import ExitStack
 import fcntl
 import fnmatch
 import glob
@@ -38,11 +39,13 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -874,6 +877,26 @@ def validate_nvidia_gpu_device(
                     f"refusing to bind {dev} (IOMMU group sibling of {bdf}) to vfio-pci: "
                     f"non-NVIDIA device (vendor={m_vendor}, class={m_class})"
                 )
+
+
+MEDIATED_GUEST_SERIES = "620"
+
+
+def guest_driver(mediated_vf: bool, requested: str | None) -> str:
+    """The guest driver: a mediated VF boots only under the stock driver, which takes the guest vGPU path."""
+    if not mediated_vf:
+        return requested or "rust"
+    if requested == "rust":
+        raise ValueError("--mediated-vf needs the stock guest driver: nvidia_rs would boot the VF as a bare PF")
+    return "stock"
+
+
+def require_own_iommu_group(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
+    """A mediated VF is handed to QEMU alone, so its IOMMU group must hold only that VF."""
+    group = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    members = {p.name for p in group.iterdir()} if group.is_dir() else set()
+    if members != {bdf}:
+        raise RuntimeError(f"{bdf} needs its own IOMMU group (members: {sorted(members)})")
 
 
 def check_no_gpu_framebuffer(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
@@ -3279,6 +3302,46 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def resume_with_profile(listener: socket.socket, active_profile: Path, expected: str, deadline: float) -> None:
+    """Verify QEMU paused before guest execution, confirm active VF profile matches, and resume via QMP."""
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("QEMU profile handshake deadline expired")
+        return budget
+
+    listener.settimeout(remaining())
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rwb") as qmp:
+        def receive() -> dict:
+            connection.settimeout(remaining())
+            line = qmp.readline()
+            if not line:
+                raise RuntimeError("QEMU disconnected from its QMP monitor")
+            return json.loads(line)
+
+        if "QMP" not in receive():
+            raise RuntimeError("QEMU did not start its QMP monitor")
+
+        def execute(command: str) -> dict:
+            connection.settimeout(remaining())
+            qmp.write(json.dumps({"execute": command}).encode() + b"\n")
+            qmp.flush()
+            while "return" not in (response := receive()):
+                if "error" in response:
+                    err = response["error"]
+                    desc = err.get("desc", err) if isinstance(err, dict) else err
+                    raise RuntimeError(f"QEMU rejected {command}: {desc}")
+            return response["return"]
+
+        execute("qmp_capabilities")
+        if execute("query-status").get("status") != "prelaunch":
+            raise RuntimeError("QEMU did not pause before guest execution")
+        if active_profile.read_text(encoding="ascii").strip() != expected:
+            raise RuntimeError("The opened VF has a different profile generation")
+        execute("cont")
+
+
 def guest_devices(qemu_cmd: Sequence[str], romfile: Optional[str] = None) -> List[str]:
     """The -machine and -device values of a QEMU command: which host card sits at which slot of which virtual
     root port or switch port, i.e. what fixes the guest PCI addresses. Recorded in `config` so a comparison can
@@ -3300,6 +3363,7 @@ def run_qemu_streaming(
     pass_fds: Sequence[int] = (),
     flag: Optional["SignalFlag"] = None,
     on_start: Any = None,
+    profile: Optional[Tuple[Path, str]] = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
@@ -3318,7 +3382,16 @@ def run_qemu_streaming(
     deadline = time.monotonic() + timeout
     fd_ = os.open(log_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     proc: Optional[subprocess.Popen] = None
-    with os.fdopen(fd_, "wb", buffering=0) as log_f:
+    with ExitStack() as stack:
+        log_f = stack.enter_context(os.fdopen(fd_, "wb", buffering=0))
+        listener: Optional[socket.socket] = None
+        if profile is not None:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="nvrs-qmp-"))
+            endpoint = str(Path(directory) / "qmp")
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(endpoint)
+            listener.listen(1)
+            cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
         def _write_all(buf: bytes) -> None:
             view = memoryview(buf)
             while view:
@@ -3428,6 +3501,33 @@ def run_qemu_streaming(
                 on_start(proc.pid)
             assert proc.stdout is not None
             fd = proc.stdout.fileno()
+            if profile is not None and listener is not None:
+                qmp_err: List[BaseException] = []
+                qmp_done = threading.Event()
+                qmp_deadline = min(deadline, time.monotonic() + 30.0)
+
+                def _run_qmp() -> None:
+                    try:
+                        resume_with_profile(listener, *profile, qmp_deadline)
+                    except BaseException as exc:
+                        qmp_err.append(exc)
+                    finally:
+                        qmp_done.set()
+
+                qmp_thread = threading.Thread(target=_run_qmp, daemon=True)
+                qmp_thread.start()
+                eof = False
+                while not qmp_done.is_set():
+                    if flag is not None:
+                        flag.check()
+                    if eof:
+                        qmp_done.wait(0.05)
+                    else:
+                        eof = not _drain_available(fd, 0.05)
+                qmp_thread.join()
+                if qmp_err:
+                    _stop(proc, drain_output=True)
+                    raise qmp_err[0]
             while True:
                 if flag is not None:
                     flag.check()
