@@ -870,6 +870,7 @@ impl VfSession {
     pub(crate) fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
         let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
         let ch = self.channels[i];
+        if ch.userd_lost { return Err(EIO); }
         if !matches!(ch.userd_hold, UserdHold::Disabled | UserdHold::Unconfirmed { written: true }) {
             return Ok(());
         }
@@ -2655,6 +2656,10 @@ mod tests {
         ram.fail_w.set(false);
         assert!(confirm_runlist_holds(&mut vf, &ram, 2));
         assert_eq!((vf.channels[i].userd_hold, vf.channels[j].userd_hold), (UserdHold::Disabled, UserdHold::Unconfirmed { written: false }));
+        // Lost USERD must stay fenced until teardown: enable_followed_channel rejects without writing.
+        let w_before = ram.writes.get();
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_lost, vf.channels[i].userd_hold, ram.state.get(), ram.writes.get()), (Err(EIO), true, UserdHold::Disabled, 0, w_before));
+        vf.channels[i].userd_lost = false;
 
         vf.channels[i] = VfChannel { runlist: 99, userd_hold: UserdHold::Disabled, ..vf.channels[i] };
         assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
