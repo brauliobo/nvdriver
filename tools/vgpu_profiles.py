@@ -2,26 +2,22 @@
 """Configure one SR-IOV VF per vGPU profile through sysfs."""
 from __future__ import annotations
 
-import sys
 import uuid
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
-PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
 
 
 def parse_profiles(data: object) -> list[dict[str, int]]:
     if not isinstance(data, list) or not data:
         raise ValueError("profiles must be a nonempty JSON array")
     for profile in data:
-        if not isinstance(profile, dict) or profile.keys() - {*SETTINGS, *PCI_IDS}:
-            raise ValueError(f"profile fields must be one of {', '.join((*SETTINGS, *PCI_IDS))}")
+        if not isinstance(profile, dict) or profile.keys() - set(SETTINGS):
+            raise ValueError(f"profile fields must be one of {', '.join(SETTINGS)}")
         for key, value in profile.items():
-            minimum, maximum = (1, 0xFFFE) if key in PCI_IDS else (0, 0xFFFFFFFF)
-            if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
+            if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError(f"{key} must be an integer between 0 and {0xFFFFFFFF}")
         bar1 = profile.get("bar1_mb", 0)
         if bar1 & (bar1 - 1):
             raise ValueError("bar1_mb must be a power of two or zero")
@@ -101,12 +97,3 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
             raise
         applied.append((vf.name, snapshot))
     return applied
-
-
-def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str) -> list[str]:
-    argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
-            "--profile-snapshot", snapshot, "--cmd", command]
-    for name in PCI_IDS:
-        if name in profile:
-            argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
-    return argv

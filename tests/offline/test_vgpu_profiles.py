@@ -4,7 +4,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import vgpu_profiles  # noqa: E402
-from vgpu_profiles import DRIVER, configure, guest_command, parse_profiles  # noqa: E402
+from vgpu_profiles import DRIVER, configure, parse_profiles  # noqa: E402
 
 
 def _make_pci(root: Path, pf_driver="nvidia_rs", has_mediator=True, numvfs=2, totalvfs=8, autoprobe=None, vf_specs=None, extra_dev=None) -> Path:
@@ -28,16 +28,16 @@ def _make_pci(root: Path, pf_driver="nvidia_rs", has_mediator=True, numvfs=2, to
 
 class ProfileTests(unittest.TestCase):
     def test_parse_profiles(self):
-        valid = [{"vram_mb": 2048, "bar1_mb": 128, "plugin_heap_mb": 64, "device_id": 0x1234},
-                 {"vram_mb": 0, "bar1_mb": 0, "plugin_heap_mb": 0, "sub_vendor_id": 1, "sub_device_id": 0xFFFE}, {}]
+        valid = [{"vram_mb": 2048, "bar1_mb": 128, "plugin_heap_mb": 64},
+                 {"vram_mb": 0, "bar1_mb": 0, "plugin_heap_mb": 0}, {}]
         self.assertEqual(parse_profiles(valid), valid)
         for data in ([], {}, [None], [{"vram_mb": True}], [{"vram_mb": -1}], [{"vram_mb": 1 << 32}], [{"bar1_mb": 30}],
-                     [{"plugin_heap_mb": 32}], [{"device_id": 0}], [{"device_id": 0xFFFF}], [{"device_id": True}], [{"channels": 8}]):
+                     [{"plugin_heap_mb": 32}], [{"device_id": 0x1234}], [{"channels": 8}]):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 parse_profiles(data)
 
-    def test_configure_snapshots_guest_command_and_rescan(self):
-        profiles = parse_profiles([{"vram_mb": 2048, "bar1_mb": 128, "device_id": 0x1234, "sub_device_id": 0x5678}, {"vram_mb": 4096}])
+    def test_configure_snapshots_and_rescan(self):
+        profiles = parse_profiles([{"vram_mb": 2048, "bar1_mb": 128}, {"vram_mb": 4096}])
         with tempfile.TemporaryDirectory() as tmp:
             pci = _make_pci(Path(tmp), vf_specs=[("0000:02:00.0", DRIVER), ("0000:02:00.1", None)])
             out = configure(pci, "0000:01:00.0", profiles)
@@ -47,9 +47,6 @@ class ProfileTests(unittest.TestCase):
                                   uuid.UUID(snap.rsplit(" ", 1)[1]).version), (snap + "\n", sizes, 4))
             self.assertEqual(((pci / "devices/0000:02:00.1/driver_override").read_text(), (pci / f"drivers/{DRIVER}/bind").read_text()),
                              (f"{DRIVER}\n", "0000:02:00.1\n"))
-            argv = guest_command(out[0][0], out[0][1], profiles[0], "true")
-            self.assertEqual((argv[argv.index("--pci-device-id") + 1], argv[argv.index("--pci-sub-device-id") + 1]), ("0x1234", "0x5678"))
-            self.assertNotIn("--pci-device-id", guest_command(out[1][0], out[1][1], profiles[1], "true"))
         with tempfile.TemporaryDirectory() as tmp:
             pci = _make_pci(Path(tmp), numvfs=0, autoprobe=1, vf_specs=[("0000:01:00.4", DRIVER)])
             configure(pci, "0000:01:00.0", parse_profiles([{"vram_mb": 1024}]))
