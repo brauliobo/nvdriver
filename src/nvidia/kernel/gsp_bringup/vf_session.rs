@@ -9,7 +9,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::ga10x::is_ga10x_ambiguous_staged;
-use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT};
+use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT, Regs};
 use crate::ga10x_mem;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
@@ -60,6 +60,21 @@ pub(crate) const VF_RESERVATION_NEW: u32 = 0;
 pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
 pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
 pub(crate) const VF_RESERVATION_RETIRED: u32 = 3;
+/// `NV_CHRAM_CHANNEL`: `ENABLE` (bit 1), and the `UPDATE` values that clear or set it (ga100 `dev_runlist.h`).
+pub(crate) const CHRAM_ENABLE: u32 = 1 << 1;
+pub(crate) const CHRAM_UPDATE_ENABLE_CHANNEL: u32 = 0x2;
+pub(crate) const CHRAM_UPDATE_DISABLE_CHANNEL: u32 = 0x3;
+
+/// The channel RAM of a runlist, where a channel is enabled for scheduling.
+pub(crate) trait ChannelRam {
+    fn read(&self, reg: u32) -> Result<u32, i32>;
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32>;
+}
+
+impl ChannelRam for Regs {
+    fn read(&self, reg: u32) -> Result<u32, i32> { self.rd_checked(reg) }
+    fn write(&self, reg: u32, value: u32) -> Result<(), i32> { self.wr_checked(reg, value) }
+}
 
 #[repr(transparent)]
 pub(crate) struct VfReservation(AtomicU32);
@@ -455,7 +470,7 @@ impl PendingPdbWrite {
     pub(crate) const NONE: Self = Self { addr: 0, value: 0, active: false };
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VfChannel {
     pub(crate) client: u32,
     pub(crate) handle: u32,
@@ -811,6 +826,95 @@ impl VfSession {
         }
         uncommitted
     }
+
+    pub(crate) fn channel_index(&self, gfid: Gfid, client: u32, handle: u32) -> Option<usize> {
+        if client == 0 || handle == 0 { return None; }
+        VfChannels::partition(gfid).find(|&i| self.channels[i].client == client && self.channels[i].handle == handle)
+    }
+
+    pub(crate) fn channel(&self, gfid: Gfid, client: u32, handle: u32) -> Option<VfChannel> {
+        self.channel_index(gfid, client, handle).map(|i| self.channels[i])
+    }
+
+    /// Records the USERD GSP-RM accepted for a channel (or `None` if unfollowable) and holds it disabled on change.
+    pub(crate) fn follow_userd(
+        &mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32, userd: Option<VfChannelBacking>,
+    ) -> Option<VfChannel> {
+        let i = self.channel_index(gfid, client, handle)?;
+        let ch = &mut self.channels[i];
+        let moved = userd.is_none_or(|userd| userd != ch.userd);
+        match userd { Some(userd) => ch.userd = userd, None => ch.userd_lost = true }
+        ch.userd_update = UserdUpdate::Followed;
+        if moved { self.disable_unfollowed_channel(ram, gfid, client, handle); }
+        Some(self.channels[i])
+    }
+
+    fn chram_reg(&self, ch: VfChannel) -> Option<u32> {
+        let chram = self.runlists.get(ch.runlist as usize).map_or(0, |r| r.chram);
+        (chram != 0).then(|| ch.chid.checked_mul(4).and_then(|o| chram.checked_add(o))).flatten()
+    }
+
+    /// Disables an enabled channel in channel RAM and reads back; failures leave `Unconfirmed`.
+    pub(crate) fn disable_unfollowed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return };
+        let ch = self.channels[i];
+        let chram = self.runlists.get(ch.runlist as usize).map_or(0, |r| r.chram);
+        if ch.userd_hold == UserdHold::Disabled || chram == 0 { return; }
+        let mut written = ch.userd_hold == UserdHold::Unconfirmed { written: true };
+        let hold = self.chram_reg(ch).ok_or(EIO).and_then(|reg| hold_channel(ram, reg, &mut written));
+        self.channels[i].userd_hold = hold.unwrap_or(UserdHold::Unconfirmed { written });
+    }
+
+    /// Re-enables a channel disabled while its USERD was unfollowed and reads the enable back.
+    pub(crate) fn enable_followed_channel(&mut self, ram: &impl ChannelRam, gfid: Gfid, client: u32, handle: u32) -> Result<(), i32> {
+        let Some(i) = self.channel_index(gfid, client, handle) else { return Ok(()) };
+        let ch = self.channels[i];
+        if ch.userd_hold != UserdHold::Disabled { return Ok(()); }
+        let reg = self.chram_reg(ch).ok_or(EIO)?;
+        ram.write(reg, CHRAM_UPDATE_ENABLE_CHANNEL)?;
+        let state = ram.read(reg)?;
+        if state == u32::MAX || state & CHRAM_ENABLE == 0 { return Err(EIO); }
+        self.channels[i].userd_hold = UserdHold::Open;
+        Ok(())
+    }
+}
+
+/// Disables an enabled channel and reads back; `written` tracks whether a disable was issued.
+pub(crate) fn hold_channel(ram: &impl ChannelRam, reg: u32, written: &mut bool) -> Result<UserdHold, i32> {
+    let state = ram.read(reg)?;
+    if state == u32::MAX { return Err(EIO); }
+    if state & CHRAM_ENABLE != 0 {
+        *written = true;
+        ram.write(reg, CHRAM_UPDATE_DISABLE_CHANNEL)?;
+        let after = ram.read(reg)?;
+        if after == u32::MAX || after & CHRAM_ENABLE != 0 { return Err(EIO); }
+    }
+    Ok(if *written { UserdHold::Disabled } else { UserdHold::Open })
+}
+
+/// Retries every unconfirmed channel hold on `runlist` and returns whether all are now confirmed.
+pub(crate) fn confirm_runlist_holds(vf: &mut VfSession, ram: &impl ChannelRam, runlist: u32) -> bool {
+    let unconfirmed = |ch: &VfChannel| {
+        ch.client != 0 && ch.runlist == runlist && matches!(ch.userd_hold, UserdHold::Unconfirmed { .. })
+    };
+    for i in 0..vf.channels.0.len() {
+        let ch = vf.channels.0[i];
+        if unconfirmed(&ch) { vf.disable_unfollowed_channel(ram, ch.gfid, ch.client, ch.handle); }
+    }
+    !vf.channels.0.iter().any(unconfirmed)
+}
+
+/// Reads `BASE_LO`/`BASE_HI`/`SUBMIT`, rejecting overflow, MMIO errors, and `u32::MAX` readbacks.
+pub(crate) fn read_runlist_submit(ram: &impl ChannelRam, pri: u32) -> Result<(u32, u32, u32), i32> {
+    let rd = |off| ram.read(pri.checked_add(off).ok_or(EIO)?).map_err(|_| EIO);
+    let (lo, hi, submit) = (rd(0x80)?, rd(0x84)?, rd(0x88)?);
+    if lo == u32::MAX || hi == u32::MAX || submit == u32::MAX { return Err(EIO); }
+    Ok((lo, hi, submit))
+}
+
+/// Rejects an all-ones (`u32::MAX`) runlist entry word readback as `EIO`.
+pub(crate) fn check_runlist_word(word: Result<u32, i32>) -> Result<u32, i32> {
+    match word { Ok(u32::MAX) => Err(EIO), other => other }
 }
 
 pub(crate) fn runlist_capacity(cfg: u32) -> u32 {
@@ -2480,5 +2584,91 @@ mod tests {
             Ok(())
         }), Ok(()));
         assert_eq!((pend.active, mem.get()), (false, 0x1004));
+    }
+
+    #[test]
+    fn userd_follow_and_chram_hold_enable_lifecycle() {
+        use core::cell::Cell;
+        #[derive(Default)]
+        struct Ram { state: Cell<u32>, writes: Cell<u32>, fail_r: Cell<bool>, fail_w: Cell<bool>, ignore_w: Cell<bool> }
+        impl ChannelRam for Ram {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                if self.fail_r.get() { Err(EIO) } else { Ok(self.state.get()) }
+            }
+            fn write(&self, reg: u32, val: u32) -> Result<(), i32> {
+                assert_eq!(reg, 0x4000 + 5 * 4);
+                assert!(val == CHRAM_UPDATE_ENABLE_CHANNEL || val == CHRAM_UPDATE_DISABLE_CHANNEL);
+                self.writes.set(self.writes.get() + 1);
+                if !self.ignore_w.get() { self.state.set(if val == CHRAM_UPDATE_ENABLE_CHANNEL { CHRAM_ENABLE } else { 0 }); }
+                if self.fail_w.get() { Err(EIO) } else { Ok(()) }
+            }
+        }
+        let mut vf = empty_session();
+        vf.runlists[2].chram = 0x4000;
+        let (i, j) = (VfChannels::partition(G1).start, VfChannels::partition(G2).start);
+        let u1 = VfChannelBacking { gpa: 0x200, spa: 0x1000_0200, bytes: VF_CHANNEL_USERD_BYTES };
+        let u2 = VfChannelBacking { gpa: 0x400, spa: 0x1000_0400, bytes: VF_CHANNEL_USERD_BYTES };
+        vf.channels[i] = VfChannel { gfid: G1, client: 1, handle: 3, runlist: 2, chid: 5, userd: u1, ..VfChannel::EMPTY };
+        vf.channels[j] = VfChannel { gfid: G2, client: 2, handle: 4, runlist: 3, chid: 1, userd_hold: UserdHold::Unconfirmed { written: false }, ..VfChannel::EMPTY };
+        assert_eq!((vf.channel_index(G1, 0, 0), vf.channel(G1, 1, 3).map(|c| c.chid)), (None, Some(5)));
+
+        let ram = Ram { state: Cell::new(CHRAM_ENABLE), ..Ram::default() };
+        let same = vf.follow_userd(&ram, G1, 1, 3, Some(u1)).unwrap();
+        assert_eq!((same.userd_hold, same.userd_update, ram.writes.get()), (UserdHold::Open, UserdUpdate::Followed, 0));
+        let moved = vf.follow_userd(&ram, G1, 1, 3, Some(u2)).unwrap();
+        assert_eq!((moved.userd, moved.userd_hold, ram.state.get(), ram.writes.get()), (u2, UserdHold::Disabled, 0, 1));
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert_eq!(ram.writes.get(), 1);
+
+        ram.fail_w.set(true); ram.ignore_w.set(true);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        ram.fail_w.set(false);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        ram.state.set(u32::MAX);
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.runlists[2].chram = 0;
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.runlists[2].chram = 0x4000; ram.ignore_w.set(false);
+        assert_eq!((vf.enable_followed_channel(&ram, G1, 1, 3), vf.channels[i].userd_hold, ram.state.get()), (Ok(()), UserdHold::Open, CHRAM_ENABLE));
+
+        ram.fail_r.set(true);
+        let lost = vf.follow_userd(&ram, G1, 1, 3, None).unwrap();
+        assert!((lost.userd_lost, lost.userd_hold) == (true, UserdHold::Unconfirmed { written: false }) && !confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.fail_r.set(false); ram.state.set(u32::MAX);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.state.set(CHRAM_ENABLE); ram.ignore_w.set(true);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2) && vf.channels[i].userd_hold == UserdHold::Unconfirmed { written: true });
+        ram.ignore_w.set(false); ram.fail_w.set(true);
+        assert!(!confirm_runlist_holds(&mut vf, &ram, 2));
+        ram.fail_w.set(false);
+        assert!(confirm_runlist_holds(&mut vf, &ram, 2));
+        assert_eq!((vf.channels[i].userd_hold, vf.channels[j].userd_hold), (UserdHold::Disabled, UserdHold::Unconfirmed { written: false }));
+
+        vf.channels[i] = VfChannel { runlist: 99, userd_hold: UserdHold::Disabled, ..vf.channels[i] };
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+        vf.channels[i] = VfChannel { runlist: 2, chid: u32::MAX, userd_hold: UserdHold::Open, ..vf.channels[i] };
+        vf.disable_unfollowed_channel(&ram, G1, 1, 3);
+        assert_eq!(vf.channels[i].userd_hold, UserdHold::Unconfirmed { written: false });
+        vf.channels[i].userd_hold = UserdHold::Disabled;
+        assert_eq!(vf.enable_followed_channel(&ram, G1, 1, 3), Err(EIO));
+    }
+
+    #[test]
+    fn runlist_submit_and_word_checks_reject_all_ones_and_overflow() {
+        struct RlRam { lo: Result<u32, i32>, hi: Result<u32, i32>, sub: Result<u32, i32> }
+        impl ChannelRam for RlRam {
+            fn read(&self, reg: u32) -> Result<u32, i32> {
+                match reg { 0x1080 => self.lo, 0x1084 => self.hi, 0x1088 => self.sub, _ => Err(EIO) }
+            }
+            fn write(&self, _: u32, _: u32) -> Result<(), i32> { Ok(()) }
+        }
+        let ok = |lo, hi, sub| RlRam { lo: Ok(lo), hi: Ok(hi), sub: Ok(sub) };
+        assert_eq!((read_runlist_submit(&ok(0, 0, 0), 0x1000), read_runlist_submit(&ok(0x10_0001, 1, 4), 0x1000)), (Ok((0, 0, 0)), Ok((0x10_0001, 1, 4))));
+        for bad in [ok(u32::MAX, 0, 0), ok(0, u32::MAX, 0), ok(0, 0, u32::MAX), RlRam { lo: Err(-19), hi: Ok(0), sub: Ok(0) }] {
+            assert_eq!(read_runlist_submit(&bad, 0x1000), Err(EIO));
+        }
+        assert_eq!(read_runlist_submit(&ok(0, 0, 0), u32::MAX - 0x80), Err(EIO));
+        assert_eq!((check_runlist_word(Ok(0x1234)), check_runlist_word(Ok(u32::MAX)), check_runlist_word(Err(-5))), (Ok(0x1234), Err(EIO), Err(-5)));
     }
 }
