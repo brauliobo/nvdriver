@@ -8,14 +8,19 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::ga10x::is_ga10x_ambiguous_staged;
+use super::GspPciHost;
+use crate::ga10x::{self, Ga10xGpu, is_ga10x_ambiguous_staged};
 use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT, Regs};
-use crate::ga10x_mem;
+#[cfg(not(test))]
+use crate::gsp_quarantine::NodeLockGuard;
+use crate::{ga10x_mem, rmapi_node};
+use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
         bar0_poll::is_pri_fault_word,
+        chip_arch::ArchFamily,
         kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
@@ -1615,6 +1620,121 @@ pub(crate) fn patch_vf_pdb_entries(
     Ok(())
 }
 
+unsafe extern "C" {
+    fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
+}
+
+pub(crate) fn pf(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    ga10x::get(gpu_id).filter(|gpu| gpu.boot_id().arch_family() == Some(ArchFamily::Ampere))
+}
+
+pub(crate) fn has_vf_session_for(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id).is_some()
+}
+
+pub(super) fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
+    GspPciHost { pci, reg_save_area: [0; 8], queue: None }
+}
+
+pub(crate) fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
+    gpu.mem.client_last = last;
+    let info = &gpu.mem.info;
+    let bar1_end = if !gpu.dyn_bar1.is_active()
+        && gpu.mem.bar1_mapped != 0
+        && gpu.mem.bar1_mapped < info.fb_length
+    {
+        gpu.mem.bar1_mapped
+    } else {
+        0
+    };
+    let vbios = rmapi_node::Ga10xVbiosFacts { reopened: true, ..Default::default() };
+    // SAFETY: Caller holds `NodeLockGuard`, serializing `rmapi_node` GPU facts updates.
+    unsafe {
+        rmapi_node::ga10x_facts(
+            gpu.gpu_id, gpu.mem.client_base, last, info.uuid,
+            info.is_mobile, None, info.gcx, &vbios, bar1_end,
+        )
+    };
+}
+
+pub(crate) fn trace(gpu: &Ga10xGpu, stage: u32, a: u32, b: u32) {
+    // SAFETY: `gpu.pci` is either a live `nv_rs_pci` handle or null (guarded in `nv_rs_gsp_log`).
+    unsafe { nv_rs_gsp_log(gpu.pci, stage, a, b) };
+}
+
+pub(crate) fn log_vgpu_gsp_trace(gpu_id: u32, stage: u32, a: u32, b: u32) {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    if let Some(gpu) = pf(gpu_id) {
+        trace(gpu, stage, a, b);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn forward_pf_control(
+    gpu: &mut Ga10xGpu, client: u32, object: u32, cmd: u32, out: &mut [u8],
+) -> NvStatus {
+    match gpu.rm_control_with_copyback(client, object, cmd, out) {
+        Ok((0, true)) => NvStatus::OK,
+        Ok((0, false)) => status::INVALID_STATE,
+        Ok((st, _)) => NvStatus(st),
+        Err(e) => rm_status(Err(e)),
+    }
+}
+
+pub(crate) fn firmware_abi(gpu: &Ga10xGpu) -> nv_rs_core::rmapi::abi::Abi {
+    if gpu.gmc() { nv_rs_core::rmapi::abi::Abi::Gmc } else { nv_rs_core::rmapi::abi::Abi::R580 }
+}
+
+/// The parameter size the firmware ABI's control table declares for `cmd`.
+pub(crate) fn firmware_param_size(abi: nv_rs_core::rmapi::abi::Abi, cmd: u32) -> Option<usize> {
+    nv_rs_core::rmapi::server::control_info_in(abi, cmd).map(|info| info.param_size as usize)
+}
+
+pub(crate) fn query_pf_ctrl_into(
+    gpu: &mut Ga10xGpu, client: u32, object: u32, cmd: u32, out: &mut [u8],
+) -> NvStatus {
+    zero(out);
+    forward_pf_control(gpu, client, object, cmd, out)
+}
+
+#[inline(never)]
+pub(crate) fn populate_vgpu_intr_tables_from_kernel(
+    gpu: &mut Ga10xGpu, client: u32, subdev: u32, sd: &mut [u8], notif_count: usize,
+) {
+    if sd.len() < 0x12688 || notif_count > 256 {
+        return;
+    }
+    let len = nv_rs_core::gpu::ga10x_gsp::intr_kernel_table_param_size(gpu.gmc());
+    let mut p = ga10x_mem::params(len).ok();
+    let mut max_notif_vec = 0u32;
+    let table_info = p.as_mut().map(|p| p.get()).and_then(|table| {
+        let answered = query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK;
+        answered.then(|| encode_vf_intr_tables(table, sd, notif_count)).flatten()
+    });
+    if let Some((static_cnt, table_len, max_static_vec, safe_gin, max_notif)) = table_info {
+        max_notif_vec = max_notif;
+        trace(gpu, 91, (static_cnt << 16) | table_len, (max_static_vec << 16) | safe_gin);
+    } else {
+        let abi = firmware_abi(gpu);
+        for (cmd, out) in [(0x2080_170e, 0xbca0..0xbca0 + 0x208), (0x2080_170f, 0x12648..0x12688)] {
+            let dst = &mut sd[out];
+            if query_static_layout(firmware_param_size(abi, cmd), StaticLayout::Prefix, dst, |r| {
+                query_pf_ctrl_into(gpu, client, subdev, cmd, r)
+            }) != NvStatus::OK
+            {
+                zero(dst);
+            }
+        }
+        for k in 0..notif_count {
+            wr32(sd, 0x1580 + 4 + k * 8 + 4, u32::MAX);
+        }
+    }
+    trace(gpu, 90, rd32(sd, 0x1de0 + 0xd84), (notif_count as u32) | ((max_notif_vec & 0xffff) << 16));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2691,5 +2811,55 @@ mod tests {
         }
         assert_eq!(read_runlist_submit(&ok(0, 0, 0), u32::MAX - 0x80), Err(EIO));
         assert_eq!((check_runlist_word(Ok(0x1234)), check_runlist_word(Ok(u32::MAX)), check_runlist_word(Err(-5))), (Ok(0x1234), Err(EIO), Err(-5)));
+    }
+
+    #[test]
+    fn pf_lookup_firmware_abi_ctrl_and_intr_table_guards() {
+        use nv_rs_core::gpu::ga10x_gsp as fw;
+        use nv_rs_core::rmapi::abi::Abi;
+        assert!(firmware_param_size(Abi::R580, 0x2080_170e).is_some());
+        assert!(firmware_param_size(Abi::R580, 0x2080_170f).is_some());
+        assert!(firmware_param_size(Abi::Gmc, 0x2080_170e).is_some());
+        assert!(firmware_param_size(Abi::Gmc, 0x2080_170f).is_some());
+        assert_eq!(firmware_param_size(Abi::R580, 0xffff_ffff), None);
+        assert_eq!(firmware_param_size(Abi::Gmc, 0xffff_ffff), None);
+
+        const GPU_ID: u32 = 0x5646_1280;
+        assert!(!has_vf_session_for(GPU_ID));
+        log_vgpu_gsp_trace(GPU_ID, 1, 2, 3);
+        assert_eq!(bar0(core::ptr::null_mut()).read32(0), Err(NvStatus(0x40)));
+
+        let mut refused = vec![0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        wr32(&mut refused, 12, NvStatus::NOT_SUPPORTED.0);
+        let replies = [(fw::function::GSP_RM_CONTROL, refused.as_slice()); 4];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU_ID, gsp, || {
+                assert!(!has_vf_session_for(GPU_ID));
+                let gpu = ga10x::get(GPU_ID).unwrap();
+                gpu.test_set_ga102();
+                assert!(has_vf_session_for(GPU_ID));
+                assert_eq!(firmware_abi(gpu), Abi::R580);
+                log_vgpu_gsp_trace(GPU_ID, 2, 3, 4);
+                publish_video_last(gpu, 0x1234_0000);
+                assert_eq!(gpu.mem.client_last, 0x1234_0000);
+
+                let mut out = [0xaa; 16];
+                assert_eq!(query_pf_ctrl_into(gpu, 1, 2, 0x2080_170e, &mut out), NvStatus::NOT_SUPPORTED);
+                assert_eq!(out, [0; 16]);
+
+                let mut short = vec![0x55u8; 0x12687];
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut short, 1);
+                assert!(short.iter().all(|&b| b == 0x55));
+
+                let mut sd = vec![0x77u8; 0x12688];
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut sd, 257);
+                assert!(sd.iter().all(|&b| b == 0x77));
+
+                populate_vgpu_intr_tables_from_kernel(gpu, 1, 2, &mut sd, 2);
+                assert!(sd[0xbca0..0xbca0 + 0x208].iter().all(|&b| b == 0));
+                assert!(sd[0x12648..0x12688].iter().all(|&b| b == 0));
+                assert_eq!((rd32(&sd, 0x1588), rd32(&sd, 0x1590)), (u32::MAX, u32::MAX));
+            });
+        });
     }
 }
