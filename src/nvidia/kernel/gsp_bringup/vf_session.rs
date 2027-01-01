@@ -1256,6 +1256,7 @@ pub(crate) fn admit_vf_escape_for_abi(
     if refused { Err(NvStatus::NOT_SUPPORTED) } else { Ok(()) }
 }
 
+/// Not called by any production path yet: the VF escape forwarder in a later `1280-C*` slice calls it.
 pub(crate) fn admit_vf_escape(gpu: &Ga10xGpu, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
     let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
     admit_vf_escape_for_abi(abi, escape, top)
