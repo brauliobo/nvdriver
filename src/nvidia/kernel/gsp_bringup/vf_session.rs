@@ -69,6 +69,8 @@ pub(crate) const VF_RESERVATION_RETIRED: u32 = 3;
 pub(crate) const CHRAM_ENABLE: u32 = 1 << 1;
 pub(crate) const CHRAM_UPDATE_ENABLE_CHANNEL: u32 = 0x2;
 pub(crate) const CHRAM_UPDATE_DISABLE_CHANNEL: u32 = 0x3;
+pub(crate) const VGPU_STATIC_DATA_BYTES: usize = 77_500;
+pub(crate) const VGPU_GR_STATIC_INFO_BYTES: usize = 134_512;
 
 /// The channel RAM of a runlist, where a channel is enabled for scheduling.
 pub(crate) trait ChannelRam {
@@ -1730,6 +1732,116 @@ pub(crate) fn populate_vgpu_intr_tables_from_kernel(
     trace(gpu, 90, rd32(sd, 0x1de0 + 0xd84), (notif_count as u32) | ((max_notif_vec & 0xffff) << 16));
 }
 
+/// Pure scalar/slice inputs for the deterministic blocks of `GET_STATIC_DATA`.
+pub(crate) struct VgpuStaticDataFields<'a> {
+    pub(crate) vram_bytes: u64,
+    pub(crate) profile_name: &'a [u8; 64],
+    pub(crate) fb_bus_width: u32,
+    pub(crate) fbp_mask: u32,
+    pub(crate) l2_cache_bytes: u32,
+    pub(crate) uuid: Option<[u8; 16]>,
+    /// Raw CE method-buffer size from `0x2080_2a08`; clamped to `>= 0x1000` and 4 KiB-aligned on write.
+    pub(crate) method_buffer_raw: u32,
+    pub(crate) fifo_caps: Option<[u8; 23]>,
+    /// Engine bitmask already filtered through `mask_stubbed_ces`.
+    pub(crate) eng_mask: [u64; 4],
+    pub(crate) vmmu_segment_bytes: u64,
+}
+
+/// Populate the deterministic wire blocks of a `GET_STATIC_DATA` (`VGPU_STATIC_DATA_BYTES`) buffer.
+#[inline(never)]
+pub(crate) fn write_vgpu_static_data_fields(
+    sd: &mut [u8],
+    f: &VgpuStaticDataFields<'_>,
+) -> bool {
+    if sd.len() < VGPU_STATIC_DATA_BYTES {
+        return false;
+    }
+
+    // NV2080_CTRL_GPU_GET_GID_INFO_PARAMS_v03_00 (off=0x1008, size=0x10c)
+    wr32(sd, 0x1008, 0);
+    wr32(sd, 0x1008 + 4, 0);
+    if let Some(uuid) = f.uuid {
+        wr32(sd, 0x1008 + 8, 16);
+        copy(&mut sd[0x1008 + 12..0x1008 + 28], &uuid);
+    }
+
+    // NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS_v2B_02 (off=0x1148, size=0x388)
+    wr32(sd, 0x1148, 1);
+    wr64(sd, 0x1148 + 8, 0);
+    wr64(sd, 0x1148 + 16, f.vram_bytes.saturating_sub(1));
+    wr64(sd, 0x1148 + 24, 0);
+    wr32(sd, 0x1148 + 32, 0);
+    sd[0x1148 + 36] = 1; // supportCompressed
+    sd[0x1148 + 37] = 1; // supportISO
+    sd[0x1148 + 38] = 0; // bProtected
+
+    // VGPU_STATIC_DATA_v2E_0C (off=0x1c8, size=0x228)
+    let sd_off = 0x1c8usize;
+    wr64(sd, sd_off, 0); // fbTaxLength
+    wr64(sd, sd_off + 0x08, f.vram_bytes);
+    wr32(sd, sd_off + 0x10, f.fb_bus_width);
+    wr64(sd, sd_off + 0x18, u64::from(f.fbp_mask));
+    wr32(sd, sd_off + 0x20, f.fbp_mask);
+    wr64(sd, sd_off + 0x28, 0x3f); // ltcMask
+    wr32(sd, sd_off + 0x30, 12); // ltsCount
+    wr32(sd, sd_off + 0x34, 0); // subProcessIsolation
+    wr32(sd, sd_off + 0x38, f.l2_cache_bytes);
+    sd[sd_off + 0x3c] = 0; // poisonFuseEnabled
+    sd[sd_off + 0x3d] = 1; // guestManagedHwAlloc
+    copy(&mut sd[sd_off + 0x3e..sd_off + 0x3e + 64], f.profile_name);
+    for i in 0..64usize {
+        sd[sd_off + 0x3e + 64 + i * 2] = f.profile_name[i];
+        sd[sd_off + 0x3e + 64 + i * 2 + 1] = 0;
+    }
+    copy(&mut sd[sd_off + 0x3e + 192..sd_off + 0x3e + 256], f.profile_name);
+    sd[sd_off + 0x13e] = 1; // bSplitVasBetweenServerClientRm
+    wr64(sd, sd_off + 0x140, 0x2000_0000); // maxSupportedPageSize (512M)
+    sd[sd_off + 0x148] = 0; // bFlaSupported
+    sd[sd_off + 0x149] = 1; // bPerRunlistChannelRamEnabled
+    sd[sd_off + 0x14a] = 0; // bAtsSupported
+    sd[sd_off + 0x14b] = 1; // bPerSubCtxheaderSupported
+    let method_bytes = f.method_buffer_raw.max(0x1000).saturating_add(0xfff) & !0xfff;
+    wr32(sd, sd_off + 0x158, method_bytes);
+    if let Some(caps) = f.fifo_caps {
+        copy(&mut sd[sd_off + 0x160..sd_off + 0x160 + 23], &caps);
+    }
+    for i in 0..4usize {
+        wr64(sd, sd_off + 0x1f8 + i * 8, f.eng_mask[i]);
+    }
+    wr32(sd, sd_off + 0x218, 1_800_000); // maxGpcClkFreqKHz
+    wr32(sd, sd_off + 0x21c, 7_500_000); // maxDramClkFreqKHz
+    wr32(sd, sd_off + 0x220, 1_500_000); // maxNvdClkFreqKHz
+
+    // VGPU_STATIC_PROPERTIES_v29_03 (off=0x1dc0, size=0x20)
+    wr32(sd, 0x1dc0 + 0x08, VF_CHANNELS_PER_GFID as u32); // channelCount
+    wr64(sd, 0x1dd0, f.vmmu_segment_bytes);
+    wr32(sd, 0x1dc0 + 0x18, 2); // firstAsyncCEIdx
+
+    // VGPU_GET_LATENCY_BUFFER_SIZE_v27_02 (off=0xab40, 84 * 12 bytes = 1008)
+    for eng in 0..84usize {
+        let off = 0xab40 + eng * 12;
+        wr32(sd, off, eng as u32);
+        wr32(sd, off + 4, 1024); // gpEntries
+        wr32(sd, off + 8, 4096); // pbEntries
+    }
+
+    // NVA080_CTRL_VGPU_GET_CONFIG_PARAMS_v21_0C (off=0xb438, size=0x48)
+    wr32(sd, 0xb438 + 0x08, 1); // cudaEnabled
+    let vgpu_caps =
+        (1u32 << 1) | (1u32 << 7) | (1u32 << 11) | (1u32 << 12) | (1u32 << 16) | (1u32 << 23);
+    wr32(sd, 0xb438 + 0x34, vgpu_caps);
+    wr32(sd, 0xb438 + 0x38, 7680 * 4320); // maxPixels
+    wr32(sd, 0xb438 + 0x3c, 0x3); // uvmEnabledFeatures
+
+    // VGPU_DISPLAYLESS_INFO_v2D_00 (off=0x12e88, size=0x34)
+    wr32(sd, 0x12e88, 1); // heads.numHeads
+    wr32(sd, 0x12e88 + 0x0c, 3840); // maxHResolution
+    wr32(sd, 0x12e88 + 0x10, 2160); // maxVResolution
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2856,5 +2968,77 @@ mod tests {
                 assert_eq!((rd32(&sd, 0x1588), rd32(&sd, 0x1590)), (u32::MAX, u32::MAX));
             });
         });
+    }
+
+    #[test]
+    fn write_vgpu_static_data_fields_populates_all_sections_and_guards() {
+        assert_eq!((VGPU_STATIC_DATA_BYTES, VGPU_GR_STATIC_INFO_BYTES), (0x12ebc, 0x20d70));
+        let mut profile = [0u8; 64];
+        profile[..8].copy_from_slice(b"A100-40C");
+        let uuid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let caps = [0x5au8; 23];
+        let base = VgpuStaticDataFields {
+            vram_bytes: 0x4_0000_0000,
+            profile_name: &profile,
+            fb_bus_width: 384,
+            fbp_mask: 0x3f,
+            l2_cache_bytes: 6 * 1024 * 1024,
+            uuid: Some(uuid),
+            method_buffer_raw: 0x1001,
+            fifo_caps: Some(caps),
+            eng_mask: [0x11, 0x22, 0x33, 0x44],
+            vmmu_segment_bytes: 0x2000_0000,
+        };
+
+        let mut short = vec![0xa5u8; VGPU_STATIC_DATA_BYTES - 1];
+        assert!(!write_vgpu_static_data_fields(&mut short, &base));
+        assert!(short.iter().all(|&b| b == 0xa5));
+
+        let mut sd = vec![0xa5u8; VGPU_STATIC_DATA_BYTES];
+        assert!(write_vgpu_static_data_fields(&mut sd, &base));
+        assert_eq!((rd32(&sd, 0x1008), rd32(&sd, 0x100c), rd32(&sd, 0x1010)), (0, 0, 16));
+        assert_eq!(&sd[0x1014..0x1024], &uuid);
+        assert_eq!(
+            (rd32(&sd, 0x1148), rd64(&sd, 0x1150), rd64(&sd, 0x1158), rd64(&sd, 0x1160), rd32(&sd, 0x1168)),
+            (1, 0, base.vram_bytes - 1, 0, 0)
+        );
+        assert_eq!(&sd[0x1148 + 36..0x1148 + 39], &[1, 1, 0]);
+
+        let s = 0x1c8usize;
+        assert_eq!(
+            (rd64(&sd, s), rd64(&sd, s + 0x08), rd32(&sd, s + 0x10), rd64(&sd, s + 0x18), rd32(&sd, s + 0x20)),
+            (0, base.vram_bytes, 384, 0x3f, 0x3f)
+        );
+        assert_eq!(
+            (rd64(&sd, s + 0x28), rd32(&sd, s + 0x30), rd32(&sd, s + 0x34), rd32(&sd, s + 0x38)),
+            (0x3f, 12, 0, base.l2_cache_bytes)
+        );
+        assert_eq!((sd[s + 0x3c], sd[s + 0x3d], &sd[s + 0x3e..s + 0x7e], &sd[s + 0xfe..s + 0x13e]), (0, 1, &profile[..], &profile[..]));
+        for i in 0..64usize {
+            assert_eq!((sd[s + 0x7e + i * 2], sd[s + 0x7e + i * 2 + 1]), (profile[i], 0));
+        }
+        assert_eq!((sd[s + 0x13e], rd64(&sd, s + 0x140), &sd[s + 0x148..s + 0x14c]), (1, 0x2000_0000, &[0, 1, 0, 1][..]));
+        assert_eq!((rd32(&sd, s + 0x158), &sd[s + 0x160..s + 0x177]), (0x2000, &caps[..]));
+        assert_eq!([rd64(&sd, s + 0x1f8), rd64(&sd, s + 0x200), rd64(&sd, s + 0x208), rd64(&sd, s + 0x210)], base.eng_mask);
+        assert_eq!((rd32(&sd, s + 0x218), rd32(&sd, s + 0x21c), rd32(&sd, s + 0x220)), (1_800_000, 7_500_000, 1_500_000));
+        assert_eq!((rd32(&sd, 0x1dc8), rd64(&sd, 0x1dd0), rd32(&sd, 0x1dd8)), (VF_CHANNELS_PER_GFID as u32, 0x2000_0000, 2));
+        assert_eq!((rd32(&sd, 0xab40), rd32(&sd, 0xab44), rd32(&sd, 0xab48)), (0, 1024, 4096));
+        let last_lat = 0xab40 + 83 * 12;
+        assert_eq!((rd32(&sd, last_lat), rd32(&sd, last_lat + 4), rd32(&sd, last_lat + 8)), (83, 1024, 4096));
+        let expected_caps = (1 << 1) | (1 << 7) | (1 << 11) | (1 << 12) | (1 << 16) | (1 << 23);
+        assert_eq!(
+            (rd32(&sd, 0xb440), rd32(&sd, 0xb46c), rd32(&sd, 0xb470), rd32(&sd, 0xb474)),
+            (1, expected_caps, 7680 * 4320, 0x3)
+        );
+        assert_eq!((rd32(&sd, 0x12e88), rd32(&sd, 0x12e94), rd32(&sd, 0x12e98)), (1, 3840, 2160));
+
+        // Edge cases: None uuid/fifo_caps leave bytes untouched, vram_bytes=0 saturates, method_buffer rounding/saturation.
+        let mut sd2 = vec![0x77u8; VGPU_STATIC_DATA_BYTES];
+        let edge = VgpuStaticDataFields { vram_bytes: 0, uuid: None, method_buffer_raw: 0, fifo_caps: None, ..base };
+        assert!(write_vgpu_static_data_fields(&mut sd2, &edge));
+        assert_eq!((rd32(&sd2, 0x1010), sd2[0x1014], rd64(&sd2, 0x1158), rd32(&sd2, s + 0x158), sd2[s + 0x160]), (0x7777_7777, 0x77, 0, 0x1000, 0x77));
+        let sat = VgpuStaticDataFields { method_buffer_raw: u32::MAX, ..edge };
+        assert!(write_vgpu_static_data_fields(&mut sd2, &sat));
+        assert_eq!(rd32(&sd2, s + 0x158), 0xffff_f000);
     }
 }
