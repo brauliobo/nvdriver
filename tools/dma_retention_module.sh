@@ -750,3 +750,114 @@ restore_saved_desktop_modules() (
 $modules
 MODULES
 )
+
+activation_snapshot_pair() (
+    [ "$#" -ge 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    dir=$1 pair_dir=$2 retention_candidate=$3; shift 3
+    mkdir -p -- "$dir" && chmod 0700 -- "$dir" || return 1
+    snap_dir=$(activation_snapshot_root "$dir") || return 1
+    prev_gen=''
+    if [ -L "$dir/current" ]; then prev_gen=$(readlink -- "$dir/current") || prev_gen=''; fi
+    work=''; link_tmp=''
+    trap '[ -z "$work" ] || rm -rf -- "$work" >/dev/null 2>&1 || :; [ -z "$link_tmp" ] || rm -f -- "$link_tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    work=$(mktemp -d -- "$dir/snapshot.XXXXXX") || return 1
+    link_tmp=$(mktemp -u -- "$dir/.current.tmp.XXXXXX") || return 1
+
+    core=$nvdriver_sysfs_module_root/nvidia_rs
+    instance=$(activation_identity "$core") || return 1
+    if [ -d "$core" ]; then
+        require_loaded_module_build_id nvidia_rs || return 1
+        cp -- "$core/notes/.note.gnu.build-id" "$work/core-build-id" || return 1
+        save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
+            "$snap_dir/nvidia_rs.ko" "$dir/nvidia_rs.ko" "$@" || return 1
+        save_module_parameters nvidia_rs "$work" || return 1
+    else
+        install -m 0644 -T -- /dev/null "$work/no-core" || return 1
+    fi
+    save_loaded_retention "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
+
+    candidate_dir=$(dirname -- "$retention_candidate") || return 1
+    for name in $(nvdriver_companion_modules); do
+        [ -d "$nvdriver_sysfs_module_root/$name" ] || continue
+        mkdir -- "$work/$name" || return 1
+        require_loaded_module_build_id "$name" || return 1
+        save_matching_module_image "$name" "$nvdriver_sysfs_module_root/$name/notes/.note.gnu.build-id" \
+            "$work/$name/$name.ko" "$snap_dir/$name/$name.ko" "$dir/$name/$name.ko" "$pair_dir/$name.ko" \
+            "$pair_dir/$name.ko.gz" "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" \
+            "$candidate_dir/$name.ko" || return 1
+        save_module_parameters "$name" "$work/$name" || return 1
+    done
+    current_instance=$(activation_identity "$core") || return 1
+    if [ "$current_instance" != "$instance" ]; then
+        echo "ABORT: the loaded core changed during the activation snapshot." >&2; return 1
+    fi
+    printf '%s\n' "$instance" > "$work/core-instance" || return 1
+    gen_name=$(basename -- "$work") || return 1
+    ln -s -- "$gen_name" "$link_tmp" || return 1
+    mv -fT -- "$link_tmp" "$dir/current" || return 1
+    work=''; link_tmp=''
+    case "$prev_gen" in ''|.|..|*/*|"$gen_name") ;; *) rm -rf -- "${dir:?}/$prev_gen" ;; esac
+    for stale in "$dir"/snapshot.*; do
+        [ -d "$stale" ] || continue
+        [ "$(basename -- "$stale")" = "$gen_name" ] || rm -rf -- "$stale"
+    done
+    rm -rf -- "$dir"/parameter.* "$dir/core-build-id" "$dir/core-instance" "$dir/nvidia_rs.ko" \
+        "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" "$dir/no-core" "$dir/no-retention" \
+        "$dir/retention-parameters"
+    for name in $(nvdriver_companion_modules); do rm -rf -- "${dir:?}/$name"; done
+)
+
+activation_stock_module_order() { printf '%s\n' nvidia nvidia_uvm nvidia_modeset nvidia_drm; }
+
+activation_snapshot_stock() (
+    [ "${1:-0}" = 1 ] || return 0
+    loaded=$(lsmod) || return
+    for module in $(activation_stock_module_order); do
+        if printf '%s\n' "$loaded" | grep -q "^$module "; then printf '%s\n' "$module"; fi
+    done
+)
+
+activation_unload_stock() (
+    [ -n "${stock_modules_snapshot:-}" ] || return 1
+    modules=$(activation_root cat -- "$stock_modules_snapshot") || return
+    set -f; set --
+    for module in $modules; do
+        case "$module" in
+            nvidia|nvidia_uvm|nvidia_modeset|nvidia_drm) set -- "$module" "$@" ;;
+            *) echo "ABORT: invalid stock module name $module." >&2; return 1 ;;
+        esac
+    done
+    for module do
+        activation_root rmmod "$module" || echo "WARN: stock $module could not be removed." >&2
+    done
+)
+
+activation_restore_stock() (
+    [ -n "${stock_modules_snapshot:-}" ] || return 1
+    activation_root test -f "$stock_modules_snapshot" || return 0
+    modules=$(activation_root cat -- "$stock_modules_snapshot") || return
+    loaded=$(lsmod) || return
+    status=0
+    for module in $(activation_stock_module_order); do
+        printf '%s\n' "$modules" | grep -Fxq -- "$module" || continue
+        if printf '%s\n' "$loaded" | grep -q "^$module "; then continue; fi
+        dependency=''
+        case "$module" in
+            nvidia_uvm|nvidia_modeset) dependency=nvidia ;;
+            nvidia_drm) dependency=nvidia_modeset ;;
+        esac
+        if [ -n "$dependency" ] && ! printf '%s\n' "$loaded" | grep -q "^$dependency "; then
+            echo "ABORT: recovery could not restore stock module $module without $dependency." >&2
+            status=1; continue
+        fi
+        probe_status=0
+        activation_root modprobe --ignore-install "$module" || probe_status=$?
+        loaded=$(lsmod) || return
+        if [ "$probe_status" -ne 0 ] || ! printf '%s\n' "$loaded" | grep -q "^$module "; then
+            echo "ABORT: recovery could not restore stock module $module (modprobe status $probe_status)." >&2
+            status=1
+        fi
+    done
+    return "$status"
+)

@@ -681,6 +681,72 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         for bad in ("restore_saved_desktop_modules", f'restore_saved_desktop_modules "{self.tmp}/no"'):
             self.assertEqual(self.run_sh(bad).returncode, 1, bad)
 
+    def test_activation_snapshot_pair(self):
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", "exit 1")
+        rdir, pdir, cdir = self.tmp / "snap_root", self.tmp / "pair_dir", self.tmp / "cand"
+        for d in (rdir, pdir, cdir): d.mkdir()
+        ret_cand = cdir / "nvidia_rs_dma_retention.ko"; ret_cand.write_bytes(b"RET-ID")
+        core_cand = cdir / "nvidia_rs.ko"; core_cand.write_bytes(b"CORE-ID")
+        (pdir / "nvidia_rs_modeset.ko.gz").write_bytes(gzip.compress(b"MODE-ID"))
+        escape = self.tmp / "escape_dir"; escape.mkdir()
+        (rdir / "snapshot.stale").mkdir(); os.symlink("../escape_dir", rdir / "current")
+
+        r_un = self.run_sh(f'activation_snapshot_pair "{rdir}" "{pdir}" "{ret_cand}"')
+        cur1 = rdir / os.readlink(rdir / "current")
+        self.assertEqual((r_un.returncode, cur1.name.startswith("snapshot."), (cur1 / "no-core").is_file(), (cur1 / "no-retention").is_file(), (cur1 / "core-instance").read_text(), escape.exists(), (rdir / "snapshot.stale").exists()), (0, True, True, True, "-\n", True, False), r_un.stderr)
+
+        for mod, bid, pname, pval in (("nvidia_rs", b"CORE-ID", "debug", "1"), ("nvidia_rs_dma_retention", b"RET-ID", "retained_dma_flr", "0000:b3:00.0"), ("nvidia_rs_modeset", b"MODE-ID", "flag", "2")):
+            m = self.sysfs / mod; (m / "notes").mkdir(parents=True); (m / "parameters").mkdir(parents=True)
+            (m / "notes/.note.gnu.build-id").write_bytes(bid); (m / "parameters" / pname).write_text(f"{pval}\n")
+        (rdir / "parameter.old").write_text("x"); (rdir / "core-build-id").write_bytes(b"old"); (rdir / "nvidia_rs_modeset").mkdir()
+        r_ld = self.run_sh(f'activation_snapshot_pair "{rdir}" "{pdir}" "{ret_cand}" "{core_cand}"')
+        cur2 = rdir / os.readlink(rdir / "current")
+        self.assertEqual((r_ld.returncode, cur1.exists(), cur2.is_dir(), (cur2 / "nvidia_rs.ko").read_bytes(), (cur2 / "parameter.debug").read_text(), (cur2 / "nvidia_rs_dma_retention.ko").read_bytes(), (cur2 / "nvidia_rs_modeset/nvidia_rs_modeset.ko").read_bytes(), (cur2 / "nvidia_rs_modeset/parameter.flag").read_text()), (0, False, True, b"CORE-ID", "1\n", b"RET-ID", b"MODE-ID", "2\n"), r_ld.stderr)
+        self.assertFalse(any((rdir / p).exists() for p in ("parameter.old", "core-build-id", "nvidia_rs_modeset")))
+
+        stat_cnt = self.tmp / "stat.cnt"
+        self.write_stub("stat", f'n=$(cat "{stat_cnt}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{stat_cnt}"; printf "1:%s\\n" "$n"')
+        r_chg = self.run_sh(f'activation_snapshot_pair "{rdir}" "{pdir}" "{ret_cand}" "{core_cand}"')
+        self.assertEqual((r_chg.returncode, "loaded core changed during the activation snapshot" in r_chg.stderr, os.readlink(rdir / "current"), list(rdir.glob(".current.tmp.*")), [p.name for p in rdir.glob("snapshot.*")]), (1, True, cur2.name, [], [cur2.name]))
+        for bad in ("activation_snapshot_pair", f'activation_snapshot_pair "{rdir}" "{pdir}" ""'):
+            self.assertEqual(self.run_sh(bad).returncode, 1, bad)
+
+    def test_stock_module_snapshot_unload_and_restore(self):
+        r_ord = self.run_sh("activation_stock_module_order")
+        self.assertEqual((r_ord.returncode, r_ord.stdout.splitlines()), (0, ["nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm"]))
+        loaded_file = self.tmp / "lsmod.txt"
+        loaded_file.write_text("Module Size Used\nnvidia_drm 1 0\nnvidia 2 1\nother 3 0\nnvidia_modeset 4 1\n")
+        self.write_stub("lsmod", f'cat -- "{loaded_file}"')
+        self.assertEqual((self.run_sh("activation_snapshot_stock 0").returncode, self.run_sh("activation_snapshot_stock 0").stdout), (0, ""))
+        self.assertEqual(self.run_sh("activation_snapshot_stock").stdout, "")
+        r_sn = self.run_sh("activation_snapshot_stock 1")
+        self.assertEqual((r_sn.returncode, r_sn.stdout.splitlines()), (0, ["nvidia", "nvidia_modeset", "nvidia_drm"]), r_sn.stderr)
+
+        snap = self.tmp / "stock-modules"; snap.write_text("nvidia\nnvidia_modeset\nnvidia_drm\n")
+        rm_log = self.tmp / "rmmod.log"
+        self.write_stub("rmmod", f'printf "%s\\n" "$1" >> "{rm_log}"; [ "$1" != nvidia_modeset ]')
+        r_un = self.run_sh(f'stock_modules_snapshot="{snap}" activation_unload_stock')
+        self.assertEqual((r_un.returncode, rm_log.read_text().splitlines(), "WARN: stock nvidia_modeset could not be removed." in r_un.stderr), (0, ["nvidia_drm", "nvidia_modeset", "nvidia"], True))
+        snap.write_text("nvidia\nbogus_mod\n"); rm_log.unlink()
+        self.assertEqual((self.run_sh(f'stock_modules_snapshot="{snap}" activation_unload_stock').returncode, rm_log.exists()), (1, False))
+
+        self.assertEqual(self.run_sh(f'stock_modules_snapshot="{self.tmp}/absent" activation_restore_stock').returncode, 0)
+        snap.write_text("nvidia\nnvidia_uvm\nnvidia_modeset\nnvidia_drm\n")
+        loaded_file.write_text("Module Size Used\nnvidia 2 0\n")
+        mp_log = self.tmp / "modprobe.log"
+        self.write_stub("modprobe", f'printf "%s\\n" "$*" >> "{mp_log}"; printf "%s 1 0\\n" "$2" >> "{loaded_file}"')
+        r_res = self.run_sh(f'stock_modules_snapshot="{snap}" activation_restore_stock')
+        self.assertEqual((r_res.returncode, mp_log.read_text().splitlines()), (0, ["--ignore-install nvidia_uvm", "--ignore-install nvidia_modeset", "--ignore-install nvidia_drm"]), r_res.stderr)
+
+        loaded_file.write_text("Module Size Used\n"); mp_log.unlink()
+        self.write_stub("modprobe", 'exit 7')
+        r_fail = self.run_sh(f'stock_modules_snapshot="{snap}" activation_restore_stock')
+        self.assertEqual((r_fail.returncode, "modprobe status 7" in r_fail.stderr, "without nvidia." in r_fail.stderr, "without nvidia_modeset." in r_fail.stderr), (1, True, True, True))
+        self.write_stub("modprobe", 'exit 0')
+        r_no_ld = self.run_sh(f'stock_modules_snapshot="{snap}" activation_restore_stock')
+        self.assertEqual((r_no_ld.returncode, "modprobe status 0" in r_no_ld.stderr), (1, True))
+
 
 if __name__ == "__main__":
     unittest.main()
