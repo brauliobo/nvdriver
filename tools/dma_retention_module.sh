@@ -410,10 +410,28 @@ acquire_sudo_dma_retention_lock() {
     fi
     (
         sudo -n sh -c '
-            # Root checks the helper and its directory are owned by the running uid and not group/other-writable, then sources that same path.
-            [ -f "$1" ] && [ ! -L "$1" ] || exit 1
-            [ -z "$(find "$1" "$(dirname "$1")" -maxdepth 0 \( ! -user "$(id -u)" -o -perm -020 -o -perm -002 \) -print)" ] || exit 1
-            . "$1"
+            # Root resolves the helper physically and requires it, its directory, and every ancestor
+            # to be root-owned and not group/other-writable (sticky root dirs allowed for ancestors),
+            # then sources that resolved path.
+            uid=$(id -u)
+            [ -f "$1" ] && [ ! -L "$1" ] && helper=$(readlink -f -- "$1") && [ -f "$helper" ] || {
+                echo "ABORT: $1 must be a regular root-owned file." >&2; exit 1
+            }
+            dir=$(dirname -- "$helper")
+            for p in "$helper" "$dir"; do
+                if [ -n "$(find "$p" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o -perm -020 -o -perm -002 \) -print)" ]; then
+                    echo "ABORT: $p must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+            done
+            anc=$(dirname -- "$dir")
+            while :; do
+                if [ -n "$(find "$anc" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o \( \( -perm -020 -o -perm -002 \) -a ! -perm -1000 \) \) -print)" ]; then
+                    echo "ABORT: $anc must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+                [ "$anc" != / ] || break
+                anc=$(dirname -- "$anc")
+            done
+            . "$helper"
             acquire_dma_retention_lock "$2" || exit 1
             printf "locked\n"
             cat >/dev/null

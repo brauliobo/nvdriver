@@ -1260,7 +1260,12 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
 
         unsafe = self.tmp / "unsafe-tools"; unsafe.mkdir(); unsafe.chmod(0o777)
         (unsafe / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
-        self.assertEqual((self.run_sh(f'activation_tools_dir="{unsafe}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+        r_unsafe = self.run_sh(f'activation_tools_dir="{unsafe}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_unsafe.returncode, "root-owned" in r_unsafe.stderr, list(tmp_sub.iterdir())), (1, True, []))
+        unsafe_anc = self.tmp / "unsafe-anc"; sub = unsafe_anc / "tools"; sub.mkdir(parents=True); unsafe_anc.chmod(0o777)
+        (sub / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        r_anc = self.run_sh(f'activation_tools_dir="{sub}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_anc.returncode, "root-owned" in r_anc.stderr, list(tmp_sub.iterdir())), (1, True, []))
 
         (self.run_dir / "activation.pending").write_text("")
         self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
