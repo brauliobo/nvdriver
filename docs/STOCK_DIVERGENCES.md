@@ -7385,6 +7385,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
 - **Status:** open.
 
+### SD-5452: Forced full-PDB (`PDB 0`) VF TLB invalidation while a page-directory hold is active
+
+- **Stock:** In 580.178.04 (`kgmmuCommitTlbInvalidate_TU102` / `NV_PFB_PRI_MMU_INVALIDATE` `ALL_PDB` bit 1, mirrored in `src/nvidia/src/gpu/ga10x_gsp.rs` and `VfVmmuSlot::invalidate_pdb` in `src/nvidia/kernel/gsp_bringup/vf_session.rs`), a TLB invalidation targets the requested page-directory base (`PDB`) unless `ALL_PDB` is set or `PDB == 0`.
+- **nvdriver:** While `VfVmmuSlot::page_directory_hold` is active, `effective_invalidate_pdb()` promotes any valid guest PDB invalidation request to `PDB 0` (invalidate all PDBs) rather than invalidating only the guest-requested PDB.
+- **Why:** When an ambiguous or pending page-directory control holds the VF's page-directory state, promoting to `PDB 0` ensures no translation cached under the held directory can survive a guest TLB invalidation.
+- **Stock's likely reason:** Guess: stock vGPU hosts handle page-directory controls synchronously inside the vGPU plugin and do not maintain an asynchronous `page_directory_hold` state in the PF mediator.
+- **Suspect it when:** A VF with an active page-directory hold experiences broader-than-requested TLB invalidations (extra TLB misses) during guest page-table updates.
+- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`effective_invalidate_pdb`, comment `stock divergence SD-5452`).
+- **Status:** open (intentional safety invariant while `page_directory_hold` is active).
+
 ### SD-5325: `gp106_acr::prepare` fails closed on PRI-fault or bus-loss words in debug-fuse reads
 
 - **Stock:** In 580.178.04 GP106 ACR image preparation (`gp106_acr::prepare`, reading `hs::REG_10AC08` bit 20 to select the image and again to select its signature), the BAR0 fuse readbacks are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
@@ -7649,15 +7659,3 @@ Existing entries keep their original numbers.
 - **Suspect it when:** `EarlyHooks::flush_timeout_diagnostic` returns `NV_ERR_INVALID_STATE` (`0x40`) and skips the `0x15f8` write when reading `FLUSH_RECOVERY`.
 - **Code:** `src/nvidia/src/gpu/gp106_early.rs` (`flush_timeout_diagnostic`, comment `stock divergence SD-5362`).
 - **Status:** open.
-
-## SR-IOV VF TLB invalidation
-
-### SD-5452: Forced full-PDB (`PDB 0`) VF TLB invalidation while a page-directory hold is active
-
-- **Stock:** Guest VF TLB invalidations target the guest-requested page-directory base (`PDB`) encoded in the invalidate request.
-- **nvdriver:** While `VfVmmuSlot::page_directory_hold` is active, `effective_invalidate_pdb()` promotes any valid guest PDB invalidation request to `PDB 0` (invalidate all PDBs) rather than invalidating only the guest-requested PDB.
-- **Why:** When an ambiguous or pending page-directory control holds the VF's page-directory state, promoting to `PDB 0` ensures no translation cached under the held directory can survive a guest TLB invalidation.
-- **Stock's likely reason:** Stock vGPU hosts handle page-directory controls synchronously inside the vGPU plugin and do not maintain an asynchronous `page_directory_hold` state in the PF mediator.
-- **Suspect it when:** A VF with an active page-directory hold experiences broader-than-requested TLB invalidations (extra TLB misses) during guest page-table updates.
-- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`stock divergence SD-5452`).
-- **Status:** open (intentional safety invariant while `page_directory_hold` is active).
