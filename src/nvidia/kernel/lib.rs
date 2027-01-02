@@ -177,6 +177,7 @@ mod uvm_kchan;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_r620;
 mod uvm_node;
+mod vgpu_ffi;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]
