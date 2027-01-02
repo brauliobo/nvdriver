@@ -2392,18 +2392,25 @@ static unsigned int fixture_pramin_lock_depth;
 static void *fixture_pramin_lock_pci;
 void nv_rs_pci_pramin_lock(void *pci)
 {
+    if (!pci)
+        return;
     if (fixture_pramin_lock_depth++)
         abort();
     fixture_pramin_lock_pci = pci;
 }
 void nv_rs_pci_pramin_unlock(void *pci)
 {
+    if (!pci)
+        return;
     if (!fixture_pramin_lock_depth-- || fixture_pramin_lock_pci != pci)
         abort();
     fixture_pramin_lock_pci = NULL;
 }
 int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
 {
+    if (!pci || (selector & 3u) || (offset & 3u) ||
+        (count > 0 && offset < (u64)selector + 4u && (u64)offset + (u64)count * 4u > selector))
+        return -EINVAL;
     if (!fixture_pramin_lock_depth || fixture_pramin_lock_pci != pci)
         abort();
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
@@ -2412,8 +2419,8 @@ int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 c
     }
     if (gsp_regs_removed(pci))
         return -ENODEV;
-    if ((selector & 3u) || (offset & 3u))
-        return -EINVAL;
+    if ((u64)selector + 4u > 0x10000000ull || (u64)offset + (u64)count * 4u > 0x10000000ull)
+        return -ERANGE;
     if (*gsp_reg(selector) != window) {
         *gsp_reg(selector) = window;
         log_access('w', selector, window);

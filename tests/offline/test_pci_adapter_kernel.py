@@ -1312,19 +1312,32 @@ static void test_pramin_lock_and_zero(void)
     assert(nv_rs_pci_pramin_zero(p, sizeof(g_bar0_mem), 1, off, 1) == -ERANGE);
     assert(nv_rs_pci_pramin_zero(p, sel, 1, off, (sizeof(g_bar0_mem) - off) / 4 + 1) == -ERANGE);
 
+    /* Destination overlapping [selector, selector + 4) is rejected before any MMIO. */
+    *(u32 *)(g_bar0_mem + sel - 4) = 0x66666666u;
+    *(u32 *)(g_bar0_mem + sel) = 0x55555555u;
+    *(u32 *)(g_bar0_mem + sel + 4) = 0x77777777u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel, 2) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel - 4, 2) == -EINVAL);
+    assert(M.readl_calls == 0 && M.writel_calls == 0);
+    assert(*(u32 *)(g_bar0_mem + sel - 4) == 0x66666666u &&
+           *(u32 *)(g_bar0_mem + sel) == 0x55555555u &&
+           *(u32 *)(g_bar0_mem + sel + 4) == 0x77777777u);
+
     *(u32 *)(g_bar0_mem + off - 4) = 0x11111111u;
     *(u32 *)(g_bar0_mem + off) = 0xdeadbeefu;
     *(u32 *)(g_bar0_mem + off + 4) = 0xcafebabeu;
     *(u32 *)(g_bar0_mem + off + 8) = 0x22222222u;
     reset_mmio_counts();
-    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 2) == 0 && M.writel_calls == 3);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 2) == 0 && M.writel_calls == 3 && M.readl_calls == 3);
     assert(*(u32 *)(g_bar0_mem + sel) == 0x42u && *(u32 *)(g_bar0_mem + off - 4) == 0x11111111u);
     assert(*(u32 *)(g_bar0_mem + off) == 0u && *(u32 *)(g_bar0_mem + off + 4) == 0u && *(u32 *)(g_bar0_mem + off + 8) == 0x22222222u);
 
     /* Matching selector skips selector write; non-sticking selector returns -EIO without zeroing. */
     *(u32 *)(g_bar0_mem + off) = 0x33333333u;
     reset_mmio_counts();
-    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == 0 && *(u32 *)(g_bar0_mem + off) == 0u && M.writel_calls == 1);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == 0 && *(u32 *)(g_bar0_mem + off) == 0u &&
+           M.writel_calls == 1 && M.readl_calls == 2);
     *(u32 *)(g_bar0_mem + off) = 0x44444444u;
     M.drop_writel_addr = g_bar0_mem + sel;
     assert(nv_rs_pci_pramin_zero(p, sel, 0x99u, off, 1) == -EIO && *(u32 *)(g_bar0_mem + off) == 0x44444444u);

@@ -2993,7 +2993,8 @@ int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 off
     int error = 0;
     u32 i;
 
-    if (!p || (selector & 3) || (offset & 3))
+    if (!p || (selector & 3) || (offset & 3) ||
+        (count > 0 && offset < (u64)selector + 4 && (u64)offset + (u64)count * 4 > selector))
         return -EINVAL;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     lockdep_assert_held(&p->pramin);
@@ -3022,6 +3023,8 @@ int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 off
                 cond_resched();
 #endif
         }
+        if (!error && count > 0)
+            (void)readl(dst + (u64)(count - 1) * 4);
     }
     mutex_unlock(&p->access);
     return error;
