@@ -964,9 +964,9 @@ impl Ga10xMem {
     // ---- video memory through the BAR0 window ----
 
     /// Returns a handle to the GPU's serialized BAR0 PRAMIN window (`PBUS_BAR0_WINDOW` on GA10x,
-    /// `XAL_EP_BAR0_WINDOW` on Hopper+).
+    /// `XAL_EP_BAR0_WINDOW` on Hopper+), preserving `pramin_used` tracking for `flush_pt_writes()`.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn pramin(&self) -> Pramin {
+    pub(crate) fn pramin(&self) -> Pramin<'_> {
         Pramin {
             regs: self.regs,
             selector: if self.v3 {
@@ -974,6 +974,7 @@ impl Ga10xMem {
             } else {
                 PBUS_BAR0_WINDOW
             },
+            used: Some(&self.pramin_used),
         }
     }
 
@@ -4550,17 +4551,18 @@ pub(crate) mod fixture_log {
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Pramin {
+pub(crate) struct Pramin<'a> {
     regs: Regs,
     selector: u32,
+    used: Option<&'a core::cell::Cell<bool>>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct PraminGuard(Pramin);
+pub(crate) struct PraminGuard<'a>(Pramin<'a>);
 
 #[cfg_attr(not(test), allow(dead_code))]
-impl Pramin {
-    pub(crate) fn lock(self) -> PraminGuard {
+impl<'a> Pramin<'a> {
+    pub(crate) fn lock(self) -> PraminGuard<'a> {
         // SAFETY: `self.regs.0` is the GPU's `nv_rs_pci` adapter pointer (or null, which is a
         // no-op in `nv_rs_pci_pramin_lock`); `PraminGuard::drop` releases the matching lock.
         unsafe { nv_rs_pci_pramin_lock(self.regs.0) };
@@ -4573,7 +4575,13 @@ impl Pramin {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-impl PraminGuard {
+impl PraminGuard<'_> {
+    fn mark_used(&self) {
+        if let Some(used) = self.0.used {
+            used.set(true);
+        }
+    }
+
     fn select_window(
         &self,
         fb: u64,
@@ -4582,7 +4590,8 @@ impl PraminGuard {
         wr: impl Fn(&Regs, u32, u32) -> Result<(), i32>,
     ) -> Result<u32, i32> {
         let (window, offset) = Pramin::address(fb).ok_or(EINVAL)?;
-        let Pramin { regs, selector } = self.0;
+        self.mark_used();
+        let Pramin { regs, selector, .. } = self.0;
         if rd(&regs, selector)? != window {
             wr(&regs, selector, window)?;
             let readback = rd(&regs, selector)?;
@@ -4631,14 +4640,15 @@ impl PraminGuard {
         if bytes > max_in_window {
             return false;
         }
-        let Pramin { regs, selector } = self.0;
+        self.mark_used();
+        let Pramin { regs, selector, .. } = self.0;
         // SAFETY: `self` holds `p->pramin` for `regs.0`; `offset` and `bytes` are 4-byte aligned
         // and bounded within the 1 MiB PRAMIN aperture so `(bytes / 4) as u32` cannot truncate.
         unsafe { nv_rs_pci_pramin_zero(regs.0, selector, window, offset, (bytes / 4) as u32) == 0 }
     }
 }
 
-impl Drop for PraminGuard {
+impl Drop for PraminGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: matches the `nv_rs_pci_pramin_lock(self.0.regs.0)` acquired in `Pramin::lock`.
         unsafe { nv_rs_pci_pramin_unlock(self.0.regs.0) };
@@ -6292,9 +6302,17 @@ mod tests {
         mem.regs = Regs(mark);
         {
             let guard = mem.pramin().lock();
+            assert!(!mem.pramin_used.get());
             assert_eq!(guard.window(0x0011_0000), Some(PRAMIN));
+            assert!(mem.pramin_used.get());
             assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x11);
+            mem.flush_pt_writes().unwrap();
+            // SAFETY: plain read of the fixture's register access log.
+            assert!(unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+            assert!(!mem.pramin_used.get());
+
             assert_eq!(guard.window_confirmed(0x0012_3400), Ok(PRAMIN + 0x3400));
+            assert!(mem.pramin_used.get());
             assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
             // Oversized FB addresses (>= 1 << 40, including 1 << 48 truncation) fail without touching selector.
             for bad in [1u64 << 40, 1u64 << 48] {
@@ -6303,11 +6321,17 @@ mod tests {
                 assert_eq!(guard.window_confirmed(bad), Err(EINVAL));
                 assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
             }
+            // Start `zero()` from a distinct selector (`0x15` vs `0x12`) and verify adjacent sentinels stay intact.
+            mem.regs.wr(PRAMIN + 0x33fc, 0x1111_1111);
             mem.regs.wr(PRAMIN + 0x3400, 0xdead_beef);
             mem.regs.wr(PRAMIN + 0x3404, 0xcafe_babe);
-            assert!(guard.zero(0x0012_3400, 8));
+            mem.regs.wr(PRAMIN + 0x3408, 0x2222_2222);
+            assert!(guard.zero(0x0015_3400, 8));
+            assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x15);
+            assert_eq!(mem.regs.rd(PRAMIN + 0x33fc), 0x1111_1111);
             assert_eq!(mem.regs.rd(PRAMIN + 0x3400), 0);
             assert_eq!(mem.regs.rd(PRAMIN + 0x3404), 0);
+            assert_eq!(mem.regs.rd(PRAMIN + 0x3408), 0x2222_2222);
             assert!(!guard.zero(0x0012_3402, 4));
             assert!(!guard.zero(0x0012_3400, 6));
             assert!(!guard.zero(0x0012_fc00, 0x0010_0000));
