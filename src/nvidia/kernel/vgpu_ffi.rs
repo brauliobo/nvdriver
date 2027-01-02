@@ -6,6 +6,7 @@
 
 use core::ffi::c_void;
 use nv_rs_core::gpu::sriov_vgpu::Gfid;
+use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64};
 use nv_rs_core::vgpu_mediator::{VgpuSession, VgpuStaticProfile};
 
 pub(crate) const EINVAL: i32 = -22;
@@ -65,6 +66,101 @@ pub(crate) fn validate_bar0_access(offset: u64, size: u32) -> Result<(), i32> {
     }
 }
 
+/// Copies `src[offset..]` into `out`, zero-padding past the end of `src` (or on offset overflow).
+/// Uses `black_box` per byte so `no_std` kernel codegen never emits a `memcpy`/`memset` call.
+pub(crate) fn copy_static_slice(src: &[u8], offset: u32, out: &mut [u8]) {
+    let start = offset as usize;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let byte = start
+            .checked_add(i)
+            .and_then(|idx| src.get(idx))
+            .copied()
+            .unwrap_or(0);
+        *dst = core::hint::black_box(byte);
+    }
+}
+
+/// Encodes the `0x30`-byte top-level escape payload for `NV_ESC_RM_ALLOC` (`0x2b`).
+pub(crate) fn encode_rm_alloc_top(
+    client: u32,
+    parent: u32,
+    object: u32,
+    host_class: u32,
+    params_len: u32,
+) -> [u8; 0x30] {
+    let mut top = [0u8; 0x30];
+    wr_u32(&mut top, 0x00, client);
+    wr_u32(&mut top, 0x04, parent);
+    wr_u32(&mut top, 0x08, object);
+    wr_u32(&mut top, 0x0c, host_class);
+    wr_u32(&mut top, 0x20, params_len);
+    top
+}
+
+/// Encodes the `0x10`-byte top-level escape payload for `NV_ESC_RM_FREE` (`0x29`).
+pub(crate) fn encode_rm_free_top(client: u32, parent: u32, object: u32) -> [u8; 0x10] {
+    let mut top = [0u8; 0x10];
+    wr_u32(&mut top, 0x00, client);
+    wr_u32(&mut top, 0x04, parent);
+    wr_u32(&mut top, 0x08, object);
+    top
+}
+
+/// Encodes the `0x20`-byte top-level escape payload for `NV_ESC_RM_CONTROL` (`0x2a`).
+pub(crate) fn encode_rm_control_top(
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params_len: u32,
+) -> [u8; 0x20] {
+    let mut top = [0u8; 0x20];
+    wr_u32(&mut top, 0x00, client);
+    wr_u32(&mut top, 0x04, object);
+    wr_u32(&mut top, 0x08, cmd);
+    wr_u32(&mut top, 0x18, params_len);
+    top
+}
+
+/// Encodes the `0x1c`-byte top-level escape payload for `NV_ESC_RM_DUP_OBJECT` (`0x34`).
+pub(crate) fn encode_rm_dup_object_top(
+    client: u32,
+    parent: u32,
+    object: u32,
+    client_src: u32,
+    object_src: u32,
+    flags: u32,
+) -> [u8; 0x1c] {
+    let mut top = [0u8; 0x1c];
+    wr_u32(&mut top, 0x00, client);
+    wr_u32(&mut top, 0x04, parent);
+    wr_u32(&mut top, 0x08, object);
+    wr_u32(&mut top, 0x0c, client_src);
+    wr_u32(&mut top, 0x10, object_src);
+    wr_u32(&mut top, 0x14, flags);
+    top
+}
+
+/// Encodes the `0x30`-byte top-level escape payload for `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+pub(crate) fn encode_rm_unmap_memory_dma_top(
+    client: u32,
+    device: u32,
+    dma: u32,
+    memory: u32,
+    flags: u32,
+    dma_offset: u64,
+    size: u64,
+) -> [u8; 0x30] {
+    let mut top = [0u8; 0x30];
+    wr_u32(&mut top, 0x00, client);
+    wr_u32(&mut top, 0x04, device);
+    wr_u32(&mut top, 0x08, dma);
+    wr_u32(&mut top, 0x0c, memory);
+    wr_u32(&mut top, 0x10, flags);
+    wr_u64(&mut top, 0x18, dma_offset);
+    wr_u64(&mut top, 0x20, size);
+    top
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +206,37 @@ mod tests {
         for bad in [0, 3, 5, 6, 7, 16] {
             assert_eq!(validate_bar0_access(0, bad), Err(EINVAL));
         }
+    }
+
+    #[test]
+    fn copy_static_slice_copies_in_range_and_zero_pads_tail_and_overflow() {
+        let src = [0x11u8, 0x22, 0x33, 0x44];
+        let mut out = [0xaau8; 5];
+        copy_static_slice(&src, 1, &mut out);
+        assert_eq!(out, [0x22, 0x33, 0x44, 0, 0]);
+        copy_static_slice(&src, u32::MAX, &mut out);
+        assert_eq!(out, [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn escape_top_encoders_place_fields_at_expected_wire_offsets() {
+        use nv_rs_core::le::idx::{u32 as rd32, u64 as rd64};
+
+        let alloc = encode_rm_alloc_top(0x11, 0x22, 0x33, 0x44, 0x55);
+        assert_eq!((rd32(&alloc, 0x00), rd32(&alloc, 0x04), rd32(&alloc, 0x08), rd32(&alloc, 0x0c), rd32(&alloc, 0x20)), (0x11, 0x22, 0x33, 0x44, 0x55));
+        assert_eq!((rd32(&alloc, 0x10), rd32(&alloc, 0x2c)), (0, 0));
+
+        let free = encode_rm_free_top(0x11, 0x22, 0x33);
+        assert_eq!((rd32(&free, 0x00), rd32(&free, 0x04), rd32(&free, 0x08), rd32(&free, 0x0c)), (0x11, 0x22, 0x33, 0));
+
+        let ctrl = encode_rm_control_top(0x11, 0x22, 0x2080_0100, 0x80);
+        assert_eq!((rd32(&ctrl, 0x00), rd32(&ctrl, 0x04), rd32(&ctrl, 0x08), rd32(&ctrl, 0x18)), (0x11, 0x22, 0x2080_0100, 0x80));
+
+        let dup = encode_rm_dup_object_top(1, 2, 3, 4, 5, 6);
+        assert_eq!((rd32(&dup, 0x00), rd32(&dup, 0x04), rd32(&dup, 0x08), rd32(&dup, 0x0c), rd32(&dup, 0x10), rd32(&dup, 0x14), rd32(&dup, 0x18)), (1, 2, 3, 4, 5, 6, 0));
+
+        let unmap = encode_rm_unmap_memory_dma_top(1, 2, 3, 4, 5, 0x1122_3344_5566_7788, 0x2000);
+        assert_eq!((rd32(&unmap, 0x00), rd32(&unmap, 0x04), rd32(&unmap, 0x08), rd32(&unmap, 0x0c), rd32(&unmap, 0x10)), (1, 2, 3, 4, 5));
+        assert_eq!((rd64(&unmap, 0x18), rd64(&unmap, 0x20), rd64(&unmap, 0x28)), (0x1122_3344_5566_7788, 0x2000, 0));
     }
 }
