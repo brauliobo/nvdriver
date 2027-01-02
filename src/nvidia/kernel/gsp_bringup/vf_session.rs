@@ -22,7 +22,7 @@ use nv_rs_core::{
     gpu::{
         bar0_poll::is_pri_fault_word,
         chip_arch::ArchFamily,
-        gsp_rpc::func,
+        gsp_rpc::{AllocMemoryHeader, func},
         kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
@@ -2255,7 +2255,7 @@ fn check_vf_object_allocation(
 fn vf_alloc_memory_rpc_len(
     gmc: bool, class: u32, page_count: u32, idr: u32, pte_bytes: &[u8],
 ) -> Result<(usize, usize), NvStatus> {
-    let hdr = if gmc { 0x40 } else { 0x38 };
+    let hdr = AllocMemoryHeader::header_bytes_for(gmc);
     let ptes = pte_bytes.len() / 8;
     if idr != 0 || (ptes != 0 && !matches!(class, 0x0040 | 0x00c2 | 0x00c3)) {
         return Err(NvStatus::NOT_SUPPORTED);
@@ -2275,20 +2275,11 @@ fn encode_vf_alloc_memory_rpc(
     let (hdr, total) = vf_alloc_memory_rpc_len(gmc, class, page_count, idr, pte_bytes)?;
     let p = out.get_mut(..total).ok_or(NvStatus::INVALID_ARGUMENT)?;
     zero(p);
-    for (i, value) in [client, device, memory, class, flags, pte_adjust, format].into_iter().enumerate() {
-        wr32(p, i * 4, value);
+    if gmc && !pte_bytes.is_empty() && page_granularity != 0x1000 {
+        return Err(NvStatus::INVALID_ARGUMENT);
     }
-    wr64(p, 0x20, length);
-    wr32(p, 0x28, page_count);
-    let desc = if gmc {
-        if !pte_bytes.is_empty() && page_granularity != 0x1000 {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        wr32(p, 0x2c, page_granularity);
-        wr32(p, 0x30, numa_node as u32);
-        0x38
-    } else {
-        0x30
+    let header = AllocMemoryHeader {
+        client, device, memory, class, flags, pte_adjust, format, length, page_count,
     };
     let ptes = pte_bytes.len() / 8;
     if ptes != 0 {
@@ -2313,7 +2304,7 @@ fn encode_vf_alloc_memory_rpc(
             _ => return Err(NvStatus::INVALID_ARGUMENT),
         }
     }
-    wr32(p, desc, (ptes as u32) << 16);
+    header.encode_header(gmc, page_granularity, numa_node, p);
     for i in 0..ptes {
         let pfn = rd64(pte_bytes, i * 8);
         let Some(spa) = pfn.checked_mul(0x1000).and_then(|gpa| slot.spa(gpa, 0x1000)) else {
