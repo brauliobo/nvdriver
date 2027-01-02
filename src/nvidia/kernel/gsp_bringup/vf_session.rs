@@ -2230,14 +2230,19 @@ fn check_vf_object_allocation_with(
     tsg_alloc: bool,
     tsg_free_pending: impl Fn(u32, u32) -> bool,
 ) -> Result<(), NvStatus> {
-    if parent == VF_TEMPORARY_VAS_HANDLE || tsg_free_pending(client, parent) {
+    let retiring_channel = |handle| {
+        vf.channels.of(gfid).iter().any(|ch| {
+            ch.client == client
+                && ch.handle == handle
+                && (ch.lifetime != RmObjectLifetime::Live || ch.phase == VfChannelPhase::Retiring)
+        })
+    };
+    if parent == VF_TEMPORARY_VAS_HANDLE || tsg_free_pending(client, parent) || retiring_channel(parent) {
         return Err(status::INVALID_STATE);
     }
     if object == VF_TEMPORARY_VAS_HANDLE
         || (!tsg_alloc && tsg_free_pending(client, object))
-        || vf.channels.of(gfid).iter().any(|ch| {
-            ch.client == client && ch.handle == object && ch.lifetime != RmObjectLifetime::Live
-        })
+        || retiring_channel(object)
     {
         return Err(status::INSERT_DUPLICATE_NAME);
     }
@@ -2347,6 +2352,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     if let Err(st) = check_vf_object_allocation(gpu, gfid, client, device, memory, false) {
         return Some(st);
     }
+    // Select v30_0A (0x40 B) only on 620+ profiles; 615.71.09 GMC uses the 0x38 B v13_01 layout.
     let v30 = AllocMemoryHeader::uses_v30_header();
     let total = match vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes) {
         Ok((_, total)) => total,
@@ -3915,8 +3921,14 @@ mod tests {
             client: 0xc1, handle: 0x30, lifetime: RmObjectLifetime::FreeUnconfirmed, ..VfChannel::EMPTY
         };
         assert_eq!(check(&vf, 0x10, 0x30, false, 0), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Err(status::INVALID_STATE));
         vf.channels.of_mut(G1)[0].lifetime = RmObjectLifetime::Live;
+        vf.channels.of_mut(G1)[0].phase = VfChannelPhase::Retiring;
+        assert_eq!(check(&vf, 0x10, 0x30, false, 0), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Err(status::INVALID_STATE));
+        vf.channels.of_mut(G1)[0].phase = VfChannelPhase::Allocated;
         assert_eq!(check(&vf, 0x10, 0x30, false, 0), Ok(()));
+        assert_eq!(check(&vf, 0x30, 0x20, false, 0), Ok(()));
     }
 
     #[test]
