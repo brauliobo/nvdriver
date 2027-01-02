@@ -67,17 +67,11 @@ pub(crate) fn validate_bar0_access(offset: u64, size: u32) -> Result<(), i32> {
 }
 
 /// Copies `src[offset..]` into `out`, zero-padding past the end of `src` (or on offset overflow).
-/// Uses `black_box` per byte so `no_std` kernel codegen never emits a `memcpy`/`memset` call.
 pub(crate) fn copy_static_slice(src: &[u8], offset: u32, out: &mut [u8]) {
-    let start = offset as usize;
-    for (i, dst) in out.iter_mut().enumerate() {
-        let byte = start
-            .checked_add(i)
-            .and_then(|idx| src.get(idx))
-            .copied()
-            .unwrap_or(0);
-        *dst = core::hint::black_box(byte);
-    }
+    let available = src.get(offset as usize..).unwrap_or_default();
+    let (prefix, tail) = out.split_at_mut(available.len().min(out.len()));
+    nv_rs_core::le::idx::copy(prefix, available);
+    nv_rs_core::le::idx::zero(tail);
 }
 
 /// Encodes the `0x30`-byte top-level escape payload for `NV_ESC_RM_ALLOC` (`0x2b`).
