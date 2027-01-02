@@ -2288,6 +2288,28 @@ fn encode_vf_alloc_memory_rpc(
         0x30
     };
     let ptes = pte_bytes.len() / 8;
+    if ptes != 0 {
+        if pte_adjust >= 0x1000 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let span = u64::from(pte_adjust).checked_add(length).ok_or(status::INVALID_ADDRESS)?;
+        match (flags >> 4) & 0xf {
+            // NVOS02_FLAGS_PHYSICALITY_CONTIGUOUS (0): single-base span must stay inside the VF slot.
+            0 => {
+                let base = rd64(pte_bytes, 0).checked_mul(0x1000).ok_or(status::INVALID_ADDRESS)?;
+                if slot.spa(base, span).is_none() {
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+            // NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS (1): span must fit within the supplied 4 KiB PTEs.
+            1 => {
+                if span > (ptes as u64) * 0x1000 {
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+            _ => return Err(NvStatus::INVALID_ARGUMENT),
+        }
+    }
     wr32(p, desc, (ptes as u32) << 16);
     for i in 0..ptes {
         let pfn = rd64(pte_bytes, i * 8);
@@ -3906,35 +3928,41 @@ mod tests {
         wr64(&mut ptes, 0, 0);
         wr64(&mut ptes, 8, 1);
         let mut out = [0xaau8; 0x80];
-        let enc = |gmc: bool, class: u32, count: u32, idr: u32, bytes: &[u8], buf: &mut [u8]| {
+        let enc = |gmc: bool, class: u32, flags: u32, adj: u32, len: u64, count: u32, idr: u32, bytes: &[u8], buf: &mut [u8]| {
             encode_vf_alloc_memory_rpc(
-                gmc, &slot, 0xc1, 0x80, 0x40, class, 0x11, 0x22, 0x33, 0x2000, count, 0x1000, -1,
+                gmc, &slot, 0xc1, 0x80, 0x40, class, flags, adj, 0x33, len, count, 0x1000, -1,
                 idr, bytes, buf,
             )
         };
-        assert_eq!(enc(false, 0x0040, 2, 1, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
-        assert_eq!(enc(false, 0x003e, 2, 0, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
-        assert_eq!(enc(false, 0x003e, 0, 0, &[], &mut out), Ok(0x38));
-        assert_eq!(enc(false, 0x0040, 1, 0, &ptes[..4], &mut out), Err(NvStatus::INVALID_ARGUMENT));
-        assert_eq!(enc(false, 0x0040, 1, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 1, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(enc(false, 0x003e, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(enc(false, 0x003e, 0x11, 0x22, 0x2000, 0, 0, &[], &mut out), Ok(0x38));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes[..4], &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x1000, 0x1000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x2000, 2, 0, &ptes, &mut out), Err(status::INVALID_ADDRESS));
+        let mut last = [0u8; 8];
+        wr64(&mut last, 0, (slot.bytes >> 12) - 1);
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &last, &mut out), Err(status::INVALID_ADDRESS));
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &ptes[..8], &mut out), Ok(0x40));
         for bad_pfn in [slot.bytes >> 12, u64::MAX] {
             let mut bad = [0u8; 8];
             wr64(&mut bad, 0, bad_pfn);
-            assert_eq!(enc(false, 0x0040, 1, 0, &bad, &mut out), Err(status::INVALID_ADDRESS));
+            assert_eq!(enc(false, 0x0040, 0x11, 0, 0x1000, 1, 0, &bad, &mut out), Err(status::INVALID_ADDRESS));
         }
 
         // R580 layout: hdr = 0x38, desc = 0x30, SPA PFN = (slot.base >> 12) + gpa_pfn.
-        assert_eq!(enc(false, 0x0040, 2, 0, &ptes, &mut out), Ok(0x48));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Ok(0x48));
         assert_eq!(
             (rd32(&out, 0), rd32(&out, 4), rd32(&out, 8), rd32(&out, 0x0c), rd32(&out, 0x10), rd32(&out, 0x14), rd32(&out, 0x18)),
             (0xc1, 0x80, 0x40, 0x0040, 0x11, 0x22, 0x33)
         );
-        assert_eq!((rd64(&out, 0x20), rd32(&out, 0x28), rd32(&out, 0x2c), rd32(&out, 0x30)), (0x2000, 2, 0, 2 << 16));
+        assert_eq!((rd64(&out, 0x20), rd32(&out, 0x28), rd32(&out, 0x2c), rd32(&out, 0x30)), (0x1fde, 2, 0, 2 << 16));
         assert_eq!((rd64(&out, 0x38), rd64(&out, 0x40)), (0x10000, 0x10001));
 
         // GMC layout: hdr = 0x40, page_granularity @ 0x2c, numa_node @ 0x30, desc @ 0x38.
         for class in [0x00c2, 0x00c3] {
-            assert_eq!(enc(true, class, 2, 0, &ptes, &mut out), Ok(0x50));
+            assert_eq!(enc(true, class, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Ok(0x50));
             assert_eq!(
                 (rd32(&out, 0x28), rd32(&out, 0x2c), rd32(&out, 0x30), rd32(&out, 0x34), rd32(&out, 0x38)),
                 (2, 0x1000, (-1i32) as u32, 0, 2 << 16)
