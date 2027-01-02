@@ -62,7 +62,7 @@ The sysfs interface, opaque mediator ownership, allocator policy, and CLI are ho
 Before any hardware run (including single-VF CLI tests as well as concurrent multi-guest workloads), the following prerequisites are mandatory:
 1. Pass the full offline validation gate (`tools/validate_all.sh`, `AGENTS.md` §1) on a clean tree.
 2. Follow the `AGENTS.md` §2 hardware safety rules (driver health checks, per-command timeouts, no sysfs PCI resets, and disposable VFIO VMs).
-3. Before concurrent multi-guest workloads, also pass offline tests covering profile validation, middle-VF detach and reuse, rollback, per-VF handle isolation, disjoint firmware client namespaces, and guest DMA/PDE confinement.
+3. Pass offline tests covering profile validation, rollback, detach/reuse, per-VF handle isolation, disjoint firmware client namespaces, and guest DMA/PDE confinement (with multi-VF contention/middle-VF reuse cases also required before concurrent multi-guest workloads).
 
 Only after those prerequisites pass, start guests on hardware with distinct configured VRAM capacities and run `deviceQuery`, bandwidth, and matmul in parallel, check data confinement with independent per-guest patterns, and verify detach, reuse, and a changed profile on reattach. Keep module validation, GSP analysis, and live guest evidence attributable to the relevant software revision and evidence category (`AGENTS.md` §1).
 
