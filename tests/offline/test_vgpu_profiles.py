@@ -154,12 +154,15 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(main(["--pf", "0000:b3:00.0", "--cmd", "true", "--timeout", "300", "--log-dir", tmp, str(pfile)]), 7)
             self.assertEqual((rg.call_args.args[1:], rg.call_args.kwargs), (([{"vram_mb": 2048}], "true", Path(tmp).resolve()), {"timeout": 300}))
             self.assertIn("--timeout", guest_command("0000:02:00.0", "2048 0 0 u1", {}, "true", timeout=300))
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
-                main(["--pf", "0000:b3:00.0", "--cmd", "true", "--timeout", "0", str(pfile)])
-            self.assertEqual(ctx.exception.code, 2)
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
-                main(["--pf", "0000:b3:00.0", "--cmd", "true", "--log-dir", str(vgpu_profiles.REPO_ROOT / "guest-logs"), str(pfile)])
-            self.assertEqual(ctx.exception.code, 2)
+            with mock.patch.object(vgpu_profiles, "configure") as cfg:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    main(["--pf", "0000:b3:00.0", "--cmd", "true", "--timeout", "0", str(pfile)])
+                self.assertEqual((ctx.exception.code, "--timeout" in err.getvalue(), cfg.called), (2, True, False))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    main(["--pf", "0000:b3:00.0", "--cmd", "true", "--log-dir", str(vgpu_profiles.REPO_ROOT / "guest-logs"), str(pfile)])
+                self.assertEqual((ctx.exception.code, "--log-dir" in err.getvalue(), cfg.called), (2, True, False))
 
     def test_stop_guests_escalates_to_sigkill(self):
         self.assertGreaterEqual(vgpu_profiles.GRACE_SECONDS, run_vfio_guest.RUNNER_STOP_MAX_S)

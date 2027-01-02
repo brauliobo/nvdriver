@@ -177,11 +177,12 @@ def _stop_guests(
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 label = vfs[idx] if vfs and idx < len(vfs) else f"runner pid {getattr(proc, 'pid', '?')}"
-                print(
-                    f"WARNING: VF {label} runner did not exit within {grace:.1f}s; sending SIGKILL "
-                    "(its QEMU child may still be running — check qemu.pid in the runner's output dir)",
-                    file=sys.stderr, flush=True,
-                )
+                with contextlib.suppress(OSError):
+                    print(
+                        f"WARNING: VF {label} runner did not exit within {grace:.1f}s; sending SIGKILL "
+                        "(its QEMU child may still be running — check qemu.pid in the runner's output dir)",
+                        file=sys.stderr, flush=True,
+                    )
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 proc.wait()
