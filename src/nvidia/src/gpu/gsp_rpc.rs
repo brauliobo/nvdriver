@@ -1014,7 +1014,7 @@ impl AllocMemoryHeader {
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        self.encode_header(v30, 0x1000, -1, out);
+        self.encode_header(v30, 0x1000, -1, page_addrs.len() as u16, out);
         for (i, &pa) in page_addrs.iter().enumerate() {
             idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
@@ -1022,7 +1022,14 @@ impl AllocMemoryHeader {
     }
 
     /// Write the selected ABI header after the caller validates the buffer and PTE count.
-    pub fn encode_header(&self, v30: bool, page_granularity: u32, numa_node: i32, out: &mut [u8]) {
+    pub fn encode_header(
+        &self,
+        v30: bool,
+        page_granularity: u32,
+        numa_node: i32,
+        pte_count: u16,
+        out: &mut [u8],
+    ) {
         let hdr_bytes = Self::header_bytes_for(v30);
         idx::zero(&mut out[..hdr_bytes]);
         idx::put_u32(out, 0x00, self.client);
@@ -1044,7 +1051,7 @@ impl AllocMemoryHeader {
             0x30
         };
         // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
-        idx::put_u16(out, pte_desc + 2, self.page_count as u16);
+        idx::put_u16(out, pte_desc + 2, pte_count);
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {

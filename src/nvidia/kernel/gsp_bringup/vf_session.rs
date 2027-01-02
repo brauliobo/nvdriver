@@ -2304,7 +2304,7 @@ fn encode_vf_alloc_memory_rpc(
             _ => return Err(NvStatus::INVALID_ARGUMENT),
         }
     }
-    header.encode_header(v30, page_granularity, numa_node, p);
+    header.encode_header(v30, page_granularity, numa_node, ptes as u16, p);
     for i in 0..ptes {
         let pfn = rd64(pte_bytes, i * 8);
         let Some(spa) = pfn.checked_mul(0x1000).and_then(|gpa| slot.spa(gpa, 0x1000)) else {
@@ -2339,7 +2339,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     if let Err(st) = check_vf_object_allocation(gpu, gfid, client, device, memory, false) {
         return Some(st);
     }
-    let v30 = gpu.gmc() && AllocMemoryHeader::uses_v30_header();
+    let v30 = AllocMemoryHeader::uses_v30_header();
     let total = match vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes) {
         Ok((_, total)) => total,
         Err(st) => return Some(st),
