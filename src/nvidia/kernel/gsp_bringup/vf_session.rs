@@ -2253,9 +2253,9 @@ fn check_vf_object_allocation(
 }
 
 fn vf_alloc_memory_rpc_len(
-    gmc: bool, class: u32, page_count: u32, idr: u32, pte_bytes: &[u8],
+    v30: bool, class: u32, page_count: u32, idr: u32, pte_bytes: &[u8],
 ) -> Result<(usize, usize), NvStatus> {
-    let hdr = AllocMemoryHeader::header_bytes_for(gmc);
+    let hdr = AllocMemoryHeader::header_bytes_for(v30);
     let ptes = pte_bytes.len() / 8;
     if idr != 0 || (ptes != 0 && !matches!(class, 0x0040 | 0x00c2 | 0x00c3)) {
         return Err(NvStatus::NOT_SUPPORTED);
@@ -2268,14 +2268,14 @@ fn vf_alloc_memory_rpc_len(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_vf_alloc_memory_rpc(
-    gmc: bool, slot: &VfVmmuSlot, client: u32, device: u32, memory: u32, class: u32, flags: u32,
+    v30: bool, slot: &VfVmmuSlot, client: u32, device: u32, memory: u32, class: u32, flags: u32,
     pte_adjust: u32, format: u32, length: u64, page_count: u32, page_granularity: u32,
     numa_node: i32, idr: u32, pte_bytes: &[u8], out: &mut [u8],
 ) -> Result<usize, NvStatus> {
-    let (hdr, total) = vf_alloc_memory_rpc_len(gmc, class, page_count, idr, pte_bytes)?;
+    let (hdr, total) = vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes)?;
     let p = out.get_mut(..total).ok_or(NvStatus::INVALID_ARGUMENT)?;
     zero(p);
-    if gmc && !pte_bytes.is_empty() && page_granularity != 0x1000 {
+    if v30 && !pte_bytes.is_empty() && page_granularity != 0x1000 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let header = AllocMemoryHeader {
@@ -2304,7 +2304,7 @@ fn encode_vf_alloc_memory_rpc(
             _ => return Err(NvStatus::INVALID_ARGUMENT),
         }
     }
-    header.encode_header(gmc, page_granularity, numa_node, p);
+    header.encode_header(v30, page_granularity, numa_node, p);
     for i in 0..ptes {
         let pfn = rd64(pte_bytes, i * 8);
         let Some(spa) = pfn.checked_mul(0x1000).and_then(|gpa| slot.spa(gpa, 0x1000)) else {
@@ -2339,8 +2339,8 @@ pub(crate) fn vf_alloc_memory_gsp(
     if let Err(st) = check_vf_object_allocation(gpu, gfid, client, device, memory, false) {
         return Some(st);
     }
-    let gmc = gpu.gmc();
-    let total = match vf_alloc_memory_rpc_len(gmc, class, page_count, idr, pte_bytes) {
+    let v30 = gpu.gmc() && AllocMemoryHeader::uses_v30_header();
+    let total = match vf_alloc_memory_rpc_len(v30, class, page_count, idr, pte_bytes) {
         Ok((_, total)) => total,
         Err(st) => return Some(st),
     };
@@ -2352,7 +2352,7 @@ pub(crate) fn vf_alloc_memory_gsp(
         return Some(status::INVALID_STATE);
     };
     if let Err(st) = encode_vf_alloc_memory_rpc(
-        gmc, slot, client, device, memory, class, flags, pte_adjust, format, length, page_count,
+        v30, slot, client, device, memory, class, flags, pte_adjust, format, length, page_count,
         page_granularity, numa_node, idr, pte_bytes, p,
     ) {
         return Some(st);
@@ -3934,6 +3934,13 @@ mod tests {
         assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes[..4], &mut out), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1000, 1, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!(enc(false, 0x0040, 0x11, 0x1000, 0x1000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x21, 0, 0x1000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, u64::MAX, 2, 0, &ptes, &mut out), Err(status::INVALID_ADDRESS));
+        assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out[..0x30]), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(
+            vf_alloc_memory_rpc_len(false, 0x0040, u32::from(u16::MAX) + 1, 0, &std::vec![0u8; (usize::from(u16::MAX) + 1) * 8]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
         assert_eq!(enc(false, 0x0040, 0x11, 0x22, 0x2000, 2, 0, &ptes, &mut out), Err(status::INVALID_ADDRESS));
         let mut last = [0u8; 8];
         wr64(&mut last, 0, (slot.bytes >> 12) - 1);

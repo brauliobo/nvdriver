@@ -981,10 +981,16 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
+    /// Whether the active GSP-RM profile uses the 620+ `v30_0A` (`0x40`-byte) `ALLOC_MEMORY`
+    /// header rather than the 580/615 `v13_01` (`0x38`-byte) layout.
+    pub fn uses_v30_header() -> bool {
+        crate::profile::active().is_some_and(|p| p.major() >= 620)
+    }
+
     /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
-    /// 580 `v13_01` layout.
+    /// 580/615 `v13_01` layout.
     pub fn wire_header_bytes() -> usize {
-        Self::header_bytes_for(crate::profile::active().is_some_and(|p| p.major() >= 620))
+        Self::header_bytes_for(Self::uses_v30_header())
     }
 
     pub const fn header_bytes_for(v30: bool) -> usize {
@@ -1039,7 +1045,6 @@ impl AllocMemoryHeader {
         };
         // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
         idx::put_u16(out, pte_desc + 2, self.page_count as u16);
-
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
