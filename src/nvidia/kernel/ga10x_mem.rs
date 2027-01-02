@@ -4610,7 +4610,11 @@ impl PraminGuard {
 
     /// Zeroes `[fb, fb + bytes)` inside a single 1 MiB PRAMIN window under the held PRAMIN lock.
     pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
-        if (fb & 3) != 0 || (bytes & 3) != 0 || (fb >> 16) > 0x00ff_ffff {
+        if (fb & 3) != 0
+            || (bytes & 3) != 0
+            || (fb >> 16) > 0x00ff_ffff
+            || fb.checked_add(bytes).is_none_or(|end| end > (1u64 << 40))
+        {
             return false;
         }
         let max_in_window = 0x0010_0000u64 - (fb & 0xffff);
@@ -6289,6 +6293,7 @@ mod tests {
             assert!(!guard.zero(0x0012_3400, 6));
             assert!(!guard.zero(0x0012_fc00, 0x0010_0000));
             assert!(!guard.zero(1u64 << 40, 4));
+            assert!(!guard.zero((1u64 << 40) - 4, 8));
         }
         // Hopper+ (`v3 = true`) uses `XAL_EP_BAR0_WINDOW`; re-locking verifies `Drop` unlocked.
         mem.v3 = true;
