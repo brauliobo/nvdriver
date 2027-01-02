@@ -5,21 +5,29 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent.resolve()
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from vm.run_vfio_guest import RUNNER_STOP_MAX_S, open_trusted_dir  # noqa: E402
+
+RUNNER = TOOLS_DIR / "vm/run_vfio_guest.py"
 DRIVER = "nvidia_rs_vfio_pci"
 SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
 PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
-GRACE_SECONDS = 10.0
+GRACE_SECONDS = RUNNER_STOP_MAX_S + 5.0
 
 
 def parse_profiles(data: object) -> list[dict[str, int]]:
@@ -135,16 +143,25 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
     return applied
 
 
-def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str) -> list[str]:
+def guest_command(
+    vf: str, snapshot: str, profile: dict[str, int], command: str, *, timeout: int | None = None
+) -> list[str]:
     argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
             "--profile-snapshot", snapshot, "--cmd", command]
+    if timeout is not None:
+        argv += ["--timeout", str(timeout)]
     for name in PCI_IDS:
         if name in profile:
             argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
     return argv
 
 
-def _stop_guests(procs: list[subprocess.Popen[bytes]], grace: float = GRACE_SECONDS) -> None:
+def _stop_guests(
+    procs: list[subprocess.Popen[bytes]],
+    grace: float = GRACE_SECONDS,
+    *,
+    vfs: Sequence[str] | None = None,
+) -> None:
     """SIGTERM every guest, SIGKILL the ones still running after the grace period, and reap them all.
 
     SIGINT/SIGTERM are ignored while stopping (main thread only) and their handlers are restored afterwards."""
@@ -155,10 +172,16 @@ def _stop_guests(procs: list[subprocess.Popen[bytes]], grace: float = GRACE_SECO
             with contextlib.suppress(ProcessLookupError):
                 proc.send_signal(signal.SIGTERM)
         deadline = time.monotonic() + grace
-        for proc in procs:
+        for idx, proc in enumerate(procs):
             try:
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
+                label = vfs[idx] if vfs and idx < len(vfs) else f"runner pid {getattr(proc, 'pid', '?')}"
+                print(
+                    f"WARNING: VF {label} runner did not exit within {grace:.1f}s; sending SIGKILL "
+                    "(its QEMU child may still be running — check qemu.pid in the runner's output dir)",
+                    file=sys.stderr, flush=True,
+                )
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 proc.wait()
@@ -167,12 +190,32 @@ def _stop_guests(procs: list[subprocess.Popen[bytes]], grace: float = GRACE_SECO
             signal.signal(sig, handler)
 
 
-def run_guests(applied: list[tuple[str, str]], profiles: list[dict[str, int]], command: str, log_dir: Path) -> int:
+def _validate_log_dir(log_dir: Path) -> Path:
+    resolved = log_dir.resolve()
+    if resolved.is_relative_to(REPO_ROOT):
+        probe = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "check-ignore", "-q", "--", str(resolved)],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            raise ValueError(f"--log-dir {log_dir} is inside the checkout and not git-ignored")
+    return resolved
+
+
+def run_guests(
+    applied: list[tuple[str, str]],
+    profiles: list[dict[str, int]],
+    command: str,
+    log_dir: Path,
+    *,
+    timeout: int | None = None,
+) -> int:
     """Run one guest per configured VF, each logging to its own file. Returns 0 only if every guest succeeds.
 
     SIGTERM is deferred while the guests are spawned and cancels waiting guests via `_stop_guests`. Any error
     or interrupt stops the guests already started."""
     procs: list[subprocess.Popen[bytes]] = []
+    started_vfs: list[str] = []
     deferred: list[int] = []
     spawning = True
     main = threading.current_thread() is threading.main_thread()
@@ -183,28 +226,36 @@ def run_guests(applied: list[tuple[str, str]], profiles: list[dict[str, int]], c
             raise SystemExit(128 + signal.SIGTERM)
 
     old = signal.signal(signal.SIGTERM, _on_sigterm) if main else None
+    dir_fd: int | None = None
     try:
         try:
-            log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dir_fd = open_trusted_dir(log_dir)
             for (vf, snapshot), profile in zip(applied, profiles, strict=True):
-                with (log_dir / f"{vf}.log").open("wb") as log:
-                    argv = guest_command(vf, snapshot, profile, command)
+                fd = os.open(
+                    f"{vf}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd
+                )
+                with os.fdopen(fd, "wb") as log:
+                    argv = guest_command(vf, snapshot, profile, command, timeout=timeout)
                     procs.append(subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT))
+                    started_vfs.append(vf)
             spawning = False
             if deferred:
-                _stop_guests(procs)
+                _stop_guests(procs, vfs=started_vfs)
                 return 128 + signal.SIGTERM
             codes = [proc.wait() for proc in procs]
         except SystemExit:
-            _stop_guests(procs)
+            _stop_guests(procs, vfs=started_vfs)
             if deferred:
                 return 128 + signal.SIGTERM
             raise
         except BaseException:
-            _stop_guests(procs)
+            _stop_guests(procs, vfs=started_vfs)
             raise
         return 0 if not any(codes) else 1
     finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
         if old is not None:
             signal.signal(signal.SIGTERM, old)
 
@@ -214,10 +265,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
     parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
     parser.add_argument("--cmd", help="command to run in a VFIO guest on each VF after configuring them")
-    parser.add_argument("--log-dir", type=Path, default=Path("guest-logs"), help="per-VF guest log directory (with --cmd)")
+    parser.add_argument("--timeout", type=int, default=None, help="QEMU wall-clock timeout in seconds per guest (with --cmd)")
+    parser.add_argument("--log-dir", type=Path, default=None, help="per-VF guest log directory (default: fresh private dir under /var/tmp)")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pf):
         parser.error("--pf must be a PCI BDF with its domain")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
+    log_dir: Path | None = None
+    if args.cmd is not None and args.log_dir is not None:
+        try:
+            log_dir = _validate_log_dir(args.log_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
     try:
         profiles = parse_profiles(json.loads(args.profiles.read_text()))
         applied = configure(Path("/sys/bus/pci"), args.pf.lower(), profiles)
@@ -226,7 +286,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("\n".join(vf for vf, _ in applied), flush=True)
     if args.cmd is None:
         return 0
-    return run_guests(applied, profiles, args.cmd, args.log_dir)
+    if log_dir is None:
+        log_dir = Path(tempfile.mkdtemp(prefix="vgpu-profiles-", dir="/var/tmp"))
+        print(f"logs: {log_dir}", flush=True)
+    try:
+        return run_guests(applied, profiles, args.cmd, log_dir, timeout=args.timeout)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

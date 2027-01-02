@@ -151,16 +151,31 @@ class ProfileTests(unittest.TestCase):
             applied = [("0000:02:00.0", "2048 0 0 u1")]
             with mock.patch.object(vgpu_profiles, "configure", return_value=applied), \
                     mock.patch.object(vgpu_profiles, "run_guests", return_value=7) as rg, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--pf", "0000:b3:00.0", "--cmd", "true", "--log-dir", tmp, str(pfile)]), 7)
-            self.assertEqual(rg.call_args.args[1:], ([{"vram_mb": 2048}], "true", Path(tmp)))
+                self.assertEqual(main(["--pf", "0000:b3:00.0", "--cmd", "true", "--timeout", "300", "--log-dir", tmp, str(pfile)]), 7)
+            self.assertEqual((rg.call_args.args[1:], rg.call_args.kwargs), (([{"vram_mb": 2048}], "true", Path(tmp).resolve()), {"timeout": 300}))
+            self.assertIn("--timeout", guest_command("0000:02:00.0", "2048 0 0 u1", {}, "true", timeout=300))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                main(["--pf", "0000:b3:00.0", "--cmd", "true", "--timeout", "0", str(pfile)])
+            self.assertEqual(ctx.exception.code, 2)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                main(["--pf", "0000:b3:00.0", "--cmd", "true", "--log-dir", str(vgpu_profiles.REPO_ROOT / "guest-logs"), str(pfile)])
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_stop_guests_escalates_to_sigkill(self):
+        self.assertGreaterEqual(vgpu_profiles.GRACE_SECONDS, run_vfio_guest.RUNNER_STOP_MAX_S)
         stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
         procs = [subprocess.Popen([sys.executable, "-c", stubborn], stdout=subprocess.PIPE),
                  subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])]
-        self.assertEqual(procs[0].stdout.readline().strip(), b"ready")
-        _stop_guests(procs, grace=0.5)
-        self.assertEqual([proc.returncode for proc in procs], [-signal.SIGKILL, -signal.SIGTERM])
+        try:
+            self.assertEqual(procs[0].stdout.readline().strip(), b"ready")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                _stop_guests(procs, grace=0.5, vfs=["0000:02:00.0", "0000:02:00.1"])
+            self.assertEqual([proc.returncode for proc in procs], [-signal.SIGKILL, -signal.SIGTERM])
+            self.assertIn("0000:02:00.0", err.getvalue()); self.assertIn("qemu.pid", err.getvalue())
+        finally:
+            if procs[0].stdout is not None:
+                procs[0].stdout.close()
 
     def test_run_guests_logs_and_reports_failure(self):
         applied = [("0000:02:00.0", "2048 0 0 u1"), ("0000:02:00.1", "2048 0 0 u2")]
@@ -172,10 +187,14 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(vgpu_profiles, "guest_command", side_effect=[ok, bad]):
                 self.assertEqual(run_guests(applied, [{}, {}], "ignored", logs), 1)
             self.assertEqual(Path(logs, "0000:02:00.0.log").read_text().strip(), "guest ok")
+            (logs / "0000:02:00.0.log").unlink(); (logs / "0000:02:00.0.log").symlink_to(Path(tmp) / "target")
+            with self.assertRaises(OSError):
+                run_guests(applied[:1], [{}], "ignored", logs)
+            (logs / "0000:02:00.0.log").unlink()
             prev_term = signal.getsignal(signal.SIGTERM)
             proc = mock.Mock(); proc.wait.side_effect = lambda: signal.raise_signal(signal.SIGTERM)
             with mock.patch.object(vgpu_profiles.subprocess, "Popen", return_value=proc), \
                     mock.patch.object(vgpu_profiles, "_stop_guests") as stop:
                 self.assertEqual(run_guests(applied[:1], [{}], "ignored", logs), 128 + signal.SIGTERM)
-            stop.assert_called_once_with([proc])
+            stop.assert_called_once_with([proc], vfs=["0000:02:00.0"])
             self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
