@@ -963,35 +963,36 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
+    fn pramin_selector(&self) -> u32 {
+        if self.v3 {
+            XAL_EP_BAR0_WINDOW
+        } else {
+            PBUS_BAR0_WINDOW
+        }
+    }
+
     /// Returns a handle to the GPU's serialized BAR0 PRAMIN window (`PBUS_BAR0_WINDOW` on GA10x,
     /// `XAL_EP_BAR0_WINDOW` on Hopper+), preserving `pramin_used` tracking for `flush_pt_writes()`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pramin(&self) -> Pramin<'_> {
         Pramin {
             regs: self.regs,
-            selector: if self.v3 {
-                XAL_EP_BAR0_WINDOW
-            } else {
-                PBUS_BAR0_WINDOW
-            },
+            selector: self.pramin_selector(),
             used: Some(&self.pramin_used),
         }
     }
 
     /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
     fn try_window(&self, fb: u64) -> Result<u32, i32> {
-        self.pramin_used.set(true);
-        let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
-        let reg = if self.v3 {
-            XAL_EP_BAR0_WINDOW
-        } else {
-            PBUS_BAR0_WINDOW
-        };
-        if self.regs.try_rd(reg)? != want {
-            self.regs.try_wr(reg, want)?;
-            let _ = self.regs.try_rd(reg)?;
-        }
-        Ok(PRAMIN + (fb & 0xffff) as u32)
+        select_pramin_window(
+            self.regs,
+            self.pramin_selector(),
+            Some(&self.pramin_used),
+            fb,
+            false,
+            Regs::try_rd,
+            Regs::try_wr,
+        )
     }
 
     /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
@@ -4549,7 +4550,33 @@ pub(crate) mod fixture_log {
     }
 }
 
-#[derive(Clone, Copy)]
+fn pramin_address(fb: u64) -> Option<(u32, u32)> {
+    ((fb >> 16) <= 0x00ff_ffff).then_some(((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32))
+}
+
+fn select_pramin_window(
+    regs: Regs,
+    selector: u32,
+    used: Option<&core::cell::Cell<bool>>,
+    fb: u64,
+    confirm: bool,
+    rd: impl Fn(&Regs, u32) -> Result<u32, i32>,
+    wr: impl Fn(&Regs, u32, u32) -> Result<(), i32>,
+) -> Result<u32, i32> {
+    let (window, offset) = pramin_address(fb).ok_or(EINVAL)?;
+    if let Some(used) = used {
+        used.set(true);
+    }
+    if rd(&regs, selector)? != window {
+        wr(&regs, selector, window)?;
+        let readback = rd(&regs, selector)?;
+        if confirm && readback != window {
+            return Err(EIO);
+        }
+    }
+    Ok(offset)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Pramin<'a> {
     regs: Regs,
@@ -4557,6 +4584,7 @@ pub(crate) struct Pramin<'a> {
     used: Option<&'a core::cell::Cell<bool>>,
 }
 
+#[must_use]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct PraminGuard<'a>(Pramin<'a>);
 
@@ -4568,20 +4596,10 @@ impl<'a> Pramin<'a> {
         unsafe { nv_rs_pci_pramin_lock(self.regs.0) };
         PraminGuard(self)
     }
-
-    fn address(fb: u64) -> Option<(u32, u32)> {
-        ((fb >> 16) <= 0x00ff_ffff).then_some(((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32))
-    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl PraminGuard<'_> {
-    fn mark_used(&self) {
-        if let Some(used) = self.0.used {
-            used.set(true);
-        }
-    }
-
     fn select_window(
         &self,
         fb: u64,
@@ -4589,17 +4607,7 @@ impl PraminGuard<'_> {
         rd: impl Fn(&Regs, u32) -> Result<u32, i32>,
         wr: impl Fn(&Regs, u32, u32) -> Result<(), i32>,
     ) -> Result<u32, i32> {
-        let (window, offset) = Pramin::address(fb).ok_or(EINVAL)?;
-        self.mark_used();
-        let Pramin { regs, selector, .. } = self.0;
-        if rd(&regs, selector)? != window {
-            wr(&regs, selector, window)?;
-            let readback = rd(&regs, selector)?;
-            if confirm && readback != window {
-                return Err(EIO);
-            }
-        }
-        Ok(offset)
+        select_pramin_window(self.0.regs, self.0.selector, self.0.used, fb, confirm, rd, wr)
     }
 
     pub(crate) fn window(&self, fb: u64) -> Option<u32> {
@@ -4627,7 +4635,7 @@ impl PraminGuard<'_> {
 
     /// Zeroes `[fb, fb + bytes)` inside a single 1 MiB PRAMIN window under the held PRAMIN lock.
     pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
-        let Some((window, offset)) = Pramin::address(fb) else {
+        let Some((window, offset)) = pramin_address(fb) else {
             return false;
         };
         if (fb & 3) != 0
@@ -4640,17 +4648,21 @@ impl PraminGuard<'_> {
         if bytes > max_in_window {
             return false;
         }
-        self.mark_used();
+        if let Some(used) = self.0.used {
+            used.set(true);
+        }
         let Pramin { regs, selector, .. } = self.0;
-        // SAFETY: `self` holds `p->pramin` for `regs.0`; `offset` and `bytes` are 4-byte aligned
-        // and bounded within the 1 MiB PRAMIN aperture so `(bytes / 4) as u32` cannot truncate.
+        // SAFETY: `self` holds `p->pramin` for `regs.0` (if `regs.0` is null, `nv_rs_pci_pramin_zero`
+        // returns `-EINVAL` without dereferencing it); `offset` and `bytes` are 4-byte aligned and
+        // bounded within the 1 MiB PRAMIN aperture so `(bytes / 4) as u32` cannot truncate.
         unsafe { nv_rs_pci_pramin_zero(regs.0, selector, window, offset, (bytes / 4) as u32) == 0 }
     }
 }
 
 impl Drop for PraminGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: matches the `nv_rs_pci_pramin_lock(self.0.regs.0)` acquired in `Pramin::lock`.
+        // SAFETY: matches the `nv_rs_pci_pramin_lock(self.0.regs.0)` acquired in `Pramin::lock`
+        // (and is a no-op if `self.0.regs.0` is null).
         unsafe { nv_rs_pci_pramin_unlock(self.0.regs.0) };
     }
 }
@@ -6321,12 +6333,16 @@ mod tests {
                 assert_eq!(guard.window_confirmed(bad), Err(EINVAL));
                 assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
             }
-            // Start `zero()` from a distinct selector (`0x15` vs `0x12`) and verify adjacent sentinels stay intact.
+            // Start `zero()` from a distinct selector (`0x15` vs `0x12`) after resetting `pramin_used`,
+            // verifying `zero()` sets `pramin_used`, selects `0x15`, and preserves adjacent sentinels.
+            mem.flush_pt_writes().unwrap();
+            assert!(!mem.pramin_used.get());
             mem.regs.wr(PRAMIN + 0x33fc, 0x1111_1111);
             mem.regs.wr(PRAMIN + 0x3400, 0xdead_beef);
             mem.regs.wr(PRAMIN + 0x3404, 0xcafe_babe);
             mem.regs.wr(PRAMIN + 0x3408, 0x2222_2222);
             assert!(guard.zero(0x0015_3400, 8));
+            assert!(mem.pramin_used.get());
             assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x15);
             assert_eq!(mem.regs.rd(PRAMIN + 0x33fc), 0x1111_1111);
             assert_eq!(mem.regs.rd(PRAMIN + 0x3400), 0);
