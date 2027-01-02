@@ -4554,6 +4554,12 @@ fn pramin_address(fb: u64) -> Option<(u32, u32)> {
     ((fb >> 16) <= 0x00ff_ffff).then_some(((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32))
 }
 
+fn mark_pramin_used(used: Option<&core::cell::Cell<bool>>) {
+    if let Some(used) = used {
+        used.set(true);
+    }
+}
+
 fn select_pramin_window(
     regs: Regs,
     selector: u32,
@@ -4564,9 +4570,7 @@ fn select_pramin_window(
     wr: impl Fn(&Regs, u32, u32) -> Result<(), i32>,
 ) -> Result<u32, i32> {
     let (window, offset) = pramin_address(fb).ok_or(EINVAL)?;
-    if let Some(used) = used {
-        used.set(true);
-    }
+    mark_pramin_used(used);
     if rd(&regs, selector)? != window {
         wr(&regs, selector, window)?;
         let readback = rd(&regs, selector)?;
@@ -4648,9 +4652,7 @@ impl PraminGuard<'_> {
         if bytes > max_in_window {
             return false;
         }
-        if let Some(used) = self.0.used {
-            used.set(true);
-        }
+        mark_pramin_used(self.0.used);
         let Pramin { regs, selector, .. } = self.0;
         // SAFETY: `self` holds `p->pramin` for `regs.0` (if `regs.0` is null, `nv_rs_pci_pramin_zero`
         // returns `-EINVAL` without dereferencing it); `offset` and `bytes` are 4-byte aligned and
@@ -4674,6 +4676,11 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs_of_mark(mark: *mut c_void);
+        fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+        fn fixture_irq_regs(
+            cb: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+        );
     }
 
     const FLOOR: u64 = 0x200_0000;
@@ -6264,9 +6271,6 @@ mod tests {
 
     #[test]
     fn a_page_table_flush_whose_read_fails_fails_and_owes_the_read() {
-        unsafe extern "C" {
-            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
-        }
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
         unsafe { fixture_gsp_regs(true) };
         // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
@@ -6295,13 +6299,6 @@ mod tests {
 
     #[test]
     fn pramin_guard_selects_confirms_and_zeroes_bounded_window() {
-        unsafe extern "C" {
-            fn fixture_gsp_regs_of_mark(mark: *mut c_void);
-            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
-            fn fixture_irq_regs(
-                cb: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
-            );
-        }
         let mut fake_pci = 0u8;
         let mark = core::ptr::addr_of_mut!(fake_pci).cast::<c_void>();
         // SAFETY: single-threaded kernel-unit fixture toggle with opaque mark cleared before exit.
@@ -6353,6 +6350,7 @@ mod tests {
             assert!(!guard.zero(0x0012_fc00, 0x0010_0000));
             assert!(!guard.zero(1u64 << 40, 4));
             assert!(!guard.zero((1u64 << 40) - 4, 8));
+            assert!(!guard.zero((1u64 << 40) - 0x8000, 0x10000));
             // BAR0 error in `try_window()` propagates cleanly.
             // SAFETY: single-threaded fixture fault injection.
             unsafe { fixture_gsp_read_fails_once(u64::from(PBUS_BAR0_WINDOW), -19) };
