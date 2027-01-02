@@ -41,8 +41,6 @@ void mutex_unlock(struct mutex *m);
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define LINUX_VERSION_CODE KERNEL_VERSION(7, 3, 0)
 #define MODULE_IMPORT_NS(ns) extern int nv_rs_mock_import_ns
-struct iommufd_device { int unbinds; };
-void iommufd_device_unbind(struct iommufd_device *idev);
 
 struct device { void *driver; bool locked; };
 struct pci_dev {
@@ -54,7 +52,7 @@ struct pci_dev {
 	bool master, master_stuck, vfs_enabled;
 	int command_read_error;
 };
-static inline struct pci_dev *pci_physfn(struct pci_dev *dev) { return dev->physfn; }
+static inline struct pci_dev *pci_physfn(struct pci_dev *dev) { return dev->physfn ? dev->physfn : dev; }
 int pci_find_ext_capability(struct pci_dev *dev, int cap);
 void device_lock(struct device *dev);
 void device_unlock(struct device *dev);
