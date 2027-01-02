@@ -2281,6 +2281,9 @@ fn encode_vf_alloc_memory_rpc(
     wr64(p, 0x20, length);
     wr32(p, 0x28, page_count);
     let desc = if gmc {
+        if !pte_bytes.is_empty() && page_granularity != 0x1000 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         wr32(p, 0x2c, page_granularity);
         wr32(p, 0x30, numa_node as u32);
         0x38
@@ -3961,6 +3964,13 @@ mod tests {
         assert_eq!((rd64(&out, 0x38), rd64(&out, 0x40)), (0x10000, 0x10001));
 
         // GMC layout: hdr = 0x40, page_granularity @ 0x2c, numa_node @ 0x30, desc @ 0x38.
+        assert_eq!(
+            encode_vf_alloc_memory_rpc(
+                true, &slot, 0xc1, 0x80, 0x40, 0x00c2, 0x11, 0x22, 0x33, 0x1fde, 2, 0x10000, -1,
+                0, &ptes, &mut out,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
         for class in [0x00c2, 0x00c3] {
             assert_eq!(enc(true, class, 0x11, 0x22, 0x1fde, 2, 0, &ptes, &mut out), Ok(0x50));
             assert_eq!(
