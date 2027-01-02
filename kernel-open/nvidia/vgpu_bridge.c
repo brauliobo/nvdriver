@@ -124,7 +124,7 @@ int nv_rs_vgpu_cb_prepare_setup_response(void *ctx_ptr, u64 gpa, size_t len, voi
 {
 	struct nv_rs_vgpu *ctx = ctx_ptr;
 
-	if (!ctx || !ctx->ops.prepare_setup_response || !page)
+	if (!ctx || !ctx->ops.prepare_setup_response || !ctx->ops.finish_setup_response || !page)
 		return -EINVAL;
 	return ctx->ops.prepare_setup_response(ctx->opaque, gpa, len, page);
 }
