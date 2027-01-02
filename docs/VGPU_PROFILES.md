@@ -60,7 +60,7 @@ An SR-IOV PF boots GSP-RM as the stock host does: `RMSetSriovMode=1` sets the fi
 The sysfs interface, opaque mediator ownership, allocator policy, and CLI are host-side design. The existing Ampere VMMU table, GFID encoding, runlist programming, and GSP-RM interfaces are the starting points for stock comparison. Profile controls involving firmware or hardware require 580.178.04 call graph and instruction analysis before changing their encoding or ordering. Audit GA106 support separately from data-center SKU behavior.
 
 Before any hardware run (including single-VF CLI tests as well as concurrent multi-guest workloads), the following prerequisites are mandatory:
-1. Pass the full validation gate (`tools/validate_all.sh`, `AGENTS.md` §1) on a clean tree before loading `nvidia_rs` and binding the PF.
+1. Pass the full validation gate (`KCFLAGS="-DNV_RS_GPL_SRIOV=1" sh tools/validate_all.sh`, `AGENTS.md` §1) on a clean tree before loading `nvidia_rs` and binding the PF, so the gate validates and preserves the SR-IOV-enabled module build.
 2. Follow the `AGENTS.md` §2 hardware safety rules (driver health checks, per-command timeouts, no sysfs PCI resets, and disposable VFIO VMs).
 3. Pass offline tests covering profile validation, rollback, detach/reuse, per-VF handle isolation, disjoint firmware client namespaces, and guest DMA/PDE confinement (with multi-VF contention/middle-VF reuse cases also required before concurrent multi-guest workloads).
 
