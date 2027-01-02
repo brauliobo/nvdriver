@@ -4567,52 +4567,62 @@ impl Pramin {
         PraminGuard(self)
     }
 
-    fn address(fb: u64) -> (u32, u32) {
-        ((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32)
+    fn address(fb: u64) -> Option<(u32, u32)> {
+        ((fb >> 16) <= 0x00ff_ffff).then_some(((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32))
     }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl PraminGuard {
-    pub(crate) fn window(&self, fb: u64) -> u32 {
-        let (window, offset) = Pramin::address(fb);
+    fn select_window(
+        &self,
+        fb: u64,
+        confirm: bool,
+        rd: impl Fn(&Regs, u32) -> Result<u32, i32>,
+        wr: impl Fn(&Regs, u32, u32) -> Result<(), i32>,
+    ) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb).ok_or(EINVAL)?;
         let Pramin { regs, selector } = self.0;
-        if regs.rd(selector) != window {
-            regs.wr(selector, window);
-            let _ = regs.rd(selector);
-        }
-        offset
-    }
-
-    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
-    pub(crate) fn try_window(&self, fb: u64) -> Result<u32, i32> {
-        let (window, offset) = Pramin::address(fb);
-        let Pramin { regs, selector } = self.0;
-        if regs.try_rd(selector)? != window {
-            regs.try_wr(selector, window)?;
-            let _ = regs.try_rd(selector)?;
-        }
-        Ok(offset)
-    }
-
-    /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
-    pub(crate) fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
-        let (window, offset) = Pramin::address(fb);
-        let Pramin { regs, selector } = self.0;
-        if regs.rd_checked(selector)? != window {
-            regs.wr_checked(selector, window)?;
-            if regs.rd_checked(selector)? != window {
+        if rd(&regs, selector)? != window {
+            wr(&regs, selector, window)?;
+            let readback = rd(&regs, selector)?;
+            if confirm && readback != window {
                 return Err(EIO);
             }
         }
         Ok(offset)
     }
 
+    pub(crate) fn window(&self, fb: u64) -> Option<u32> {
+        self.select_window(
+            fb,
+            false,
+            |r, s| Ok(r.rd(s)),
+            |r, s, v| {
+                r.wr(s, v);
+                Ok(())
+            },
+        )
+        .ok()
+    }
+
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    pub(crate) fn try_window(&self, fb: u64) -> Result<u32, i32> {
+        self.select_window(fb, false, Regs::try_rd, Regs::try_wr)
+    }
+
+    /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
+    pub(crate) fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
+        self.select_window(fb, true, Regs::rd_checked, Regs::wr_checked)
+    }
+
     /// Zeroes `[fb, fb + bytes)` inside a single 1 MiB PRAMIN window under the held PRAMIN lock.
     pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
+        let Some((window, offset)) = Pramin::address(fb) else {
+            return false;
+        };
         if (fb & 3) != 0
             || (bytes & 3) != 0
-            || (fb >> 16) > 0x00ff_ffff
             || fb.checked_add(bytes).is_none_or(|end| end > (1u64 << 40))
         {
             return false;
@@ -4621,7 +4631,6 @@ impl PraminGuard {
         if bytes > max_in_window {
             return false;
         }
-        let (window, offset) = Pramin::address(fb);
         let Pramin { regs, selector } = self.0;
         // SAFETY: `self` holds `p->pramin` for `regs.0`; `offset` and `bytes` are 4-byte aligned
         // and bounded within the 1 MiB PRAMIN aperture so `(bytes / 4) as u32` cannot truncate.
@@ -6266,6 +6275,10 @@ mod tests {
     fn pramin_guard_selects_confirms_and_zeroes_bounded_window() {
         unsafe extern "C" {
             fn fixture_gsp_regs_of_mark(mark: *mut c_void);
+            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+            fn fixture_irq_regs(
+                cb: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
         }
         let mut fake_pci = 0u8;
         let mark = core::ptr::addr_of_mut!(fake_pci).cast::<c_void>();
@@ -6279,23 +6292,51 @@ mod tests {
         mem.regs = Regs(mark);
         {
             let guard = mem.pramin().lock();
-            assert_eq!(guard.window(0x0011_0000), PRAMIN);
+            assert_eq!(guard.window(0x0011_0000), Some(PRAMIN));
             assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x11);
             assert_eq!(guard.window_confirmed(0x0012_3400), Ok(PRAMIN + 0x3400));
             assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
+            // Oversized FB addresses (>= 1 << 40, including 1 << 48 truncation) fail without touching selector.
+            for bad in [1u64 << 40, 1u64 << 48] {
+                assert_eq!(guard.window(bad), None);
+                assert_eq!(guard.try_window(bad), Err(EINVAL));
+                assert_eq!(guard.window_confirmed(bad), Err(EINVAL));
+                assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
+            }
             mem.regs.wr(PRAMIN + 0x3400, 0xdead_beef);
             mem.regs.wr(PRAMIN + 0x3404, 0xcafe_babe);
             assert!(guard.zero(0x0012_3400, 8));
             assert_eq!(mem.regs.rd(PRAMIN + 0x3400), 0);
             assert_eq!(mem.regs.rd(PRAMIN + 0x3404), 0);
-            // Reject unaligned, out-of-window, and >40-bit FB addresses without aborting or panicking.
             assert!(!guard.zero(0x0012_3402, 4));
             assert!(!guard.zero(0x0012_3400, 6));
             assert!(!guard.zero(0x0012_fc00, 0x0010_0000));
             assert!(!guard.zero(1u64 << 40, 4));
             assert!(!guard.zero((1u64 << 40) - 4, 8));
+            // BAR0 error in `try_window()` propagates cleanly.
+            // SAFETY: single-threaded fixture fault injection.
+            unsafe { fixture_gsp_read_fails_once(u64::from(PBUS_BAR0_WINDOW), -19) };
+            assert_eq!(guard.try_window(0x0013_0000), Err(-19));
+            // Non-sticking selector in `window_confirmed()` returns `EIO`.
+            unsafe extern "C" fn stuck_sel(
+                _pci: *mut c_void,
+                _off: u64,
+                val: *mut u32,
+                wr: bool,
+            ) -> i32 {
+                if !wr {
+                    // SAFETY: fixture passes a valid output pointer on read.
+                    unsafe { *val = 0x12 };
+                }
+                0
+            }
+            // SAFETY: single-threaded fixture callback installed and cleared in this test.
+            unsafe { fixture_irq_regs(Some(stuck_sel)) };
+            assert_eq!(guard.window_confirmed(0x0014_0000), Err(EIO));
+            // SAFETY: clear fixture callback before subsequent reads.
+            unsafe { fixture_irq_regs(None) };
         }
-        // Hopper+ (`v3 = true`) uses `XAL_EP_BAR0_WINDOW`; re-locking verifies `Drop` unlocked.
+        // Hopper+ (`v3 = true`) uses `XAL_EP_BAR0_WINDOW`; re-locking verifies `Drop` unlocked after errors.
         mem.v3 = true;
         {
             let guard = mem.pramin().lock();
