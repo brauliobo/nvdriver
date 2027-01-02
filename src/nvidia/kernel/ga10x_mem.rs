@@ -29,6 +29,9 @@ unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void);
     fn nv_rs_pci_mmu_invalidate_unlock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_zero(pci: *mut c_void, reg: u32, window: u32, offset: u32, count: u32) -> i32;
     fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
@@ -959,6 +962,20 @@ impl Ga10xMem {
     }
 
     // ---- video memory through the BAR0 window ----
+
+    /// Returns a handle to the GPU's serialized BAR0 PRAMIN window (`PBUS_BAR0_WINDOW` on GA10x,
+    /// `XAL_EP_BAR0_WINDOW` on Hopper+).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pramin(&self) -> Pramin {
+        Pramin {
+            regs: self.regs,
+            selector: if self.v3 {
+                XAL_EP_BAR0_WINDOW
+            } else {
+                PBUS_BAR0_WINDOW
+            },
+        }
+    }
 
     /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
     fn try_window(&self, fb: u64) -> Result<u32, i32> {
@@ -4531,6 +4548,90 @@ pub(crate) mod fixture_log {
     }
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Pramin {
+    regs: Regs,
+    selector: u32,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PraminGuard(Pramin);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Pramin {
+    pub(crate) fn lock(self) -> PraminGuard {
+        // SAFETY: `self.regs.0` is the GPU's `nv_rs_pci` adapter pointer (or null, which is a
+        // no-op in `nv_rs_pci_pramin_lock`); `PraminGuard::drop` releases the matching lock.
+        unsafe { nv_rs_pci_pramin_lock(self.regs.0) };
+        PraminGuard(self)
+    }
+
+    fn address(fb: u64) -> (u32, u32) {
+        ((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PraminGuard {
+    pub(crate) fn window(&self, fb: u64) -> u32 {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.rd(selector) != window {
+            regs.wr(selector, window);
+            let _ = regs.rd(selector);
+        }
+        offset
+    }
+
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    pub(crate) fn try_window(&self, fb: u64) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.try_rd(selector)? != window {
+            regs.try_wr(selector, window)?;
+            let _ = regs.try_rd(selector)?;
+        }
+        Ok(offset)
+    }
+
+    /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
+    pub(crate) fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.rd_checked(selector)? != window {
+            regs.wr_checked(selector, window)?;
+            if regs.rd_checked(selector)? != window {
+                return Err(EIO);
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Zeroes `[fb, fb + bytes)` inside a single 1 MiB PRAMIN window under the held PRAMIN lock.
+    pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
+        if (fb & 3) != 0 || (bytes & 3) != 0 || (fb >> 16) > 0x00ff_ffff {
+            return false;
+        }
+        let max_in_window = 0x0010_0000u64 - (fb & 0xffff);
+        if bytes > max_in_window {
+            return false;
+        }
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        // SAFETY: `self` holds `p->pramin` for `regs.0`; `offset` and `bytes` are 4-byte aligned
+        // and bounded within the 1 MiB PRAMIN aperture so `(bytes / 4) as u32` cannot truncate.
+        unsafe { nv_rs_pci_pramin_zero(regs.0, selector, window, offset, (bytes / 4) as u32) == 0 }
+    }
+}
+
+impl Drop for PraminGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches the `nv_rs_pci_pramin_lock(self.0.regs.0)` acquired in `Pramin::lock`.
+        unsafe { nv_rs_pci_pramin_unlock(self.0.regs.0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6155,5 +6256,51 @@ mod tests {
         mem.flush_pt_writes().unwrap();
         // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn pramin_guard_selects_confirms_and_zeroes_bounded_window() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs_of_mark(mark: *mut c_void);
+        }
+        let mut fake_pci = 0u8;
+        let mark = core::ptr::addr_of_mut!(fake_pci).cast::<c_void>();
+        // SAFETY: single-threaded kernel-unit fixture toggle with opaque mark cleared before exit.
+        unsafe {
+            fixture_gsp_regs(true);
+            fixture_gsp_regs_of_mark(mark);
+        }
+        // SAFETY: all-zero `Ga10xMem` is valid; `regs.0` matches the registered fixture mark.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.regs = Regs(mark);
+        {
+            let guard = mem.pramin().lock();
+            assert_eq!(guard.window(0x0011_0000), PRAMIN);
+            assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x11);
+            assert_eq!(guard.window_confirmed(0x0012_3400), Ok(PRAMIN + 0x3400));
+            assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), 0x12);
+            mem.regs.wr(PRAMIN + 0x3400, 0xdead_beef);
+            mem.regs.wr(PRAMIN + 0x3404, 0xcafe_babe);
+            assert!(guard.zero(0x0012_3400, 8));
+            assert_eq!(mem.regs.rd(PRAMIN + 0x3400), 0);
+            assert_eq!(mem.regs.rd(PRAMIN + 0x3404), 0);
+            // Reject unaligned, out-of-window, and >40-bit FB addresses without aborting or panicking.
+            assert!(!guard.zero(0x0012_3402, 4));
+            assert!(!guard.zero(0x0012_3400, 6));
+            assert!(!guard.zero(0x0012_fc00, 0x0010_0000));
+            assert!(!guard.zero(1u64 << 40, 4));
+        }
+        // Hopper+ (`v3 = true`) uses `XAL_EP_BAR0_WINDOW`; re-locking verifies `Drop` unlocked.
+        mem.v3 = true;
+        {
+            let guard = mem.pramin().lock();
+            assert_eq!(guard.try_window(0x0034_0000), Ok(PRAMIN));
+            assert_eq!(mem.regs.rd(XAL_EP_BAR0_WINDOW), 0x34);
+        }
+        // SAFETY: single-threaded kernel-unit fixture reset.
+        unsafe {
+            fixture_gsp_regs_of_mark(core::ptr::null_mut());
+            fixture_gsp_regs(false);
+        }
     }
 }
