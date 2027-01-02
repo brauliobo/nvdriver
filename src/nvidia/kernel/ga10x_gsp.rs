@@ -3498,7 +3498,10 @@ impl Ga10xGsp {
             {
                 self.parked = fw::Parked::Failed { ticket, errno: EIO };
                 if self.last_failed == (f, s) {
-                    (self.last_failed, self.last_failed_malformed) = ((0, 0), (0, 0));
+                    self.last_failed = (0, 0);
+                }
+                if self.last_failed_malformed == (f, s) {
+                    self.last_failed_malformed = (0, 0);
                 }
             }
             self.settle_malformed_watch(f, s, self.awaited == (f, s));
@@ -3753,7 +3756,11 @@ impl Ga10xGsp {
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
             let read = match self.posted_room_for_read(function, seq, poll_us) {
                 Ok(true) => {
-                    self.awaited = if function < 0x1000 { (function, seq) } else { (0, 0) };
+                    self.awaited = if function < nv_rs_core::gpu::gsp_rpc::event::FIRST_EVENT {
+                        (function, seq)
+                    } else {
+                        (0, 0)
+                    };
                     let r = self.recv(poll_us).inspect_err(|&e| self.fail_waiting_owed(e));
                     self.awaited = (0, 0);
                     r
@@ -13360,6 +13367,23 @@ mod tests {
             assert!(g.take_stale(f, 2));
             assert!(g.answered == Some(2) && !g.awaits_late_reply(m2b));
             g.release_late_reply(m2b);
+        });
+        // Parked malformed drop matching `last_failed` must not wipe a distinct staged `last_failed_malformed`.
+        with_test_rm_replies(&[(f, ok); 2], |g| {
+            let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+            let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
+            for (pg, seq) in [(0, 7), (1, 4)] {
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 24, seq).unwrap();
+                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 8, bad).unwrap();
+            }
+            (g.rpc_seq = 8, g.last_failed = (f, 4));
+            g.parked = fw::Parked::Sent { ticket: 1, function: f, seq: 4, deadline_ns: u64::MAX };
+            let mut rx = [0u8; 64];
+            assert_eq!(g.wait_until(f, 7, &mut rx, now_ns() + 2_000_000), Err(super::ETIMEDOUT));
+            assert!(matches!(g.parked, fw::Parked::Failed { ticket: 1, errno: EIO }));
+            let m7 = g.watch_last_request().unwrap();
+            assert!(g.answered.is_none() && !g.awaits_late_reply(m7));
+            g.release_late_reply(m7);
         });
         drop(_regs);
         let (r0, r1, r5) = (test_gmc_rm_ctrl_record(0, 0, 0), test_gmc_rm_ctrl_record(1, 0, 0), test_gmc_rm_ctrl_record(5, 0, 0));
