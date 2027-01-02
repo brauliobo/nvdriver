@@ -2288,8 +2288,11 @@ fn encode_vf_alloc_memory_rpc(
         }
         let span = u64::from(pte_adjust).checked_add(length).ok_or(status::INVALID_ADDRESS)?;
         match (flags >> 4) & 0xf {
-            // NVOS02_FLAGS_PHYSICALITY_CONTIGUOUS (0): single-base span must stay inside the VF slot.
+            // NVOS02_FLAGS_PHYSICALITY_CONTIGUOUS (0): single base PFN whose span must stay inside the VF slot.
             0 => {
+                if ptes != 1 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
                 let base = rd64(pte_bytes, 0).checked_mul(0x1000).ok_or(status::INVALID_ADDRESS)?;
                 if slot.spa(base, span).is_none() {
                     return Err(status::INVALID_ADDRESS);
@@ -2332,7 +2335,12 @@ pub(crate) fn vf_alloc_memory_gsp(
         Ok(client) => client,
         Err(st) => return Some(st),
     };
-    let device = if device == guest { client } else { device };
+    // Non-client child handles intentionally stay in the client namespace; raw firmware client handles are rejected.
+    let device = match names_client(device, guest, client) {
+        Ok(true) => client,
+        Ok(false) => device,
+        Err(st) => return Some(st),
+    };
     if let Err(st) = gpu.vf.active_client(gfid, client).and_then(|_| check_new_object_name(memory, guest, client)) {
         return Some(st);
     }
@@ -3945,6 +3953,7 @@ mod tests {
         let mut last = [0u8; 8];
         wr64(&mut last, 0, (slot.bytes >> 12) - 1);
         assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &last, &mut out), Err(status::INVALID_ADDRESS));
+        assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 2, 0, &ptes, &mut out), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!(enc(false, 0x0040, 0x01, 0, 0x2000, 1, 0, &ptes[..8], &mut out), Ok(0x40));
         for bad_pfn in [slot.bytes >> 12, u64::MAX] {
             let mut bad = [0u8; 8];
