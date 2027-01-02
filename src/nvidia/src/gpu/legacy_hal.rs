@@ -2730,17 +2730,32 @@ pub mod fifo {
         legacy_chip_for_arch(arch).is_some_and(has_bar1_userd_pool)
     }
 
+    fn bit_mask_u8(slots: [Option<u8>; 9]) -> u32 {
+        slots
+            .into_iter()
+            .flatten()
+            .fold(0, |mask, bit| mask | (1u32 << (u32::from(bit) & 31)))
+    }
+
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
     pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
-        copy.into_iter().flatten().fold(0, |mask, runlist| {
-            mask | (1u32 << (u32::from(runlist) & 31))
-        })
+        bit_mask_u8(copy)
     }
 
     /// The runlist that a PTOP device-info word names. The caller checks that it is an enum word (tag 2).
     const fn ptop_runlist(word: u32) -> Option<u8> {
         if word & 16 != 0 {
             Some((word >> 21 & 15) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// The `NV_PMC_ENABLE` reset bit named by a PTOP device-info enum word (tag 2):
+    /// `HAS_RESET` (bit 2) gates `RESET_ENUM` (bits 13:9; Nouveau `top/gk104.c`).
+    const fn ptop_reset_bit(word: u32) -> Option<u8> {
+        if word & (1 << 2) != 0 {
+            Some(((word >> 9) & 0x1f) as u8)
         } else {
             None
         }
@@ -2777,12 +2792,36 @@ pub mod fifo {
                 || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
     }
 
-    /// Decode the copy-engine records in the Pascal PTOP device-info table.
-    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
-        let mut copy = [None; 9];
+    /// Copy-engine runlists and `NV_PMC_ENABLE` reset bits decoded from the PTOP device-info table.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PascalCopyPtop {
+        pub runlists: [Option<u8>; 9],
+        pub reset_bits: [Option<u8>; 9],
+    }
+
+    impl PascalCopyPtop {
+        /// Keep only the logical copy engines whose bit is set in `present`.
+        pub fn keep_copy_engines(self, present: u32) -> Self {
+            Self {
+                runlists: keep_copy_engines(self.runlists, present),
+                reset_bits: keep_copy_engines(self.reset_bits, present),
+            }
+        }
+
+        /// `NV_PMC_ENABLE` bitmask covering every copy engine in this table that advertises `HAS_RESET`.
+        pub fn pmc_reset_mask(self) -> u32 {
+            bit_mask_u8(self.reset_bits)
+        }
+    }
+
+    /// Decode the copy-engine runlists and `NV_PMC_ENABLE` reset bits from the PTOP device-info table.
+    pub fn pascal_copy_ptop(words: impl IntoIterator<Item = u32>) -> Option<PascalCopyPtop> {
+        let mut runlists = [None; 9];
+        let mut reset_bits = [None; 9];
         let mut fields = 0u8;
         let mut instance = None;
         let mut runlist = None;
+        let mut reset_bit = None;
         let mut engine_type = None;
 
         for word in words {
@@ -2799,7 +2838,10 @@ pub mod fifo {
             fields |= 1 << tag;
             match tag {
                 1 => instance = Some(((word >> 26) & 15) as usize),
-                2 => runlist = ptop_runlist(word).or(runlist),
+                2 => {
+                    runlist = ptop_runlist(word).or(runlist);
+                    reset_bit = ptop_reset_bit(word).or(reset_bit);
+                }
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }
@@ -2813,18 +2855,28 @@ pub mod fifo {
                 _ => None,
             };
             if let Some(ce) = ce {
-                let slot = copy.get_mut(ce)?;
+                let slot = runlists.get_mut(ce)?;
                 if slot.replace(runlist?).is_some() {
                     return None;
                 }
+                reset_bits[ce] = reset_bit;
             }
             fields = 0;
             instance = None;
             runlist = None;
+            reset_bit = None;
             engine_type = None;
         }
 
-        (fields == 0).then_some(copy)
+        (fields == 0).then_some(PascalCopyPtop {
+            runlists,
+            reset_bits,
+        })
+    }
+
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        pascal_copy_ptop(words).map(|ptop| ptop.runlists)
     }
 
     /// `copy` without the logical copy engines that have no bit in `present`.
@@ -3027,8 +3079,10 @@ mod tests {
             0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
             0x8848243e, 0x8000003b, 0x1c80cd,
         ];
-        let copy = fifo::pascal_copy_runlists(gm107).unwrap();
+        let ptop = fifo::pascal_copy_ptop(gm107).unwrap();
+        let copy = ptop.runlists;
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
+        assert_eq!(ptop.pmc_reset_mask(), (1 << 6) | (1 << 21));
         for id in [
             chip::ChipId::Gm107,
             chip::ChipId::Gp100,
@@ -3089,9 +3143,10 @@ mod tests {
             0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
             0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
         ];
+        let gp100_ptop = fifo::pascal_copy_ptop(gp100).unwrap();
         assert_eq!(
-            fifo::pascal_copy_runlists(gp100),
-            Some([
+            gp100_ptop.runlists,
+            [
                 Some(6),
                 Some(7),
                 Some(0),
@@ -3101,11 +3156,16 @@ mod tests {
                 None,
                 None,
                 None,
-            ])
+            ]
+        );
+        assert_eq!(
+            gp100_ptop.pmc_reset_mask(),
+            (1 << 6) | (1 << 7) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24)
         );
         let present = crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        let gp100_pcie = gp100_ptop.keep_copy_engines(present);
         assert_eq!(
-            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            gp100_pcie.runlists,
             [
                 Some(6),
                 Some(7),
@@ -3118,9 +3178,15 @@ mod tests {
                 None
             ]
         );
+        assert_eq!(gp100_pcie.pmc_reset_mask(), (1 << 6) | (1 << 7) | (1 << 21));
         assert_eq!(
-            fifo::pascal_copy_runlists(gp104),
-            Some([
+            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            gp100_pcie.runlists
+        );
+        let gp104_ptop = fifo::pascal_copy_ptop(gp104).unwrap();
+        assert_eq!(
+            gp104_ptop.runlists,
+            [
                 Some(0),
                 Some(0),
                 Some(5),
@@ -3130,13 +3196,19 @@ mod tests {
                 None,
                 None,
                 None,
-            ])
+            ]
+        );
+        assert_eq!(
+            gp104_ptop.pmc_reset_mask(),
+            (1 << 6) | (1 << 7) | (1 << 21) | (1 << 22)
         );
 
-        // A data word with runlist 5 followed by each direct CE type.
+        // A data word with runlist 5 and no HAS_RESET bit followed by each direct CE type.
         for ty in 1..=3 {
-            let copy = fifo::pascal_copy_runlists([0x80a0_0012, (ty << 2) | 3]).unwrap();
-            assert_eq!(copy[(ty - 1) as usize], Some(5));
+            let ptop = fifo::pascal_copy_ptop([0x80a0_0012, (ty << 2) | 3]).unwrap();
+            assert_eq!(ptop.runlists[(ty - 1) as usize], Some(5));
+            assert_eq!(ptop.reset_bits[(ty - 1) as usize], None);
+            assert_eq!(ptop.pmc_reset_mask(), 0);
         }
         let ce2 = [0x80a0_0012, 0x0f];
         assert_eq!(fifo::pascal_copy_runlists(ce2.into_iter().chain(ce2)), None);

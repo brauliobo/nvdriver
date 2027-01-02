@@ -2817,6 +2817,7 @@ u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
 u32 nv_rs_gm107_cg(void) { return 0; }
 u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
+u32 nv_rs_gp104_mclk_p0(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}

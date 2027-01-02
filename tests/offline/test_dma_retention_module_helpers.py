@@ -1195,6 +1195,100 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         r_env = self.run_sh(f'activation_load_staged "{tdir}" --retention', {"NVDRIVER_ACTIVATION_SNAPSHOT": str(snap)})
         self.assertEqual(r_env.returncode, 0, r_env.stderr)
 
+    def test_begin_journal_check_core_and_stage_transaction(self):
+        restore, stage, install = self.tmp / "restore", self.tmp / "stage", self.tmp / "install"
+        restore.mkdir(); stage.mkdir(); install.mkdir()
+        (stage / "ver").write_text("new\n"); (install / "ver").write_text("old\n")
+        for bad in (
+            'journal_kind=bogus stage_dir=- activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir="" activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir="{stage}" INSTALL_DIR="" activation_begin_journal',
+            'journal_kind=activation stage_dir=- restore_dir="" activation_begin_journal',
+            f'activation_configure_journal "{restore}" && journal_kind=disk stage_dir=- activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir=- activation_begin_journal',
+        ):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        s_st, i_st = stage.stat(), install.stat()
+        r_disk = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && journal_kind=disk stage_dir="{stage}" INSTALL_DIR="{install}" && activation_begin_journal && activation_read_journal && printf "%s|%s|%s\\n" "$journal_kind" "$staged_identity" "$previous_identity"')
+        self.assertEqual((r_disk.returncode, r_disk.stdout.strip()), (0, f"disk|{s_st.st_dev}:{s_st.st_ino}|{i_st.st_dev}:{i_st.st_ino}"), r_disk.stderr)
+
+        (restore / "current").mkdir(); (restore / "current" / "core-instance").write_text("-\n")
+        r_dash = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && stage_dir=- && activation_begin_journal && activation_read_journal && printf "%s|%s|%s|%s|%s\\n" "$stage_dir" "$staged_identity" "$previous_identity" "$previous_core_instance" "$activation_id"')
+        self.assertEqual(r_dash.returncode, 0, r_dash.stderr)
+        sd, si, pi, pci, aid = r_dash.stdout.strip().split("|")
+        self.assertEqual((sd, si, pi, pci, len(aid)), ("-", "-", "-", "-", 32))
+
+        self.assertEqual(self.run_sh('previous_core_instance=- activation_check_previous_core').returncode, 0)
+        self.assertNotEqual(self.run_sh('previous_core_instance="" activation_check_previous_core').returncode, 0)
+        core = self.sysfs / "nvidia_rs"; (core / "notes").mkdir(parents=True)
+        (core / "notes" / ".note.gnu.build-id").write_bytes(b"CORE-BID")
+        r_loaded = self.run_sh('previous_core_instance=- activation_check_previous_core')
+        self.assertEqual((r_loaded.returncode, "differs from the activation snapshot" in r_loaded.stderr), (1, True))
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            r_sudo = self.run_sh('activation_via_sudo=1 previous_core_instance=- activation_check_previous_core')
+            self.assertNotEqual(r_sudo.returncode, 0); self.assertNotIn("differs from the activation snapshot", r_sudo.stderr)
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_configure_journal "{restore}" && stage_dir=- && activation_via_sudo=1 activation_begin_journal').returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        c_st = core.stat(); c_id = f"{c_st.st_dev}:{c_st.st_ino}"
+        (restore / "current" / "core-build-id").write_bytes(b"CORE-BID"); (restore / "current" / "core-instance").write_text(f"{c_id}\n")
+        tdir = self.tmp / "tools"; tdir.mkdir(); (tdir / "load_nvdriver_module.sh").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{c_id}" activation_check_previous_core').returncode, 0)
+        (restore / "current" / "core-build-id").write_bytes(b"WRONG")
+        r_mis = self.run_sh(f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{c_id}" activation_check_previous_core')
+        self.assertEqual((r_mis.returncode, "differs from the activation snapshot" in r_mis.stderr), (1, True))
+
+        for bad in ("activation_stage_transaction", 'activation_stage_transaction ""'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        r_abort = self.run_sh(f'activation_tools_dir="{tdir}" activation_configure_journal "{restore}" dev-reload && stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction printf "RAN\\n"')
+        self.assertEqual((r_abort.returncode, r_abort.stdout, (install / "ver").read_text()), (1, "", "old\n"))
+        (restore / "current" / "core-build-id").write_bytes(b"CORE-BID")
+        r_tx = self.run_sh(f'activation_tools_dir="{tdir}" activation_configure_journal "{restore}" dev-reload && stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction sh -c \'printf "cb:%s\\n" "$(cat "$1/ver")"\' _ "{install}" && printf "id:%s\\n" "$activation_id"')
+        lines = r_tx.stdout.splitlines()
+        self.assertEqual((r_tx.returncode, lines[0], len(lines[1]), (install / "ver").read_text(), (stage / "ver").read_text()), (0, "cb:new", 35, "new\n", "old\n"), r_tx.stderr)
+        r_dtx = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && journal_kind=disk stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction printf "disk-ok\\n"')
+        self.assertEqual((r_dtx.returncode, r_dtx.stdout.strip(), (install / "ver").read_text()), (0, "disk-ok", "old\n"), r_dtx.stderr)
+
+    def test_sudo_dma_retention_lock_helpers(self):
+        lock_path, tmp_sub, tdir = self.run_dir / "dma-retention.lock", self.tmp / "locktmp", ROOT / "tools"
+        tmp_sub.mkdir(); env = {"TMPDIR": str(tmp_sub)}
+        self.write_stub("sudo", 'if [ "${1:-}" = -n ]; then shift; fi; exec "$@"')
+        r_ok = self.run_sh(f'cd "{self.tmp}" && activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock && [ -n "$lock_holder_pid" ] && ! (true <&9) 2>/dev/null && ! flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && [ -z "$lock_holder_pid" ] && ! (true >&8) 2>/dev/null && flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && printf "ok\\n"', env)
+        self.assertEqual((r_ok.returncode, r_ok.stdout.strip(), list(tmp_sub.iterdir())), (0, "ok", []), r_ok.stderr)
+
+        unsafe = self.tmp / "unsafe-tools"; unsafe.mkdir(); unsafe.chmod(0o777)
+        (unsafe / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        r_unsafe = self.run_sh(f'activation_tools_dir="{unsafe}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_unsafe.returncode, "root-owned" in r_unsafe.stderr, list(tmp_sub.iterdir())), (1, True, []))
+        unsafe_anc = self.tmp / "unsafe-anc"; sub = unsafe_anc / "tools"; sub.mkdir(parents=True); unsafe_anc.chmod(0o777)
+        (sub / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        r_anc = self.run_sh(f'activation_tools_dir="{sub}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_anc.returncode, "root-owned" in r_anc.stderr, list(tmp_sub.iterdir())), (1, True, []))
+
+        (self.run_dir / "activation.pending").write_text("")
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock --recovery && release_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (0, []))
+        (self.run_dir / "activation.pending").unlink()
+
+        with open(lock_path, "r") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        for bad in (f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock --bogus', 'activation_tools_dir=/nonexistent acquire_sudo_dma_retention_lock'):
+            self.assertNotEqual(self.run_sh(bad, env).returncode, 0, bad)
+        mkfifo_stub = self.write_stub("mkfifo", "exit 1")
+        try:
+            self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+        finally:
+            mkfifo_stub.unlink()
+        self.write_stub("sudo", "exit 1")
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+
 
 if __name__ == "__main__":
     unittest.main()

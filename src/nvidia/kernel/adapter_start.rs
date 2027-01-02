@@ -72,6 +72,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp104_mclk_p0() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_get() -> bool;
@@ -2806,6 +2808,28 @@ const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
 const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
+/// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
+/// snapshot read failed.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_VERDICT: u32 = 0x4c47_0460;
+/// `gp104_mclk_check::teardown_note`: `0` when the memory clock words did not change.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_TEARDOWN: u32 = 0x4c47_0461;
+/// VBIOS Memory Clock Table row for 3003 MHz (`min | max << 16`), `0` for none, or
+/// `0x8000_0000 | (status & 0x3fff_ffff)` when the table did not parse (bit 30 stays clear, so
+/// the value never equals `NOTE_GP104_MCLK_RANGE_NO_TABLE`).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE: u32 = 0x4c47_0462;
+/// `NOTE_GP104_MCLK_RANGE` value when no heap room for the table could be had. Bit 30 is set,
+/// which no parse-error value has.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE_NO_TABLE: u32 = 0xc000_0000;
+/// A `gp104_mclk_p0` value this build does not serve (treated as off).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_PARAM: u32 = 0x4c47_0463;
+/// `+ i`: word `i` of the start snapshot (`gp104_mclk_check::Snapshot::first_difference` order).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RAW: u32 = 0x4c47_0470;
 
 #[cfg(not(nv_rs_edu_guest))]
 struct ColdIrqPublish(*mut core::ffi::c_void);
@@ -3512,12 +3536,15 @@ fn poll_legacy_ina3221(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn board_power(
+    lease: &GpuLease,
     cfg: &nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
     reading: &nv_rs_core::gpu::pmgr_i2c::Ina3221Reading,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
     use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
-    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, table);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(lease.pci_token()) };
+    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, pstate, table);
     let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
     nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw).then_some(power)
 }
@@ -3540,7 +3567,7 @@ fn poll_cpu_board_power(
     let cfg = (*sensor)?;
     let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
         LegacyIna3221Poll::Identified(reading) => {
-            (board_power(&cfg, &reading, topology), first.then_some(0))
+            (board_power(lease, &cfg, &reading, topology), first.then_some(0))
         }
         LegacyIna3221Poll::Unavailable {
             code,
@@ -3698,7 +3725,7 @@ fn poll_and_publish_board_power(
             let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
             let power = session
                 .poll_ina3221(lease, cfg)
-                .and_then(|reading| board_power(&cfg, &reading, topology));
+                .and_then(|reading| board_power(lease, &cfg, &reading, topology));
             let result = hdr | if power.is_some() { 0 } else { 0x0500 };
             // SAFETY: the lease keeps its PCI token live for the call.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, result) };
@@ -3713,7 +3740,7 @@ fn poll_and_publish_board_power(
             || unsafe { ApiGuard::try_acquire() },
             || session.poll_ina3221(lease, cfg),
         )?
-        .and_then(|reading| board_power(&cfg, &reading, topology)),
+        .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
         (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
     };
     // SAFETY: the lease keeps its PCI handle live for the call.
@@ -4522,9 +4549,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
-            let sensor = crate::rmapi_node::legacy_ina3221_config(pci);
-            let mut legacy_ina3221 = sensor.map(|(cfg, _)| cfg);
-            let power_topology = sensor.and_then(|(_, topology)| topology);
+            let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
@@ -4606,8 +4631,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
+                // The counter measures the GPU core. This is the power of the board only if the VBIOS has a
+                // channel for it; without one (laptops) stock shows no power.
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut ba_power = if legacy_ina3221.is_none() && profile.id == ChipId::Gm107 {
+                let mut ba_power = if legacy_ina3221.is_none()
+                    && profile.id == ChipId::Gm107
+                    && power_topology.is_some_and(|t| {
+                        t.with_table(|t| t.is_some_and(|t| t.power_channel().is_some()))
+                    }) {
                     start_ba_power(lease)
                 } else {
                     None
@@ -4631,6 +4662,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                #[cfg(not(nv_rs_edu_guest))]
+                let gp104_mclk_start = if profile.id == ChipId::Gp104 {
+                    gp104_mclk_check_start(pci, lease)
+                } else {
+                    None
+                };
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
@@ -4712,7 +4749,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
                             1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                // GM107: reset PGRAPH and start its Falcons again from the netlist of
+                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                                    Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
+                                        boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                    }),
+                                    None => Err(-95),
+                                };
+                                nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
@@ -4757,6 +4802,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(meter) = &ba_power {
                     stop_ba_power(lease, meter.get());
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(start) = gp104_mclk_start.as_ref() {
+                    gp104_mclk_check_end(pci, lease, start);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
@@ -6182,6 +6231,156 @@ fn gm107_gddr5_has_pending_candidate(
             && slot.ident.pci_device == pci_device
             && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
     })
+}
+
+/// `gp104_mclk_p0=1` on a Tesla P4: reads the memory clock, FBPA training and rank words,
+/// parses the VBIOS Memory Clock Table and notes the P0-switch verdict
+/// (`gp104_mclk_check::preflight`). Writes no register. Returns the snapshot for the
+/// teardown comparison, or `None` when the check is off or could not read the card.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_start(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Option<nv_rs_core::gpu::gp104_mclk_check::Snapshot> {
+    use nv_rs_core::gpu::gp104_mclk_check::{self as check, Mode};
+    // SAFETY: reads a module parameter; no preconditions.
+    match Mode::from_param(unsafe { nv_rs_gp104_mclk_p0() }) {
+        Ok(Mode::Off) => return None,
+        Ok(Mode::Check) => {}
+        Err(value) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_PARAM, value) };
+            return None;
+        }
+    }
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(_) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    // Other GP104 boards get one identity read and nothing else.
+    let pci_id = match guard.read(check::PCI_ID_MIRROR) {
+        Ok(pci_id) => pci_id,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
+    let snap = match check::Snapshot::read(&mut guard) {
+        Ok(snap) => snap,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if snap.pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
+    let (verdict, range) = gp104_mclk_preflight(&mut guard, &snap);
+    drop(guard);
+    let words = [snap.pci_id]
+        .into_iter()
+        .chain(snap.clock)
+        .chain(snap.training)
+        .chain(snap.fbpa_050)
+        .chain([snap.substate_ctrl]);
+    for (i, word) in words.enumerate() {
+        // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RAW + i as u32, word) };
+    }
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RANGE, range);
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, verdict);
+    }
+    Some(snap)
+}
+
+/// Parses the PROM VBIOS Memory Clock Table and runs the preflight. Kept out of line so
+/// the table (and the parser's own frame) stay off the caller's stack frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_preflight(
+    guard: &mut LockedGpuRegisters,
+    snap: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) -> (u32, u32) {
+    use nv_rs_core::gpu::{gp104_mclk::Gp104ClockTable, gp104_mclk_check as check};
+    // The table lives on the heap, zeroed without `memset` (`HeapBuf::alloc`); a
+    // `Gp104ClockTable::EMPTY` local lowers to `memset` in the kernel object.
+    let size = core::mem::size_of::<Gp104ClockTable>();
+    let Some(mut buf) = crate::devinit_bringup::HeapBuf::alloc(size) else {
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
+    };
+    let bytes = buf.as_mut_slice();
+    if bytes.as_ptr().align_offset(core::mem::align_of::<Gp104ClockTable>()) != 0 {
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
+    }
+    // SAFETY: `bytes` is a live, exclusively borrowed, zeroed allocation of
+    // `size_of::<Gp104ClockTable>()` bytes, aligned as checked above. All-zero bytes are a valid
+    // bit pattern for every field type (integers, `false`, `Option<u8>`), so the reference is
+    // valid, and `init_empty` then writes every field before any read.
+    let table = unsafe { &mut *(bytes.as_mut_ptr() as *mut Gp104ClockTable) };
+    table.init_empty();
+    let parsed = gp104_mclk_parse_table(guard, table);
+    let verdict = check::preflight(snap, parsed.map(|()| &*table));
+    let range = match (parsed, verdict.p0_range) {
+        (Err(status), _) => 0x8000_0000 | (status.0 & 0x3fff_ffff),
+        (Ok(()), Some((min, max))) => u32::from(min) | u32::from(max) << 16,
+        (Ok(()), None) => 0,
+    };
+    (verdict.note_word(), range)
+}
+
+/// Opens the PROM VBIOS through BAR0 and decodes its Memory Clock Table into `table`
+/// (`gp104_mclk::parse_gp104_clock_table`, which leaves `table` as it was on failure).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_parse_table(
+    guard: &mut LockedGpuRegisters,
+    table: &mut nv_rs_core::gpu::gp104_mclk::Gp104ClockTable,
+) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::{gp104_mclk, rom::PROM_BASE, vbios_image::VbiosImage};
+    let mut image = VbiosImage::open(|off| guard.read(PROM_BASE + off).ok(), true)
+        .map_err(|_| NvStatus(0xffff))?;
+    gp104_mclk::parse_gp104_clock_table(&mut image, table)
+}
+
+/// `gp104_mclk_p0=1` teardown: reads the words again and notes the first that changed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_end(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    start: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) {
+    use nv_rs_core::gpu::gp104_mclk_check as check;
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let end = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => check::Snapshot::read(&mut guard),
+        Err(_) => Err(NvStatus(0xffff)),
+    };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_TEARDOWN, check::teardown_note(start, end))
+    };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7670,9 +7869,11 @@ mod pm_verify_tests {
     #[test]
     fn a_missing_file_of_the_signed_start_does_not_keep_the_memory_clock_changed() {
         use crate::gp100_signed_gr::tests::Files;
-        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
         const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
         let start = |gpu: &GpuFixture| {
+            // SAFETY: the fixture exclusively owns this test register map.
+            unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
             for &site in PROFILE_GP100.sites {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -8734,7 +8935,7 @@ mod pm_verify_tests {
 
     #[test]
     fn legacy_pcie_gen_error_still_restores_retained_memory_baselines() {
-        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
         use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, NV_XVE_LINK_CONTROL_STATUS};
 
@@ -8747,6 +8948,8 @@ mod pm_verify_tests {
             ..PendingLegacyPcieRestore::default()
         };
         lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: the fixture exclusively owns this isolated test MMIO map.
+        unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
         for &site in PROFILE_GP100.sites {
             // SAFETY: the fixture exclusively owns this isolated test MMIO map.
             unsafe {

@@ -233,7 +233,7 @@ activation_configure_journal() {
 }
 
 activation_validate_journal() {
-    case "${stage_dir:-}" in /*) ;; *) return 1 ;; esac
+    case "${stage_dir:-}" in /*) ;; -) [ "${journal_kind:-}" = activation ] || return 1 ;; *) return 1 ;; esac
     case "${stage_dir:-}${staged_identity:-}${previous_identity:-}${previous_core_instance:-}${activation_id:-}${restore_activation_id:-}" in *[[:space:]]*) return 1 ;; esac
     if [ "${journal_kind:-}" = disk ]; then
         [ -z "${previous_core_instance:-}" ] && [ -z "${activation_id:-}" ] && [ -z "${restore_activation_id:-}" ] &&
@@ -241,9 +241,14 @@ activation_validate_journal() {
             LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$'
         return
     fi
-    [ "${journal_kind:-}" = activation ] &&
+    [ "${journal_kind:-}" = activation ] || return 1
+    if [ "$stage_dir" = - ]; then
+        [ "${staged_identity:-}" = - ] && [ "${previous_identity:-}" = - ] &&
+            printf '%s\n' "${previous_core_instance:-}" | LC_ALL=C grep -Eq '^(-|[0-9]+:[0-9]+)$'
+    else
         printf '%s %s %s\n' "${staged_identity:-}" "${previous_identity:-}" "${previous_core_instance:-}" |
-        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' &&
+            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$'
+    fi &&
         [ -n "${activation_id:-}" ] && [ "${#activation_id}" -eq 32 ] &&
         [ "${restore_activation_id:-}" = "restore-$activation_id" ] &&
         printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'
@@ -325,6 +330,48 @@ RECORD
     fi
 }
 
+activation_begin_journal() {
+    case "${journal_kind:-}" in disk|activation) ;; *) return 1 ;; esac
+    [ -n "${stage_dir:-}" ] || return 1
+    if [ "$stage_dir" != - ]; then
+        [ -n "${INSTALL_DIR:-}" ] || return 1
+        previous_identity=$(activation_identity "$INSTALL_DIR") || return
+        staged_identity=$(activation_identity "$stage_dir") || return
+    else
+        previous_identity=-; staged_identity=-
+    fi
+    if [ "$journal_kind" = disk ]; then
+        activation_write_journal ""
+    else
+        [ -n "${restore_dir:-}" ] || return 1
+        _snap_dir=$(activation_snapshot_root "$restore_dir") || return
+        previous_core_instance=$(activation_root cat -- "$_snap_dir/core-instance") || return
+        activation_new_identity || return
+        activation_write_journal "$previous_core_instance $activation_id $restore_activation_id"
+    fi
+}
+
+activation_check_previous_core() (
+    if [ "${previous_core_instance:-}" = - ]; then
+        core_kind=$(_activation_path_kind "$nvdriver_sysfs_module_root/nvidia_rs") || return
+        [ "$core_kind" != d ] && return 0
+    elif [ -n "${previous_core_instance:-}" ] && activation_previous_core_is_loaded; then
+        return 0
+    fi
+    echo "ABORT: the loaded core differs from the activation snapshot." >&2
+    return 1
+)
+
+activation_stage_transaction() {
+    [ "$#" -gt 0 ] && [ -n "$1" ] || return 1
+    activation_begin_journal || return
+    if [ "$journal_kind" = activation ]; then
+        activation_check_previous_core || return
+    fi
+    activation_publish_files || return
+    "$@"
+}
+
 acquire_dma_retention_lock() {
     case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
     _lock_attempts=$nvdriver_lock_attempts
@@ -350,6 +397,67 @@ with_dma_retention_lock() (
     acquire_dma_retention_lock "" || return 1
     if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
+
+acquire_sudo_dma_retention_lock() {
+    case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
+    case "${activation_tools_dir:-}" in /*) ;; *) echo "ABORT: activation_tools_dir must be an absolute path." >&2; return 1 ;; esac
+    _lock_helper=$activation_tools_dir/dma_retention_module.sh
+    [ ! -L "$_lock_helper" ] && [ -f "$_lock_helper" ] || return 1
+    sudo sh -c ':' || return 1
+    lock_channels=$(mktemp -d -- "${TMPDIR:-/tmp}/nvdriver-lock.XXXXXX") || return 1
+    if ! mkfifo -- "$lock_channels/hold" "$lock_channels/ready" || ! command exec 8<> "$lock_channels/hold"; then
+        rm -rf -- "$lock_channels"; return 1
+    fi
+    (
+        sudo -n sh -c '
+            # Root resolves the helper physically and requires it, its directory, and every ancestor
+            # to be root-owned and not group/other-writable (sticky root dirs allowed for ancestors),
+            # then sources that resolved path.
+            uid=$(id -u)
+            [ -f "$1" ] && [ ! -L "$1" ] && helper=$(readlink -f -- "$1") && [ -f "$helper" ] || {
+                echo "ABORT: $1 must be a regular root-owned file." >&2; exit 1
+            }
+            dir=$(dirname -- "$helper")
+            for p in "$helper" "$dir"; do
+                if [ -n "$(find "$p" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o -perm -020 -o -perm -002 \) -print)" ]; then
+                    echo "ABORT: $p must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+            done
+            anc=$(dirname -- "$dir")
+            while :; do
+                if [ -n "$(find "$anc" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o \( \( -perm -020 -o -perm -002 \) -a ! -perm -1000 \) \) -print)" ]; then
+                    echo "ABORT: $anc must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+                [ "$anc" != / ] || break
+                anc=$(dirname -- "$anc")
+            done
+            . "$helper"
+            acquire_dma_retention_lock "$2" || exit 1
+            printf "locked\n"
+            cat >/dev/null
+        ' sh "$_lock_helper" "${1:-}"
+    ) < "$lock_channels/hold" > "$lock_channels/ready" 8>&- &
+    lock_holder_pid=$!
+    if ! command exec 9< "$lock_channels/ready"; then
+        rm -rf -- "$lock_channels"
+        kill "$lock_holder_pid" 2>/dev/null || :
+        release_sudo_dma_retention_lock || :; return 1
+    fi
+    rm -rf -- "$lock_channels"
+    if IFS= read -r lock_ready <&9 && [ "$lock_ready" = locked ]; then
+        command exec 9<&-; return 0
+    fi
+    command exec 9<&-
+    release_sudo_dma_retention_lock || :; return 1
+}
+
+release_sudo_dma_retention_lock() {
+    command exec 8>&-
+    if [ -n "${lock_holder_pid:-}" ]; then
+        _lock_wait_rc=0; wait "$lock_holder_pid" || _lock_wait_rc=$?
+        lock_holder_pid=''; return "$_lock_wait_rc"
+    fi
+}
 
 exchange_module_directories() (
     [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1

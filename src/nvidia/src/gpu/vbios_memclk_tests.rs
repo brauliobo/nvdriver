@@ -12,30 +12,32 @@ use crate::le;
 const DWORDS: [u32; 11] = [
     0x290, 0x294, 0x298, 0x29c, 0x2a0, 0x2a4, 0x2a8, 0x2ac, 0x2cc, 0x2e8, 0x248,
 ];
-const INFO: usize = 0x400;
-const CLOCK: usize = 0x800;
-const TWEAK: usize = 0x1000;
+/// The timing registers of dwords 13 to 16 on Pascal.
+const MORE: [u32; 4] = [0x390, 0x394, 0x508, 0x2f4];
+pub(super) const INFO: usize = 0x400;
+pub(super) const CLOCK: usize = 0x800;
+pub(super) const TWEAK: usize = 0x1000;
 const PLL: usize = 0x1800;
 /// The Memory Clock Table: header, row without strap entries, strap entry.
-const HEADER: usize = 0x1a;
+pub(super) const HEADER: usize = 0x1a;
 const BASE: usize = 20;
 const STRAP: usize = 11;
 
 /// One PLL of the PLL Info Table: id, reference MHz, VCO and input range in MHz, then M, N and P ranges.
-struct Pll(u8, u16, [u16; 4], [u8; 6]);
+pub(super) struct Pll(u8, u16, [u16; 4], [u8; 6]);
 
 /// The limits of the fixtures in `test_memprog.py` of vbios-lab. No recording holds them, and those of the GTX
 /// 1070, 1070 Ti and 1080 Ti boards are not known: the P40's give their recorded words.
-const PASCAL: [Pll; 2] = [
+pub(super) const PASCAL: [Pll; 2] = [
     Pll(0x0c, 27, [800, 1620, 12, 38], [1, 255, 28, 255, 1, 31]),
     Pll(0x04, 250, [2500, 5000, 250, 300], [1, 255, 8, 255, 1, 2]),
 ];
-const GM107: [Pll; 2] = [
+pub(super) const GM107: [Pll; 2] = [
     Pll(0x0c, 27, [800, 1600, 25, 50], [1, 255, 8, 255, 1, 63]),
     Pll(0x04, 200, [1500, 3000, 100, 250], [1, 255, 8, 255, 1, 63]),
 ];
 
-struct Script {
+pub(super) struct Script {
     name: &'static str,
     mhz: u32,
     /// What the recorded PLL coefficients give.
@@ -45,16 +47,16 @@ struct Script {
     words: &'static [(u32, u32)],
 }
 
-struct Board {
-    chip: u32,
-    strap: u32,
+pub(super) struct Board {
+    pub(super) chip: u32,
+    pub(super) strap: u32,
     /// The memory type and byte 3 of the information entry (`memprog.md`: 2 on the P40, else 3).
-    kind: u8,
-    info3: u8,
+    pub(super) kind: u8,
+    pub(super) info3: u8,
     /// The clock limit of the information entry (`memprog.md`: only the GTX 1070 has one).
-    limit: u16,
-    pll: &'static [Pll; 2],
-    scripts: &'static [Script],
+    pub(super) limit: u16,
+    pub(super) pll: &'static [Pll; 2],
+    pub(super) scripts: &'static [Script],
 }
 
 #[rustfmt::skip]
@@ -249,7 +251,8 @@ const RECORDED: [Board; 5] = [
                     (0x9a0248, 0x1c144444), (0x9a0290, 0x15469838), (0x9a0294, 0x3115c393), (0x9a0298, 0x55160800),
                     (0x9a029c, 0x2200314a), (0x9a02a0, 0x6d830032), (0x9a02a4, 0x747270b2), (0x9a02a8, 0x51000608),
                     (0x9a02cc, 0x0a063400), (0x9a02e8, 0x00000007), (0x9a0330, 0x00100094), (0x9a0354, 0x00800622),
-                    (0x9a0d40, 0x0001e020), (0x9a0338, 0x00300103),
+                    (0x9a0d40, 0x0001e020), (0x9a0338, 0x00300103), (0x9a0300, 0x00000177), (0x9a0340, 0x005008c0),
+                    (0x9a0390, 0x2a80052b), (0x9a0394, 0x00003848), (0x9a0508, 0x80000001),
                 ],
             },
             Script {
@@ -262,7 +265,8 @@ const RECORDED: [Board; 5] = [
                     (0x9a0290, 0x07162d12), (0x9a0294, 0x2411c289), (0x9a0298, 0xaa070411), (0x9a029c, 0x2200194a),
                     (0x9a02a0, 0xd3618032), (0x9a02a4, 0xa6b270a2), (0x9a02a8, 0x0100860b), (0x9a02cc, 0x0a023900),
                     (0x9a02e8, 0x00000006), (0x9a0330, 0x00100030), (0x9a0354, 0x00800400), (0x9a0d40, 0x0001e000),
-                    (0x9a0338, 0x00300123),
+                    (0x9a0338, 0x00300123), (0x9a0300, 0x00000325), (0x9a0340, 0x005002c0), (0x9a0390, 0x0000092a),
+                    (0x9a0394, 0x00003041), (0x9a0508, 0x8000000a),
                 ],
             },
             Script {
@@ -272,7 +276,8 @@ const RECORDED: [Board; 5] = [
                 amount: 50,
                 words: &[
                     (0x132024, 0x00043b01), (0x9a0248, 0x05144444), (0x9a0290, 0x040c170a), (0x9a0294, 0x24110289),
-                    (0x9a0298, 0xaa040311), (0x9a02cc, 0x0a013900), (0x9a0338, 0x00300023),
+                    (0x9a0298, 0xaa040311), (0x9a02cc, 0x0a013900), (0x9a0338, 0x00300023), (0x9a0300, 0x00000025),
+                    (0x9a0340, 0x00500180),
                 ],
             },
         ],
@@ -349,21 +354,21 @@ const P4: Board = Board {
 };
 
 /// Where the parts of a made image are: rows of the clock table, one per clock, in the order given.
-struct Rom {
-    bytes: Vec<u8>,
+pub(super) struct Rom {
+    pub(super) bytes: Vec<u8>,
     /// The strap entries per clock row, and the one that the board's strap selects.
     straps: usize,
     group: usize,
 }
 
 impl Rom {
-    fn put(&mut self, at: usize, bytes: &[u8]) {
+    pub(super) fn put(&mut self, at: usize, bytes: &[u8]) {
         for (to, byte) in self.bytes[at..].iter_mut().zip(bytes) {
             *to = *byte;
         }
     }
 
-    fn put16(&mut self, at: usize, value: u16) {
+    pub(super) fn put16(&mut self, at: usize, value: u16) {
         self.put(at, &value.to_le_bytes());
     }
 
@@ -377,7 +382,7 @@ impl Rom {
 
     /// The timing row of clock row `row`; row 0 of the Memory Tweak Table is a decoy.
     fn timing(&self, row: usize) -> usize {
-        TWEAK + 6 + (row + 1) * (0x33 + 12)
+        TWEAK + 6 + (row + 1) * (0x44 + 12)
     }
 
     fn info_entry(&self, entry: usize) -> usize {
@@ -390,13 +395,13 @@ impl Rom {
         self.put16(at, min | 0x8000);
         self.put16(at + 2, if max == 0 { 0 } else { max | 0x4000 });
         self.put(at + 8, &[0x40]);
-        self.put(at + 17, &[0xab, amount]); // spread on and down
+        self.put(at + 17, &[0x2b, amount]); // spread on and down
         self.put(self.strap_entry(row), &[row as u8 + 1]);
     }
 
     /// BIT with tokens M (version 2), P (version 2) and C (version 1), and the tables of `board` with `rows` clock
     /// rows of which `group` of `straps` strap entries is the board's.
-    fn new(board: &Board, rows: usize, straps: usize, group: usize) -> Self {
+    pub(super) fn new(board: &Board, rows: usize, straps: usize, group: usize) -> Self {
         // Bit 6 of the filler is clear, so that a flag read at a wrong offset is off.
         let bytes = (0..0x2000usize)
             .map(|i| (i * 37 + 11) as u8 & 0xbf)
@@ -414,6 +419,7 @@ impl Rom {
             .iter()
             .fold(0u8, |a, b| a.wrapping_add(*b));
         rom.bytes[0x10b] = 0u8.wrapping_sub(sum);
+        rom.put16(0x36, 0); // no DCB
         rom.put16(0x201, 0x300); // strap translation table
         rom.put16(0x203, INFO as u16);
         rom.put(0x244, &(CLOCK as u32).to_le_bytes());
@@ -458,7 +464,7 @@ impl Rom {
                 rom.put(at, &[0]);
             }
         }
-        rom.put(TWEAK, &[0x20, 6, 0x33, 12, 1, rows as u8 + 1]);
+        rom.put(TWEAK, &[0x20, 6, 0x44, 12, 1, rows as u8 + 1]);
         rom.put(PLL, &[0x40, 6, 17, 3, 14]);
         let decoy = Pll(0x01, 100, [1, 2, 3, 4], [1; 6]);
         for (i, pll) in [&decoy, &board.pll[0], &board.pll[1]]
@@ -494,7 +500,19 @@ impl Rom {
                 let (timing, strap) = (rom.timing(row), rom.strap_entry(row));
                 for &(address, value) in script.words {
                     if let Some(i) = DWORDS.iter().position(|&o| fbpa + o == address) {
-                        rom.put(timing + 4 * i, &value.to_le_bytes());
+                        // The fixed bits of GDDR5X are wrong in the timing entry, and come from bit 7 of row byte 17.
+                        let fixed = match address & 0xfff {
+                            0x2a0 if board.kind == 8 => 0xf800_0000,
+                            0x2a8 if board.kind == 8 => 0xc000_8000,
+                            _ => 0,
+                        };
+                        if fixed == 0xf800_0000 && value >> 27 == 13 {
+                            let at = rom.row(row) + 17;
+                            rom.bytes[at] |= 0x80;
+                        }
+                        rom.put(timing + 4 * i, &(value ^ fixed).to_le_bytes());
+                    } else if let Some(i) = MORE.iter().position(|&o| fbpa + o == address) {
+                        rom.put(timing + 4 * (13 + i), &value.to_le_bytes());
                     } else if address == fbpa + 0x330 {
                         // The pair of bits of byte 46 that does not count holds another value.
                         let (high, low) = ((value >> 4 & 3) as u8, (value & 15) as u8);
@@ -529,25 +547,27 @@ fn value(words: &MemClockWords, address: u32) -> Option<u32> {
         .map(|w| w.value)
 }
 
-/// The address and mask of every word, in order.
+/// The address and mask of the words from the timing entry and the PLL limits. The bits of control registers have
+/// their own test.
 fn form(fbpa: u32, gddr5x: bool, dram: bool) -> Vec<(u32, u32)> {
     let mut form: Vec<(u32, u32)> = DWORDS.iter().map(|&o| (fbpa + o, u32::MAX)).collect();
-    if gddr5x {
-        form[4].1 = 0xefff_ffff;
-    } else {
-        form.push((fbpa + 0x300, 0xfff));
-    }
     form.extend([
+        (fbpa + 0x300, 0xfff),
         (fbpa + 0x354, 3),
         (fbpa + 0x344, 0xff0),
         (fbpa + 0xd40, 0x20),
-    ]);
-    form.extend([(fbpa + 0x330, 0x3f), (fbpa + 0x338, 0xc00)]);
-    form.extend([
+        (fbpa + 0x330, 0x3f),
+        (fbpa + 0x338, 0xc00),
         (0x13_2024, u32::MAX),
         (0x13_2030, u32::MAX),
         (0x13_2034, u32::MAX),
     ]);
+    if gddr5x {
+        form.push((fbpa + 0x340, 0xfc0));
+    }
+    if fbpa == 0x9a_0000 {
+        form.extend(MORE.map(|o| (fbpa + o, u32::MAX)));
+    }
     if dram {
         form.push((0x13_2004, 0x103f_ffff));
     }
@@ -568,21 +588,23 @@ fn compare(board: &Board, known: fn(u32) -> u32) -> usize {
         } else {
             0x9a_0000
         };
-        let got: Vec<_> = words.words().iter().map(|w| (w.address, w.mask)).collect();
         // The DRAM PLL is used above the VCO maximum of the reference PLL, 1620 or 1600 MHz.
-        assert_eq!(
-            got,
-            form(fbpa, board.kind == 8, script.mhz > 1620),
-            "{name}"
-        );
+        let form = form(fbpa, board.kind == 8, script.mhz > 1620);
+        for &(address, mask) in &form {
+            let word = words.words().iter().find(|w| w.address == address);
+            let has = word.map_or(0, |w| w.mask & mask);
+            // These bits are there only if a row of the board has strap byte 6.
+            if has != 0 || address != fbpa + 0x344 {
+                assert_eq!(has, mask, "{name}: {address:#x}");
+            }
+        }
+        let dram = words.words().iter().any(|w| w.address == 0x13_2004);
+        assert_eq!(dram, script.mhz > 1620, "{name}");
         for &(address, recorded) in script.words {
-            let word = words
-                .words()
-                .iter()
-                .find(|w| w.address == address)
-                .expect(name);
-            let mask = word.mask & known(address);
-            assert_eq!(word.value & mask, recorded & mask, "{name}: {address:#x}");
+            let (_, mask) = form.iter().find(|w| w.0 == address).expect(name);
+            let mask = mask & known(address);
+            let got = value(&words, address).expect(name);
+            assert_eq!(got & mask, recorded & mask, "{name}: {address:#x}");
             compared += 1;
         }
     }
@@ -593,7 +615,7 @@ fn compare(board: &Board, known: fn(u32) -> u32) -> usize {
 fn words_of_the_13_recorded_scripts() {
     assert_eq!(RECORDED.iter().map(|b| b.scripts.len()).sum::<usize>(), 13);
     let compared: usize = RECORDED.iter().map(|b| compare(b, |_| u32::MAX)).sum();
-    assert_eq!(compared, 207);
+    assert_eq!(compared, 219);
 }
 
 #[test]
@@ -653,6 +675,18 @@ fn the_row_is_chosen_by_its_maximum() {
     assert_eq!(rows(&[(0, 0)]).run(0x132, 0, 405), Err(Refusal::NoClockRow));
 }
 
+/// [`rows`] gives strap byte 6 the number of the row.
+#[test]
+fn strap_byte_6_counts_if_a_row_has_it() {
+    let bits = |rom: Rom| {
+        let words = rom.run(0x132, 0, 405).unwrap();
+        let word = words.words().iter().find(|w| w.address == 0x9a_0344);
+        word.map_or(0, |w| w.mask) & 0xff0
+    };
+    assert_eq!(bits(rows(&[(0, 405)])), 0);
+    assert_eq!(bits(rows(&[(0, 405), (0, 810)])), 0xff0);
+}
+
 #[test]
 fn the_strap_selects_the_entries() {
     let rom = Rom::board(P40);
@@ -708,14 +742,12 @@ fn without_an_information_table_the_strap_is_translated_or_taken_as_it_is() {
     // MR1 then has four bits and there is no clock limit.
     let check = |rom: &Rom, strap: u32| {
         let words = rom.run(0x132, strap, 405).unwrap();
-        let masks: Vec<u32> = words
-            .words()
-            .iter()
-            .filter(|w| w.address == 0x9a_0330)
-            .map(|w| w.mask)
-            .collect();
-        assert_eq!(masks, [0xf]);
-        assert_eq!(value(&words, 0x9a_0338), None);
+        let mask = |address| {
+            let word = words.words().iter().find(|w| w.address == address);
+            word.map(|w| w.mask)
+        };
+        assert_eq!(mask(0x9a_0330), Some(0x8f)); // bit 7 is of the strap entry
+        assert_eq!(mask(0x9a_0338), Some(0x100)); // bit 8 is of the clock row
         value(&words, 0x9a_0248)
     };
     let expected = value(&Rom::board(P40).run(0x132, 0, 405).unwrap(), 0x9a_0248);
@@ -750,6 +782,38 @@ fn the_clock_limit_counts_above_itself_only() {
     let rom = Rom::board(&board);
     let limit = |mhz| value(&rom.run(0x132, 0, mhz).unwrap(), 0x9a_0338);
     assert_eq!((limit(405), limit(406)), (Some(0), Some(0xc00)));
+}
+
+/// Stock 580.178.04, run offline with the VBIOS of a Tesla P40 and memory strap 1 (limit 3800 MHz), writes `0x000040ec` at
+/// 3615 MHz, `0x000018ec` at 501 MHz and `0x220018ec` at 500 and 405 MHz. With strap 0 (no limit) the first word is
+/// `0x230040ec`, as in the recording.
+#[test]
+fn the_clock_limit_fixes_the_top_byte_of_a_timing_word() {
+    let word = |board: &Board, limit, mhz| {
+        let rom = Rom::board(&Board { limit, ..*board });
+        let words = rom.run(board.chip, board.strap, mhz).unwrap();
+        value(&words, 0x9a_029c).or(value(&words, 0x10_f29c))
+    };
+    assert_eq!(word(P40, 3800, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3615, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3614, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 0, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 3800, 405), Some(0x2200_18ec));
+    // The row of 405 MHz, with a maximum that covers the first clock above 500 MHz.
+    let at = |mhz| {
+        let mut rom = Rom::board(&Board {
+            limit: 3800,
+            ..*P40
+        });
+        rom.set_row(1, 100, 600, 0);
+        value(&rom.run(0x132, 0, mhz).unwrap(), 0x9a_029c)
+    };
+    assert_eq!((at(500), at(501)), (Some(0x2200_18ec), Some(0x0000_18ec)));
+
+    // The same run for our GTX 750 Ti at 2700 MHz, with a limit put into the driver's copy of the memory entry.
+    let gm107 = RECORDED.iter().find(|board| board.chip == 0x117).unwrap();
+    assert_eq!(word(gm107, 3800, 2700), Some(0x2200_31cc));
+    assert_eq!(word(gm107, 0, 2700), Some(0x2300_31cc));
 }
 
 /// Two stock words that the captures lack: `test_gm107_stock_words` and `test_spread_without_width` of
@@ -813,6 +877,8 @@ fn what_the_tables_do_not_allow_is_refused() {
         (|r| r.put(CLOCK + 3, &[8]), 405, StrapIndex),
         (|r| r.put(CLOCK + 4, &[3]), 405, StrapIndex),
         (|r| r.put(r.strap_entry(1), &[0xff]), 405, NoTiming),
+        // An all-zero timing entry, as in a GTX 1050 Ti image with strap 2, where stock 580.178.04 builds no script.
+        (|r| r.put(r.timing(1), &[0; 48]), 405, NoTiming),
         (|r| r.put(r.strap_entry(1), &[3]), 405, TimingIndex),
         (|r| r.put(0x11c, b"X"), 405, PllPointer(VbiosError::Absent)),
         (|r| r.put(0x11d, &[3]), 405, PllPointer(VbiosError::Absent)),
@@ -926,4 +992,81 @@ fn cut_and_changed_images_do_not_panic() {
         answered += usize::from(rom.run(0x132, 0, [405, 3615, 20_000][next(3)]).is_ok());
     }
     assert!(answered > 100, "{answered}");
+}
+
+/// The voltage lines of a GTX 1080 Ti (nvdriver `gp10x_mclk_p0.rs`): 0xd638 is 0x6000 in P0 and 0x3000 in P5. The
+/// entry of pin 10 is made here from these two values.
+#[test]
+fn voltage_lines_of_the_gpio_table() {
+    let lines = |rom: &Rom, mhz| {
+        let words = rom.run(0x132, 0, mhz).unwrap();
+        [0xd630, 0xd638].map(|address| value(&words, address))
+    };
+    let mut rom = Rom::board(P40);
+    for (row, byte) in [0, 0x0c].into_iter().enumerate() {
+        rom.put(rom.strap_entry(row) + 2, &[byte]);
+    }
+    assert_eq!(lines(&rom, 405), [None, None]); // no DCB
+    rom.put16(0x36, 0x1c00);
+    rom.put(
+        0x1c00,
+        &[0x41, 27, 0, 8, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0, 0],
+    );
+    assert_eq!(lines(&rom, 405), [None, None]); // no GPIO table
+    rom.put16(0x1c0a, 0x1c40);
+    // FBVDDQ on pin 8, an unused entry, FBVREF on pin 10 and a second entry that does not count.
+    rom.put(0x1c40, &[0x41, 6, 4, 5, 0, 0]);
+    rom.put(0x1c46, &[8, 0x18, 0, 0, 0x9f, 10, 0xff, 0, 0, 0xff]);
+    rom.put(0x1c50, &[10, 0x2e, 0, 0, 0x1f, 10, 0x2e, 0, 0, 0xef]);
+    assert_eq!(lines(&rom, 3615), [Some(0x0000), Some(0x2000)]);
+    assert_eq!(lines(&rom, 405), [Some(0x3000), Some(0x3000)]);
+    // Stock with a GTX 750 Ti image that has both lines: FBVDDQ goes to "on" whatever the bit of the row is.
+    let words = rom.run(0x117, 0, 405).unwrap();
+    assert_eq!(
+        [0xd630, 0xd638].map(|a| value(&words, a)),
+        [Some(0x0000), Some(0x3000)]
+    );
+    // The same bit in all rows: FBVDDQ stays. No row with the bit: FBVREF stays.
+    rom.put(rom.strap_entry(0) + 2, &[0x04]);
+    assert_eq!(lines(&rom, 405), [None, Some(0x3000)]);
+    rom.put(rom.strap_entry(1) + 2, &[0]);
+    assert_eq!(lines(&rom, 405), [Some(0x0000), None]);
+    // The 4.0 table has the states in bits 27 to 30, and no pin with output 1.
+    rom.put(0x1c40, &[0x40, 6, 3, 4, 0, 0]);
+    rom.put(0x1c46, &[8, 0x18, 1, 0, 8, 0x18, 0, 0x28, 10, 0x2e, 0, 0]);
+    assert_eq!(lines(&rom, 405), [Some(0x3000), None]);
+    rom.put(0x1c40, &[0x30]);
+    let refusal = Refusal::GpioTable(VbiosError::Version);
+    assert_eq!(rom.run(0x132, 0, 405), Err(refusal));
+}
+
+#[test]
+fn extra_training_is_a_bit_of_the_strap_entry() {
+    let mut rom = Rom::board(P40);
+    let extra = |rom: &Rom, chip| rom.run(chip, 0, 405).unwrap().extra_training;
+    for (byte, expected) in [(0x10, true), (0xef, false)] {
+        rom.put(rom.strap_entry(1) + 8, &[byte]);
+        assert_eq!([0x132, 0x117].map(|chip| extra(&rom, chip)), [expected; 2]);
+    }
+}
+
+/// What stock 580.178.04 wrote in a switch that it built offline from the VBIOS of a GTX 1050 Ti (GP107). The other
+/// Pascal chips give 3499.2 MHz for 3504 MHz.
+#[test]
+fn gp107_sets_the_reference_pll_to_the_exact_clock() {
+    let rom = Rom::board(P40);
+    for (mhz, expected) in [
+        (3003, [0x0005_3201, 0x01c7_0004, 0xfb4f_01c7]),
+        (3100, [0x0006_3901, 0xfd09_1009, 0xf5b0_fd09]),
+        (3504, [0x0005_3601, 0xf25f_1009, 0xeb74_f25f]),
+        (4004, [0x0005_3401, 0x0ed1_0004, 0x080a_0ed1]),
+    ] {
+        for chip in [0x137, 0x138] {
+            let words = rom.run(chip, 0, mhz).unwrap();
+            let pll = [0x13_2024, 0x13_2030, 0x13_2034].map(|a| value(&words, a).unwrap());
+            assert_eq!(pll, expected, "{mhz}");
+            assert!(words.memory_khz.abs_diff(mhz * 1000) < 100, "{mhz}");
+        }
+    }
+    assert_eq!(rom.run(0x132, 0, 3504).unwrap().memory_khz, 3_499_200);
 }
