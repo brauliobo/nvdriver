@@ -3606,7 +3606,10 @@ impl Ga10xGsp {
         self.take_stale_slot(function, seq);
         if self.remove_watched(function, seq) {
             self.record_malformed_watch(function, seq);
-        } else if record_unwatched || self.last_failed == (function, seq) {
+        } else if record_unwatched
+            || (self.last_failed == (function, seq)
+                && (self.awaited == (0, 0) || self.last_failed_malformed != self.awaited))
+        {
             self.last_failed_malformed = (function, seq);
         }
     }
@@ -13368,23 +13371,29 @@ mod tests {
             assert!(g.answered == Some(2) && !g.awaits_late_reply(m2b));
             g.release_late_reply(m2b);
         });
-        // Parked malformed drop matching `last_failed` must not wipe a distinct staged `last_failed_malformed`.
-        with_test_rm_replies(&[(f, ok); 2], |g| {
-            let hdr = fw::element_header_bytes(RPC_ABI) as u64;
-            let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
-            for (pg, seq) in [(0, 7), (1, 4)] {
-                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 24, seq).unwrap();
-                g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 8, bad).unwrap();
-            }
-            (g.rpc_seq = 8, g.last_failed = (f, 4));
-            g.parked = fw::Parked::Sent { ticket: 1, function: f, seq: 4, deadline_ns: u64::MAX };
-            let mut rx = [0u8; 64];
-            assert_eq!(g.wait_until(f, 7, &mut rx, now_ns() + 2_000_000), Err(super::ETIMEDOUT));
-            assert!(matches!(g.parked, fw::Parked::Failed { ticket: 1, errno: EIO }));
-            let m7 = g.watch_last_request().unwrap();
-            assert!(g.answered.is_none() && !g.awaits_late_reply(m7));
-            g.release_late_reply(m7);
-        });
+        // Parked or non-parked malformed drop matching `last_failed` must not wipe a distinct staged `awaited` settlement.
+        for parked in [true, false] {
+            with_test_rm_replies(&[(f, ok); 2], |g| {
+                let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+                let bad = (fw::MAX_ELEMENT_BYTES as u64 - hdr + 4) as u32;
+                for (pg, seq) in [(0, 7), (1, 4)] {
+                    g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 24, seq).unwrap();
+                    g.shm_wr32(g.queues.msgq_entry(pg) + hdr + 8, bad).unwrap();
+                }
+                (g.rpc_seq = 8, g.last_failed = (f, 4));
+                if parked {
+                    g.parked = fw::Parked::Sent { ticket: 1, function: f, seq: 4, deadline_ns: u64::MAX };
+                }
+                let mut rx = [0u8; 64];
+                assert_eq!(g.wait_until(f, 7, &mut rx, now_ns() + 2_000_000), Err(super::ETIMEDOUT));
+                if parked {
+                    assert!(matches!(g.parked, fw::Parked::Failed { ticket: 1, errno: EIO }));
+                }
+                let m7 = g.watch_last_request().unwrap();
+                assert!(g.answered.is_none() && !g.awaits_late_reply(m7));
+                g.release_late_reply(m7);
+            });
+        }
         drop(_regs);
         let (r0, r1, r5) = (test_gmc_rm_ctrl_record(0, 0, 0), test_gmc_rm_ctrl_record(1, 0, 0), test_gmc_rm_ctrl_record(5, 0, 0));
         with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &r0), (NVDM_TYPE_RM_RPC, &r1), (NVDM_TYPE_RM_RPC, &r5)], |g| {
